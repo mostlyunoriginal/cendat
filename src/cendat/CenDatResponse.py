@@ -40,18 +40,19 @@ class CenDatResponse:
         ```
     """
 
-    def __init__(self, data: List[Dict], failures: Optional[List[Dict]] = None):
+    def __init__(self, data: List[Dict]):
         """
         Initializes the CenDatResponse object.
 
         Args:
             data (List[Dict]): The list of dictionaries representing the
                                  API response data, typically from CenDatHelper.
-            failures (List[Dict], optional): Failure records from the run that
-                produced `data`. Defaults to none.
+
+        ``failures`` starts empty; ``CenDatHelper.get_data`` sets it to the
+        failure records of the run that produced ``data``.
         """
         self._data = data
-        self.failures: List[Dict] = list(failures) if failures else []
+        self.failures: List[Dict] = []
         self.OPERATOR_MAP = {
             ">": operator.gt,
             "<": operator.lt,

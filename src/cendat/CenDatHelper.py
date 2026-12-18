@@ -7,7 +7,9 @@ import requests
 import itertools
 import builtins
 import copy
+import functools
 import traceback
+import weakref
 from collections import defaultdict
 from typing import List, Union, Tuple, Dict, Optional, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -373,6 +375,101 @@ def _table_problem(payload, required=()) -> Optional[str]:
     return None
 
 
+def _row_key(row):
+    """A hashable stand-in for a data row, to spot exact duplicates."""
+    key = tuple(row)
+    try:
+        hash(key)
+    except TypeError:
+        key = json.dumps(row, sort_keys=True, default=str)
+    return key
+
+
+def _empty_code(value) -> bool:
+    """True for a `within` code that names nothing: None, a blank string, an
+    empty list or tuple, or a list or tuple holding any of those."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return not value.strip()
+    if isinstance(value, (list, tuple)):
+        return not value or any(_empty_code(v) for v in value)
+    return False
+
+
+# --- Selection state ---------------------------------------------------------------
+#
+# Each setter owns one selection and one filtered cache (what the last `list_*`
+# call found, used by an argument-less setter call). A setter that fails clears
+# its own selection and those downstream of it, so nothing earlier can be used
+# in its place.
+
+_SETTER_STATE = {
+    "set_products": ("products", "_filtered_products_cache"),
+    "set_geos": ("geos", "_filtered_geos_cache"),
+    "set_groups": ("groups", "_filtered_groups_cache"),
+    "set_variables": ("variables", "_filtered_variables_cache"),
+}
+_DOWNSTREAM = {
+    "set_products": ("set_geos", "set_groups", "set_variables"),
+    "set_geos": (),
+    "set_groups": ("set_variables",),
+    "set_variables": (),
+}
+# Metadata endpoint -> (field holding its contents, the type that field must have)
+_METADATA_FIELDS = {
+    "geography": ("fips", list),
+    "groups": ("groups", list),
+    "variables": ("variables", dict),
+}
+
+
+def _guarded_setter(name: str):
+    """Mark setter `name` as failed if it raises, exactly as if it had
+    returned an error, then let the exception propagate."""
+
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapper(self, *args, **kwargs):
+            try:
+                return method(self, *args, **kwargs)
+            except BaseException:
+                self._setter_failed(name)
+                raise
+
+        return wrapper
+
+    return decorate
+
+
+# One get_data() at a time per helper. The locks are kept here, keyed weakly
+# by helper, rather than on the helper, so a helper can still be deep-copied
+# and pickled (a copy gets a lock of its own).
+_retrieval_locks = weakref.WeakKeyDictionary()
+_retrieval_locks_guard = threading.Lock()
+# Shared by every helper that cannot be a weak-mapping key (a subclass that
+# defines __eq__ without __hash__): such helpers wait for one another.
+_unhashable_retrieval_lock = threading.Lock()
+
+
+def _retrieval_lock(helper) -> threading.Lock:
+    with _retrieval_locks_guard:
+        try:
+            lock = _retrieval_locks.get(helper)
+            if lock is None:
+                lock = _retrieval_locks[helper] = threading.Lock()
+        except TypeError:
+            lock = _unhashable_retrieval_lock
+        return lock
+
+
+def _response(data: List[Dict], failures: List[Dict]) -> CenDatResponse:
+    """A CenDatResponse for `data`, carrying the run's `failures`."""
+    response = CenDatResponse(data)
+    response.failures = failures
+    return response
+
+
 def _requested_names(params: Optional[Dict]) -> Tuple[str, ...]:
     """The names a data call asks for in `get`, or () for a group(...) call."""
     get = (params or {}).get("get")
@@ -433,6 +530,14 @@ class CenDatHelper:
         # Setters whose last call failed. While any is listed, get_data()
         # refuses to run, so an earlier selection is never used by mistake.
         self._failed_setters: List[str] = []
+        # Names given to set_geos / set_groups / set_variables that matched
+        # nothing, by setter; reported by the next get_data() until that
+        # setter succeeds with none, or an upstream setter resets it.
+        self._unknown_names: Dict[str, List] = {}
+        # Metadata of a selected product that could not be used, keyed by
+        # (product URL, endpoint); reported by every get_data() until that
+        # endpoint is fetched successfully or set_products() succeeds.
+        self._metadata_problems: Dict[Tuple[str, str], Dict] = {}
 
         if years is not None:
             self.set_years(years)
@@ -471,13 +576,96 @@ class CenDatHelper:
             )
 
     def _setter_failed(self, name: str) -> None:
-        """Note that setter `name` failed; get_data() refuses until it succeeds."""
+        """Note that setter `name` failed; get_data() refuses until it succeeds.
+
+        Its own selection and filtered cache, and those of the setters
+        downstream of it, are cleared, so no earlier selection survives.
+        """
+        for setter in (name,) + _DOWNSTREAM[name]:
+            selection, cache = _SETTER_STATE[setter]
+            setattr(self, selection, [])
+            setattr(self, cache, [])
+            self._unknown_names.pop(setter, None)
         if name not in self._failed_setters:
             self._failed_setters.append(name)
 
     def _setter_succeeded(self, name: str) -> None:
         if name in self._failed_setters:
             self._failed_setters.remove(name)
+
+    def _note_unknown(self, name: str, unknown: List) -> None:
+        """Remember the names setter `name` just skipped (none clears them)."""
+        if unknown:
+            self._unknown_names[name] = list(unknown)
+        else:
+            self._unknown_names.pop(name, None)
+
+    def _product_metadata(self, product: Dict, endpoint: str):
+        """The contents of `product`'s `{endpoint}.json` (the `fips` or
+        `groups` list, or the `variables` object), or None.
+
+        None means the metadata could not be fetched or is not what it should
+        be. That product is then left out of the listing, and the problem is
+        remembered so that get_data() reports it; a later successful fetch
+        of the same endpoint for the same product forgets it.
+        """
+        field, expected = _METADATA_FIELDS[endpoint]
+        url = f"{product['base_url']}/{endpoint}.json"
+        data, failure = _call_with_outcome(self._get_json_from_url, url)
+        value = data.get(field) if isinstance(data, dict) else None
+        problem_key = (product.get("url"), endpoint)
+        if failure is None and isinstance(value, expected):
+            self._metadata_problems.pop(problem_key, None)
+            return value
+        if failure is not None:
+            status, why = failure["status"], failure["reason"]
+        else:
+            status = None
+            noun = "object" if expected is dict else "list"
+            why = (
+                "the reply was empty"
+                if data is None
+                else f"the reply had no '{field}' {noun}"
+            )
+            print(
+                f"⚠️ Warning: The {endpoint} metadata of '{product.get('title')}' "
+                f"(Vintage: {product.get('vintage')}) is unusable: {why}. Skipping "
+                "that product."
+            )
+        self._metadata_problems[problem_key] = {
+            "url": url,
+            "status": status,
+            "reason": (
+                f"the {endpoint} metadata of this product could not be used "
+                f"({why}), so the product was left out of the query"
+            ),
+            "product": product.get("title"),
+            "vintage": product.get("vintage"),
+        }
+        return None
+
+    def _record_selection_problems(self, group_mode: bool) -> None:
+        """Record, for this run, the metadata problems of the selected
+        products and the names setters skipped (see `_product_metadata` and
+        `_note_unknown`). A groups problem counts only in group mode (a group
+        set and no variables), the one mode built from the group list."""
+        selected = {p.get("url") for p in self.products}
+        for (product_url, endpoint), problem in self._metadata_problems.items():
+            if endpoint == "groups" and not group_mode:
+                continue
+            if product_url in selected:
+                self._record_failure(
+                    "planning", problem["url"], None, problem["status"],
+                    "metadata_unavailable", problem["reason"],
+                    product=problem["product"], vintage=problem["vintage"],
+                )
+        for setter, names in self._unknown_names.items():
+            for name in names:
+                self._record_failure(
+                    "planning", None, None, None, "unknown_name",
+                    f"`{setter}()` was given '{name}', which matched nothing; "
+                    "it was skipped",
+                )
 
     @staticmethod
     def _warn_unknown(what: str, unknown: List) -> None:
@@ -756,6 +944,8 @@ class CenDatHelper:
         kind: str,
         reason: str,
         param_index: Optional[int] = None,
+        product: Optional[str] = None,
+        vintage=None,
     ) -> None:
         """Append one failure record (a plain dict, key-free) to self.failures.
 
@@ -764,9 +954,11 @@ class CenDatHelper:
         query or `within` clause, geometry not planned), 'discovery', 'data'
         or 'geometry'; `url` has no
         query string; `params` never holds `key`; `status` is the HTTP status
-        or None; product / vintage / sumlev are None when not known.
+        or None; product / vintage / sumlev are None when not known. They
+        come from the parameter set `param_index`, or else from `product` and
+        `vintage`.
         """
-        param = {}
+        param = {"product": product, "vintage": vintage}
         if isinstance(param_index, int) and 0 <= param_index < len(self.params or []):
             if isinstance(self.params[param_index], dict):
                 param = self.params[param_index]
@@ -966,6 +1158,7 @@ class CenDatHelper:
         if not self._products_cache:
             data = self._get_json_from_url("https://api.census.gov/data.json")
             if not data or "dataset" not in data:
+                self._filtered_products_cache = []
                 return []
             products = []
             for d in data["dataset"]:
@@ -1034,6 +1227,7 @@ class CenDatHelper:
         if patterns:
             if match_in not in ["title", "desc"]:
                 print("❌ Error: `match_in` must be either 'title' or 'desc'.")
+                self._filtered_products_cache = []
                 return []
             pattern_list = [patterns] if isinstance(patterns, str) else patterns
             try:
@@ -1046,11 +1240,13 @@ class CenDatHelper:
                 ]
             except re.error as e:
                 print(f"❌ Invalid regex pattern: {e}")
+                self._filtered_products_cache = []
                 return []
 
         self._filtered_products_cache = filtered
         return filtered if to_dicts else [p["title"] for p in filtered]
 
+    @_guarded_setter("set_products")
     def set_products(self, titles: Optional[Union[str, List[str]]] = None):
         """
         Sets the active data products for subsequent method calls.
@@ -1061,6 +1257,7 @@ class CenDatHelper:
                 the last `list_products` call.
         """
         prods_to_set = []
+        unknown = []
         if titles is None:
             if not self._filtered_products_cache:
                 print("❌ Error: No products to set. Run `list_products` first.")
@@ -1073,6 +1270,8 @@ class CenDatHelper:
             for title in title_list:
                 matching_products = [p for p in all_prods if p.get("title") == title]
                 if not matching_products:
+                    if title not in unknown:
+                        unknown.append(title)
                     print(
                         f"⚠️ Warning: No product with the title '{title}' found. Skipping."
                     )
@@ -1087,6 +1286,14 @@ class CenDatHelper:
         # The selections set_products resets can no longer be stale.
         for name in ("set_products", "set_geos", "set_groups", "set_variables"):
             self._setter_succeeded(name)
+        self._unknown_names.clear()
+        self._note_unknown("set_products", unknown)
+        self._metadata_problems.clear()
+        if titles is not None:
+            self._filtered_products_cache = list(prods_to_set)
+        # The listings of the previous products can no longer be set.
+        for setter in _DOWNSTREAM["set_products"]:
+            setattr(self, _SETTER_STATE[setter][1], [])
         self.products = []
         self.groups = []
         self.variables = []
@@ -1123,14 +1330,16 @@ class CenDatHelper:
         # and aggregate all available geographies into a single flat list.
         if not self.products:
             print("❌ Error: Products must be set first via `set_products()`.")
+            self._filtered_geos_cache = []
             return []
         flat_geo_list = []
         for product in self.products:
-            url = f"{product['base_url']}/geography.json"
-            data = self._get_json_from_url(url)
-            if not data or "fips" not in data:
+            fips = self._product_metadata(product, "geography")
+            if fips is None:
                 continue
-            for geo_info in data["fips"]:
+            for geo_info in fips:
+                if not isinstance(geo_info, dict):
+                    continue
                 sumlev = geo_info.get("geoLevelDisplay")
                 if not sumlev:
                     continue
@@ -1161,6 +1370,7 @@ class CenDatHelper:
                 ]
             except re.error as e:
                 print(f"❌ Invalid regex pattern: {e}")
+                self._filtered_geos_cache = []
                 return []
         self._filtered_geos_cache = result_list
         return (
@@ -1169,6 +1379,7 @@ class CenDatHelper:
             else sorted(list(set([g["sumlev"] for g in result_list])))
         )
 
+    @_guarded_setter("set_geos")
     def set_geos(
         self,
         values: Optional[Union[str, List[str]]] = None,
@@ -1200,10 +1411,8 @@ class CenDatHelper:
             all_geos = self.list_geos(to_dicts=True)
             geos_to_set = [g for g in all_geos if g.get(by) in value_list]
             known = {g.get(by) for g in all_geos}
-            self._warn_unknown(
-                f"geography with {by}",
-                [v for v in dict.fromkeys(value_list) if v not in known],
-            )
+            unknown = [v for v in dict.fromkeys(value_list) if v not in known]
+            self._warn_unknown(f"geography with {by}", unknown)
 
         if not geos_to_set:
             print("❌ Error: No valid geographies were found to set.")
@@ -1227,6 +1436,9 @@ class CenDatHelper:
             return
 
         self._setter_succeeded("set_geos")
+        if values is not None:
+            self._filtered_geos_cache = list(geos_to_set)
+        self._note_unknown("set_geos", unknown if values is not None else [])
         self.geos = geos_to_set
         # Create a user-friendly message summarizing the requirements for the set geos.
         # This helps the user know what to provide in the `get_data` `within` clause.
@@ -1276,15 +1488,17 @@ class CenDatHelper:
         # fetch its groups.json, and aggregate the results.
         if not self.products:
             print("❌ Error: Products must be set first via `set_products()`.")
+            self._filtered_groups_cache = []
             return []
 
         flat_group_list = []
         for product in self.products:
-            url = f"{product['base_url']}/groups.json"
-            data = self._get_json_from_url(url)
-            if not data or "groups" not in data:
+            groups = self._product_metadata(product, "groups")
+            if groups is None:
                 continue
-            for group_details in data["groups"]:
+            for group_details in groups:
+                if not isinstance(group_details, dict):
+                    continue
                 flat_group_list.append(
                     {
                         "name": group_details.get("name", "N/A"),
@@ -1298,6 +1512,7 @@ class CenDatHelper:
 
         if match_in not in ["description", "name"]:
             print("❌ Error: `match_in` must be either 'description' or 'name'.")
+            self._filtered_groups_cache = []
             return []
 
         if patterns:
@@ -1312,6 +1527,7 @@ class CenDatHelper:
                 ]
             except re.error as e:
                 print(f"❌ Invalid regex pattern: {e}")
+                self._filtered_groups_cache = []
                 return []
 
         self._filtered_groups_cache = result_list
@@ -1321,6 +1537,7 @@ class CenDatHelper:
             else sorted(list(set([g["name"] for g in result_list])))
         )
 
+    @_guarded_setter("set_groups")
     def set_groups(self, names: Optional[Union[str, List[str]]] = None):
         """
         Sets the active variable groups for subsequent method calls.
@@ -1342,9 +1559,8 @@ class CenDatHelper:
             all_groups = self.list_groups(to_dicts=True)
             groups_to_set = [g for g in all_groups if g.get("name") in name_list]
             known = {g.get("name") for g in all_groups}
-            self._warn_unknown(
-                "group named", [n for n in dict.fromkeys(name_list) if n not in known]
-            )
+            unknown = [n for n in dict.fromkeys(name_list) if n not in known]
+            self._warn_unknown("group named", unknown)
 
         if not groups_to_set:
             print("❌ Error: No valid groups were found to set.")
@@ -1354,6 +1570,10 @@ class CenDatHelper:
         # set_groups also resets the variables selection.
         self._setter_succeeded("set_groups")
         self._setter_succeeded("set_variables")
+        if names is not None:
+            self._filtered_groups_cache = list(groups_to_set)
+        self._note_unknown("set_groups", unknown if names is not None else [])
+        self._unknown_names.pop("set_variables", None)
         self.groups = groups_to_set
         self.variables = []
         unique_names = sorted(list(set(g["name"] for g in self.groups)))
@@ -1483,16 +1703,16 @@ class CenDatHelper:
         # and aggregate all available variables into a single flat list.
         if not self.products:
             print("❌ Error: Products must be set first via `set_products()`.")
+            self._filtered_variables_cache = []
             return []
         flat_variable_list = []
         for product in self.products:
-            url = f"{product['base_url']}/variables.json"
-            data = self._get_json_from_url(url)
-            if not data or "variables" not in data:
+            variables = self._product_metadata(product, "variables")
+            if variables is None:
                 continue
-            for name, details in data["variables"].items():
+            for name, details in variables.items():
                 # Exclude reserved names used by the API for query parameters.
-                if name in ["GEO_ID", "for", "in", "ucgid"]:
+                if name in ["GEO_ID", "for", "in", "ucgid"] or not isinstance(details, dict):
                     continue
                 flat_variable_list.append(
                     {
@@ -1530,6 +1750,7 @@ class CenDatHelper:
 
         if match_in not in ["label", "name", "concept"]:
             print("❌ Error: `match_in` must be either 'label', 'name', or 'concept'.")
+            self._filtered_variables_cache = []
             return []
 
         if patterns:
@@ -1544,6 +1765,7 @@ class CenDatHelper:
                 ]
             except re.error as e:
                 print(f"❌ Invalid regex pattern: {e}")
+                self._filtered_variables_cache = []
                 return []
 
         self._filtered_variables_cache = result_list
@@ -1553,6 +1775,7 @@ class CenDatHelper:
             else sorted(list(set([v["name"] for v in result_list])))
         )
 
+    @_guarded_setter("set_variables")
     def set_variables(
         self,
         names: Optional[Union[str, List[str]]] = None,
@@ -1577,14 +1800,32 @@ class CenDatHelper:
             all_vars = self.list_variables(to_dicts=True, patterns=None)
             vars_to_set = [v for v in all_vars if v.get("name") in name_list]
             known = {v.get("name") for v in all_vars}
-            self._warn_unknown(
-                "variable named", [n for n in dict.fromkeys(name_list) if n not in known]
-            )
+            unknown = [n for n in dict.fromkeys(name_list) if n not in known]
+            self._warn_unknown("variable named", unknown)
         if not vars_to_set:
             print("❌ Error: No valid variables were found to set.")
             self._setter_failed("set_variables")
             return
         self._setter_succeeded("set_variables")
+        # A failed set_groups leaves no group selection behind, so it cannot
+        # affect a query for named variables.
+        self._setter_succeeded("set_groups")
+        if names is not None:
+            self._filtered_variables_cache = list(vars_to_set)
+        self._note_unknown("set_variables", unknown if names is not None else [])
+        self.variables = self._collapse_variables(vars_to_set)
+        self.call_type = "variable"
+        print("✅ Variables set:")
+        for var_group in self.variables:
+            print(
+                f"  - Product: {var_group['product']} (Vintage: {var_group['vintage']})"
+            )
+            print(f"    Variables: {', '.join(var_group['names'])}")
+
+    @staticmethod
+    def _collapse_variables(vars_to_set: List[Dict]) -> List[Dict]:
+        """Variable dicts collapsed into one entry per product identity
+        (title, vintage, URL), with lists of names, labels and so on."""
         # Collapse the list of variables by product and vintage. This is a crucial
         # step to group all variables that can be requested in a single API call,
         # as each call is specific to one product/vintage.
@@ -1608,14 +1849,7 @@ class CenDatHelper:
                 ["name", "label", "values", "type", "attributes", "sugg_wgt"],
             ):
                 collapsed_vars[key][collapsed].append(var_info[granular])
-        self.variables = list(collapsed_vars.values())
-        self.call_type = "variable"
-        print("✅ Variables set:")
-        for var_group in self.variables:
-            print(
-                f"  - Product: {var_group['product']} (Vintage: {var_group['vintage']})"
-            )
-            print(f"    Variables: {', '.join(var_group['names'])}")
+        return list(collapsed_vars.values())
 
     def _create_params(self):
         """
@@ -1693,20 +1927,39 @@ class CenDatHelper:
                 return "more than one group is set for a product, and no variables are set"
 
             # An internal call: its outcome must not change which of the
-            # user's own setter calls are marked as failed.
+            # user's own setter calls are marked as failed. The variables of
+            # an earlier run are never reused: they are listed afresh, and
+            # each group's are found by product identity, not list position.
             failed_setters = list(self._failed_setters)
-            _ = self.list_variables()
-            self.set_variables()
-            self._failed_setters = failed_setters
+            unknown_names = dict(self._unknown_names)
+            self.variables = []
+            try:
+                listed = self.list_variables()
+                self.set_variables()
+            finally:
+                self._failed_setters = failed_setters
+                self._unknown_names = unknown_names
             self.call_type = "group"
+            by_group = defaultdict(list)
+            for var in listed:
+                identity = (var["product"], tuple(var["vintage"]), var["url"], var["group"])
+                by_group[identity].append(var)
 
+            unmatched = {}
             for geo in self.geos:
-                for i, group in enumerate(self.groups):
+                for group in self.groups:
                     if (
                         geo["product"] == group["product"]
                         and geo["vintage"] == group["vintage"]
                         and geo["url"] == group["url"]
                     ):
+                        found = by_group.get(
+                            (group["product"], tuple(group["vintage"]), group["url"], group["name"])
+                        )
+                        if not found:
+                            unmatched[(group["url"], group["name"])] = group
+                            continue
+                        group_vars = self._collapse_variables(found)[0]
                         self.params.append(
                             {
                                 "product": geo["product"],
@@ -1717,15 +1970,25 @@ class CenDatHelper:
                                 "wildcard": geo.get("wildcard"),
                                 "optionalWithWCFor": geo.get("optionalWithWCFor"),
                                 "group_name": group["name"],
-                                "names": self.variables[i]["names"],
-                                "labels": self.variables[i]["labels"],
-                                "values": self.variables[i]["values"],
-                                "types": self.variables[i]["types"],
-                                "attributes": self.variables[i]["attributes"],
+                                "names": group_vars["names"],
+                                "labels": group_vars["labels"],
+                                "values": group_vars["values"],
+                                "types": group_vars["types"],
+                                "attributes": group_vars["attributes"],
                                 "url": geo["url"],
                                 "is_microdata": micro_indicators[geo["url"]],
                             }
                         )
+            # A product whose variable metadata could not be used is already
+            # remembered (see _product_metadata); anything else is recorded here.
+            for (product_url, name), group in unmatched.items():
+                if (product_url, "variables") not in self._metadata_problems:
+                    self._record_failure(
+                        "planning", None, None, None, "metadata_unavailable",
+                        f"no variables of group '{name}' were found in this "
+                        "product's variable metadata, so it was left out of the query",
+                        product=group["product"], vintage=group["vintage"],
+                    )
 
         # Case 3: Invalid state
         else:
@@ -2162,6 +2425,7 @@ class CenDatHelper:
         auto_retry: bool = True,
         max_retries: int = 3,
         min_workers: int = 5,
+        dedupe_rows: frozenset = frozenset(),
     ):
         """
         Takes data API tasks and runs them in a thread pool with adaptive retry.
@@ -2187,7 +2451,13 @@ class CenDatHelper:
             auto_retry: If True, automatically retry on server errors.
             max_retries: Maximum retry attempts before giving up.
             min_workers: Floor for worker reduction (won't go below this).
+            dedupe_rows: Indices of the parameter sets in which a row
+                identical in every column to one already stacked is dropped
+                (aggregate data queried with more than one `within` clause,
+                whose clauses can overlap). One line reports how many.
         """
+        seen_rows = defaultdict(set)  # param index -> keys of rows stacked
+        dropped_rows = [0]
         results_aggregator = {
             i: {"schema": None, "data": []} for i in range(len(self.params))
         }
@@ -2239,6 +2509,17 @@ class CenDatHelper:
                     param_index,
                 )
                 return
+            if param_index in dedupe_rows:
+                seen, new_keys, kept = seen_rows[param_index], set(), []
+                for row in new_rows:
+                    row_key = _row_key(row)
+                    if row_key in seen or row_key in new_keys:
+                        continue
+                    new_keys.add(row_key)
+                    kept.append(row)
+                dropped_rows[0] += len(new_rows) - len(kept)
+                seen.update(new_keys)
+                new_rows = kept
             if schema is None:
                 aggregate["schema"] = list(header)
             aggregate["data"].extend(new_rows)
@@ -2329,6 +2610,12 @@ class CenDatHelper:
 
         # After all tasks are complete, attach the aggregated data to self.params
         print("✅ Data fetching complete. Stacking results.")
+        if dropped_rows[0]:
+            n = dropped_rows[0]
+            print(
+                f"ℹ️ Dropped {n} duplicate row{'s' if n != 1 else ''}: overlapping "
+                "`within` clauses returned the same geography more than once."
+            )
         for i, param in enumerate(self.params):
             aggregated_result = results_aggregator[i]
             if aggregated_result["schema"]:
@@ -2804,11 +3091,29 @@ class CenDatHelper:
             `get_data` does not run at all, and returns an empty, incomplete
             response, if the last call to `set_products`, `set_geos`,
             `set_groups` or `set_variables` failed; call that setter again
-            with valid values first.
+            with valid values first. A failed setter clears its own
+            selection and those that depend on it, so a failed `set_groups`
+            is also cleared by a successful `set_variables`, and any failure
+            by a successful `set_products`.
 
             The failures of the last run are also kept on
             `CenDatHelper.failures`, which is where to look after
             `in_place=True`.
+
+            A selected product whose geography, group or variable metadata
+            could not be fetched (or was unusable) is left out, and each
+            such product is recorded as a 'planning' failure of kind
+            'metadata_unavailable' on every run until that metadata is
+            fetched successfully or `set_products` succeeds. Names given to
+            `set_geos`, `set_groups` or `set_variables` that matched nothing
+            are recorded as 'unknown_name' failures until that setter next
+            succeeds without any.
+
+        Concurrency:
+            Calls on one helper are serialized: a `get_data` call made while
+            another is running on the same helper (from another thread)
+            waits for it to finish. Different helpers do not wait for each
+            other.
 
         High-level Strategy:
         1. Generate parameter sets by combining set products, geos, and variables/groups.
@@ -2823,7 +3128,43 @@ class CenDatHelper:
         on `CenDatResponse.failures` (with `CenDatResponse.complete`) and, for
         the last run, on `CenDatHelper.failures`.
         """
+        with _retrieval_lock(self):
+            return self._get_data(
+                within=within,
+                max_workers=max_workers,
+                timeout=timeout,
+                preview_only=preview_only,
+                include_names=include_names,
+                include_geoids=include_geoids,
+                include_attributes=include_attributes,
+                include_geometry=include_geometry,
+                in_place=in_place,
+                verbose=verbose,
+                auto_retry=auto_retry,
+                max_retries=max_retries,
+                min_workers=min_workers,
+            )
+
+    def _get_data(
+        self,
+        within: Union[str, Dict, List[Dict]] = "us",
+        max_workers: Optional[int] = 25,
+        timeout: int = 30,
+        preview_only: bool = False,
+        include_names: bool = False,
+        include_geoids: bool = False,
+        include_attributes: bool = False,
+        include_geometry: bool = False,
+        in_place: bool = False,
+        verbose: bool = False,
+        auto_retry: bool = True,
+        max_retries: int = 3,
+        min_workers: int = 5,
+    ) -> "CenDatResponse":
+        """The body of get_data(), run under the helper's retrieval lock."""
         self.failures = []
+        # Nothing is planned yet: a refused or failed run leaves no count behind.
+        self.n_calls = 0
 
         # A setter that failed since it last succeeded would leave an earlier
         # selection in place: refuse rather than run a query not asked for.
@@ -2832,7 +3173,8 @@ class CenDatHelper:
             clears = {
                 "set_products": "",
                 "set_geos": ", or `set_products()` to start a new selection",
-                "set_groups": ", or `set_products()` to start a new selection",
+                "set_groups": ", or `set_variables()` (named variables) or "
+                "`set_products()` to start a new selection",
                 "set_variables": ", or `set_groups()` (whole-group mode) or "
                 "`set_products()` to start a new selection",
             }
@@ -2847,9 +3189,17 @@ class CenDatHelper:
                     f"the last call to `{name}()` failed; get_data() did not run, so "
                     "that an earlier selection is not used in its place",
                 )
-            return CenDatResponse([], failures=self._finish_failures())
+            return _response([], self._finish_failures())
 
+        # Group mode, as _create_params decides it: groups set, and no
+        # variables other than those of an earlier group-mode run.
+        group_mode = bool(self.groups) and not (
+            self.variables and self.call_type != "group"
+        )
         params_error = self._create_params()
+        # Products left out for want of metadata, and names that matched
+        # nothing, make the result incomplete.
+        self._record_selection_problems(group_mode)
 
         if not self.params:
             print(
@@ -2860,7 +3210,7 @@ class CenDatHelper:
                 "no parameters could be created: "
                 + (params_error or "the selection is incomplete"),
             )
-            return CenDatResponse([], failures=self._finish_failures())
+            return _response([], self._finish_failures())
 
         if include_geometry:
             if find_spec("geopandas") is None or find_spec("pandas") is None:
@@ -2872,7 +3222,7 @@ class CenDatHelper:
                     "include_geometry=True needs GeoPandas and pandas, which are not "
                     "installed; nothing was fetched",
                 )
-                return CenDatResponse([], failures=self._finish_failures())
+                return _response([], self._finish_failures())
 
             include_geoids = True
 
@@ -3041,7 +3391,18 @@ class CenDatHelper:
             "us" if isinstance(c, str) and c.lower() == "us" else c
             for c in raw_within_clauses
         ]
-        nationwide = raw_within_clauses in [[], ["us"]]
+        nationwide = raw_within_clauses == ["us"]
+        if not raw_within_clauses:
+            # An empty list names no scope at all; it is not "us".
+            print(
+                "❌ Error: `within` is an empty list, so it names no scope; nothing "
+                "was planned. Use 'us' for the whole country."
+            )
+            self._record_failure(
+                "planning", None, {"within": []}, None, "invalid_scope",
+                "`within` is an empty list, so it names no scope; nothing was "
+                "planned (use 'us' for the whole country)",
+            )
 
         # A scope is never silently broadened: a clause that is not "us" or a
         # dict whose every key applies to at least one selected level (its own
@@ -3060,15 +3421,28 @@ class CenDatHelper:
                 checked_clauses.append(clause)
                 continue
             if isinstance(clause, builtins.dict):
+                # A tuple of codes means exactly what the same list means.
+                clause = {
+                    k: list(v) if isinstance(v, tuple) else v for k, v in clause.items()
+                }
                 unknown = [k for k in clause if k not in level_names]
-                if not unknown:
+                # A missing or empty code would otherwise become a wildcard,
+                # or make the clause vanish.
+                empty = [k for k, v in clause.items() if _empty_code(v)]
+                if not unknown and not empty:
                     checked_clauses.append(clause)
                     continue
-                problem = (
-                    f"key {', '.join(repr(k) for k in unknown)} "
-                    f"{'does' if len(unknown) == 1 else 'do'} not apply to any "
-                    "selected geography"
-                )
+                if unknown:
+                    problem = (
+                        f"key {', '.join(repr(k) for k in unknown)} "
+                        f"{'does' if len(unknown) == 1 else 'do'} not apply to any "
+                        "selected geography"
+                    )
+                else:
+                    problem = (
+                        f"the code for {', '.join(repr(k) for k in empty)} is "
+                        "missing or empty (use '*' for every value)"
+                    )
             else:
                 problem = f"{clause!r} is neither 'us' nor a dict of geography codes"
             print(
@@ -3502,7 +3876,7 @@ class CenDatHelper:
             # valid query with no data, not a failure.
             print("ℹ️ The API reports no geographies in this scope; there is no data to fetch.")
             self.n_calls = 0
-            return CenDatResponse([], failures=self._finish_failures())
+            return _response([], self._finish_failures())
 
         if not data_tasks:
             print("❌ Error: Could not determine any API calls to make.")
@@ -3511,7 +3885,7 @@ class CenDatHelper:
                     "planning", None, None, None, "no_calls",
                     "no API calls could be determined for this query and `within` scope",
                 )
-            return CenDatResponse([], failures=self._finish_failures())
+            return _response([], self._finish_failures())
 
         self.n_calls = len(data_tasks)
 
@@ -3524,7 +3898,7 @@ class CenDatHelper:
                 )
             if len(data_tasks) > 5:
                 print(f"  ... and {len(data_tasks) - 5} more.")
-            return CenDatResponse([], failures=self._finish_failures())
+            return _response([], self._finish_failures())
 
         else:
             if verbose:
@@ -3543,6 +3917,17 @@ class CenDatHelper:
                         max_retries,
                         min_workers,
                     )
+                    # Overlapping `within` clauses can return the same
+                    # aggregate row twice; microdata records may legitimately
+                    # repeat, and a single clause cannot overlap itself.
+                    dedupe_rows = (
+                        frozenset(
+                            i for i, p in enumerate(self.params)
+                            if not p.get("is_microdata")
+                        )
+                        if len(expanded_within_clauses) > 1
+                        else frozenset()
+                    )
                     future_data = executor.submit(
                         self._data_fetching,
                         data_tasks,
@@ -3551,6 +3936,7 @@ class CenDatHelper:
                         auto_retry,
                         max_retries,
                         min_workers,
+                        dedupe_rows=dedupe_rows,
                     )
 
                     # Wait for both futures to complete. The .result() call will
@@ -3583,10 +3969,10 @@ class CenDatHelper:
                     f"{_short_text(str(exc))}; no results were kept",
                 )
                 # Return an empty response if a master task fails
-                return CenDatResponse([], failures=self._finish_failures())
+                return _response([], self._finish_failures())
 
             failures = self._finish_failures()
             if in_place is False:
                 params_copy = copy.deepcopy(self.params)
                 self.params = []
-                return CenDatResponse(params_copy, failures=failures)
+                return _response(params_copy, failures)

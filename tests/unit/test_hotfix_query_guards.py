@@ -297,18 +297,24 @@ def test_failed_set_geos_is_cleared_by_set_products(monkeypatch, plan, capsys):
     assert "Geographies must be set" in out
 
 
-def test_failed_set_groups_is_not_cleared_by_set_variables(monkeypatch, plan, capsys):
-    """set_variables does not reset the group selection (and list_variables
-    still filters by it), so a failed set_groups stays in force."""
+def test_failed_set_groups_is_cleared_by_set_variables(monkeypatch, plan, capsys):
+    """A failed set_groups clears the group selection (F20; review finding 8),
+    so it cannot affect a later, successful query for named variables: that
+    query runs, as it did in 0.8.1."""
     FakeAPI(monkeypatch, answer_data)
     cdh = acs5_helper("050")
     cdh.set_groups("NOSUCHGROUP")
-    cdh.set_variables("B01001_001E")
-    response = cdh.get_data(within=DE)
+    assert cdh.groups == []
+    refused = cdh.get_data(within=DE)
     assert plan["data"] == []
-    [failure] = response.failures
+    [failure] = refused.failures
     assert failure["kind"] == "failed_selection"
     assert "set_groups" in failure["reason"]
+
+    cdh.set_variables("B01001_001E")
+    response = cdh.get_data(within=DE)
+    assert plan["data"] == [counties_in("10")]
+    assert response.complete is True
 
 
 # --- F19: scope ------------------------------------------------------------------------
