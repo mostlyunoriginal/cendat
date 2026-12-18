@@ -3088,13 +3088,22 @@ class CenDatHelper:
             reason, followed by a line saying the result is incomplete. The
             data that could be fetched is still returned.
 
+            A reply is used only if it is an HTTP 200 JSON table with a
+            header row, rows as long as the header, and every column a
+            non-group call asked for; HTTP 204 or a header-only table is an
+            empty result. Any other reply is recorded, none of its rows are
+            used, and the rows of other requests are kept. A geometry
+            problem never discards the data.
+
             `get_data` does not run at all, and returns an empty, incomplete
-            response, if the last call to `set_products`, `set_geos`,
-            `set_groups` or `set_variables` failed; call that setter again
-            with valid values first. A failed setter clears its own
-            selection and those that depend on it, so a failed `set_groups`
-            is also cleared by a successful `set_variables`, and any failure
-            by a successful `set_products`.
+            response (a 'planning' failure of kind 'failed_selection'), if
+            the last call to `set_products`, `set_geos`, `set_groups` or
+            `set_variables` failed or raised. A failed setter clears its own
+            selection and those that depend on it. Calling that setter again
+            with valid values lifts the refusal; so does a successful
+            `set_products` for every setter, a successful `set_groups` for
+            `set_variables`, and a successful `set_variables` for
+            `set_groups`.
 
             The failures of the last run are also kept on
             `CenDatHelper.failures`, which is where to look after
@@ -3104,16 +3113,26 @@ class CenDatHelper:
             could not be fetched (or was unusable) is left out, and each
             such product is recorded as a 'planning' failure of kind
             'metadata_unavailable' on every run until that metadata is
-            fetched successfully or `set_products` succeeds. Names given to
-            `set_geos`, `set_groups` or `set_variables` that matched nothing
-            are recorded as 'unknown_name' failures until that setter next
-            succeeds without any.
+            fetched successfully or `set_products` succeeds (group metadata
+            counts only when groups are set and no variables are). Names
+            given to `set_products`, `set_geos`, `set_groups` or
+            `set_variables` that matched nothing are recorded as
+            'unknown_name' failures until that setter next succeeds with
+            every name matched, or `set_products` (or, for
+            `set_variables`, `set_groups`) succeeds.
+
+            Each record has the keys `stage` ('planning', 'discovery',
+            'data' or 'geometry'), `kind`, `url`, `params`, `status`,
+            `reason`, `product`, `vintage` and `sumlev`; see
+            `CenDatResponse` for every `kind`. No record contains the API
+            key.
 
         Concurrency:
             Calls on one helper are serialized: a `get_data` call made while
             another is running on the same helper (from another thread)
             waits for it to finish. Different helpers do not wait for each
-            other.
+            other. `list_...` and `set_...` calls made from another thread
+            while `get_data` runs are not synchronized with it.
 
         High-level Strategy:
         1. Generate parameter sets by combining set products, geos, and variables/groups.

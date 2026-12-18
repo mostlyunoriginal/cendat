@@ -16,20 +16,45 @@ class CenDatResponse:
     Attributes:
         _data (List[Dict]): The raw data structure from the API calls.
         all_columns (set): A set of all unique column names found in the data.
-        failures (List[Dict]): One plain dict per request that did not end as
-            data or an API-confirmed empty result, and per part of the query
-            that could not be planned (empty when everything worked). Keys:
-            ``stage`` ('planning', 'discovery', 'data' or 'geometry'),
-            ``kind`` (a short machine-readable label such as 'http_error',
-            'server_error', 'connection_error', 'missing_key' or
-            'invalid_scope'), ``url`` (without its query string, or None),
-            ``params`` (never the API key), ``status`` (HTTP status or None),
-            ``reason`` (a readable explanation, including the API's own
-            message where there is one), ``product``, ``vintage`` and
-            ``sumlev`` (None when not known).
+        failures (List[Dict]): The failure records of the ``get_data`` run
+            that produced this response: one plain dict per request that did
+            not end as data or an API-confirmed empty result, and per part
+            of the query that could not be planned (empty when everything
+            worked). Keys:
+
+            - ``stage``: 'planning' (never became a request), 'discovery'
+              (lookup of parent geographies), 'data' or 'geometry'.
+            - ``kind``: a short machine-readable label. For a failed
+              request: 'connection_error', 'server_error', 'http_error',
+              'redirect', 'missing_key', 'invalid_key', 'malformed_reply',
+              'unexpected_status' or 'error_object' (a TIGERweb error
+              reply). For a reply that failed a check: 'schema_mismatch',
+              'invalid_code' or 'incomplete_geometry'. For a part of the
+              query that was not planned: 'failed_selection',
+              'no_parameters', 'no_calls', 'invalid_scope',
+              'metadata_unavailable', 'unknown_name', 'missing_dependency',
+              'geometry_unsupported' or 'geometry_unavailable'. For an
+              unexpected error: 'exception'.
+            - ``url``: without its query string, or None.
+            - ``params``: the request's parameters, never the API key.
+            - ``status``: the HTTP status, or None.
+            - ``reason``: a readable explanation, including the API's own
+              message where there is one, and how many times a retried
+              request was really sent.
+            - ``product``, ``vintage`` and ``sumlev``: None when not known.
+
+            No record ever contains the API key.
         complete (bool): True only when ``failures`` is empty. When it is
             False, the data that could be fetched is still in the response,
-            but some of what was asked for is missing.
+            but some of what was asked for is missing: a request failed or
+            its reply was unusable, a ``within`` clause was rejected, a
+            selected product was left out because its metadata could not be
+            used, a name given to a setter matched nothing, geometry was
+            requested but not fetched or arrived incomplete, or
+            ``get_data`` refused to run after a failed setter call.
+
+    ``get_data`` calls on one ``CenDatHelper`` run one at a time, so each
+    response holds the failures of its own run only.
 
     Example:
         ```python
