@@ -2,8 +2,8 @@
 
 * The harness itself: the sleep recorder, the network guard and the replay
   layer's handling of a request with no recording.
-* End-to-end runs of ``get_data`` against recorded and synthetic responses
-  (see ``tests/unit/replay.py`` for which is which).
+* End-to-end runs of ``get_data`` against real recorded responses (see
+  ``tests/unit/replay.py``); the values asserted are the API's own.
 * F18: what today's code does when the API refuses a request for want of a
   key (HTTP 302 to ``missing_key.html``, then a 200 HTML page).
 """
@@ -87,21 +87,33 @@ def test_replay_ignores_key_parameter(replay_http):
 # --- End-to-end replays ------------------------------------------------------
 
 
+#: ACS 5-year 2023 total population (B01001_001E) of Delaware's counties.
+DE_COUNTY_POP = {"001": "185043", "003": "573030", "005": "247799"}
+
+
 def test_counties_of_delaware_to_pandas(replay_http):
     cdh = acs5_2023_helper("050", "B01001_001E")
     df = cdh.get_data(within={"state": "10"}).to_pandas(concat=True)
     assert list(df.columns) == [
         "B01001_001E", "state", "county", "product", "vintage", "sumlev", "desc",
     ]
-    assert sorted(df["county"]) == ["001", "003", "005"]
+    assert dict(zip(df["county"], df["B01001_001E"])) == DE_COUNTY_POP
+    assert set(df["state"]) == {"10"}
     assert df["B01001_001E"].map(type).eq(str).all()  # values stay text
 
 
 def test_tracts_of_one_county(replay_http):
+    """New Castle County, Delaware: 145 tracts, two of them (9801, 9901)
+    unpopulated, summing to the county total."""
     cdh = acs5_2023_helper("140", "B01001_001E")
     df = cdh.get_data(within={"state": "10", "county": "003"}).to_pandas(concat=True)
-    assert len(df) == 5
+    assert len(df) == 145
+    assert df["tract"].is_unique
     assert set(df["county"]) == {"003"}
+    assert df["tract"].iloc[0] == "000200" and df["tract"].iloc[-1] == "990100"
+    population = df["B01001_001E"].astype(int)
+    assert population.sum() == int(DE_COUNTY_POP["003"])
+    assert sorted(df.loc[population == 0, "tract"]) == ["980100", "990100"]
 
 
 def test_counties_of_delaware_with_geometry(replay_http):

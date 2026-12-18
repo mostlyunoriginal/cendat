@@ -103,7 +103,9 @@ def test_f01_readme_quick_start_to_polars_destring(replay_http):
     ]
     assert df.schema["B01001_001E"].is_numeric()
     assert df.schema["county"] == pl.String  # geography codes stay text
-    assert sorted(df["B01001_001E"].to_list()) == [181851, 247527, 575494]
+    assert dict(zip(df["county"], df["B01001_001E"])) == {
+        "001": 185043, "003": 573030, "005": 247799,
+    }
 
 
 def test_f01_to_polars_destring_without_concat(replay_http):

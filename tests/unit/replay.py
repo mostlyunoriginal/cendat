@@ -4,7 +4,7 @@ Recorded responses live as JSON files under ``tests/unit/fixtures/``. Each file
 holds one HTTP exchange::
 
     {
-      "provenance": "recorded" | "synthetic",
+      "provenance": "recorded",
       "url": "https://api.census.gov/data/2023/acs/acs5",
       "params": {"for": "county:*", "get": "B01001_001E", "in": "state:10"},
       "status": 200,
@@ -13,14 +13,9 @@ holds one HTTP exchange::
       "note": "optional remark, for example how the payload was trimmed"
     }
 
-Layout:
-
-* ``fixtures/recorded/``: captured live by ``tests/tools/record_fixtures.py``.
-* ``fixtures/synthetic/``: hand-built in the exact shape the API returns, for
-  requests that could not be recorded (the Census data API refuses keyless data
-  queries). Re-running the recorder with ``CENSUS_API_KEY`` set captures the
-  real responses into ``recorded/``; a recording always wins over a synthetic
-  file for the same request, after which the synthetic file can be deleted.
+Every file lives in ``fixtures/recorded/`` and was captured live by
+``tests/tools/record_fixtures.py``; none is hand-built. Data and discovery
+queries need ``CENSUS_API_KEY`` when recording, never when replaying.
 
 A request is identified by its URL without the query string plus every query
 parameter, whether it came in the URL or in ``params``. The ``key`` parameter is
@@ -44,7 +39,6 @@ import requests
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 RECORDED_DIR = FIXTURES_DIR / "recorded"
-SYNTHETIC_DIR = FIXTURES_DIR / "synthetic"
 
 #: Query parameters that never form part of a recording's identity.
 IGNORED_PARAMS = {"key"}
@@ -112,8 +106,8 @@ def make_response(record: Dict) -> requests.Response:
 class Recordings:
     """All recordings, indexed by request identity, served as ``requests.get``."""
 
-    def __init__(self, directories=(SYNTHETIC_DIR, RECORDED_DIR)):
-        # Later directories override earlier ones: recorded beats synthetic.
+    def __init__(self, directories=(RECORDED_DIR,)):
+        # Later directories override earlier ones for the same request.
         self._by_id = {}
         for directory in directories:
             for path in sorted(Path(directory).glob("*.json")):
@@ -132,8 +126,7 @@ class Recordings:
             raise UnrecordedRequestError(
                 "No recorded response for GET "
                 f"{base} with params {json.dumps(norm, sort_keys=True)}.\n"
-                "Add it to tests/tools/record_fixtures.py (or hand-build it under "
-                "tests/unit/fixtures/synthetic/)."
+                "Add it to tests/tools/record_fixtures.py and record it."
             )
         return record
 

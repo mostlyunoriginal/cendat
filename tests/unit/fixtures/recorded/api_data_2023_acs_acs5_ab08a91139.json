@@ -1,0 +1,84 @@
+{
+ "body": [
+  [
+   "NAME",
+   "state",
+   "county",
+   "tract"
+  ],
+  [
+   "Census Tract 301; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030100"
+  ],
+  [
+   "Census Tract 302; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030200"
+  ],
+  [
+   "Census Tract 303; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030300"
+  ],
+  [
+   "Census Tract 304; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030400"
+  ],
+  [
+   "Census Tract 305; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030500"
+  ],
+  [
+   "Census Tract 306.01; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030601"
+  ],
+  [
+   "Census Tract 306.02; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030602"
+  ],
+  [
+   "Census Tract 307; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030700"
+  ],
+  [
+   "Census Tract 308; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030800"
+  ],
+  [
+   "Census Tract 309.01; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030901"
+  ],
+  [
+   "Census Tract 309.02; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030902"
+  ]
+ ],
+ "params": {
+  "for": "tract:*",
+  "get": "NAME",
+  "in": "state:44 county:001"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

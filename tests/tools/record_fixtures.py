@@ -2,9 +2,11 @@
 
 Run by hand from the repository root; the test suite never runs it::
 
-    python tests/tools/record_fixtures.py              # record what is missing
-    python tests/tools/record_fixtures.py --force      # re-record everything
-    python tests/tools/record_fixtures.py --synthetic  # rewrite synthetic files
+    python tests/tools/record_fixtures.py          # record what is missing
+    python tests/tools/record_fixtures.py --force  # re-record everything
+
+Keyed queries need ``CENSUS_API_KEY``; pass it without displaying it, e.g.
+``uv run --env-file .env python tests/tools/record_fixtures.py``.
 
 What it writes (see ``tests/unit/replay.py`` for the file format):
 
@@ -13,10 +15,7 @@ What it writes (see ``tests/unit/replay.py`` for the file format):
   TIGERweb work without a key and are always recorded. Data and
   parent-discovery queries are refused without a key (the API answers 302 to
   ``missing_key.html``), so they are recorded only when ``CENSUS_API_KEY`` is
-  set in the environment.
-* ``tests/unit/fixtures/synthetic/``: hand-built stand-ins for those keyed
-  queries, written by ``--synthetic``. Once a key is available, record the real
-  responses and delete the synthetic files they replace.
+  set in the environment. Every fixture is a real response.
 
 Rules this script keeps:
 
@@ -24,7 +23,7 @@ Rules this script keeps:
   params dict, and every payload is checked for the key text before writing.
 * Recording is cached: a request whose file already exists is not refetched
   (use ``--force`` to refetch). A full keyless recording makes about 20
-  requests; with a key, about 30. Keyless clients get roughly 500 a day.
+  requests; the keyed queries add 10. Keyless clients get roughly 500 a day.
 * Requests are sequential with a timeout and a short pause between them.
 * Large payloads are trimmed to the products, groups and variables the tests
   need, keeping every kept entry byte-for-byte; TIGERweb polygons are
@@ -66,30 +65,6 @@ KEEP_GROUPS = {
 }
 KEEP_VARIABLES = {
     PUMS_2022: {"AGEP", "SEX", "PWGTP", "ST", "PUMA", "PUMA20"},
-}
-
-#: Delaware counties as the API and TIGERweb know them (used by synthetic data).
-DE_COUNTIES = [
-    ("Kent County, Delaware", "001"),
-    ("New Castle County, Delaware", "003"),
-    ("Sussex County, Delaware", "005"),
-]
-RI_COUNTIES = [
-    ("Bristol County, Rhode Island", "001"),
-    ("Kent County, Rhode Island", "003"),
-    ("Newport County, Rhode Island", "005"),
-    ("Providence County, Rhode Island", "007"),
-    ("Washington County, Rhode Island", "009"),
-]
-#: A handful of real New Castle County (10/003) tract codes.
-DE_003_TRACTS = ["000200", "000300", "000400", "000500", "000601"]
-#: Two real tract codes per Rhode Island county (the real lists are longer).
-RI_TRACTS = {
-    "001": ["030100", "030200"],
-    "003": ["020101", "020102"],
-    "005": ["040101", "040102"],
-    "007": ["000101", "000102"],
-    "009": ["041500", "050102"],
 }
 
 # --------------------------------------------------------------------------
@@ -211,62 +186,31 @@ def tiger_query_specs(counties_layer_id):
 MISSING_KEY_PROBE = (ACS5_2023, {"get": "B01001_001E", "for": "state:44"})
 
 
-def _rows(header, rows):
-    return [header] + [list(r) for r in rows]
+#: Rhode Island county FIPS codes; tract discovery runs once per county
+#: (the block-group geometry case discovers tracts county by county).
+RI_COUNTY_CODES = ["001", "003", "005", "007", "009"]
 
 
 def keyed_specs():
-    """Data and parent-discovery queries the tests use: (url, params, body).
+    """Data and parent-discovery queries the tests use: (url, params).
 
-    ``body`` is the synthetic stand-in, in the shape the API returns (header
-    row first, every value a string, geography columns last). With a key the
-    recorder fetches the real response instead.
+    The API refuses these without a key, so they are recorded only when
+    ``CENSUS_API_KEY`` is set. Responses are stored whole: the largest (every
+    tract of Providence County with its name) is a few tens of kilobytes.
     """
-    discover_de = _rows(["NAME", "state", "county"], [(n, "10", c) for n, c in DE_COUNTIES])
-    discover_ri = _rows(["NAME", "state", "county"], [(n, "44", c) for n, c in RI_COUNTIES])
-    de_county_pop = [("181851", "001"), ("575494", "003"), ("247527", "005")]
-    # Tract discovery inside each Rhode Island county (block-group geometry case).
     ri_tract_discovery = [
-        (
-            ACS5_2023,
-            {"get": "NAME", "for": "tract:*", "in": f"state:44 county:{county}"},
-            _rows(
-                ["NAME", "state", "county", "tract"],
-                [
-                    (f"Census Tract {int(t) / 100:g}; {name.replace(', ', '; ')}", "44", county, t)
-                    for t in RI_TRACTS[county]
-                ],
-            ),
-        )
-        for name, county in RI_COUNTIES
+        (ACS5_2023, {"get": "NAME", "for": "tract:*", "in": f"state:44 county:{county}"})
+        for county in RI_COUNTY_CODES
     ]
     return ri_tract_discovery + [
         # Parent discovery: counties of Delaware and of Rhode Island.
-        (ACS5_2023, {"get": "NAME", "for": "county:*", "in": "state:10"}, discover_de),
-        (ACS5_2023, {"get": "NAME", "for": "county:*", "in": "state:44"}, discover_ri),
+        (ACS5_2023, {"get": "NAME", "for": "county:*", "in": "state:10"}),
+        (ACS5_2023, {"get": "NAME", "for": "county:*", "in": "state:44"}),
         # Population of Delaware counties, without and with GEO_ID.
-        (
-            ACS5_2023,
-            {"get": "B01001_001E", "for": "county:*", "in": "state:10"},
-            _rows(["B01001_001E", "state", "county"], [(p, "10", c) for p, c in de_county_pop]),
-        ),
-        (
-            ACS5_2023,
-            {"get": "GEO_ID,B01001_001E", "for": "county:*", "in": "state:10"},
-            _rows(
-                ["GEO_ID", "B01001_001E", "state", "county"],
-                [(f"0500000US10{c}", p, "10", c) for p, c in de_county_pop],
-            ),
-        ),
+        (ACS5_2023, {"get": "B01001_001E", "for": "county:*", "in": "state:10"}),
+        (ACS5_2023, {"get": "GEO_ID,B01001_001E", "for": "county:*", "in": "state:10"}),
         # Population of the tracts of New Castle County, Delaware.
-        (
-            ACS5_2023,
-            {"get": "B01001_001E", "for": "tract:*", "in": "state:10 county:003"},
-            _rows(
-                ["B01001_001E", "state", "county", "tract"],
-                [(str(1500 + 250 * i), "10", "003", t) for i, t in enumerate(DE_003_TRACTS)],
-            ),
-        ),
+        (ACS5_2023, {"get": "B01001_001E", "for": "tract:*", "in": "state:10 county:003"}),
     ]
 
 
@@ -353,21 +297,6 @@ class Recorder:
         self.record(location, None, trim_html, "trimmed to the first 300 characters")
 
 
-def write_synthetic():
-    """(Re)write the hand-built fixtures under fixtures/synthetic/."""
-    replay.SYNTHETIC_DIR.mkdir(parents=True, exist_ok=True)
-    for url, params, body in keyed_specs():
-        base, norm = replay.normalize(url, params)
-        path = replay.SYNTHETIC_DIR / replay.fixture_filename(url, params)
-        record = {
-            "provenance": "synthetic",
-            "note": "hand-built in the API's shape; replace by recording with CENSUS_API_KEY set",
-            "url": base, "params": norm, "status": 200, "body": body,
-        }
-        path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-        print(f"synthetic {path.name}")
-
-
 def census_key():
     """Return ``(key, None)``, or ``(None, reason)`` when there is no usable key.
 
@@ -386,13 +315,7 @@ def census_key():
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--force", action="store_true", help="refetch cached recordings")
-    parser.add_argument("--synthetic", action="store_true",
-                        help="only rewrite the synthetic fixtures (no network)")
     args = parser.parse_args(argv)
-
-    if args.synthetic:
-        write_synthetic()
-        return
 
     key, no_key_reason = census_key()
     rec = Recorder(force=args.force, key=key)
@@ -407,10 +330,10 @@ def main(argv=None):
     rec.record_missing_key_redirect()
 
     if key:
-        for url, params, _ in keyed_specs():
+        for url, params in keyed_specs():
             rec.record(url, params, with_key=True)
     else:
-        print(f"{no_key_reason}: data and discovery queries stay synthetic.")
+        print(f"{no_key_reason}: data and discovery queries not recorded.")
 
     print(f"\nLive requests made: {rec.live_requests}")
 

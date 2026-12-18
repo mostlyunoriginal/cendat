@@ -1,0 +1,252 @@
+{
+ "body": [
+  [
+   "NAME",
+   "state",
+   "county",
+   "tract"
+  ],
+  [
+   "Census Tract 201.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020101"
+  ],
+  [
+   "Census Tract 201.02; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020102"
+  ],
+  [
+   "Census Tract 202; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020200"
+  ],
+  [
+   "Census Tract 203; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020300"
+  ],
+  [
+   "Census Tract 204; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020400"
+  ],
+  [
+   "Census Tract 205; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020500"
+  ],
+  [
+   "Census Tract 206.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020601"
+  ],
+  [
+   "Census Tract 206.02; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020602"
+  ],
+  [
+   "Census Tract 206.03; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020603"
+  ],
+  [
+   "Census Tract 206.04; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020604"
+  ],
+  [
+   "Census Tract 207.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020701"
+  ],
+  [
+   "Census Tract 207.02; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020702"
+  ],
+  [
+   "Census Tract 207.03; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020703"
+  ],
+  [
+   "Census Tract 208; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020800"
+  ],
+  [
+   "Census Tract 209.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020901"
+  ],
+  [
+   "Census Tract 209.03; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020903"
+  ],
+  [
+   "Census Tract 209.04; Kent County; Rhode Island",
+   "44",
+   "003",
+   "020904"
+  ],
+  [
+   "Census Tract 210.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021001"
+  ],
+  [
+   "Census Tract 210.02; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021002"
+  ],
+  [
+   "Census Tract 211; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021100"
+  ],
+  [
+   "Census Tract 212; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021200"
+  ],
+  [
+   "Census Tract 213; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021300"
+  ],
+  [
+   "Census Tract 214.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021401"
+  ],
+  [
+   "Census Tract 214.02; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021402"
+  ],
+  [
+   "Census Tract 215.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021501"
+  ],
+  [
+   "Census Tract 215.02; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021502"
+  ],
+  [
+   "Census Tract 216; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021600"
+  ],
+  [
+   "Census Tract 217; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021700"
+  ],
+  [
+   "Census Tract 218; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021800"
+  ],
+  [
+   "Census Tract 219.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021901"
+  ],
+  [
+   "Census Tract 219.02; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021902"
+  ],
+  [
+   "Census Tract 219.03; Kent County; Rhode Island",
+   "44",
+   "003",
+   "021903"
+  ],
+  [
+   "Census Tract 220; Kent County; Rhode Island",
+   "44",
+   "003",
+   "022000"
+  ],
+  [
+   "Census Tract 221; Kent County; Rhode Island",
+   "44",
+   "003",
+   "022100"
+  ],
+  [
+   "Census Tract 222.01; Kent County; Rhode Island",
+   "44",
+   "003",
+   "022201"
+  ],
+  [
+   "Census Tract 222.02; Kent County; Rhode Island",
+   "44",
+   "003",
+   "022202"
+  ],
+  [
+   "Census Tract 223; Kent County; Rhode Island",
+   "44",
+   "003",
+   "022300"
+  ],
+  [
+   "Census Tract 224; Kent County; Rhode Island",
+   "44",
+   "003",
+   "022400"
+  ],
+  [
+   "Census Tract 9800; Kent County; Rhode Island",
+   "44",
+   "003",
+   "980000"
+  ]
+ ],
+ "params": {
+  "for": "tract:*",
+  "get": "NAME",
+  "in": "state:44 county:003"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

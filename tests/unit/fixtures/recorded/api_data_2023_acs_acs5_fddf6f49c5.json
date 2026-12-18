@@ -1,33 +1,32 @@
 {
  "body": [
   [
-   "B01001_001E",
+   "NAME",
    "state",
    "county"
   ],
   [
-   "181851",
+   "Kent County, Delaware",
    "10",
    "001"
   ],
   [
-   "575494",
+   "New Castle County, Delaware",
    "10",
    "003"
   ],
   [
-   "247527",
+   "Sussex County, Delaware",
    "10",
    "005"
   ]
  ],
- "note": "hand-built in the API's shape; replace by recording with CENSUS_API_KEY set",
  "params": {
   "for": "county:*",
-  "get": "B01001_001E",
+  "get": "NAME",
   "in": "state:10"
  },
- "provenance": "synthetic",
+ "provenance": "recorded",
  "status": 200,
  "url": "https://api.census.gov/data/2023/acs/acs5"
 }

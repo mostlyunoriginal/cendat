@@ -18,9 +18,9 @@ from cendat import CenDatHelper
 
 DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
-# Product titles end in the API path. Census used to advertise http access
-# URLs, which cendat strips to "(2020/dec/dhc)"; today they are https and the
-# full URL is kept (F02). Match both forms.
+# Product titles end in the short API path, "(2020/dec/dhc)", whether Census
+# advertises http or https access URLs (F02, fixed in 0.8.2). Older builds kept
+# the full https URL in the title, so the pattern still matches both forms.
 DHC_2020_PATTERN = r"\((https://api\.census\.gov/data/)?2020/dec/dhc\)"
 
 

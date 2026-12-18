@@ -31,13 +31,12 @@
    "009"
   ]
  ],
- "note": "hand-built in the API's shape; replace by recording with CENSUS_API_KEY set",
  "params": {
   "for": "county:*",
   "get": "NAME",
   "in": "state:44"
  },
- "provenance": "synthetic",
+ "provenance": "recorded",
  "status": 200,
  "url": "https://api.census.gov/data/2023/acs/acs5"
 }

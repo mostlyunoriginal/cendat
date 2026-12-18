@@ -1,0 +1,162 @@
+{
+ "body": [
+  [
+   "NAME",
+   "state",
+   "county",
+   "tract"
+  ],
+  [
+   "Census Tract 401.01; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040101"
+  ],
+  [
+   "Census Tract 401.02; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040102"
+  ],
+  [
+   "Census Tract 401.04; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040104"
+  ],
+  [
+   "Census Tract 401.05; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040105"
+  ],
+  [
+   "Census Tract 402; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040200"
+  ],
+  [
+   "Census Tract 403.02; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040302"
+  ],
+  [
+   "Census Tract 403.03; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040303"
+  ],
+  [
+   "Census Tract 403.04; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040304"
+  ],
+  [
+   "Census Tract 404; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040400"
+  ],
+  [
+   "Census Tract 405; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040500"
+  ],
+  [
+   "Census Tract 406; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040600"
+  ],
+  [
+   "Census Tract 407; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040700"
+  ],
+  [
+   "Census Tract 408; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040800"
+  ],
+  [
+   "Census Tract 409; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040900"
+  ],
+  [
+   "Census Tract 410; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041000"
+  ],
+  [
+   "Census Tract 411; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041100"
+  ],
+  [
+   "Census Tract 412; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041200"
+  ],
+  [
+   "Census Tract 413; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041300"
+  ],
+  [
+   "Census Tract 414; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041400"
+  ],
+  [
+   "Census Tract 416.01; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041601"
+  ],
+  [
+   "Census Tract 416.02; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041602"
+  ],
+  [
+   "Census Tract 417.01; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041701"
+  ],
+  [
+   "Census Tract 417.02; Newport County; Rhode Island",
+   "44",
+   "005",
+   "041702"
+  ],
+  [
+   "Census Tract 9900; Newport County; Rhode Island",
+   "44",
+   "005",
+   "990000"
+  ]
+ ],
+ "params": {
+  "for": "tract:*",
+  "get": "NAME",
+  "in": "state:44 county:005"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}
