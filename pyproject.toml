@@ -27,10 +27,10 @@ dependencies = [
 # This section defines the optional dependencies
 [project.optional-dependencies]
 pandas = ["pandas"]
-polars = ["polars"]
+polars = ["polars>=1.22"]
 geopandas = ["geopandas"]
 
-all = ["pandas", "polars", "geopandas"]
+all = ["pandas", "polars>=1.22", "geopandas"]
 
 [dependency-groups]
 test = [

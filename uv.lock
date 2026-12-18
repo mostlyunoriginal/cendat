@@ -693,8 +693,8 @@ requires-dist = [
     { name = "geopandas", marker = "extra == 'geopandas'" },
     { name = "pandas", marker = "extra == 'all'" },
     { name = "pandas", marker = "extra == 'pandas'" },
-    { name = "polars", marker = "extra == 'all'" },
-    { name = "polars", marker = "extra == 'polars'" },
+    { name = "polars", marker = "extra == 'all'", specifier = ">=1.22" },
+    { name = "polars", marker = "extra == 'polars'", specifier = ">=1.22" },
     { name = "requests", specifier = ">=2.27" },
 ]
 provides-extras = ["pandas", "polars", "geopandas", "all"]
