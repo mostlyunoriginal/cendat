@@ -1,5 +1,7 @@
 import time
 import re
+import json
+import threading
 import requests
 import itertools
 import builtins
@@ -128,6 +130,75 @@ def _scrub_exception(exc: BaseException) -> BaseException:
     return clean
 
 
+# --- Failure visibility ----------------------------------------------------------
+#
+# Every request get_data() makes must end as data, an API-confirmed empty
+# result (HTTP 204, or a header-only reply), or a failure record on
+# CenDatHelper.failures / CenDatResponse.failures. The fetch helpers keep their
+# (result, status) return values; the detail of a failure (kind, reason) travels
+# beside them in a thread-local slot that the caller reads in the same thread
+# right after the call (see _call_with_outcome).
+
+_RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
+_KEY_SIGNUP_URL = "https://api.census.gov/data/key_signup.html"
+_KEY_ERROR_LABELS = {
+    "missing_key": "missing API key: the Census API refuses data queries without one",
+    "invalid_key": "invalid API key: the Census API did not accept the loaded key",
+}
+_KEY_ADVICE = (
+    "ℹ️ Load a valid key with `load_key()` or `CenDatHelper(key=...)`; "
+    f"request one at {_KEY_SIGNUP_URL}"
+)
+_STAGE_ORDER = {"discovery": 0, "data": 1, "geometry": 2}
+_REPORT_MAX_REASONS = 8
+_REPORT_MAX_SCOPES = 3
+_MESSAGE_LIMIT = 300
+
+_outcome = threading.local()
+_failures_lock = threading.Lock()
+
+
+def _set_outcome(failure: Optional[Dict]) -> None:
+    _outcome.failure = failure
+
+
+def _call_with_outcome(fn, *args, **kwargs):
+    """Call a fetch helper; return (its result, the failure detail it left)."""
+    _outcome.failure = None
+    result = fn(*args, **kwargs)
+    failure = getattr(_outcome, "failure", None)
+    _outcome.failure = None
+    return result, failure
+
+
+def _quiet() -> bool:
+    return getattr(_outcome, "quiet", False)
+
+
+def _short_text(text, limit: int = _MESSAGE_LIMIT) -> str:
+    """One line of redacted text, at most `limit` characters."""
+    if not isinstance(text, str):
+        return ""
+    text = _redact(" ".join(text.split()))
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _tigerweb_error(payload) -> Optional[str]:
+    """The reason carried by a TIGERweb error object, or None if it is not one."""
+    if not isinstance(payload, dict) or "error" not in payload:
+        return None
+    error = payload["error"]
+    if not isinstance(error, dict):
+        return f"TIGERweb returned an error: {_short_text(str(error))}"
+    parts = [str(error.get("message") or "no message")]
+    details = error.get("details")
+    if isinstance(details, list):
+        parts.extend(str(d) for d in details if d)
+    code = error.get("code")
+    prefix = f"TIGERweb returned an error (code {code})" if code else "TIGERweb returned an error"
+    return f"{prefix}: {_short_text(' '.join(parts))}"
+
+
 class CenDatHelper:
     """
     A helper for exploring and retrieving data from the US Census Bureau API.
@@ -172,6 +243,8 @@ class CenDatHelper:
         self._filtered_variables_cache: Optional[List[Dict]] = None
         self.n_calls: Optional[int] = None
         self.call_type: Optional[str] = None
+        # Failures recorded by the last get_data() run (see CenDatResponse.failures).
+        self.failures: List[Dict] = []
 
         if years is not None:
             self.set_years(years)
@@ -231,8 +304,9 @@ class CenDatHelper:
         """
         Loads a Census API key for authenticated requests.
 
-        Using a key is recommended to avoid stricter rate limits on anonymous
-        requests.
+        Data queries need a key: the Census API currently redirects keyless
+        data queries to a "Missing Key" page. Metadata (product, geography,
+        group and variable lists) can still be browsed without one.
 
         Args:
             key (str, optional): The API key string. Defaults to None.
@@ -242,7 +316,11 @@ class CenDatHelper:
             _remember_key(key)
             print("✅ API key loaded successfully.")
         else:
-            print("⚠️ No API key provided. API requests may have stricter rate limits.")
+            print(
+                "⚠️ No API key provided. Data queries need a key: the Census API "
+                "currently redirects keyless data queries to a 'Missing Key' page. "
+                f"Get a free key at {_KEY_SIGNUP_URL}"
+            )
 
     def _request_with_retry(
         self,
@@ -348,36 +426,237 @@ class CenDatHelper:
             timeout (int): Request timeout in seconds.
 
         Returns:
-            Optional[List[List[str]]]: The parsed JSON data (typically a list of lists), or None if an error occurs.
+            Optional[List[List[str]]]: The parsed JSON data (typically a list of lists), or None if an error occurs or the API answered 204 (no data).
         """
-        try:
-            response = self._request_with_retry(url, params=params, timeout=timeout)
-            response.raise_for_status()
-            return response.json()
-        # The Census API can return a 200 OK with an error message in the body
-        # that is not valid JSON. This is common when a requested geography
-        # does not exist within a parent geography (e.g., a tract in the wrong county).
-        except requests.exceptions.JSONDecodeError as e:
-            print(f"❌ Failed to decode JSON from {url}. Server response: {e}")
+        data, _, failure, exc = self._fetch_json(url, params, timeout)
+        _set_outcome(failure)
+        if failure is None or _quiet():
+            return data
+        kind = failure["kind"]
+        if kind == "malformed_reply":
+            print(f"❌ Failed to decode JSON from {url}. Server response: {exc}")
             print(f"Query parameters: {_printable_params(params)}")
-            print(
-                "Note: this may be the result of the 'in' geography being a special case "
-                "in which the 'for' summary level does not exist. All valid parent geographies "
-                "are queried without regard for whether or not the requested summary level exists "
-                "within them. If this is the case, your results will still be valid (barring other "
-                "errors)."
-            )
-        except requests.exceptions.RequestException as e:
-            error_message = str(e)
-            if e.response is not None:
-                api_error = e.response.text.strip()
-                if api_error:
-                    error_message += f" - API Message: {api_error}"
+        elif kind in _KEY_ERROR_LABELS:
+            print(f"❌ The Census API refused the request to {url}: {failure['reason']}")
+            print(_KEY_ADVICE)
+        else:
+            error_message = str(exc)
+            response = getattr(exc, "response", None)
+            api_error = getattr(response, "text", None) if response is not None else None
+            if isinstance(api_error, str) and api_error.strip():
+                error_message += f" - API Message: {api_error.strip()}"
             print(
                 f"❌ Error fetching data from {url} with params "
                 f"{_printable_params(params)}: {error_message}"
             )
         return None
+
+    def _fetch_json(
+        self, url: str, params: Optional[Dict] = None, timeout: int = 30
+    ) -> Tuple[Optional[object], Optional[int], Optional[Dict], Optional[BaseException]]:
+        """Fetch and parse JSON without printing anything.
+
+        Returns (data, status, failure, exception). `failure` is None when the
+        reply is data or an API-confirmed empty result (HTTP 204); otherwise a
+        dict with `kind`, `status` and `reason`. Exceptions other than
+        `requests` exceptions propagate, as before.
+        """
+        status = None
+        try:
+            response = self._request_with_retry(url, params=params, timeout=timeout)
+            status = response.status_code
+            response.raise_for_status()
+            if status == 204:
+                return None, status, None, None
+            return response.json(), status, None, None
+        except requests.exceptions.JSONDecodeError as e:
+            code = status if isinstance(status, int) else None
+            failure = {
+                "kind": "malformed_reply",
+                "status": code,
+                "reason": f"reply was not valid JSON (HTTP {code})",
+            }
+            return None, status, failure, e
+        except requests.exceptions.RequestException as e:
+            failure = self._describe_request_error(url, e)
+            return None, failure["status"], failure, e
+
+    def _describe_request_error(self, url: str, exc: BaseException) -> Dict:
+        """Classify a failed request as {kind, status, reason} (reason redacted)."""
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None) if response is not None else None
+        if not isinstance(status, int):
+            status = None
+        if status is None:
+            kind = "connection_error"
+            if isinstance(
+                exc, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)
+            ):
+                reason = f"connection failed or timed out ({type(exc).__name__})"
+            else:
+                reason = f"request failed ({type(exc).__name__}: {_short_text(str(exc))})"
+        elif 300 <= status < 400:
+            kind = self._key_error_kind(url, response) or "redirect"
+            detail = _short_text(str(exc))
+            if kind in _KEY_ERROR_LABELS:
+                reason = f"{_KEY_ERROR_LABELS[kind]} ({detail})"
+            else:
+                reason = detail
+        elif status in _RETRYABLE_STATUS_CODES:
+            kind = "server_error"
+            reason = f"HTTP {status} server error"
+        else:
+            kind = "http_error"
+            message = _short_text(getattr(response, "text", None))
+            reason = f"HTTP {status}: {message}" if message else f"HTTP {status}"
+        return {"kind": kind, "status": status, "reason": reason}
+
+    def _key_error_kind(self, url: str, response) -> Optional[str]:
+        """'missing_key' / 'invalid_key' for the API's key-error redirect, else None.
+
+        Recognised by the redirect target (missing_key.html, invalid_key.html)
+        or by the `x-datawebapi-keyerror` header the API sets on it.
+        """
+        headers = getattr(response, "headers", None)
+        if not hasattr(headers, "get"):
+            return None
+        location = headers.get("Location")
+        path = ""
+        if isinstance(location, str) and location:
+            try:
+                path = urlsplit(urljoin(url, location)).path.lower()
+            except ValueError:
+                path = ""
+        if path.endswith("/missing_key.html"):
+            return "missing_key"
+        if path.endswith("/invalid_key.html"):
+            return "invalid_key"
+        flag = headers.get("x-datawebapi-keyerror")
+        if isinstance(flag, str) and flag.strip() not in ("", "0", "false"):
+            return "invalid_key" if self.__key else "missing_key"
+        return None
+
+    # --- Failure records ------------------------------------------------------
+
+    def _record_failure(
+        self,
+        stage: str,
+        url: Optional[str],
+        params: Optional[Dict],
+        status: Optional[int],
+        kind: str,
+        reason: str,
+        param_index: Optional[int] = None,
+    ) -> None:
+        """Append one failure record (a plain dict, key-free) to self.failures.
+
+        Shape: {stage, kind, url, params, status, reason, product, vintage,
+        sumlev}. `stage` is 'discovery', 'data' or 'geometry'; `url` has no
+        query string; `params` never holds `key`; `status` is the HTTP status
+        or None; product / vintage / sumlev are None when not known.
+        """
+        param = {}
+        if isinstance(param_index, int) and 0 <= param_index < len(self.params or []):
+            if isinstance(self.params[param_index], dict):
+                param = self.params[param_index]
+        clean_url = None
+        if isinstance(url, str):
+            parts = urlsplit(url)
+            clean_url = _redact(urlunsplit((parts.scheme, parts.netloc, parts.path, "", "")))
+        vintage = param.get("vintage")
+        record = {
+            "stage": stage,
+            "kind": kind,
+            "url": clean_url,
+            "params": {
+                k: (_redact(v) if isinstance(v, str) else v)
+                for k, v in _printable_params(params).items()
+            },
+            "status": status if isinstance(status, int) else None,
+            "reason": _redact(reason),
+            "product": param.get("product"),
+            "vintage": list(vintage) if isinstance(vintage, (list, tuple)) else vintage,
+            "sumlev": param.get("sumlev"),
+        }
+        with _failures_lock:
+            if not isinstance(getattr(self, "failures", None), list):
+                self.failures = []
+            self.failures.append(record)
+
+    def _attach_param_info(self, start: int, param_index: int) -> None:
+        """Fill product / vintage / sumlev on records added since `start`."""
+        param = self.params[param_index] if param_index < len(self.params) else {}
+        vintage = param.get("vintage")
+        for record in self.failures[start:]:
+            if record.get("product") is None:
+                record["product"] = param.get("product")
+                record["vintage"] = (
+                    list(vintage) if isinstance(vintage, (list, tuple)) else vintage
+                )
+                record["sumlev"] = param.get("sumlev")
+
+    def _finish_failures(self) -> List[Dict]:
+        """Sort this run's failures, print the report if any, return a copy."""
+        self.failures = sorted(
+            self.failures,
+            key=lambda f: (
+                _STAGE_ORDER.get(f["stage"], 9),
+                f["url"] or "",
+                json.dumps(f["params"], sort_keys=True, default=str),
+            ),
+        )
+        if self.failures:
+            self._print_failure_report(self.failures)
+        return copy.deepcopy(self.failures)
+
+    @staticmethod
+    def _failure_scope(record: Dict) -> str:
+        params = record.get("params") or {}
+        if "where" in params:
+            scope = f"where {params['where']}"
+            if params.get("resultOffset") is not None:
+                scope += f" (records from {params['resultOffset']})"
+            return scope
+        if "for" in params:
+            scope = f"for={params['for']}"
+            if params.get("in"):
+                scope += f" in={params['in']}"
+            return scope
+        return record.get("url") or "(no request)"
+
+    def _print_failure_report(self, failures: List[Dict]) -> None:
+        """One line per distinct reason, with a count and a few scopes."""
+        groups = {}
+        for record in failures:
+            group_key = (record["stage"], record["reason"])
+            groups.setdefault(group_key, []).append(record)
+        for n, ((stage, reason), records) in enumerate(groups.items()):
+            if n == _REPORT_MAX_REASONS:
+                rest = list(groups.values())[n:]
+                print(
+                    f"   ... and {len(rest)} more distinct failure reasons "
+                    f"({sum(len(r) for r in rest)} requests)."
+                )
+                break
+            count = len(records)
+            noun = "request" if count == 1 else "requests"
+            print(f"❌ {count} {stage} {noun} failed: {reason}")
+            scopes = "; ".join(self._failure_scope(r) for r in records[:_REPORT_MAX_SCOPES])
+            more = (
+                f" (and {count - _REPORT_MAX_SCOPES} more)"
+                if count > _REPORT_MAX_SCOPES
+                else ""
+            )
+            print(f"   e.g. {scopes}{more}")
+        if any(r["kind"] in _KEY_ERROR_LABELS for r in failures):
+            print(_KEY_ADVICE)
+        total = len(failures)
+        print(
+            f"⚠️ The result is incomplete: {total} "
+            f"{'request' if total == 1 else 'requests'} failed or could not be planned. "
+            "See `.failures` on the response (or `CenDatHelper.failures` after "
+            "`in_place=True`) for details."
+        )
 
     def _get_json_from_url_with_status(
         self, url: str, params: Optional[Dict] = None, timeout: int = 30
@@ -396,20 +675,17 @@ class CenDatHelper:
 
         Returns:
             Tuple[Optional[List[List[str]]], Optional[int]]: A tuple of (parsed JSON data, HTTP status code). Returns (None, status_code) on error, or (None, None) on connection/timeout errors.
+
+        The detail of a failure (including a 200 reply that is not JSON, and
+        the API's key-error redirects) is left for the caller in a
+        thread-local slot; see `_call_with_outcome`. Key errors are not
+        printed here: get_data reports them once for the whole batch.
         """
-        try:
-            response = self._request_with_retry(url, params=params, timeout=timeout)
-            status_code = response.status_code
-            response.raise_for_status()
-            return response.json(), status_code
-        except requests.exceptions.JSONDecodeError:
-            # Server returned 200 but invalid JSON - treat as success with no data
-            return None, response.status_code if 'response' in dir() else None
-        except requests.exceptions.RequestException as e:
-            status_code = e.response.status_code if e.response is not None else None
-            if isinstance(status_code, int) and 300 <= status_code < 400:
-                print(f"❌ Error fetching data from {url}: {e}")
-            return None, status_code
+        data, status_code, failure, exc = self._fetch_json(url, params, timeout)
+        _set_outcome(failure)
+        if failure is not None and failure["kind"] == "redirect":
+            print(f"❌ Error fetching data from {url}: {exc}")
+        return data, status_code
 
     def _parse_vintage(self, vintage_input: Union[str, int]) -> List[int]:
         """
@@ -1253,14 +1529,43 @@ class CenDatHelper:
                 else:
                     in_parts.append(f"{k}:{v}")
             params["in"] = " ".join(in_parts)
-        data = self._get_json_from_url(base_url, params, timeout=timeout)
+        # Quiet: a failure here is recorded and reported once by get_data
+        # rather than printed per call.
+        was_quiet = _quiet()
+        _outcome.quiet = True
+        try:
+            data, failure = _call_with_outcome(
+                self._get_json_from_url, base_url, params, timeout=timeout
+            )
+        finally:
+            _outcome.quiet = was_quiet
+        if failure is not None:
+            self._record_failure(
+                "discovery",
+                base_url,
+                params,
+                failure["status"],
+                failure["kind"],
+                f"parent geography discovery failed ({failure['reason']}), "
+                "so the calls beneath it were not planned",
+            )
+            return []
         if not data or len(data) < 2:
             return []
         try:
             fips_index = data[0].index(level_to_fetch)
-        except ValueError:
+        except (ValueError, AttributeError, TypeError):
             print(
                 f"❌ Could not find FIPS column for '{level_to_fetch}' in API response."
+            )
+            self._record_failure(
+                "discovery",
+                base_url,
+                params,
+                200,
+                "malformed_reply",
+                f"parent geography discovery reply had no '{level_to_fetch}' column, "
+                "so the calls beneath it were not planned",
             )
             return []
         all_combinations = []
@@ -1389,26 +1694,128 @@ class CenDatHelper:
             "timeout": timeout,
         }
         params = {k: v for k, v in params.items() if v is not None}
-
+        empty = gpd.GeoDataFrame() if not count_only else 0
+        malformed = {
+            "kind": "malformed_reply",
+            "status": 200,
+            "reason": "TIGERweb reply was not valid JSON or lacked the expected "
+            + ("'count'" if count_only else "'features'"),
+        }
+        # The detail of any failure is left for the caller in a thread-local
+        # slot (see _call_with_outcome); the return values are unchanged.
+        _set_outcome(None)
+        status_code = None
         try:
             response = self._request_with_retry(API_URL, params=params, timeout=timeout or 30)
             status_code = response.status_code
             response.raise_for_status()
             json_response = response.json()
 
+            # TIGERweb answers some failures with HTTP 200 and an error object.
+            error_reason = _tigerweb_error(json_response)
+            if error_reason is not None:
+                code = status_code if isinstance(status_code, int) else None
+                _set_outcome(
+                    {"kind": "error_object", "status": code, "reason": error_reason}
+                )
+                return empty, status_code
+
             if count_only:
-                return json_response.get("count", 0), status_code
+                if not isinstance(json_response, dict) or "count" not in json_response:
+                    _set_outcome(malformed)
+                    return 0, status_code
+                return json_response["count"], status_code
 
             return gpd.GeoDataFrame.from_features(json_response["features"]), status_code
 
+        except requests.exceptions.JSONDecodeError:
+            # Returned as before (status None, so it is retried), but recorded
+            # as a malformed reply if it is still failing at the end.
+            _set_outcome(malformed)
+            return empty, None
         except requests.exceptions.RequestException as e:
+            failure = self._describe_request_error(API_URL, e)
+            _set_outcome(failure)
             status_code = e.response.status_code if e.response is not None else None
             if isinstance(status_code, int) and 300 <= status_code < 400:
                 print(f"❌ HTTP Request failed: {e}")
-            return (gpd.GeoDataFrame() if not count_only else 0), status_code
-        except (KeyError, ValueError):
+            return empty, status_code
+        except (KeyError, ValueError, TypeError, AttributeError):
             # JSON parse error - treat as non-retryable (likely bad response format)
-            return (gpd.GeoDataFrame() if not count_only else 0), 200
+            _set_outcome(malformed)
+            return empty, 200
+
+    def _retry_or_record(
+        self,
+        stage: str,
+        failed: List[Dict],
+        total: int,
+        retry_count: int,
+        current_workers: Optional[int],
+        auto_retry: bool,
+        max_retries: int,
+        min_workers: int,
+        what: str,
+        exceeded: str,
+    ):
+        """Decide what happens to a pass's retryable failures.
+
+        Retryable failures are retried, whatever share of the pass failed,
+        while `auto_retry` is on and the retry budget lasts; workers are
+        halved (to no fewer than `min_workers`) only when more than 10% of
+        the pass failed. Whatever is still failing at the end is recorded.
+
+        Returns (tasks to run next, retry_count, current_workers).
+        """
+        if not failed:
+            return [], retry_count, current_workers
+        if auto_retry and retry_count < max_retries:
+            retry_count += 1
+            backoff_time = 2 ** retry_count
+            if len(failed) / total > 0.1:
+                # Reduce workers by 50%, but don't go below minimum
+                current_workers = max(min_workers, current_workers // 2)
+                action = (
+                    f"reducing workers to {current_workers} and waiting {backoff_time}s..."
+                )
+            else:
+                action = f"waiting {backoff_time}s..."
+            print(
+                f"⚠️ {len(failed)}/{total} {what}. "
+                f"Retry {retry_count}/{max_retries}: {action}"
+            )
+            time.sleep(backoff_time)
+            return [entry["task"] for entry in failed], retry_count, current_workers
+
+        if auto_retry:
+            print(
+                f"❌ Maximum retries ({max_retries}) exceeded{exceeded}. "
+                f"{len(failed)} requests could not be completed."
+            )
+            attempts = retry_count + 1
+            note = f"retries exhausted after {attempts} attempt{'s' if attempts != 1 else ''}"
+        else:
+            note = "not retried (auto_retry=False)"
+        for entry in failed:
+            failure = entry["failure"]
+            status = entry["status"]
+            if failure is not None:
+                kind, reason = failure["kind"], failure["reason"]
+                status = failure["status"] if failure["status"] is not None else status
+            elif status is None:
+                kind, reason = "connection_error", "connection failed or timed out"
+            else:
+                kind, reason = "server_error", f"HTTP {status} server error"
+            self._record_failure(
+                stage,
+                entry["url"],
+                entry["params"],
+                status,
+                kind,
+                f"{reason}; {note}",
+                entry["param_index"],
+            )
+        return [], retry_count, current_workers
 
     def _data_fetching(
         self,
@@ -1422,10 +1829,14 @@ class CenDatHelper:
         """
         Takes data API tasks and runs them in a thread pool with adaptive retry.
 
-        When server errors (429, 5xx) are detected, this method automatically:
+        When server errors (429, 5xx) or connection errors are detected, this
+        method automatically (see `_retry_or_record`):
         1. Waits with exponential backoff
-        2. Reduces worker count by 50%
-        3. Retries failed requests
+        2. Reduces worker count by 50% when more than 10% of a pass failed
+        3. Retries failed requests, up to `max_retries` passes
+
+        Every task ends as data, an empty result (a header-only reply or HTTP
+        204), or a record in `self.failures`.
 
         Args:
             tasks: List of (url, params, context) tuples for API calls.
@@ -1443,17 +1854,18 @@ class CenDatHelper:
         current_workers = max_workers
         retry_count = 0
 
-        # Status codes that indicate server overload - these are retryable
-        RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-
         while pending_tasks:
+            # Retryable failures of this pass, as entries for _retry_or_record
             failed_tasks = []
-            server_error_count = 0
 
             with ThreadPoolExecutor(max_workers=current_workers) as executor:
                 future_to_task = {
                     executor.submit(
-                        self._get_json_from_url_with_status, url, params, timeout
+                        _call_with_outcome,
+                        self._get_json_from_url_with_status,
+                        url,
+                        params,
+                        timeout,
                     ): (url, params, context)
                     for url, params, context in pending_tasks
                 }
@@ -1463,57 +1875,57 @@ class CenDatHelper:
                     param_index = context["param_index"]
 
                     try:
-                        data, status_code = future.result()
-
-                        # Check if this is a retryable server error
-                        # Also retry on connection errors (status_code is None)
-                        if status_code in RETRYABLE_STATUS_CODES or status_code is None:
-                            server_error_count += 1
-                            failed_tasks.append((url, params, context))
-                        elif data and len(data) > 1:
-                            # Success - aggregate the data
-                            if results_aggregator[param_index]["schema"] is None:
-                                results_aggregator[param_index]["schema"] = data[0]
-                            results_aggregator[param_index]["data"].extend(data[1:])
-                        # else: request succeeded but returned no/empty data - that's OK
-
+                        (data, status_code), failure = future.result()
                     except Exception as exc:
-                        print(f"❌ Task for {context} generated an exception: {exc}")
-
-            # Decide whether to retry
-            if failed_tasks and auto_retry and retry_count < max_retries:
-                # Calculate error rate
-                error_rate = server_error_count / len(pending_tasks)
-
-                if error_rate > 0.1:  # More than 10% failed with server errors
-                    retry_count += 1
-                    # Reduce workers by 50%, but don't go below minimum
-                    current_workers = max(min_workers, current_workers // 2)
-                    # Exponential backoff
-                    backoff_time = 2 ** retry_count
-
-                    print(
-                        f"⚠️ {server_error_count}/{len(pending_tasks)} requests failed with server errors. "
-                        f"Retry {retry_count}/{max_retries}: reducing workers to {current_workers} "
-                        f"and waiting {backoff_time}s..."
-                    )
-                    time.sleep(backoff_time)
-                    pending_tasks = failed_tasks
-                else:
-                    # Low error rate - probably not a rate limiting issue
-                    if server_error_count > 0:
-                        print(
-                            f"⚠️ {server_error_count} requests failed but error rate is low. Not retrying."
+                        self._record_failure(
+                            "data", url, params, None, "exception",
+                            f"unexpected error: {type(exc).__name__}: {_short_text(str(exc))}",
+                            param_index,
                         )
-                    pending_tasks = []
-            elif failed_tasks and retry_count >= max_retries:
-                print(
-                    f"❌ Maximum retries ({max_retries}) exceeded. "
-                    f"{len(failed_tasks)} requests could not be completed."
-                )
-                pending_tasks = []
-            else:
-                pending_tasks = []
+                        continue
+
+                    # Server overload (429, 5xx) and connection errors
+                    # (status_code is None) are retryable.
+                    if status_code in _RETRYABLE_STATUS_CODES or status_code is None:
+                        failed_tasks.append(
+                            {
+                                "task": (url, params, context),
+                                "url": url,
+                                "params": params,
+                                "param_index": param_index,
+                                "status": status_code,
+                                "failure": failure,
+                            }
+                        )
+                    elif failure is not None:
+                        self._record_failure(
+                            "data", url, params, failure["status"], failure["kind"],
+                            failure["reason"], param_index,
+                        )
+                    elif isinstance(status_code, int) and status_code >= 300:
+                        self._record_failure(
+                            "data", url, params, status_code, "http_error",
+                            f"HTTP {status_code}", param_index,
+                        )
+                    elif data and len(data) > 1:
+                        # Success - aggregate the data
+                        if results_aggregator[param_index]["schema"] is None:
+                            results_aggregator[param_index]["schema"] = data[0]
+                        results_aggregator[param_index]["data"].extend(data[1:])
+                    # else: a header-only reply or HTTP 204, the API's "no data"
+
+            pending_tasks, retry_count, current_workers = self._retry_or_record(
+                "data",
+                failed_tasks,
+                len(pending_tasks),
+                retry_count,
+                current_workers,
+                auto_retry=auto_retry,
+                max_retries=max_retries,
+                min_workers=min_workers,
+                what="requests failed with server errors",
+                exceeded="",
+            )
 
         # After all tasks are complete, attach the aggregated data to self.params
         print("✅ Data fetching complete. Stacking results.")
@@ -1562,7 +1974,6 @@ class CenDatHelper:
         paginated_tasks = []
 
         RECORDS_PER_PAGE = 1000
-        RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
         if not tasks:
             return
@@ -1579,13 +1990,31 @@ class CenDatHelper:
         current_workers = max_workers
         retry_count = 0
 
+        def tiger_url(service, layer_id):
+            return (
+                "https://tigerweb.geo.census.gov/arcgis/rest/services/"
+                f"{service}/MapServer/{layer_id}/query"
+            )
+
+        def tiger_failure(stage_failed, entry_url, entry_params, param_index, status, failure):
+            """Record a non-retryable TIGERweb failure (or a mock's bare status)."""
+            if failure is not None:
+                kind, reason = failure["kind"], failure["reason"]
+                status = failure["status"] if failure["status"] is not None else status
+            else:
+                kind, reason = "http_error", f"HTTP {status}"
+            self._record_failure(
+                "geometry", entry_url, entry_params, status, kind,
+                f"{reason} ({stage_failed})", param_index,
+            )
+
         while pending_preflight:
             failed_preflight = []
-            server_error_count = 0
 
             with ThreadPoolExecutor(max_workers=current_workers) as executor:
                 future_to_task = {
                     executor.submit(
+                        _call_with_outcome,
                         self._get_gdf_from_url_with_status,
                         layer_id=task["layer_id"],
                         where_clause=task["where_clause"],
@@ -1599,68 +2028,80 @@ class CenDatHelper:
                 for future in as_completed(future_to_task):
                     task = future_to_task[future]
                     where_clause = task["where_clause"]
+                    entry_url = tiger_url(task["map_server"], task["layer_id"])
+                    entry_params = {"where": where_clause, "returnCountOnly": "true"}
                     try:
-                        total_records, status_code = future.result()
+                        (total_records, status_code), failure = future.result()
+                    except Exception as exc:
+                        self._record_failure(
+                            "geometry", entry_url, entry_params, None, "exception",
+                            f"unexpected error during the geometry count: "
+                            f"{type(exc).__name__}: {_short_text(str(exc))}",
+                            task["param_index"],
+                        )
+                        continue
 
-                        # Check if this is a retryable error
-                        if status_code in RETRYABLE_STATUS_CODES or status_code is None:
-                            server_error_count += 1
-                            failed_preflight.append(task)
-                            continue
+                    # Check if this is a retryable error
+                    if status_code in _RETRYABLE_STATUS_CODES or status_code is None:
+                        failed_preflight.append(
+                            {
+                                "task": task,
+                                "url": entry_url,
+                                "params": entry_params,
+                                "param_index": task["param_index"],
+                                "status": status_code,
+                                "failure": failure,
+                            }
+                        )
+                        continue
 
-                        if total_records == 0:
-                            if verbose:
-                                print(
-                                    f"  - No geometries found for WHERE '{where_clause[:60]}...'. Skipping."
-                                )
-                            continue
+                    if failure is not None or (
+                        isinstance(status_code, int) and status_code >= 300
+                    ):
+                        tiger_failure(
+                            "geometry count", entry_url, entry_params,
+                            task["param_index"], status_code, failure,
+                        )
+                        continue
 
+                    if total_records == 0:
                         if verbose:
                             print(
-                                f"  - Found {total_records} geometries for WHERE '{where_clause[:60]}...'. Building paginated tasks."
+                                f"  - No geometries found for WHERE '{where_clause[:60]}...'. Skipping."
                             )
+                        continue
 
-                        # Step 3: Create sub-tasks for each page
-                        for offset in range(0, total_records, RECORDS_PER_PAGE):
-                            paginated_tasks.append(
-                                {
-                                    "param_index": task["param_index"],
-                                    "layer_id": task["layer_id"],
-                                    "where_clause": where_clause,
-                                    "service": task["map_server"],
-                                    "offset": offset,
-                                    "n_records": RECORDS_PER_PAGE,
-                                }
-                            )
-                    except Exception as exc:
+                    if verbose:
                         print(
-                            f"❌ Failed during geometry count pre-flight for {where_clause}: {exc}"
+                            f"  - Found {total_records} geometries for WHERE '{where_clause[:60]}...'. Building paginated tasks."
                         )
 
-            # Decide whether to retry pre-flight
-            if failed_preflight and auto_retry and retry_count < max_retries:
-                error_rate = server_error_count / len(pending_preflight)
-                if error_rate > 0.1:
-                    retry_count += 1
-                    current_workers = max(min_workers, current_workers // 2)
-                    backoff_time = 2 ** retry_count
-                    print(
-                        f"⚠️ {server_error_count}/{len(pending_preflight)} pre-flight requests failed. "
-                        f"Retry {retry_count}/{max_retries}: reducing workers to {current_workers} "
-                        f"and waiting {backoff_time}s..."
-                    )
-                    time.sleep(backoff_time)
-                    pending_preflight = failed_preflight
-                else:
-                    pending_preflight = []
-            elif failed_preflight and retry_count >= max_retries:
-                print(
-                    f"❌ Maximum retries ({max_retries}) exceeded for pre-flight. "
-                    f"{len(failed_preflight)} requests could not be completed."
-                )
-                pending_preflight = []
-            else:
-                pending_preflight = []
+                    # Step 3: Create sub-tasks for each page
+                    for offset in range(0, total_records, RECORDS_PER_PAGE):
+                        paginated_tasks.append(
+                            {
+                                "param_index": task["param_index"],
+                                "layer_id": task["layer_id"],
+                                "where_clause": where_clause,
+                                "service": task["map_server"],
+                                "offset": offset,
+                                "n_records": RECORDS_PER_PAGE,
+                            }
+                        )
+
+            # Retry what failed, or record it
+            pending_preflight, retry_count, current_workers = self._retry_or_record(
+                "geometry",
+                failed_preflight,
+                len(pending_preflight),
+                retry_count,
+                current_workers,
+                auto_retry=auto_retry,
+                max_retries=max_retries,
+                min_workers=min_workers,
+                what="pre-flight requests failed",
+                exceeded=" for pre-flight",
+            )
 
         if not paginated_tasks:
             if verbose:
@@ -1682,11 +2123,11 @@ class CenDatHelper:
 
         while pending_tasks:
             failed_tasks = []
-            server_error_count = 0
 
             with ThreadPoolExecutor(max_workers=current_workers) as executor:
                 future_to_context = {
                     executor.submit(
+                        _call_with_outcome,
                         self._get_gdf_from_url_with_status,
                         layer_id=p_task["layer_id"],
                         where_clause=p_task["where_clause"],
@@ -1701,48 +2142,59 @@ class CenDatHelper:
                 for future in as_completed(future_to_context):
                     context = future_to_context[future]
                     param_index = context["param_index"]
+                    entry_url = tiger_url(context["service"], context["layer_id"])
+                    entry_params = {
+                        "where": context["where_clause"],
+                        "resultOffset": context["offset"],
+                        "resultRecordCount": context["n_records"],
+                    }
                     try:
-                        gdf, status_code = future.result()
-
-                        # Check if this is a retryable error
-                        if status_code in RETRYABLE_STATUS_CODES or status_code is None:
-                            server_error_count += 1
-                            failed_tasks.append(context)
-                        elif not gdf.empty:
-                            results_aggregator[param_index].append(gdf)
-                        # else: request succeeded but returned no data - that's OK
-
+                        (gdf, status_code), failure = future.result()
                     except Exception as exc:
-                        print(f"❌ Geometry fetch task failed for {context}: {exc}")
-
-            # Decide whether to retry
-            if failed_tasks and auto_retry and retry_count < max_retries:
-                error_rate = server_error_count / len(pending_tasks)
-                if error_rate > 0.1:
-                    retry_count += 1
-                    current_workers = max(min_workers, current_workers // 2)
-                    backoff_time = 2 ** retry_count
-                    print(
-                        f"⚠️ {server_error_count}/{len(pending_tasks)} geometry requests failed. "
-                        f"Retry {retry_count}/{max_retries}: reducing workers to {current_workers} "
-                        f"and waiting {backoff_time}s..."
-                    )
-                    time.sleep(backoff_time)
-                    pending_tasks = failed_tasks
-                else:
-                    if server_error_count > 0:
-                        print(
-                            f"⚠️ {server_error_count} geometry requests failed but error rate is low. Not retrying."
+                        self._record_failure(
+                            "geometry", entry_url, entry_params, None, "exception",
+                            f"unexpected error fetching geometry: "
+                            f"{type(exc).__name__}: {_short_text(str(exc))}",
+                            param_index,
                         )
-                    pending_tasks = []
-            elif failed_tasks and retry_count >= max_retries:
-                print(
-                    f"❌ Maximum retries ({max_retries}) exceeded for geometry fetching. "
-                    f"{len(failed_tasks)} requests could not be completed."
-                )
-                pending_tasks = []
-            else:
-                pending_tasks = []
+                        continue
+
+                    # Check if this is a retryable error
+                    if status_code in _RETRYABLE_STATUS_CODES or status_code is None:
+                        failed_tasks.append(
+                            {
+                                "task": context,
+                                "url": entry_url,
+                                "params": entry_params,
+                                "param_index": param_index,
+                                "status": status_code,
+                                "failure": failure,
+                            }
+                        )
+                    elif failure is not None or (
+                        isinstance(status_code, int) and status_code >= 300
+                    ):
+                        tiger_failure(
+                            "geometry page", entry_url, entry_params,
+                            param_index, status_code, failure,
+                        )
+                    elif not gdf.empty:
+                        results_aggregator[param_index].append(gdf)
+                    # else: request succeeded but returned no data - that's OK
+
+            # Retry what failed, or record it
+            pending_tasks, retry_count, current_workers = self._retry_or_record(
+                "geometry",
+                failed_tasks,
+                len(pending_tasks),
+                retry_count,
+                current_workers,
+                auto_retry=auto_retry,
+                max_retries=max_retries,
+                min_workers=min_workers,
+                what="geometry requests failed",
+                exceeded=" for geometry fetching",
+            )
 
         # Step 5: Concatenate GDFs and attach to self.params
         print("✅ Geometry fetching complete. Stacking results.")
@@ -1807,7 +2259,13 @@ class CenDatHelper:
         4. Build a list of all API call tasks (URL + parameters).
         5. If not in preview mode, execute all tasks concurrently using a thread pool.
         6. Aggregate the results and return them in a `CenDatResponse` object.
+
+        Every planned request ends as data, an API-confirmed empty result, or
+        a failure record. Failures are reported when the run ends and are kept
+        on `CenDatResponse.failures` (with `CenDatResponse.complete`) and, for
+        the last run, on `CenDatHelper.failures`.
         """
+        self.failures = []
         self._create_params()
 
         if not self.params:
@@ -1912,17 +2370,45 @@ class CenDatHelper:
             try:
                 response = self._request_with_retry(url)
                 response.raise_for_status()
-                map_servers = [
-                    item["name"]
-                    for item in response.json()["services"]
-                    if re.search(r"ACS|Census|Current", item["name"])
-                ]
-                map_servers_fetched = True
-                if verbose:
-                    print("✅ Successfully fetched map servers.")
+                payload = response.json()
+                lookup_error = _tigerweb_error(payload)
+                if lookup_error is None:
+                    map_servers = [
+                        item["name"]
+                        for item in payload["services"]
+                        if re.search(r"ACS|Census|Current", item["name"])
+                    ]
+                    map_servers_fetched = True
+                    if verbose:
+                        print("✅ Successfully fetched map servers.")
+                else:
+                    print(f"❌ Could not fetch the list of map servers: {lookup_error}")
+                    self._record_failure(
+                        "geometry", url, {"f": "pjson"}, response.status_code,
+                        "error_object",
+                        f"{lookup_error} (map server list; geometry skipped)",
+                    )
 
+            except requests.exceptions.JSONDecodeError:
+                print("❌ Could not fetch the list of map servers: the reply was not valid JSON.")
+                self._record_failure(
+                    "geometry", url, {"f": "pjson"}, response.status_code,
+                    "malformed_reply",
+                    "reply was not valid JSON (map server list; geometry skipped)",
+                )
             except requests.exceptions.RequestException as e:
                 print(f"❌ HTTP Request failed: {e}")
+                failure = self._describe_request_error(url, e)
+                self._record_failure(
+                    "geometry", url, {"f": "pjson"}, failure["status"], failure["kind"],
+                    f"{failure['reason']} (map server list; geometry skipped)",
+                )
+            except (KeyError, TypeError, ValueError):
+                print("❌ Could not fetch the list of map servers: the reply had no service list.")
+                self._record_failure(
+                    "geometry", url, {"f": "pjson"}, 200, "malformed_reply",
+                    "reply lacked the expected 'services' (map server list; geometry skipped)",
+                )
 
             # Helper function to correctly format TIGERweb SQL WHERE clauses,
             # handling both single values and lists of values.
@@ -2024,23 +2510,46 @@ class CenDatHelper:
                     # Reset per parameter set so a failed lookup can never reuse
                     # the layer IDs found for a previous one.
                     map_server_layers = []
+                    layer_failure = None
                     try:
                         response = self._request_with_retry(url)
                         response.raise_for_status()
+                        payload = response.json()
+                        lookup_error = _tigerweb_error(payload)
+                        if lookup_error is None:
+                            map_server_layers = [
+                                item["id"]
+                                for item in payload["layers"]
+                                if item["name"] in valid_sumlevs_geometry[param["sumlev"]]
+                            ]
+                            if verbose:
+                                print("✅ Successfully fetched map server layers.")
+                        else:
+                            print(f"❌ Could not fetch the layer list of map server '{map_server}': {lookup_error}")
+                            layer_failure = (response.status_code, "error_object", lookup_error)
 
-                        map_server_layers = [
-                            item["id"]
-                            for item in response.json()["layers"]
-                            if item["name"] in valid_sumlevs_geometry[param["sumlev"]]
-                        ]
-                        if verbose:
-                            print("✅ Successfully fetched map server layers.")
-
+                    except requests.exceptions.JSONDecodeError:
+                        layer_failure = (
+                            response.status_code, "malformed_reply", "reply was not valid JSON",
+                        )
                     except requests.exceptions.RequestException as e:
                         print(f"❌ HTTP Request failed: {e}")
+                        failure = self._describe_request_error(url, e)
+                        layer_failure = (failure["status"], failure["kind"], failure["reason"])
+                    except (KeyError, TypeError, ValueError):
+                        layer_failure = (
+                            200, "malformed_reply", "reply lacked the expected 'layers'",
+                        )
+                    if layer_failure is not None:
                         skip_geometry = True
                         print(
                             f"❌ Skipping geometry for summary level {param['sumlev']}: could not fetch the layers of map server '{map_server}'."
+                        )
+                        status, kind, reason = layer_failure
+                        self._record_failure(
+                            "geometry", url, {"f": "pjson"}, status, kind,
+                            f"{reason} (layer list of '{map_server}'; geometry skipped)",
+                            i,
                         )
 
             # Conditionally build the 'get' parameter string based on call type
@@ -2215,6 +2724,7 @@ class CenDatHelper:
                             for k, v in final_in_clause.items()
                             if v is not None and v != "*"
                         }
+                        first_new_failure = len(self.failures)
                         combinations = self._get_parent_geo_combinations(
                             vintage_url,
                             geos_to_fetch,
@@ -2222,6 +2732,7 @@ class CenDatHelper:
                             timeout=timeout,
                             max_workers=max_workers,
                         )
+                        self._attach_param_info(first_new_failure, i)
                     else:
                         combinations = [final_in_clause]
 
@@ -2275,7 +2786,7 @@ class CenDatHelper:
 
         if not data_tasks:
             print("❌ Error: Could not determine any API calls to make.")
-            return CenDatResponse([])
+            return CenDatResponse([], failures=self._finish_failures())
 
         self.n_calls = len(data_tasks)
 
@@ -2288,7 +2799,7 @@ class CenDatHelper:
                 )
             if len(data_tasks) > 5:
                 print(f"  ... and {len(data_tasks) - 5} more.")
-            return CenDatResponse([])
+            return CenDatResponse([], failures=self._finish_failures())
 
         else:
             if verbose:
@@ -2324,10 +2835,16 @@ class CenDatHelper:
 
             except Exception as exc:
                 print(f"❌ A master fetching task failed: {exc}")
+                self._record_failure(
+                    "data", None, None, None, "exception",
+                    f"a master fetching task failed: {type(exc).__name__}: "
+                    f"{_short_text(str(exc))}; no results were kept",
+                )
                 # Return an empty response if a master task fails
-                return CenDatResponse([])
+                return CenDatResponse([], failures=self._finish_failures())
 
+            failures = self._finish_failures()
             if in_place is False:
                 params_copy = copy.deepcopy(self.params)
                 self.params = []
-                return CenDatResponse(params_copy)
+                return CenDatResponse(params_copy, failures=failures)

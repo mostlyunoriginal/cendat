@@ -16,17 +16,27 @@ class CenDatResponse:
     Attributes:
         _data (List[Dict]): The raw data structure from the API calls.
         all_columns (set): A set of all unique column names found in the data.
+        failures (List[Dict]): One plain dict per request that did not end as
+            data or an API-confirmed empty result (empty when everything
+            worked). Keys: ``stage`` ('discovery', 'data' or 'geometry'),
+            ``kind``, ``url``, ``params`` (never the API key), ``status``
+            (HTTP status or None), ``reason``, ``product``, ``vintage`` and
+            ``sumlev`` (None when not known).
+        complete (bool): True only when ``failures`` is empty.
     """
 
-    def __init__(self, data: List[Dict]):
+    def __init__(self, data: List[Dict], failures: Optional[List[Dict]] = None):
         """
         Initializes the CenDatResponse object.
 
         Args:
             data (List[Dict]): The list of dictionaries representing the
                                  API response data, typically from CenDatHelper.
+            failures (List[Dict], optional): Failure records from the run that
+                produced `data`. Defaults to none.
         """
         self._data = data
+        self.failures: List[Dict] = list(failures) if failures else []
         self.OPERATOR_MAP = {
             ">": operator.gt,
             "<": operator.lt,
@@ -41,6 +51,12 @@ class CenDatResponse:
         self.all_columns = set(
             col for item in self._data for col in item.get("schema", [])
         )
+
+    @property
+    def complete(self) -> bool:
+        """True only when every planned request ended as data or an
+        API-confirmed empty result (that is, `failures` is empty)."""
+        return not self.failures
 
     def _build_safe_checker(self, condition_string: str) -> Callable:
         """

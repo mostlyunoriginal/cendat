@@ -5,8 +5,8 @@
 * End-to-end runs of ``get_data`` against real recorded responses (see
   ``tests/unit/replay.py``); the values asserted are the API's own.
 * F18: what the code does when the API refuses a request for want of a key
-  (HTTP 302 to ``missing_key.html``). Since WP2.2 the redirect is not followed
-  and is reported as a failed request; a key-specific message is WP2.3.
+  (HTTP 302 to ``missing_key.html``). Since WP2.2 the redirect is not followed;
+  since WP2.3 it is reported as a missing key and recorded as a failure.
 """
 
 import socket
@@ -52,18 +52,20 @@ def test_backoff_sleeps_are_recorded_not_slept(recorded_sleeps, monkeypatch):
     assert recorded_sleeps == [2, 4, 8]
 
 
-def test_low_failure_rate_is_not_retried(recorded_sleeps, monkeypatch):
-    """F05(b): with 10% or fewer server errors the failures are dropped."""
+def test_low_failure_rate_is_retried(recorded_sleeps, monkeypatch):
+    """F05(b): with 10% or fewer server errors the failures used to be
+    dropped; since WP2.3 they are retried like any other retryable failure."""
     cdh = CenDatHelper()
     cdh.params = [{}]
-    responses = iter([(None, 503)] + [([["X"], ["1"]], 200)] * 9)
+    responses = iter([(None, 503)] + [([["X"], ["1"]], 200)] * 10)
     monkeypatch.setattr(
         CenDatHelper, "_get_json_from_url_with_status", lambda *a, **k: next(responses)
     )
     tasks = [("https://u", {"get": "X"}, {"param_index": 0})] * 10
     cdh._data_fetching(tasks=tasks, max_workers=1)
-    assert recorded_sleeps == []
-    assert cdh.params[0]["data"] == [["1"]] * 9  # one request silently lost
+    assert recorded_sleeps == [2]
+    assert cdh.params[0]["data"] == [["1"]] * 10  # nothing lost
+    assert cdh.failures == []
 
 
 def test_unrecorded_request_names_url_and_params(replay_http):
@@ -148,22 +150,30 @@ def test_f18_redirect_is_followed_to_html(replay_http):
 
 def test_f18_status_variant_reports_the_redirect_status(replay_http, capsys):
     """F18: the redirect is not followed (WP2.2), so the key error comes back
-    as (None, 302) and is reported, no longer as an empty (None, 200)."""
-    result = CenDatHelper()._get_json_from_url_with_status(PROBE_URL, dict(PROBE_PARAMS))
+    as (None, 302), no longer as an empty (None, 200). Since WP2.3 it is
+    classified as a missing key and left for the batch, which reports it once
+    (see test_hotfix_failure_visibility.py) instead of once per request."""
+    cdh = CenDatHelper()
+    result, failure = HELPER_MODULE._call_with_outcome(
+        cdh._get_json_from_url_with_status, PROBE_URL, dict(PROBE_PARAMS)
+    )
     assert result == (None, 302)
     assert [base for base, _ in replay_http.requests] == [PROBE_URL]
-    assert "redirect to https://api.census.gov/data/missing_key.html" in (
-        capsys.readouterr().out
-    )
+    assert failure["kind"] == "missing_key"
+    assert failure["status"] == 302
+    assert "redirect to https://api.census.gov/data/missing_key.html" in failure["reason"]
+    assert capsys.readouterr().out == ""
 
 
 def test_f18_plain_variant_reports_unfollowed_redirect(replay_http, capsys):
     """F18: the redirect is reported as a failed request (WP2.2), no longer
-    as a JSON failure blamed on an 'in' geography special case. Naming the
-    key as the cause is WP2.3."""
+    as a JSON failure blamed on an 'in' geography special case, and names the
+    missing key as the cause, with advice (WP2.3)."""
     assert CenDatHelper()._get_json_from_url(PROBE_URL, dict(PROBE_PARAMS)) is None
     out = capsys.readouterr().out
     assert "❌" in out
+    assert "missing API key" in out
+    assert "load_key" in out
     assert "HTTP 302 redirect to https://api.census.gov/data/missing_key.html" in out
     assert "was not followed" in out
     assert "Failed to decode JSON" not in out
@@ -172,8 +182,8 @@ def test_f18_plain_variant_reports_unfollowed_redirect(replay_http, capsys):
 
 def test_f18_get_data_returns_empty_result_and_reports_redirect(replay_http, capsys):
     """F18: get_data still returns no rows, but since WP2.2 the unfollowed
-    redirect is reported (a key-specific message and a failure record are
-    WP2.3)."""
+    redirect is reported, and since WP2.3 it is named as a missing key and
+    recorded, so the response says it is incomplete."""
     cdh = acs5_2023_helper("040", "B01001_001E")
     response = cdh.get_data(within={"state": "44"})
     out = capsys.readouterr().out
@@ -181,7 +191,10 @@ def test_f18_get_data_returns_empty_result_and_reports_redirect(replay_http, cap
     assert response.to_pandas() == []
     assert "❌" in out
     assert "redirect to https://api.census.gov/data/missing_key.html" in out
+    assert "missing API key" in out
     assert "Data fetching complete" in out
+    assert response.complete is False
+    assert [f["kind"] for f in response.failures] == ["missing_key"]
 
 
 # --- Placeholder key: treated as no key by the recorder and integration tests --
