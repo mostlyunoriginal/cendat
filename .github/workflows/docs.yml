@@ -1,33 +1,111 @@
-name: Deploy Documentation
+name: Documentation
+
+# build:  executes the tutorial notebooks with the API key, builds the site
+#         and scans everything it produced for the key. Read-only access.
+#         Runs on pushes to main and on pull requests that touch the docs.
+# deploy: publishes the scanned site to gh-pages. Holds write access but no
+#         secret, and never checks out or runs project code. Pushes to main only.
 
 on:
   push:
     branches: [main]
+  pull_request:
+    paths:
+      - "docs/**"
+      - "mkdocs.yml"
+      - "src/**"
+      - ".github/workflows/docs.yml"
+      - ".github/scripts/scan_for_key.py"
 
-permissions:
-  contents: write
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  UV_VERSION: "0.14.0"
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
     env:
-      CENSUS_API_KEY: ${{ secrets.CENSUS_API_KEY }}
+      SITE_DIR: ${{ github.workspace }}/site
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v3
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
 
-      - name: Set up Python
-        run: uv python install
+      - name: Install the docs group from the lock file
+        run: uv sync --locked --no-default-groups --group docs
 
-      - name: Install dependencies
-        run: uv sync --all-extras --dev
-
-      - name: Execute notebooks
+      # The only step that sees the key. It runs the notebooks with it, builds
+      # the site with the key removed from the environment, and then scans the
+      # site and the executed notebooks for it. A notebook error, a build error
+      # or a hit fails the job, and nothing is uploaded or published.
+      # scan_for_key.py fails closed if the key is missing.
+      - name: Execute notebooks, build the site and scan it for the key
+        env:
+          CENSUS_API_KEY: ${{ secrets.CENSUS_API_KEY }}
         run: |
-          uv run jupyter nbconvert --execute --inplace docs/tutorials/*.ipynb
+          set -euo pipefail
+          echo "::group::Execute the tutorial notebooks"
+          uv run --locked --no-sync jupyter nbconvert --to notebook --execute --inplace docs/tutorials/*.ipynb
+          echo "::endgroup::"
+          echo "::group::Build the site"
+          env -u CENSUS_API_KEY uv run --locked --no-sync mkdocs build --site-dir "$SITE_DIR"
+          echo "::endgroup::"
+          python3 -I .github/scripts/scan_for_key.py "$SITE_DIR" docs/tutorials
 
-      - name: Build and Deploy
-        # We run mkdocs through 'uv run' to ensure it uses the venv
-        run: uv run mkdocs gh-deploy --force
+      - name: Upload the site
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: ${{ env.SITE_DIR }}
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: docs-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Download the scanned site
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: site
+
+      # Replaces the gh-pages branch with a single commit holding the site,
+      # as `mkdocs gh-deploy --force` did, without running any project code.
+      - name: Publish to gh-pages
+        working-directory: site
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          touch .nojekyll
+          git init -q
+          git checkout -q --orphan gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Deploy documentation from ${GITHUB_SHA}"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${auth}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${auth}" \
+            push --force "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/gh-pages

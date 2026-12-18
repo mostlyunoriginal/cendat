@@ -37,8 +37,8 @@ test = [
     "pytest>=8.0.0",
     "pytest-cov>=5.0.0",
     "python-dotenv>=1.0.0",
-    "polars>=1.0.0",
-    "pandas>=2.0.0",
+    "polars>=1.22.0",
+    "pandas>=2.1.2",
     "geopandas>=1.0.0",
 ]
 docs = [
@@ -58,11 +58,28 @@ release = [
     "build>=1.0.0",
     "twine>=5.0.0",
 ]
+lint = [
+    "ruff>=0.17.0",
+    "mypy>=1.11.0",
+]
 dev = [
     {include-group = "test"},
     {include-group = "docs"},
     {include-group = "release"},
+    {include-group = "lint"},
 ]
+
+[tool.ruff]
+# The conversion methods annotate return types as strings ("pl.DataFrame",
+# "pd.DataFrame", "gpd.GeoDataFrame") without importing the optional
+# libraries under TYPE_CHECKING, which F821 reports as undefined names.
+# Treat exactly these three aliases as known until the annotations are fixed.
+builtins = ["pl", "pd", "gpd"]
+
+[tool.ruff.lint]
+# Blocking CI rule set, kept deliberately small: syntax errors and undefined
+# names only. Widen it once the code base has been formatted and cleaned up.
+select = ["E9", "F63", "F7", "F82"]
 
 [tool.hatch.build.targets.sdist]
 # Ship only the package source, the offline unit tests and user-facing files.
