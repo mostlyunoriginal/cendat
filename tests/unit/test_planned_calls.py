@@ -85,8 +85,8 @@ CASES = {
         years=2023, pattern=ACS5, geos="050", group="B19013",
         get_data=dict(within=DE),
     ),
-    # Attribute names come from a set, so their order in `get` varies from
-    # run to run (F07-adjacent nondeterminism; see _stable_get).
+    # F07(c), fixed in 0.8.2: attribute names are requested in sorted order,
+    # so `get` is pinned exactly.
     "13_acs5_2023_counties_de_names_geoids_attributes": dict(
         years=2023, pattern=ACS5, geos="050", variables="B01001_001E",
         get_data=dict(
@@ -127,26 +127,6 @@ CASES = {
 }
 
 
-def _stable_get(get, params):
-    """Return ``get`` with the attribute names sorted.
-
-    ``get_data(include_attributes=True)`` appends attribute names from a set,
-    so their order is not stable between runs. The non-attribute prefix keeps
-    its exact order.
-    """
-    attributes = {
-        name
-        for param in params
-        for entry in param.get("attributes") or []
-        if entry and entry != "N/A"
-        for name in entry.split(",")
-    }
-    items = get.split(",")
-    head = [item for item in items if item not in attributes]
-    tail = sorted(item for item in items if item in attributes)
-    return ",".join(head + tail)
-
-
 @pytest.fixture
 def capture_plan(monkeypatch):
     """Replace the two fetchers with recorders; return the captured plan."""
@@ -156,7 +136,6 @@ def capture_plan(monkeypatch):
         for url, params, context in tasks:
             assert "key" not in params
             params = dict(params)
-            params["get"] = _stable_get(params["get"], self.params)
             plan["data_calls"].append(
                 {"url": url, "params": params, "param_index": context["param_index"]}
             )

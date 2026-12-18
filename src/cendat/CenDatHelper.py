@@ -1,4 +1,5 @@
 import time
+import os
 import re
 import json
 import threading
@@ -149,10 +150,24 @@ _KEY_ADVICE = (
     "ℹ️ Load a valid key with `load_key()` or `CenDatHelper(key=...)`; "
     f"request one at {_KEY_SIGNUP_URL}"
 )
-_STAGE_ORDER = {"discovery": 0, "data": 1, "geometry": 2}
+# "planning" covers what never became a request: a refused query, a `within`
+# clause that was rejected, geometry that was requested but not planned.
+_STAGE_ORDER = {"planning": 0, "discovery": 1, "data": 2, "geometry": 3}
 _REPORT_MAX_REASONS = 8
 _REPORT_MAX_SCOPES = 3
 _MESSAGE_LIMIT = 300
+
+# Geography level names the geometry path maps to TIGERweb fields.
+_GEOMETRY_FIELDS = {
+    "region": "REGION",
+    "division": "DIVISION",
+    "state": "STATE",
+    "county": "COUNTY",
+    "county subdivision": "COUSUB",
+    "tract": "TRACT",
+    "block group": "BLKGRP",
+    "place": "PLACE",
+}
 
 _outcome = threading.local()
 _failures_lock = threading.Lock()
@@ -245,6 +260,9 @@ class CenDatHelper:
         self.call_type: Optional[str] = None
         # Failures recorded by the last get_data() run (see CenDatResponse.failures).
         self.failures: List[Dict] = []
+        # Setters whose last call failed. While any is listed, get_data()
+        # refuses to run, so an earlier selection is never used by mistake.
+        self._failed_setters: List[str] = []
 
         if years is not None:
             self.set_years(years)
@@ -281,6 +299,22 @@ class CenDatHelper:
             raise KeyError(
                 f"'{key}' is not a valid key. Available keys are: 'products', 'geos', 'groups', 'variables', 'params', 'n_calls'"
             )
+
+    def _setter_failed(self, name: str) -> None:
+        """Note that setter `name` failed; get_data() refuses until it succeeds."""
+        if name not in self._failed_setters:
+            self._failed_setters.append(name)
+
+    def _setter_succeeded(self, name: str) -> None:
+        if name in self._failed_setters:
+            self._failed_setters.remove(name)
+
+    @staticmethod
+    def _warn_unknown(what: str, unknown: List) -> None:
+        """Warn about names given to a setter that matched nothing."""
+        if unknown:
+            names = ", ".join(f"'{u}'" for u in unknown)
+            print(f"⚠️ Warning: No {what} {names} found. Skipping.")
 
     def set_years(self, years: Union[int, List[int]]):
         """
@@ -551,7 +585,9 @@ class CenDatHelper:
         """Append one failure record (a plain dict, key-free) to self.failures.
 
         Shape: {stage, kind, url, params, status, reason, product, vintage,
-        sumlev}. `stage` is 'discovery', 'data' or 'geometry'; `url` has no
+        sumlev}. `stage` is 'planning' (never became a request: a refused
+        query or `within` clause, geometry not planned), 'discovery', 'data'
+        or 'geometry'; `url` has no
         query string; `params` never holds `key`; `status` is the HTTP status
         or None; product / vintage / sumlev are None when not known.
         """
@@ -622,7 +658,13 @@ class CenDatHelper:
             if params.get("in"):
                 scope += f" in={params['in']}"
             return scope
-        return record.get("url") or "(no request)"
+        if "within" in params:
+            return f"within={params['within']!r}"
+        if record.get("url"):
+            return record["url"]
+        if record.get("sumlev"):
+            return f"summary level {record['sumlev']}"
+        return "(no request)"
 
     def _print_failure_report(self, failures: List[Dict]) -> None:
         """One line per distinct reason, with a count and a few scopes."""
@@ -639,8 +681,12 @@ class CenDatHelper:
                 )
                 break
             count = len(records)
-            noun = "request" if count == 1 else "requests"
-            print(f"❌ {count} {stage} {noun} failed: {reason}")
+            if stage == "planning":
+                noun = "part" if count == 1 else "parts"
+                print(f"❌ {count} {noun} of the query could not be planned: {reason}")
+            else:
+                noun = "request" if count == 1 else "requests"
+                print(f"❌ {count} {stage} {noun} failed: {reason}")
             scopes = "; ".join(self._failure_scope(r) for r in records[:_REPORT_MAX_SCOPES])
             more = (
                 f" (and {count - _REPORT_MAX_SCOPES} more)"
@@ -845,6 +891,7 @@ class CenDatHelper:
         if titles is None:
             if not self._filtered_products_cache:
                 print("❌ Error: No products to set. Run `list_products` first.")
+                self._setter_failed("set_products")
                 return
             prods_to_set = self._filtered_products_cache
         else:
@@ -861,8 +908,12 @@ class CenDatHelper:
 
         if not prods_to_set:
             print("❌ Error: No valid products were found to set.")
+            self._setter_failed("set_products")
             return
 
+        # The selections set_products resets can no longer be stale.
+        for name in ("set_products", "set_geos", "set_groups", "set_variables"):
+            self._setter_succeeded(name)
         self.products = []
         self.groups = []
         self.variables = []
@@ -961,21 +1012,29 @@ class CenDatHelper:
         """
         if by not in ["sumlev", "desc"]:
             print("❌ Error: `by` must be either 'sumlev' or 'desc'.")
+            self._setter_failed("set_geos")
             return
 
         geos_to_set = []
         if values is None:
             if not self._filtered_geos_cache:
                 print("❌ Error: No geos to set. Run `list_geos` first.")
+                self._setter_failed("set_geos")
                 return
             geos_to_set = self._filtered_geos_cache
         else:
             value_list = [values] if isinstance(values, str) else values
             all_geos = self.list_geos(to_dicts=True)
             geos_to_set = [g for g in all_geos if g.get(by) in value_list]
+            known = {g.get(by) for g in all_geos}
+            self._warn_unknown(
+                f"geography with {by}",
+                [v for v in dict.fromkeys(value_list) if v not in known],
+            )
 
         if not geos_to_set:
             print("❌ Error: No valid geographies were found to set.")
+            self._setter_failed("set_geos")
             return
 
         # Microdata products have a constraint: you can only query for one type of
@@ -991,8 +1050,10 @@ class CenDatHelper:
             print(
                 "❌ Error: Only a single geography type (e.g., 'public use microdata area') can be set when working with microdata products."
             )
+            self._setter_failed("set_geos")
             return
 
+        self._setter_succeeded("set_geos")
         self.geos = geos_to_set
         # Create a user-friendly message summarizing the requirements for the set geos.
         # This helps the user know what to provide in the `get_data` `within` clause.
@@ -1100,17 +1161,26 @@ class CenDatHelper:
         if names is None:
             if not self._filtered_groups_cache:
                 print("❌ Error: No groups to set. Run `list_groups` first.")
+                self._setter_failed("set_groups")
                 return
             groups_to_set = self._filtered_groups_cache
         else:
             name_list = [names] if isinstance(names, str) else names
             all_groups = self.list_groups(to_dicts=True)
             groups_to_set = [g for g in all_groups if g.get("name") in name_list]
+            known = {g.get("name") for g in all_groups}
+            self._warn_unknown(
+                "group named", [n for n in dict.fromkeys(name_list) if n not in known]
+            )
 
         if not groups_to_set:
             print("❌ Error: No valid groups were found to set.")
+            self._setter_failed("set_groups")
             return
 
+        # set_groups also resets the variables selection.
+        self._setter_succeeded("set_groups")
+        self._setter_succeeded("set_variables")
         self.groups = groups_to_set
         self.variables = []
         unique_names = sorted(list(set(g["name"] for g in self.groups)))
@@ -1326,15 +1396,22 @@ class CenDatHelper:
         if names is None:
             if not self._filtered_variables_cache:
                 print("❌ Error: No variables to set. Run `list_variables` first.")
+                self._setter_failed("set_variables")
                 return
             vars_to_set = self._filtered_variables_cache
         else:
             name_list = [names] if isinstance(names, str) else names
             all_vars = self.list_variables(to_dicts=True, patterns=None)
             vars_to_set = [v for v in all_vars if v.get("name") in name_list]
+            known = {v.get("name") for v in all_vars}
+            self._warn_unknown(
+                "variable named", [n for n in dict.fromkeys(name_list) if n not in known]
+            )
         if not vars_to_set:
             print("❌ Error: No valid variables were found to set.")
+            self._setter_failed("set_variables")
             return
+        self._setter_succeeded("set_variables")
         # Collapse the list of variables by product and vintage. This is a crucial
         # step to group all variables that can be requested in a single API call,
         # as each call is specific to one product/vintage.
@@ -1381,12 +1458,16 @@ class CenDatHelper:
            fetch all variables within those groups. This is only valid if exactly
            one group is specified per product/vintage combination.
         This creates the final parameter sets for `get_data`.
+
+        `self.params` always starts empty, so the parameters of an earlier
+        query can never survive. Returns None, or the reason no parameters
+        could be created.
         """
+        self.params = []  # Reset params
+
         if not self.geos:
             print("❌ Error: Geographies must be set before creating parameters.")
-            return
-
-        self.params = []  # Reset params
+            return "no geographies are set (use `set_geos()`)"
 
         micro_indicators = {
             p["url"]: p.get("is_microdata", False) for p in self.products
@@ -1436,10 +1517,14 @@ class CenDatHelper:
                 print(
                     "❌ Error: You must set variables if any set product has more than 1 set group."
                 )
-                return
+                return "more than one group is set for a product, and no variables are set"
 
+            # An internal call: its outcome must not change which of the
+            # user's own setter calls are marked as failed.
+            failed_setters = list(self._failed_setters)
             _ = self.list_variables()
             self.set_variables()
+            self._failed_setters = failed_setters
             self.call_type = "group"
 
             for geo in self.geos:
@@ -1474,12 +1559,13 @@ class CenDatHelper:
             print(
                 "❌ Error: You must set variables (using `set_variables`) OR set exactly one group (using `set_groups`) before getting data."
             )
-            return  # self.params is already empty
+            return "no variables or group are set (use `set_variables()` or `set_groups()`)"
 
         if not self.params:
             print(
                 "⚠️ Warning: No matching product-vintage combinations found between set geos and variables/groups."
             )
+            return "no set geography matches the product and vintage of the set variables or groups"
         else:
             print(
                 f"✅ Parameters created for {len(self.params)} geo-variable/group combinations."
@@ -1757,13 +1843,16 @@ class CenDatHelper:
         min_workers: int,
         what: str,
         exceeded: str,
+        max_workers: Optional[int] = None,
     ):
         """Decide what happens to a pass's retryable failures.
 
         Retryable failures are retried, whatever share of the pass failed,
         while `auto_retry` is on and the retry budget lasts; workers are
         halved (to no fewer than `min_workers`) only when more than 10% of
-        the pass failed. Whatever is still failing at the end is recorded.
+        the pass failed, and never raised above the caller's `max_workers`
+        (None means the thread pool's default size). Whatever is still
+        failing at the end is recorded.
 
         Returns (tasks to run next, retry_count, current_workers).
         """
@@ -1773,8 +1862,12 @@ class CenDatHelper:
             retry_count += 1
             backoff_time = 2 ** retry_count
             if len(failed) / total > 0.1:
-                # Reduce workers by 50%, but don't go below minimum
-                current_workers = max(min_workers, current_workers // 2)
+                # Reduce workers by 50%, but don't go below minimum, and
+                # never above what the caller allowed.
+                default_workers = min(32, (os.cpu_count() or 1) + 4)
+                ceiling = max_workers if max_workers is not None else default_workers
+                current = current_workers if current_workers is not None else ceiling
+                current_workers = max(1, min(ceiling, max(min_workers, current // 2)))
                 action = (
                     f"reducing workers to {current_workers} and waiting {backoff_time}s..."
                 )
@@ -1908,10 +2001,31 @@ class CenDatHelper:
                             f"HTTP {status_code}", param_index,
                         )
                     elif data and len(data) > 1:
-                        # Success - aggregate the data
-                        if results_aggregator[param_index]["schema"] is None:
+                        # Success - aggregate the data by column name
+                        schema = results_aggregator[param_index]["schema"]
+                        if schema is None:
                             results_aggregator[param_index]["schema"] = data[0]
-                        results_aggregator[param_index]["data"].extend(data[1:])
+                            results_aggregator[param_index]["data"].extend(data[1:])
+                        elif data[0] == schema:
+                            results_aggregator[param_index]["data"].extend(data[1:])
+                        elif (
+                            isinstance(data[0], list)
+                            and len(set(data[0])) == len(data[0]) == len(schema)
+                            and set(data[0]) == set(schema)
+                        ):
+                            # Same columns in another order: realign by name.
+                            order = [data[0].index(column) for column in schema]
+                            results_aggregator[param_index]["data"].extend(
+                                [row[j] for j in order] for row in data[1:]
+                            )
+                        else:
+                            self._record_failure(
+                                "data", url, params, status_code, "schema_mismatch",
+                                "reply columns differ from the first reply for this "
+                                f"query (expected {_short_text(str(schema), 120)}, got "
+                                f"{_short_text(str(data[0]), 120)}); rows not stacked",
+                                param_index,
+                            )
                     # else: a header-only reply or HTTP 204, the API's "no data"
 
             pending_tasks, retry_count, current_workers = self._retry_or_record(
@@ -1925,6 +2039,7 @@ class CenDatHelper:
                 min_workers=min_workers,
                 what="requests failed with server errors",
                 exceeded="",
+                max_workers=max_workers,
             )
 
         # After all tasks are complete, attach the aggregated data to self.params
@@ -2101,6 +2216,7 @@ class CenDatHelper:
                 min_workers=min_workers,
                 what="pre-flight requests failed",
                 exceeded=" for pre-flight",
+                max_workers=max_workers,
             )
 
         if not paginated_tasks:
@@ -2194,6 +2310,7 @@ class CenDatHelper:
                 min_workers=min_workers,
                 what="geometry requests failed",
                 exceeded=" for geometry fetching",
+                max_workers=max_workers,
             )
 
         # Step 5: Concatenate GDFs and attach to self.params
@@ -2266,20 +2383,55 @@ class CenDatHelper:
         the last run, on `CenDatHelper.failures`.
         """
         self.failures = []
-        self._create_params()
+
+        # A setter that failed since it last succeeded would leave an earlier
+        # selection in place: refuse rather than run a query not asked for.
+        if self._failed_setters:
+            self.params = []
+            clears = {
+                "set_products": "",
+                "set_geos": ", or `set_products()` to start a new selection",
+                "set_groups": ", or `set_products()` to start a new selection",
+                "set_variables": ", or `set_groups()` (whole-group mode) or "
+                "`set_products()` to start a new selection",
+            }
+            for name in self._failed_setters:
+                print(
+                    f"❌ Error: The last call to `{name}()` failed, so `get_data()` will "
+                    f"not run an earlier selection in its place. Call `{name}()` again "
+                    f"with valid values{clears.get(name, '')} first."
+                )
+                self._record_failure(
+                    "planning", None, None, None, "failed_selection",
+                    f"the last call to `{name}()` failed; get_data() did not run, so "
+                    "that an earlier selection is not used in its place",
+                )
+            return CenDatResponse([], failures=self._finish_failures())
+
+        params_error = self._create_params()
 
         if not self.params:
             print(
                 "❌ Error: Could not create parameters. Please set geos and variables."
             )
-            return CenDatResponse([])
+            self._record_failure(
+                "planning", None, None, None, "no_parameters",
+                "no parameters could be created: "
+                + (params_error or "the selection is incomplete"),
+            )
+            return CenDatResponse([], failures=self._finish_failures())
 
         if include_geometry:
             if find_spec("geopandas") is None or find_spec("pandas") is None:
                 print(
                     "❌ GeoPandas and/or Pandas are not installed. Please install them with 'pip install geopandas pandas'"
                 )
-                return CenDatResponse([])
+                self._record_failure(
+                    "planning", None, None, None, "missing_dependency",
+                    "include_geometry=True needs GeoPandas and pandas, which are not "
+                    "installed; nothing was fetched",
+                )
+                return CenDatResponse([], failures=self._finish_failures())
 
             include_geoids = True
 
@@ -2294,16 +2446,7 @@ class CenDatHelper:
                 "160": ["Incorporated Places", "Census Designated Places"],
             }
 
-            desc_map = {
-                "region": "REGION",
-                "division": "DIVISION",
-                "state": "STATE",
-                "county": "COUNTY",
-                "county subdivision": "COUSUB",
-                "tract": "TRACT",
-                "block group": "BLKGRP",
-                "place": "PLACE",
-            }
+            desc_map = _GEOMETRY_FIELDS
 
             state_codes = {
                 "WA": "53",
@@ -2427,9 +2570,55 @@ class CenDatHelper:
         geo_tasks = []
 
         raw_within_clauses = within if isinstance(within, list) else [within]
+        # "us" in any case is the nationwide scope.
+        raw_within_clauses = [
+            "us" if isinstance(c, str) and c.lower() == "us" else c
+            for c in raw_within_clauses
+        ]
+        nationwide = raw_within_clauses in [[], ["us"]]
+
+        # A scope is never silently broadened: a clause that is not "us" or a
+        # dict whose every key applies to at least one selected level (its own
+        # name, or one of its `requires`, `wildcard` or `optionalWithWCFor`
+        # levels) is rejected and recorded. No request is made to find them.
+        level_names = set()
+        for geo in self.geos:
+            for field in ("desc", "requires", "wildcard", "optionalWithWCFor"):
+                value = geo.get(field)
+                values = value if isinstance(value, list) else [value]
+                level_names.update(v for v in values if isinstance(v, str))
+        recognized = ", ".join(sorted(level_names))
+        checked_clauses = []
+        for clause in raw_within_clauses:
+            if clause == "us":
+                checked_clauses.append(clause)
+                continue
+            if isinstance(clause, builtins.dict):
+                unknown = [k for k in clause if k not in level_names]
+                if not unknown:
+                    checked_clauses.append(clause)
+                    continue
+                problem = (
+                    f"key {', '.join(repr(k) for k in unknown)} "
+                    f"{'does' if len(unknown) == 1 else 'do'} not apply to any "
+                    "selected geography"
+                )
+            else:
+                problem = f"{clause!r} is neither 'us' nor a dict of geography codes"
+            print(
+                f"❌ Error: `within` {problem}; this clause was skipped. "
+                f"Names that apply to the selected geographies: {recognized}."
+            )
+            self._record_failure(
+                "planning", None, {"within": clause}, None, "invalid_scope",
+                f"`within` {problem}; the clause was skipped (names that apply to "
+                f"the selected geographies: {recognized})",
+            )
+        raw_within_clauses = checked_clauses
+
         if (
             include_geometry
-            and raw_within_clauses in [[], ["us"]]
+            and nationwide
             and any(param["sumlev"] == "040" for param in self.params)
         ):
             raw_within_clauses = [{"state": list(state_codes.values())}]
@@ -2459,6 +2648,12 @@ class CenDatHelper:
                 new_clause.update(builtins.dict(zip(keys, v_combination)))
                 expanded_within_clauses.append(new_clause)
 
+        # Repeated clauses (e.g. {'state': ['08', '08']}) are planned once.
+        unique_clauses = {}
+        for clause in expanded_within_clauses:
+            unique_clauses.setdefault(json.dumps(clause, sort_keys=True, default=str), clause)
+        expanded_within_clauses = list(unique_clauses.values())
+
         # Iterate through each parameter set (a unique product/vintage/geo combination)
         # and each `within` clause to build the full list of API calls.
         for i, param in enumerate(self.params):
@@ -2470,6 +2665,13 @@ class CenDatHelper:
 
             if include_geometry:
                 skip_geometry = False
+                # Why geometry is refused for this parameter set, recorded once.
+                refusal = None
+                if product_info.get("is_microdata"):
+                    refusal = (
+                        "geometry_unsupported",
+                        "geometry is not available for microdata; data only",
+                    )
                 if not map_servers_fetched:
                     skip_geometry = True
                     print("❌ Skipping geometry: could not fetch available map servers.")
@@ -2499,10 +2701,19 @@ class CenDatHelper:
                     print(
                         f"❌ Error: the requested map server '{map_server}' is not available."
                     )
+                    refusal = refusal or (
+                        "geometry_unavailable",
+                        f"map server '{map_server}' is not available; data only",
+                    )
                 if param["sumlev"] not in valid_sumlevs_geometry.keys():
                     skip_geometry = True
                     print(
                         f"❌ Error: the requested summary level ({param['sumlev']}) is not currently supported for geometry."
+                    )
+                    refusal = refusal or (
+                        "geometry_unsupported",
+                        f"geometry is not supported for summary level {param['sumlev']}; "
+                        "data only",
                     )
                 if not skip_geometry:
                     url = f"https://tigerweb.geo.census.gov/arcgis/rest/services/{map_server}/MapServer?f=pjson"
@@ -2540,6 +2751,12 @@ class CenDatHelper:
                         layer_failure = (
                             200, "malformed_reply", "reply lacked the expected 'layers'",
                         )
+                    if layer_failure is None and not map_server_layers:
+                        refusal = refusal or (
+                            "geometry_unavailable",
+                            f"map server '{map_server}' has no layer for summary level "
+                            f"{param['sumlev']}; data only",
+                        )
                     if layer_failure is not None:
                         skip_geometry = True
                         print(
@@ -2551,6 +2768,9 @@ class CenDatHelper:
                             f"{reason} (layer list of '{map_server}'; geometry skipped)",
                             i,
                         )
+                if refusal is not None:
+                    skip_geometry = True
+                    self._record_failure("planning", None, None, None, *refusal, i)
 
             # Conditionally build the 'get' parameter string based on call type
             if "group_name" in param:  # This is a group-based call, not variable-based
@@ -2585,8 +2805,9 @@ class CenDatHelper:
                             all_attributes.update(attr_string.split(","))
 
                     # Add the unique, valid attributes to the list of variables to request.
+                    # Sorted, so the request and the column order never vary.
                     if all_attributes:
-                        vars_to_get.extend(list(all_attributes))
+                        vars_to_get.extend(sorted(all_attributes))
 
             variable_names = ",".join(vars_to_get)
             target_geo = param["desc"]
@@ -2602,6 +2823,13 @@ class CenDatHelper:
                         print(
                             "❌ Error: A `within` dictionary or list of dictionaries is required for microdata requests."
                         )
+                        self._record_failure(
+                            "planning", None, {"within": within_clause}, None,
+                            "invalid_scope",
+                            "microdata needs a `within` dict naming the target "
+                            f"geography ('{target_geo}'); the clause was skipped",
+                            i,
+                        )
                         continue
 
                     if include_geometry:
@@ -2613,6 +2841,13 @@ class CenDatHelper:
                     if target_geo_codes is None:
                         print(
                             f"❌ Error: `within` dictionary must contain the target geography: '{target_geo}'"
+                        )
+                        self._record_failure(
+                            "planning", None, {"within": within_clause}, None,
+                            "invalid_scope",
+                            "microdata needs the target geography "
+                            f"('{target_geo}') in the `within` dict; the clause was skipped",
+                            i,
                         )
                         continue
 
@@ -2784,8 +3019,36 @@ class CenDatHelper:
                             ]
                             geo_tasks.extend(geo_params)
 
+        # Each distinct call is planned once: identical data calls for the
+        # same parameter set, and identical geometry tasks.
+        seen = set()
+        unique_data_tasks = []
+        for task in data_tasks:
+            task_key = (
+                task[0],
+                json.dumps(task[1], sort_keys=True, default=str),
+                task[2]["param_index"],
+            )
+            if task_key not in seen:
+                seen.add(task_key)
+                unique_data_tasks.append(task)
+        data_tasks = unique_data_tasks
+        seen = set()
+        unique_geo_tasks = []
+        for task in geo_tasks:
+            task_key = json.dumps(task, sort_keys=True, default=str)
+            if task_key not in seen:
+                seen.add(task_key)
+                unique_geo_tasks.append(task)
+        geo_tasks = unique_geo_tasks
+
         if not data_tasks:
             print("❌ Error: Could not determine any API calls to make.")
+            if not self.failures:
+                self._record_failure(
+                    "planning", None, None, None, "no_calls",
+                    "no API calls could be determined for this query and `within` scope",
+                )
             return CenDatResponse([], failures=self._finish_failures())
 
         self.n_calls = len(data_tasks)
