@@ -1033,8 +1033,6 @@ def test_summary_counts_every_row_without_geometry(monkeypatch, capsys):
     assert response.failures[-1] == summary
     geometry_lines = [line for line in out.splitlines() if line.startswith("❌")]
     assert "4 of 6 data rows" in geometry_lines[-1]
-    with capsys.disabled():  # shown with `pytest -s`
-        print("\n--- printed report ---\n" + out)
 
 
 def test_summary_survives_many_distinct_request_reasons(monkeypatch, capsys):

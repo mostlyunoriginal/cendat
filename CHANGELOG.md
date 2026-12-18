@@ -112,6 +112,10 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   A retry pass no longer uses a larger thread pool than `max_workers`.
 - The message for a summary level that has no geometry said it "is currently supported".
   It now says it "is not currently supported".
+- On Windows, when output was redirected to a file or a pipe that uses a legacy code page
+  (such as `python script.py > log.txt`), the status symbols `cendat` prints, such as "✅",
+  raised `UnicodeEncodeError` from whatever method printed them.
+  Characters the output cannot encode are now replaced with "?" instead.
 
 ### Added
 

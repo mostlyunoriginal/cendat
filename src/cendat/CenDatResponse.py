@@ -1,8 +1,46 @@
 import re
+import sys
 import operator
 import ast
 from collections import defaultdict
 from typing import List, Union, Dict, Optional, Callable
+
+
+def _write_line(*args, sep=" ", end="\n", file=None, flush=False):
+    """The builtin print, except that it never raises for an encoding reason.
+
+    The whole text (the arguments joined with `sep`, plus `end`) is built
+    first and written once. If the stream cannot encode it (on Windows, a
+    file or pipe that uses a legacy code page such as cp1252 cannot encode
+    "✅"), the same text is written with every character the stream cannot
+    encode replaced by "?", so nothing is written twice and only those
+    characters are lost. On a stream that can encode the text, the output is
+    what the builtin print writes.
+    """
+    if sep is not None and not isinstance(sep, str):
+        raise TypeError(f"sep must be None or a string, not {type(sep).__name__}")
+    if end is not None and not isinstance(end, str):
+        raise TypeError(f"end must be None or a string, not {type(end).__name__}")
+    if file is None:
+        file = sys.stdout
+        if file is None:  # no console at all (pythonw): the builtin prints nothing
+            return
+    text = (" " if sep is None else sep).join(str(arg) for arg in args)
+    text += "\n" if end is None else end
+    try:
+        file.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(file, "encoding", None) or "ascii"
+        try:
+            text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        except LookupError:
+            text = text.encode("ascii", errors="replace").decode("ascii")
+        file.write(text)
+    if flush:
+        file.flush()
+
+
+print = _write_line  # noqa: A001 - every print in this module goes through it
 
 
 class CenDatResponse:

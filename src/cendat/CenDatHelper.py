@@ -16,7 +16,7 @@ from typing import List, Union, Tuple, Dict, Optional, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urljoin, urlsplit, urlunsplit
 from urllib3.util import parse_url
-from .CenDatResponse import CenDatResponse
+from .CenDatResponse import CenDatResponse, _write_line
 from importlib.util import find_spec
 
 # --- Key hygiene ---------------------------------------------------------------
@@ -129,8 +129,10 @@ def _is_geo_code(value) -> bool:
 
 
 def print(*args, **kwargs):  # noqa: A001 - deliberately shadows the builtin
-    """The module's print: identical to the builtin, but redacted."""
-    builtins.print(*(_redact(arg) for arg in args), **kwargs)
+    """The module's print: the builtin's, but redacted, and never raising for
+    an encoding reason (see CenDatResponse._write_line): redact first, then
+    write."""
+    _write_line(*(_redact(arg) for arg in args), **kwargs)
 
 
 def _printable_params(params: Optional[Dict]) -> Dict:
