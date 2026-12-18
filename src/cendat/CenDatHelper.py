@@ -348,10 +348,10 @@ class CenDatHelper:
 
                 # Create a more descriptive and unique title by appending the API path fragment.
                 # This helps distinguish between similarly named products (e.g., ACS1 vs ACS5).
+                # The catalog may advertise http or https access URLs; strip either.
                 title = d.get("title")
-                title = (
-                    f"{title} ({re.sub(r'http://api.census.gov/data/','', access_url)})"
-                )
+                api_path = re.sub(r"^https?://api\.census\.gov/data/", "", access_url)
+                title = f"{title} ({api_path})"
 
                 products.append(
                     {
@@ -1849,7 +1849,8 @@ class CenDatHelper:
                 else:
                     map_server = "TIGERweb/tigerWMS_Current"
 
-                if map_server not in map_servers:
+                # map_server is unassigned when the services list could not be fetched.
+                if not skip_geometry and map_server not in map_servers:
                     skip_geometry = True
                     print(
                         f"❌ Error: the requested map server '{map_server}' is not available."
@@ -1857,11 +1858,14 @@ class CenDatHelper:
                 if param["sumlev"] not in valid_sumlevs_geometry.keys():
                     skip_geometry = True
                     print(
-                        f"❌ Error: the requested summary level ({param['sumlev']}) is currently supported for geometry."
+                        f"❌ Error: the requested summary level ({param['sumlev']}) is not currently supported for geometry."
                     )
                 if not skip_geometry:
                     url = f"https://tigerweb.geo.census.gov/arcgis/rest/services/{map_server}/MapServer?f=pjson"
 
+                    # Reset per parameter set so a failed lookup can never reuse
+                    # the layer IDs found for a previous one.
+                    map_server_layers = []
                     try:
                         response = self._request_with_retry(url)
                         response.raise_for_status()
@@ -1876,6 +1880,10 @@ class CenDatHelper:
 
                     except requests.exceptions.RequestException as e:
                         print(f"❌ HTTP Request failed: {e}")
+                        skip_geometry = True
+                        print(
+                            f"❌ Skipping geometry for summary level {param['sumlev']}: could not fetch the layers of map server '{map_server}'."
+                        )
 
             # Conditionally build the 'get' parameter string based on call type
             if "group_name" in param:  # This is a group-based call, not variable-based

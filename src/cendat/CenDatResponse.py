@@ -249,10 +249,12 @@ class CenDatResponse:
         for item, processed_data, orient in self._prepare_dataframe_data(
             destring, _data
         ):
+            # Polars accepts only "row" or "col" for `orient`; for a list of dicts
+            # (the destring path) the orientation is implied, so pass None.
             df = pl.DataFrame(
                 processed_data,
                 schema=item["schema"],
-                orient=orient,
+                orient=orient if orient == "row" else None,
                 schema_overrides=schema_overrides,
                 infer_schema_length=None,
             )
