@@ -2367,7 +2367,35 @@ class CenDatHelper:
                 retrying. Worker count won't be reduced below this. Defaults to 5.
 
         Returns:
-            CenDatResponse: An object containing the aggregated data from all successful API calls.
+            CenDatResponse: An object containing the aggregated data from all
+                successful API calls. Its `failures` list and `complete` flag
+                say whether anything is missing. With `in_place=True` nothing
+                is returned; the failures are on `CenDatHelper.failures`.
+
+        When requests fail:
+            A failed request does not stop the run and is not silently
+            dropped. Retryable failures (HTTP 429, 500, 502, 503 and 504, and
+            connection errors) are retried while `auto_retry` is True, up to
+            `max_retries` times. Whatever still fails, and every other failure
+            (for example an HTTP 400 for an unknown variable, a missing or
+            invalid API key, a reply that is not valid JSON, a redirect, or a
+            failed lookup of parent geographies), is recorded as one dict in
+            `CenDatResponse.failures`, and `CenDatResponse.complete` is False.
+            So are parts of the query that could not be planned: a `within`
+            clause that was rejected, geometry that was requested but could
+            not be fetched, or a selection from which no API calls could be
+            built. At the end of the run, one line is printed per distinct
+            reason, followed by a line saying the result is incomplete. The
+            data that could be fetched is still returned.
+
+            `get_data` does not run at all, and returns an empty, incomplete
+            response, if the last call to `set_products`, `set_geos`,
+            `set_groups` or `set_variables` failed; call that setter again
+            with valid values first.
+
+            The failures of the last run are also kept on
+            `CenDatHelper.failures`, which is where to look after
+            `in_place=True`.
 
         High-level Strategy:
         1. Generate parameter sets by combining set products, geos, and variables/groups.

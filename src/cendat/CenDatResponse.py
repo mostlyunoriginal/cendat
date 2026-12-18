@@ -17,12 +17,27 @@ class CenDatResponse:
         _data (List[Dict]): The raw data structure from the API calls.
         all_columns (set): A set of all unique column names found in the data.
         failures (List[Dict]): One plain dict per request that did not end as
-            data or an API-confirmed empty result (empty when everything
-            worked). Keys: ``stage`` ('discovery', 'data' or 'geometry'),
-            ``kind``, ``url``, ``params`` (never the API key), ``status``
-            (HTTP status or None), ``reason``, ``product``, ``vintage`` and
+            data or an API-confirmed empty result, and per part of the query
+            that could not be planned (empty when everything worked). Keys:
+            ``stage`` ('planning', 'discovery', 'data' or 'geometry'),
+            ``kind`` (a short machine-readable label such as 'http_error',
+            'server_error', 'connection_error', 'missing_key' or
+            'invalid_scope'), ``url`` (without its query string, or None),
+            ``params`` (never the API key), ``status`` (HTTP status or None),
+            ``reason`` (a readable explanation, including the API's own
+            message where there is one), ``product``, ``vintage`` and
             ``sumlev`` (None when not known).
-        complete (bool): True only when ``failures`` is empty.
+        complete (bool): True only when ``failures`` is empty. When it is
+            False, the data that could be fetched is still in the response,
+            but some of what was asked for is missing.
+
+    Example:
+        ```python
+        response = cdh.get_data()
+        if not response.complete:
+            for failure in response.failures:
+                print(failure["stage"], failure["status"], failure["reason"])
+        ```
     """
 
     def __init__(self, data: List[Dict], failures: Optional[List[Dict]] = None):
