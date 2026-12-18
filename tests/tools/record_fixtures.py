@@ -21,6 +21,14 @@ Rules this script keeps:
 
 * The API key is sent only on keyed requests, is never part of a stored URL or
   params dict, and every payload is checked for the key text before writing.
+* Redirects are never followed. Any 3xx answer is a failed request, reported
+  with its target's scheme, host and path only (no query string). The one
+  expected redirect, the keyless missing-key probe, is recorded as the 302
+  itself.
+* No error the recorder raises or prints carries the key: a transport failure
+  is reported by exception type and the request's URL without its query
+  string, and the original exception (whose message holds the keyed URL) is
+  not chained.
 * Recording is cached: a request whose file already exists is not refetched
   (use ``--force`` to refetch). A full keyless recording makes about 20
   requests; the keyed queries add 10. Keyless clients get roughly 500 a day.
@@ -36,6 +44,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
 
@@ -219,6 +228,26 @@ def keyed_specs():
 # --------------------------------------------------------------------------
 
 
+class RecorderError(RuntimeError):
+    """A request or write the recorder refuses; its message never holds the key."""
+
+
+def _without_query(url, key=None):
+    """Return ``scheme://host[:port]/path`` of ``url``: no userinfo, query or
+    fragment, and ``key`` (if given) replaced, so the result is safe to show."""
+    try:
+        parts = urlsplit(str(url))
+        host = parts.hostname or ""
+        if parts.port is not None:
+            host = f"{host}:{parts.port}"
+        shown = f"{parts.scheme}://{host}{parts.path}" if parts.scheme else parts.path
+    except ValueError:
+        shown = "<unparseable URL>"
+    if key:
+        shown = shown.replace(key, "[REDACTED]")
+    return shown
+
+
 class Recorder:
     def __init__(self, force, key):
         self.force = force
@@ -232,16 +261,40 @@ class Recorder:
     def _write(self, path, record):
         text = json.dumps(record, indent=1, sort_keys=True) + "\n"
         if self.key and self.key in text:
-            raise RuntimeError(f"Refusing to write {path.name}: it contains the API key.")
+            raise RecorderError(f"Refusing to write {path.name}: it contains the API key.")
         path.write_text(text, encoding="utf-8")
 
-    def fetch(self, url, params=None, *, with_key=False, allow_redirects=True):
+    def fetch(self, url, params=None, *, with_key=False, expect_redirect=False):
+        """Send one GET without following redirects; return the response.
+
+        A 3xx answer raises ``RecorderError`` unless ``expect_redirect`` (only
+        the keyless missing-key probe sets it). A transport failure raises
+        ``RecorderError`` naming the exception type and the URL without its
+        query string; the original exception is not chained, because its
+        message carries the full, keyed URL.
+        """
         send = dict(params or {})
         if with_key:
             send["key"] = self.key
         self.live_requests += 1
         time.sleep(PAUSE)
-        return requests.get(url, params=send, timeout=TIMEOUT, allow_redirects=allow_redirects)
+        shown = _without_query(url, self.key)
+        failure = None
+        try:
+            response = requests.get(url, params=send, timeout=TIMEOUT, allow_redirects=False)
+        except Exception as exc:  # noqa: BLE001  (any transport failure; never chained)
+            failure = type(exc).__name__
+        if failure is not None:
+            # Raised outside the except block, so there is no __context__ either.
+            raise RecorderError(f"GET {shown} failed ({failure}). Nothing written.")
+        if 300 <= response.status_code < 400 and not expect_redirect:
+            location = response.headers.get("Location")
+            target = _without_query(location, self.key) if location else "no Location header"
+            raise RecorderError(
+                f"GET {shown} answered {response.status_code}, a redirect to {target}; "
+                "redirects are not followed. Check the key. Nothing written."
+            )
+        return response
 
     def record(self, url, params=None, trim=None, note=None, *, with_key=False):
         """Fetch one request (unless cached) and store it; return the body."""
@@ -254,11 +307,10 @@ class Recorder:
             body = response.json()
         except ValueError:
             body = response.text
-        if response.history or (with_key and isinstance(body, str)):
-            raise RuntimeError(
-                f"{url} {params} did not return data (status {response.status_code}, "
-                f"final URL host {requests.utils.urlparse(response.url).netloc}); "
-                "check the key. Nothing written."
+        if with_key and isinstance(body, str):
+            raise RecorderError(
+                f"{_without_query(url, self.key)} {params} did not return data "
+                f"(status {response.status_code}); check the key. Nothing written."
             )
         if trim is not None:
             body = trim(body)
@@ -279,10 +331,12 @@ class Recorder:
             print(f"cached    {path.name}")
             location = json.loads(path.read_text())["headers"]["Location"]
         else:
-            response = self.fetch(url, params, allow_redirects=False)
+            response = self.fetch(url, params, expect_redirect=True)
             location = response.headers.get("Location")
             if response.status_code != 302 or not location:
-                raise RuntimeError(f"Expected a 302 for a keyless data query, got {response.status_code}")
+                raise RecorderError(
+                    f"Expected a 302 for a keyless data query, got {response.status_code}"
+                )
             headers = {"Location": location}
             if "x-datawebapi-keyerror" in response.headers:
                 headers["x-datawebapi-keyerror"] = response.headers["x-datawebapi-keyerror"]

@@ -188,3 +188,46 @@ jobs:
 
       - name: Check the archive contents
         run: python3 -I .github/scripts/check_dist_contents.py dist
+
+  sdist-tests:
+    name: unit tests from the unpacked sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.13"
+
+      - name: Build the sdist and unpack it outside the checkout
+        run: |
+          set -euo pipefail
+          uv build --sdist --out-dir "$RUNNER_TEMP/dist"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/dist/cendat-*.tar.gz -C "$RUNNER_TEMP/unpacked" --strip-components=1
+          find "$RUNNER_TEMP/unpacked" -maxdepth 2 | sort
+
+      # The environment gets the locked test dependencies but not cendat
+      # itself, so the package can only come from the unpacked src/.
+      - name: Install the test group's locked dependencies, without the package
+        run: |
+          set -euo pipefail
+          uv export --locked --no-default-groups --group test --no-emit-project \
+            --format requirements-txt -o "$RUNNER_TEMP/test-requirements.txt"
+          uv venv --python 3.13 "$RUNNER_TEMP/sdist-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/sdist-venv" uv pip install --require-hashes \
+            -r "$RUNNER_TEMP/test-requirements.txt"
+
+      - name: Run the unpacked tree's unit tests against its own source
+        working-directory: ${{ runner.temp }}/unpacked
+        env:
+          PYTHONPATH: ${{ runner.temp }}/unpacked/src
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/sdist-venv/bin/python"
+          "$py" -c 'import cendat, pathlib, sys; f = pathlib.Path(cendat.__file__).resolve(); print("cendat from", f); sys.exit(0 if f.is_relative_to(pathlib.Path("src").resolve()) else "cendat was not imported from the unpacked src/")'
+          "$py" -m pytest -q -p no:cacheprovider -rs

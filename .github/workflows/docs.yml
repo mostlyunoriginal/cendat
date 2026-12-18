@@ -1,10 +1,16 @@
 name: Documentation
 
-# build:  executes the tutorial notebooks with the API key, builds the site
-#         and scans everything it produced for the key. Read-only access.
-#         Runs on pushes to main and on pull requests that touch the docs.
-# deploy: publishes the scanned site to gh-pages. Holds write access but no
-#         secret, and never checks out or runs project code. Pushes to main only.
+# check:  pull requests only. Builds the site from the notebook outputs
+#         already committed (MkDocs does not execute notebooks), with no
+#         secret in the job, so pull-request code never runs with the key and
+#         pull requests from forks are checked too. Read-only access.
+# build:  pushes to main and manual runs (workflow_dispatch) only. Executes
+#         the tutorial notebooks with the API key, builds the site with the
+#         key removed and scans everything it produced for the key; the scan
+#         fails closed. Read-only access.
+# deploy: pushes to main only. Publishes the scanned site from build to
+#         gh-pages. Holds write access but no secret, and never checks out or
+#         runs project code.
 
 on:
   push:
@@ -14,8 +20,11 @@ on:
       - "docs/**"
       - "mkdocs.yml"
       - "src/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/docs.yml"
       - ".github/scripts/scan_for_key.py"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -27,7 +36,36 @@ env:
   UV_VERSION: "0.14.0"
 
 jobs:
+  check:
+    name: build the site without the key (pull request)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+
+      - name: Install the docs group from the lock file
+        run: uv sync --locked --no-default-groups --group docs
+
+      # No secret is referenced anywhere in this job. The notebooks are not
+      # executed: mkdocs-jupyter renders the outputs committed in them.
+      - name: Build the site from the committed notebook outputs
+        run: env -u CENSUS_API_KEY uv run --locked --no-sync mkdocs build --site-dir "$RUNNER_TEMP/site"
+
   build:
+    name: execute the notebooks with the key, build and scan
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:

@@ -117,6 +117,40 @@ def test_key_scan_finds_key_across_chunk_boundary(site, monkeypatch):
     assert scan_for_key.main([str(site)]) == 1
 
 
+def _symlink(link, target, *, target_is_directory=False):
+    try:
+        link.symlink_to(target, target_is_directory=target_is_directory)
+    except (OSError, NotImplementedError) as exc:  # e.g. Windows without privilege
+        pytest.skip(f"cannot create symlinks here: {exc}")
+
+
+def test_key_scan_follows_a_symlink_to_a_regular_file(site, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(ENV_VAR, FAKE_KEY)
+    outside = tmp_path / "outside.js"
+    outside.write_text(f"var k = '{FAKE_KEY}';", encoding="utf-8")
+    link = site / "linked.js"
+    _symlink(link, outside)
+    assert scan_for_key.main([str(site)]) == 1
+    out, err = capsys.readouterr()
+    assert str(link) in err
+    assert FAKE_KEY not in out + err
+
+
+def test_key_scan_does_not_follow_directory_symlinks(site, monkeypatch, capsys):
+    """A link back to the root must not make the walk loop, and a directory
+    link's contents are not scanned through it."""
+    monkeypatch.setenv(ENV_VAR, FAKE_KEY)
+    _symlink(site / "tutorials" / "loop", site, target_is_directory=True)
+    assert scan_for_key.main([str(site)]) == 0
+    assert "clean" in capsys.readouterr().out
+
+
+def test_key_scan_skips_a_broken_symlink(site, tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV_VAR, FAKE_KEY)
+    _symlink(site / "dangling.html", tmp_path / "does-not-exist.html")
+    assert scan_for_key.main([str(site)]) == 0
+
+
 @pytest.mark.parametrize("value", [None, "", "   ", "short"])
 def test_key_scan_fails_closed_without_a_usable_key(site, monkeypatch, capsys, value):
     if value is None:
@@ -204,6 +238,46 @@ def test_contents_check_rejects_unexpected_sdist_path(dist, capsys, extra):
     assert check_dist_contents.main([str(dist(sdist=GOOD_SDIST + [extra]))]) == 1
     err = capsys.readouterr().err
     assert f"cendat-0.8.1/{extra}" in err
+
+
+def test_contents_check_accepts_the_suite_conftest(dist, capsys):
+    """tests/conftest.py ships so the unpacked sdist's unit tests run as they do
+    in the checkout (markers, --update-snapshots)."""
+    assert check_dist_contents.main([str(dist(sdist=GOOD_SDIST + ["tests/conftest.py"]))]) == 0
+    assert "passed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "tests/tools/record_fixtures.py",
+        "tests/integration/test_parent_combos.py",
+        "tests/integration/conftest.py",
+        "tests/data/counts.json",
+    ],
+)
+def test_contents_check_rejects_other_test_trees(dist, capsys, extra):
+    assert check_dist_contents.main([str(dist(sdist=GOOD_SDIST + [extra]))]) == 1
+    assert f"cendat-0.8.1/{extra}" in capsys.readouterr().err
+
+
+def test_contents_check_rejects_duplicate_sdist_members(dist, capsys):
+    """Hatchling before 1.19 wrote README.md and LICENSE into the sdist twice."""
+    out = dist(sdist=GOOD_SDIST + ["README.md", "LICENSE"])
+    assert check_dist_contents.main([str(out)]) == 1
+    err = capsys.readouterr().err
+    assert "sdist: duplicate member cendat-0.8.1/README.md" in err
+    assert "sdist: duplicate member cendat-0.8.1/LICENSE" in err
+
+
+def test_contents_check_rejects_duplicate_wheel_members(dist, capsys):
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)  # zipfile: "Duplicate name"
+        out = dist(wheel=GOOD_WHEEL + ["cendat/__init__.py"])
+    assert check_dist_contents.main([str(out)]) == 1
+    assert "wheel: duplicate member cendat/__init__.py" in capsys.readouterr().err
 
 
 def test_contents_check_rejects_unexpected_wheel_path(dist, capsys):

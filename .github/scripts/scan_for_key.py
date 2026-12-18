@@ -7,6 +7,7 @@ The secret is read from the environment variable NAME (default
 CENSUS_API_KEY). It is never printed: on a hit, only the paths of the files
 that contain it are reported. The match is case-insensitive and byte-wise, so
 it covers HTML, notebook JSON, JavaScript search indexes and binary files.
+Symlinks to regular files are scanned; directory symlinks are not followed.
 
 Exit status:
     0  no file contains the secret
@@ -41,14 +42,21 @@ def file_contains(path: Path, needle: bytes) -> bool:
 
 
 def scan(roots, secret: str):
-    """Return the sorted list of files under ``roots`` that contain ``secret``."""
+    """Return the sorted list of files under ``roots`` that contain ``secret``.
+
+    A symlink whose target is a regular file is scanned (the hit is reported
+    under the link's path). Directory symlinks are not followed, so a link
+    loop cannot make the walk recurse, and broken links, devices and FIFOs
+    are skipped.
+    """
     needle = secret.lower().encode("utf-8")
     hits = []
     for root in roots:
-        for dirpath, _dirnames, filenames in os.walk(root):
+        for dirpath, _dirnames, filenames in os.walk(root, followlinks=False):
             for name in filenames:
                 path = Path(dirpath) / name
-                if path.is_symlink() or not path.is_file():
+                # is_file() follows a symlink: True only for a regular-file target.
+                if not path.is_file():
                     continue
                 if file_contains(path, needle):
                     hits.append(path)

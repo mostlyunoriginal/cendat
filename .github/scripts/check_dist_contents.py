@@ -6,14 +6,18 @@ Usage:
 DIST_DIR must hold exactly one ``*.tar.gz`` sdist and one ``*.whl`` wheel.
 
 sdist: every member lives under the single top-level ``<name>-<version>/``
-directory and is one of ``src/cendat/**``, ``tests/unit/**``, ``pytest.ini``,
-``README.md``, ``LICENSE``, ``pyproject.toml``, ``PKG-INFO``, ``.gitignore``
-(hatchling always adds it) or ``CHANGELOG.md``.
+directory and is one of ``src/cendat/**``, ``tests/unit/**``,
+``tests/conftest.py`` (so the shipped unit tests run as they do in the
+checkout), ``pytest.ini``, ``README.md``, ``LICENSE``, ``pyproject.toml``,
+``PKG-INFO``, ``.gitignore`` (hatchling always adds it) or ``CHANGELOG.md``.
+Nothing else under ``tests/`` may ship: ``tests/tools`` and
+``tests/integration`` stay out.
 
 wheel: every member is under ``cendat/`` or ``cendat-<version>.dist-info/``.
 
 In both, compiled files and ``__pycache__`` directories are rejected, as are
-absolute paths, ``..`` components, links and device files.
+absolute paths, ``..`` components, links, device files and duplicate members
+(hatchling before 1.19 wrote README.md and LICENSE into the sdist twice).
 
 Exit status: 0 when both archives pass, 1 otherwise (offending paths listed).
 """
@@ -34,6 +38,7 @@ SDIST_FILES = {
     "PKG-INFO",
     ".gitignore",
     "CHANGELOG.md",
+    "tests/conftest.py",
 }
 SDIST_TREES = ("src/cendat/", "tests/unit/")
 SDIST_REQUIRED = {"pyproject.toml", "PKG-INFO", "src/cendat/__init__.py"}
@@ -52,6 +57,13 @@ def _compiled(path: str) -> bool:
     return "__pycache__" in parts or path.endswith((".pyc", ".pyo", ".pyd"))
 
 
+def _duplicates(kind, names):
+    counts = {}
+    for name in names:
+        counts[name] = counts.get(name, 0) + 1
+    return [f"{kind}: duplicate member {n}" for n, c in sorted(counts.items()) if c > 1]
+
+
 def check_sdist_members(members):
     """Return a list of problems for sdist members given as (name, is_file)."""
     problems = []
@@ -63,6 +75,7 @@ def check_sdist_members(members):
     if not top.startswith(f"{PACKAGE}-"):
         problems.append(f"sdist: unexpected top-level directory {top!r}")
 
+    problems += _duplicates("sdist", names)
     seen = set()
     for name, is_file in members:
         if _unsafe(name):
@@ -90,7 +103,7 @@ def check_sdist_members(members):
 
 def check_wheel_members(names):
     """Return a list of problems for wheel member names."""
-    problems = []
+    problems = _duplicates("wheel", names)
     for name in names:
         if name.endswith("/"):
             continue

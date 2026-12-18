@@ -225,6 +225,11 @@ def _load_module(relative_path):
     ],
 )
 def test_census_key_helper(monkeypatch, relative_path, value, usable, reason_word):
+    from pathlib import Path
+
+    if not (Path(__file__).resolve().parents[1] / relative_path).is_file():
+        # The sdist ships tests/unit but not tests/tools or tests/integration.
+        pytest.skip(f"tests/{relative_path} is not present in this tree (not in the sdist)")
     module = _load_module(relative_path)
     if value is None:
         monkeypatch.delenv("CENSUS_API_KEY", raising=False)

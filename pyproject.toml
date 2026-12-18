@@ -1,5 +1,8 @@
 [build-system]
-requires = ["hatchling"]
+# 1.4.1 is the first release with a working `only-include` (1.4.0 dropped
+# pyproject.toml from the sdist); releases before 1.19 wrote README.md and
+# LICENSE into the sdist twice, which check_dist_contents.py rejects.
+requires = ["hatchling>=1.19.0"]
 build-backend = "hatchling.build"
 
 [project]
@@ -86,6 +89,7 @@ select = ["E9", "F63", "F7", "F82"]
 # pyproject.toml and PKG-INFO are always added by hatchling.
 only-include = [
     "src/cendat",
+    "tests/conftest.py",
     "tests/unit",
     "pytest.ini",
     "README.md",
