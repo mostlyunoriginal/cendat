@@ -460,13 +460,18 @@ def test_failed_explicit_setter_then_argumentless_setter_sets_nothing(monkeypatc
     assert setter in cdh._failed_setters
 
 
-def test_explicit_setter_leaves_only_what_it_set_for_an_argumentless_call(monkeypatch, capsys):
+def test_explicit_setter_leaves_nothing_for_an_argumentless_call(monkeypatch, capsys):
+    """Only the user's own `list_...` call makes a listing: explicit setters
+    leave none behind, so an argument-less call has nothing to set."""
     FakeAPI(monkeypatch, answer_data)
     cdh = acs5_helper("050")
+    capsys.readouterr()
     cdh.set_variables()
-    assert [n for v in cdh.variables for n in v["names"]] == ["B01001_001E"]
+    assert "No variables to set. Run `list_variables` first." in capsys.readouterr().out
+    assert cdh.variables == []
     cdh.set_geos()
-    assert sorted({g["sumlev"] for g in cdh.geos}) == ["050"]
+    assert "No geos to set. Run `list_geos` first." in capsys.readouterr().out
+    assert cdh.geos == []
 
 
 def test_refused_get_data_leaves_no_stale_n_calls(monkeypatch, capsys):

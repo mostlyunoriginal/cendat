@@ -117,9 +117,9 @@ CASES = {
         years=2023, pattern=ACS5, geos="140", variables="B01001_001E",
         get_data=dict(within=DE, include_geometry=True),
     ),
-    # F08: the wildcard list is re-sliced once per `within` clause, so the
-    # second clause (Rhode Island) loses the tract wildcard as well and
-    # discovers tracts county by county, while Delaware keeps `tract:*`.
+    # F08, fixed in 0.9.0: the wildcard list is cut once per parameter set,
+    # not once per `within` clause, so Rhode Island is planned as Delaware
+    # is: its counties are discovered, then `tract:*` within each.
     "19_acs5_2023_block_groups_de_ri_geometry": dict(
         years=2023, pattern=ACS5, geos="150", variables="B01001_001E",
         get_data=dict(within=[DE, RI], include_geometry=True),

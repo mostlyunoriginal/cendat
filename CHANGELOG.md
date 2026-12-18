@@ -23,7 +23,8 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
 - The key is removed in any letter case and with any of its characters percent-encoded,
   so a partly encoded copy is removed as well as a plain or fully encoded one.
   Every field of every failure record is cleaned, at any depth,
-  for example inside a `within` dict in `params`.
+  for example inside a `within` dict in `params`, including inside a set.
+  A failure record holds only plain data: anything else in it is stored as text.
   See "Known limitations" for what is not cleaned.
 - The API key is sent only to `https://api.census.gov`.
   Requests to other hosts, such as TIGERweb, never carry it.
@@ -86,13 +87,17 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
 - After a failed `set_products`, `set_geos`, `set_groups` or `set_variables` call,
   `get_data` could run the previous selection instead. It now refuses to run.
 - An argument-less `set_geos()`, `set_groups()` or `set_variables()` could set a listing
-  left over from a failed `list_...` call, from previously selected products,
-  or (for variables) from previously selected groups.
-  It now fails instead.
+  left over from a failed `list_...` call, from other selected products,
+  or (for variables) from groups that are no longer selected.
+  It now fails instead. See "Changed" for when a listing can be used.
 - `describe_groups()` replaced the listings made by `list_variables` and `list_groups`
   with everything in the product, so an argument-less `set_variables()` or `set_groups()`
   after it set every variable or every group. A `get_data` call with a group set did the
   same to the variables listing. Both now leave your listings as they were.
+- A setter given explicit values, such as `set_variables("B01001_001E")`, also replaced
+  the listing with everything in the product (within the selected groups, for variables),
+  so a later argument-less call set all of it instead of what you had listed.
+  Setters now leave your listings as they were.
 - A `within` value with an unrecognized string or key ran as a nationwide query.
   It is now rejected.
 - An empty or missing code in `within`, such as `{"county": ""}` or `{"county": None}`,
@@ -103,6 +108,17 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   Each distinct call is now made once.
 - With `include_geometry=True` and states selected, a nationwide query repeated the
   calls for every other selected geography level once per state. It no longer does.
+- With `include_geometry=True` and more than one `within` scope, every scope after the first
+  was planned one geography level deeper than the first.
+  For example, with block groups selected and `within={"state": "44", "county": ["001", "007"]}`,
+  county 001 took one data request and county 007 took 145, one per tract,
+  with a TIGERweb request for each. Every scope is now planned as the first one is.
+- With `include_geometry=True`, the TIGERweb filter for a geography level included `within`
+  keys that do not apply to that level.
+  For example, with states and counties selected and `within={"state": "10", "county": "001"}`,
+  the States layer was asked for `STATE IN ('10') AND COUNTY IN ('001')`.
+  Each level's filter now holds only the level itself and the parents it requires,
+  as its data request does.
 - Replies whose columns arrived in a different order were stacked under the wrong columns.
   They are now realigned by column name, also when a name appears more than once,
   as `NAME` and `GEO_ID` can in a group query.
@@ -195,14 +211,22 @@ if not response.complete:
     and a successful `set_variables` also lifts it for `set_groups`.
 - The listings made by `list_geos`, `list_groups` and `list_variables`, which an
   argument-less `set_geos()`, `set_groups()` or `set_variables()` sets,
-  are tied to the selection they were made under:
-  the selected products for geographies and groups,
-  and the selected products and groups for variables.
-  An argument-less setter refuses a listing made under another selection and says so, such as
-  ``❌ Error: The last `list_variables` result was made under a different product or group selection. Run `list_variables` again.``
-  Selecting the same products (and groups) again makes their listings usable again.
-  A `list_...` call that fails, raises, or is given an invalid pattern or `match_in`
-  empties its listing.
+  are used only while they apply to the current selection.
+  - Only your own `list_...` calls make a listing.
+    A setter given explicit values leaves every listing as it was (see "Fixed").
+    So a setter given explicit values, with nothing listed, leaves nothing for an
+    argument-less call to set. In 0.8.1 it left everything in the product.
+  - A listing of geographies or groups applies while the same products are selected,
+    in any order.
+    A listing of variables applies under the same condition and, while groups are selected,
+    only if each of its variables belongs to a selected group of its own product.
+    With no group selected, any listing of variables for the selected products applies.
+  - An argument-less setter refuses a listing that does not apply, and says so, such as
+    ``❌ Error: The last `list_variables` result was made under a different product or group selection. Run `list_variables` again.``
+    With no listing at all, it says ``❌ Error: No variables to set. Run `list_variables` first.``
+  - A setter that fails leaves its listing as it was.
+    A `list_...` call that fails, raises, or is given an invalid pattern or `match_in`
+    empties its listing.
 - A name given to a setter that matches nothing, such as a misspelled variable,
   is still skipped with a warning. Each later `get_data` now also records it as a failure
   of kind `unknown_name`, so the result is marked incomplete.
@@ -229,6 +253,17 @@ if not response.complete:
   So is a missing or empty code, such as `{"county": ""}`. Use `"*"` for every value.
   Only the rejected clause is skipped. Other clauses in a list still run,
   and the result is marked incomplete.
+- Some summary levels share a geography name with another level of the same product.
+  For example, in the 2023 ACS 5-year data `county` is level 050, and also 313, 316, 322 and 324.
+  A `within` clause that names such a level, but not every parent that the level requires and
+  cannot wildcard, is now refused for that level as `invalid_scope`, with a message naming
+  the missing parents.
+  In 0.8.1 the API answered for the other level, and its rows were returned as the selected one.
+  For example, with level 322 (county within a metropolitan or micropolitan area, within a state)
+  selected, `within={"state": "10", "county": "*"}` returned the rows of level 050.
+  Name the missing parents in `within`, or leave the level's own key out,
+  such as `within={"state": "10"}`, so the missing parents are looked up.
+  Levels whose name is unique in their product are not affected.
 - A `within` key that restricts some of the selected geography levels but not others
   now prints a note naming the key and the levels it does not restrict.
   For example, with states and regions selected and `within={"state": "10"}`,
@@ -313,7 +348,7 @@ if not response.complete:
   In 0.8.1 it kept the count of an earlier run.
 - `get_data` calls on one helper run one at a time.
   A call made from another thread while one is running waits for it to finish.
-  Different helpers do not wait for each other (with one exception, under "Known limitations").
+  Different helpers never wait for each other.
 - A `get_data` call made from inside a running `get_data` on the same helper,
   for example from a subclass that overrides a method, or from one of that run's
   worker threads, is refused at once instead of waiting for itself.
@@ -359,9 +394,6 @@ These defects are known and are not fixed in 0.9.0.
 - Time-series datasets, such as `timeseries/poverty/saipe`, are not listed by `list_products`,
   so they cannot be queried. `list_products` keeps only catalog entries marked as aggregate
   data or microdata. This is the same in 0.8.1.
-- Helpers that cannot be hashed (a subclass that defines `__eq__` without `__hash__`)
-  share one lock: their `get_data` calls wait for one another, and a `get_data` call
-  made on one of them from inside a running `get_data` on another is refused as `reentrant_call`.
 - `to_gpd()` raises `KeyError` when the data has no `GEO_ID` column.
   Request it with `include_geoids=True` (which `include_geometry=True` turns on).
 - `to_gpd()` leaves out a result set entirely when its geometry is missing,
@@ -381,9 +413,13 @@ These defects are known and are not fixed in 0.9.0.
 - Overlapping scopes, such as a state together with one of its own counties,
   can still return the same geography twice in microdata, which is never de-duplicated,
   and in rows that differ in any column.
-- Two selected summary levels with the same geography name (for example two levels
-  both called `county`) can plan the same requests, so the same data is fetched
-  and returned once for each level.
+- A data reply does not say which summary level it answers for, so `cendat` cannot check it.
+  When several levels of a product share a geography name, such as `county`,
+  an explicit target that the API would answer for another level is refused (see "Changed").
+  Otherwise each selected level plans its own requests: with levels 050 and 322 selected and
+  `within={"state": "10"}`, level 050 asks for every county in the state, and level 322
+  looks up the metropolitan and micropolitan areas in the state and asks for the counties
+  within each.
 - If a server error, such as HTTP 429 or 503, interrupts the lookup of parent geographies,
   that lookup is not retried. The failure is reported, and the data calls beneath it
   are not made.

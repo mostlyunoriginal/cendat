@@ -641,11 +641,11 @@ def test_pums_recovery_sequence_runs_the_query(monkeypatch, capsys):
 
 def test_variable_listing_from_before_a_group_change_is_not_reused(monkeypatch, capsys):
     api = FakeAPI(monkeypatch, answer_data)
-    cdh = acs5_helper("050")  # B01001_001E set
+    cdh = acs5_helper("050")  # B01001_001E set explicitly: that makes no listing
     cdh.set_groups("B19013")
     capsys.readouterr()
     cdh.set_variables()
-    assert "made under a different product or group selection" in capsys.readouterr().out
+    assert "No variables to set. Run `list_variables` first." in capsys.readouterr().out
     response = cdh.get_data(within=DE)
     assert not [p for p in data_calls(api) if "B01001_001E" in p["get"]]
     assert response.complete is False
@@ -935,7 +935,9 @@ def unhashable_helper():
 
 
 @pytest.mark.parametrize("other", [False, True], ids=["same-helper", "second-helper"])
-def test_nested_get_data_on_unhashable_helpers_is_refused(monkeypatch, capsys, other):
+def test_nested_get_data_on_unhashable_helpers(monkeypatch, capsys, other):
+    """Each helper object has its own lock: a nested call is refused on the
+    same helper and runs on a second one."""
     inner = {}
     helpers = {}
 
@@ -955,7 +957,8 @@ def test_nested_get_data_on_unhashable_helpers_is_refused(monkeypatch, capsys, o
     finished.start()
     finished.join(5)
     assert not finished.is_alive()
-    assert [f["kind"] for f in inner["response"].failures] == ["reentrant_call"]
+    expected = [] if other else ["reentrant_call"]
+    assert [f["kind"] for f in inner["response"].failures] == expected
     assert outer["r"].complete is True
 
 
