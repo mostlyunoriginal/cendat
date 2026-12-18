@@ -152,7 +152,8 @@ def test_f02_title_is_short_whatever_the_scheme(monkeypatch, scheme):
     monkeypatch.setattr(cdh, "_get_json_from_url", lambda *a, **k: catalog)
     products = cdh.list_products(patterns=ACS5_2023_SHORT)
     assert [p["title"] for p in products] == ["American Community Survey (2023/acs/acs5)"]
-    assert products[0]["url"] == access_url
+    # WP2.2 (F04): an http access URL is upgraded, since the key is sent to it.
+    assert products[0]["url"] == "https://api.census.gov/data/2023/acs/acs5"
 
 
 # --- F08: failed TIGERweb lookups ----------------------------------------------

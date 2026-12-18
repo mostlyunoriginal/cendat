@@ -4,8 +4,9 @@
   layer's handling of a request with no recording.
 * End-to-end runs of ``get_data`` against real recorded responses (see
   ``tests/unit/replay.py``); the values asserted are the API's own.
-* F18: what today's code does when the API refuses a request for want of a
-  key (HTTP 302 to ``missing_key.html``, then a 200 HTML page).
+* F18: what the code does when the API refuses a request for want of a key
+  (HTTP 302 to ``missing_key.html``). Since WP2.2 the redirect is not followed
+  and is reported as a failed request; a key-specific message is WP2.3.
 """
 
 import socket
@@ -145,30 +146,41 @@ def test_f18_redirect_is_followed_to_html(replay_http):
     assert "Missing Key" in response.text
 
 
-def test_f18_status_variant_reports_success_without_data(replay_http):
-    """F18: the key error comes back as (None, 200), indistinguishable from
-    an empty result, so it is never retried or reported."""
+def test_f18_status_variant_reports_the_redirect_status(replay_http, capsys):
+    """F18: the redirect is not followed (WP2.2), so the key error comes back
+    as (None, 302) and is reported, no longer as an empty (None, 200)."""
     result = CenDatHelper()._get_json_from_url_with_status(PROBE_URL, dict(PROBE_PARAMS))
-    assert result == (None, 200)
+    assert result == (None, 302)
+    assert [base for base, _ in replay_http.requests] == [PROBE_URL]
+    assert "redirect to https://api.census.gov/data/missing_key.html" in (
+        capsys.readouterr().out
+    )
 
 
-def test_f18_plain_variant_prints_misleading_note(replay_http, capsys):
-    """F18: the message blames an 'in' geography special case, not the key."""
+def test_f18_plain_variant_reports_unfollowed_redirect(replay_http, capsys):
+    """F18: the redirect is reported as a failed request (WP2.2), no longer
+    as a JSON failure blamed on an 'in' geography special case. Naming the
+    key as the cause is WP2.3."""
     assert CenDatHelper()._get_json_from_url(PROBE_URL, dict(PROBE_PARAMS)) is None
     out = capsys.readouterr().out
-    assert "Failed to decode JSON" in out
-    assert "'in' geography being a special case" in out
-    assert "key" not in out.lower().replace("missing_key", "")
+    assert "❌" in out
+    assert "HTTP 302 redirect to https://api.census.gov/data/missing_key.html" in out
+    assert "was not followed" in out
+    assert "Failed to decode JSON" not in out
+    assert "'in' geography being a special case" not in out
 
 
-def test_f18_get_data_returns_empty_result_without_error(replay_http, capsys):
-    """F18: get_data finishes "successfully" with no rows and no error."""
+def test_f18_get_data_returns_empty_result_and_reports_redirect(replay_http, capsys):
+    """F18: get_data still returns no rows, but since WP2.2 the unfollowed
+    redirect is reported (a key-specific message and a failure record are
+    WP2.3)."""
     cdh = acs5_2023_helper("040", "B01001_001E")
     response = cdh.get_data(within={"state": "44"})
     out = capsys.readouterr().out
     assert response[0]["data"] == []
     assert response.to_pandas() == []
-    assert "❌" not in out
+    assert "❌" in out
+    assert "redirect to https://api.census.gov/data/missing_key.html" in out
     assert "Data fetching complete" in out
 
 

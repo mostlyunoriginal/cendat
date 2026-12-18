@@ -21,8 +21,11 @@ A request is identified by its URL without the query string plus every query
 parameter, whether it came in the URL or in ``params``. The ``key`` parameter is
 always dropped, so recordings never depend on (or contain) an API key.
 
-A recording with a 3xx status and a ``Location`` header is followed, like
-``requests.get`` does by default, to the recording of the target URL.
+A recording with a 3xx status and a ``Location`` header is followed to the
+recording of the target URL only when ``allow_redirects`` is true, which is
+``requests.get``'s default; with ``allow_redirects=False`` the 3xx response
+itself is returned, as ``requests.get`` does. cendat sends every request with
+``allow_redirects=False`` (WP2.2), so it is the code under test that decides.
 
 This module is shared by the recorder and by ``tests/unit/conftest.py``, so it
 imports nothing beyond the standard library and ``requests``.
@@ -131,7 +134,9 @@ class Recordings:
         return record
 
     def get(self, url, params=None, allow_redirects=True, **kwargs) -> requests.Response:
-        """Drop-in replacement for ``requests.get`` (other kwargs are ignored)."""
+        """Drop-in replacement for ``requests.get`` (other kwargs are ignored).
+
+        Redirects are followed only if ``allow_redirects`` is true."""
         self.requests.append(normalize(url, params))
         record = self._lookup(url, params)
         history = []

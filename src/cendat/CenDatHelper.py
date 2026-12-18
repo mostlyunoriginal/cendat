@@ -4,11 +4,128 @@ import requests
 import itertools
 import builtins
 import copy
+import traceback
 from collections import defaultdict
 from typing import List, Union, Tuple, Dict, Optional, Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import quote, quote_plus, urljoin, urlsplit, urlunsplit
+from urllib3.util import parse_url
 from .CenDatResponse import CenDatResponse
 from importlib.util import find_spec
+
+# --- Key hygiene ---------------------------------------------------------------
+#
+# The API key is attached in exactly one place, CenDatHelper._request_with_retry,
+# and only for HTTPS requests to api.census.gov on the default port. Redirects
+# are never followed. Everything this module prints goes through the `print`
+# defined below, which removes any loaded key and any `key=` URL parameter, and
+# every exception that leaves the sending path is scrubbed the same way.
+
+_KEY_ORIGIN_HOST = "api.census.gov"
+_REDACTED = "[REDACTED]"
+_KEY_PARAM_IN_TEXT = re.compile(r"([?&;]key=)[^&#\s'\"<>]*", re.IGNORECASE)
+# Every key ever loaded in this process; read without a lock, so it is copied
+# to a tuple before use.
+_loaded_keys = set()
+
+
+def _remember_key(key: Optional[str]) -> None:
+    if key:
+        _loaded_keys.add(str(key))
+
+
+def _redact(text) -> str:
+    """Return `text` as a string with any loaded key and `key=` value removed."""
+    text = str(text)
+    for key in tuple(_loaded_keys):
+        for form in {key, quote(key, safe=""), quote_plus(key)}:
+            text = text.replace(form, _REDACTED)
+    return _KEY_PARAM_IN_TEXT.sub(r"\1" + _REDACTED, text)
+
+
+def print(*args, **kwargs):  # noqa: A001 - deliberately shadows the builtin
+    """The module's print: identical to the builtin, but redacted."""
+    builtins.print(*(_redact(arg) for arg in args), **kwargs)
+
+
+def _printable_params(params: Optional[Dict]) -> Dict:
+    """Params for display: the `key` entry is left out entirely."""
+    return {k: v for k, v in (params or {}).items() if k != "key"}
+
+
+def _is_key_origin(url: str) -> bool:
+    """True only for https://api.census.gov (default port, no userinfo)."""
+    try:
+        parts = urlsplit(url)
+        host = parse_url(url).host
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.netloc.lower() in (_KEY_ORIGIN_HOST, _KEY_ORIGIN_HOST + ":443")
+        and (host or "").lower() == _KEY_ORIGIN_HOST
+    )
+
+
+def _census_product_url(access_url) -> Optional[str]:
+    """The https form of a catalog access URL under api.census.gov/data/, or None."""
+    if not isinstance(access_url, str):
+        return None
+    try:
+        parts = urlsplit(access_url.strip())
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme not in ("http", "https")
+        or parts.hostname != _KEY_ORIGIN_HOST
+        or parts.username is not None
+        or port is not None
+        or not parts.path.startswith("/data/")
+        or len(parts.path) <= len("/data/")
+    ):
+        return None
+    return urlunsplit(("https", _KEY_ORIGIN_HOST, parts.path, "", ""))
+
+
+def _scrub_url_holder(holder) -> None:
+    """Redact the `url` of a requests Response or PreparedRequest in place."""
+    if isinstance(holder, (requests.Response, requests.PreparedRequest)):
+        if isinstance(holder.url, str):
+            holder.url = _redact(holder.url)
+    if isinstance(holder, requests.Response):
+        _scrub_url_holder(holder.request)
+        for earlier in holder.history or []:
+            _scrub_url_holder(earlier)
+
+
+def _scrub_exception(exc: BaseException) -> BaseException:
+    """Return `exc`, or a copy of it with the key removed if it carries one.
+
+    The copy has the same type where possible and no chained exceptions, so a
+    formatted traceback cannot reveal the original message.
+    """
+    request = getattr(exc, "request", None)
+    response = getattr(exc, "response", None)
+    _scrub_url_holder(request)
+    _scrub_url_holder(response)
+    text = "".join(
+        [repr(exc), repr(exc.args)]
+        + traceback.format_exception(type(exc), exc, exc.__traceback__)
+    )
+    if _redact(text) == text:
+        return exc
+    message = _redact(str(exc))
+    try:
+        if isinstance(exc, requests.exceptions.RequestException):
+            clean = type(exc)(message, request=request, response=response)
+        else:
+            clean = type(exc)(message)
+    except Exception:
+        clean = requests.exceptions.RequestException(
+            message, request=request, response=response
+        )
+    return clean
 
 
 class CenDatHelper:
@@ -122,6 +239,7 @@ class CenDatHelper:
         """
         if key:
             self.__key = key
+            _remember_key(key)
             print("✅ API key loaded successfully.")
         else:
             print("⚠️ No API key provided. API requests may have stricter rate limits.")
@@ -136,6 +254,12 @@ class CenDatHelper:
     ) -> requests.Response:
         """
         Makes an HTTP GET request with automatic retry on connection errors.
+
+        This is the only place that sends HTTP requests. It attaches the API
+        key, to a copy of `params`, only when `url` is https://api.census.gov;
+        any `key` the caller passed is dropped. Redirects are not followed: a
+        3xx reply raises `requests.exceptions.HTTPError` naming the target
+        without its query string. Exceptions it raises carry no key.
 
         Handles transient network failures (ConnectionError, Timeout, OSError)
         with exponential backoff. Does NOT retry on HTTP error status codes
@@ -154,16 +278,23 @@ class CenDatHelper:
         Raises:
             requests.exceptions.RequestException: If all retries fail.
         """
+        send_params = _printable_params(params)
+        if self.__key and _is_key_origin(url):
+            _remember_key(self.__key)
+            send_params["key"] = self.__key
+
         last_exception = None
         for attempt in range(max_retries + 1):
             try:
-                return requests.get(url, params=params, timeout=timeout)
+                response = requests.get(
+                    url, params=send_params, timeout=timeout, allow_redirects=False
+                )
             except (
                 requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout,
                 OSError,
             ) as e:
-                last_exception = e
+                last_exception = _scrub_exception(e)
                 if attempt < max_retries:
                     backoff = backoff_base ** (attempt + 1)
                     print(
@@ -171,11 +302,39 @@ class CenDatHelper:
                         f"(attempt {attempt + 1}/{max_retries})"
                     )
                     time.sleep(backoff)
-                else:
-                    print(f"❌ Connection failed after {max_retries} retries: {e}")
-                    raise
-        # This should never be reached, but just in case
+                    continue
+                print(
+                    f"❌ Connection failed after {max_retries} retries: {last_exception}"
+                )
+                break
+            except Exception as e:
+                last_exception = _scrub_exception(e)
+                break
+            else:
+                _scrub_url_holder(response)
+                self._refuse_redirect(url, response)
+                return response
+        # Raised outside the `except` blocks so the scrubbed copy is not chained
+        # to the original exception.
         raise last_exception
+
+    @staticmethod
+    def _refuse_redirect(url: str, response) -> None:
+        """Raise HTTPError for a 3xx reply, naming the target without its query."""
+        status = getattr(response, "status_code", None)
+        if not isinstance(status, int) or not 300 <= status < 400:
+            return
+        headers = getattr(response, "headers", None)
+        location = headers.get("Location") if hasattr(headers, "get") else None
+        if isinstance(location, str) and location:
+            target = urlsplit(urljoin(url, location))
+            target = urlunsplit((target.scheme, target.netloc, target.path, "", ""))
+            detail = f"to {_redact(target)}"
+        else:
+            detail = "with no target"
+        raise requests.exceptions.HTTPError(
+            f"HTTP {status} redirect {detail} was not followed", response=response
+        )
 
     def _get_json_from_url(
         self, url: str, params: Optional[Dict] = None, timeout: int = 30
@@ -191,11 +350,6 @@ class CenDatHelper:
         Returns:
             Optional[List[List[str]]]: The parsed JSON data (typically a list of lists), or None if an error occurs.
         """
-        if not params:
-            params = {}
-        if self.__key:
-            params["key"] = self.__key
-
         try:
             response = self._request_with_retry(url, params=params, timeout=timeout)
             response.raise_for_status()
@@ -205,8 +359,7 @@ class CenDatHelper:
         # does not exist within a parent geography (e.g., a tract in the wrong county).
         except requests.exceptions.JSONDecodeError as e:
             print(f"❌ Failed to decode JSON from {url}. Server response: {e}")
-            params_minus = {key: value for key, value in params.items() if key != "key"}
-            print(f"Query parameters: {params_minus}")
+            print(f"Query parameters: {_printable_params(params)}")
             print(
                 "Note: this may be the result of the 'in' geography being a special case "
                 "in which the 'for' summary level does not exist. All valid parent geographies "
@@ -221,7 +374,8 @@ class CenDatHelper:
                 if api_error:
                     error_message += f" - API Message: {api_error}"
             print(
-                f"❌ Error fetching data from {url} with params {params}: {error_message}"
+                f"❌ Error fetching data from {url} with params "
+                f"{_printable_params(params)}: {error_message}"
             )
         return None
 
@@ -243,11 +397,6 @@ class CenDatHelper:
         Returns:
             Tuple[Optional[List[List[str]]], Optional[int]]: A tuple of (parsed JSON data, HTTP status code). Returns (None, status_code) on error, or (None, None) on connection/timeout errors.
         """
-        if not params:
-            params = {}
-        if self.__key:
-            params["key"] = self.__key
-
         try:
             response = self._request_with_retry(url, params=params, timeout=timeout)
             status_code = response.status_code
@@ -258,6 +407,8 @@ class CenDatHelper:
             return None, response.status_code if 'response' in dir() else None
         except requests.exceptions.RequestException as e:
             status_code = e.response.status_code if e.response is not None else None
+            if isinstance(status_code, int) and 300 <= status_code < 400:
+                print(f"❌ Error fetching data from {url}: {e}")
             return None, status_code
 
     def _parse_vintage(self, vintage_input: Union[str, int]) -> List[int]:
@@ -329,11 +480,16 @@ class CenDatHelper:
                 if not is_micro and not is_agg:
                     continue
 
+                # Only api.census.gov/data/ URLs are accepted, always as https,
+                # since the API key is sent to this URL.
                 access_url = next(
                     (
-                        dist.get("accessURL")
-                        for dist in d.get("distribution", [])
-                        if "api.census.gov/data" in dist.get("accessURL", "")
+                        url
+                        for url in (
+                            _census_product_url(dist.get("accessURL"))
+                            for dist in d.get("distribution", [])
+                        )
+                        if url
                     ),
                     None,
                 )
@@ -1247,6 +1403,8 @@ class CenDatHelper:
 
         except requests.exceptions.RequestException as e:
             status_code = e.response.status_code if e.response is not None else None
+            if isinstance(status_code, int) and 300 <= status_code < 400:
+                print(f"❌ HTTP Request failed: {e}")
             return (gpd.GeoDataFrame() if not count_only else 0), status_code
         except (KeyError, ValueError):
             # JSON parse error - treat as non-retryable (likely bad response format)
