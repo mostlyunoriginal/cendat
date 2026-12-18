@@ -17,7 +17,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "requests",
+    "requests>=2.27",
 ]
 
 [project.urls]
@@ -33,7 +33,15 @@ geopandas = ["geopandas"]
 all = ["pandas", "polars", "geopandas"]
 
 [dependency-groups]
-dev = [
+test = [
+    "pytest>=8.0.0",
+    "pytest-cov>=5.0.0",
+    "python-dotenv>=1.0.0",
+    "polars>=1.0.0",
+    "pandas>=2.0.0",
+    "geopandas>=1.0.0",
+]
+docs = [
     "mkdocs>=1.6.1",
     "mkdocs-material>=9.7.0",
     "mkdocstrings[python]>=0.30.1",
@@ -45,6 +53,15 @@ dev = [
     "polars>=1.0.0",
     "pandas>=2.0.0",
     "geopandas>=1.0.0",
+]
+release = [
+    "build>=1.0.0",
+    "twine>=5.0.0",
+]
+dev = [
+    {include-group = "test"},
+    {include-group = "docs"},
+    {include-group = "release"},
 ]
 
 [tool.hatch.build.targets.sdist]
