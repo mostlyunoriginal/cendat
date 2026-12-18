@@ -26,15 +26,26 @@ class CenDatResponse:
               (lookup of parent geographies), 'data' or 'geometry'.
             - ``kind``: a short machine-readable label. For a failed
               request: 'connection_error', 'server_error', 'http_error',
-              'redirect', 'missing_key', 'invalid_key', 'malformed_reply',
-              'unexpected_status' or 'error_object' (a TIGERweb error
-              reply). For a reply that failed a check: 'schema_mismatch',
-              'invalid_code' or 'incomplete_geometry'. For a part of the
-              query that was not planned: 'failed_selection',
-              'no_parameters', 'no_calls', 'invalid_scope',
-              'metadata_unavailable', 'unknown_name', 'missing_dependency',
-              'geometry_unsupported' or 'geometry_unavailable'. For an
-              unexpected error: 'exception'.
+              'redirect', 'missing_key', 'invalid_key', 'malformed_reply'
+              (not valid JSON, not a usable table, or a table without the
+              columns, group or geography that were asked for),
+              'unexpected_status' (an HTTP status other than 200, such as a
+              206 partial reply, from the Census API or TIGERweb) or
+              'error_object' (a TIGERweb error reply). For a reply that
+              failed a check: 'schema_mismatch', 'invalid_code' or
+              'incomplete_geometry' (fewer geometry features than TIGERweb
+              counted, or data rows left without a usable geometry with the
+              same identifier). For a part of the query that was not
+              planned: 'failed_selection', 'no_parameters', 'no_calls',
+              'invalid_scope', 'product_not_covered' (a selected product
+              that contributed no API call, for example because its
+              metadata could not be fetched), 'name_not_in_product' (a
+              variable given to ``set_variables`` that a selected product
+              lacks, so that product's results miss the column),
+              'unknown_name', 'missing_dependency', 'geometry_unsupported',
+              'geometry_unavailable' or 'reentrant_call' (``get_data``
+              called from inside a running ``get_data`` on the same helper,
+              and refused). For an unexpected error: 'exception'.
             - ``url``: without its query string, or None.
             - ``params``: the request's parameters, never the API key.
             - ``status``: the HTTP status, or None.
@@ -48,13 +59,16 @@ class CenDatResponse:
             False, the data that could be fetched is still in the response,
             but some of what was asked for is missing: a request failed or
             its reply was unusable, a ``within`` clause was rejected, a
-            selected product was left out because its metadata could not be
-            used, a name given to a setter matched nothing, geometry was
-            requested but not fetched or arrived incomplete, or
-            ``get_data`` refused to run after a failed setter call.
+            selected product contributed no API call (for example because
+            its metadata could not be used) or lacks a variable named in
+            ``set_variables``, a name given to a setter matched nothing,
+            geometry was requested but not fetched or does not cover every
+            data row, or ``get_data`` refused to run (after a failed setter
+            call, or when called from inside its own run).
 
     ``get_data`` calls on one ``CenDatHelper`` run one at a time, so each
-    response holds the failures of its own run only.
+    response holds the failures of its own run only; a call made from inside
+    a running one on the same helper is refused ('reentrant_call').
 
     Example:
         ```python

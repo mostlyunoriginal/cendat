@@ -12,6 +12,31 @@ from cendat import CenDatHelper, CenDatResponse
 # Python 3.9 and 3.10. Reach the module through sys.modules and patch objects.
 helper_module = sys.modules["cendat.CenDatHelper"]
 
+
+def replies_with_geography(values, levels=None):
+    """A stand-in for `_get_json_from_url_with_status` answering each data
+    request with one row: the next of `values` for every requested name, then
+    the request's own geography columns and codes (or, as the API does, every
+    level of `levels`, '001' where the request named none). Since WP2.7 a
+    reply must have the level asked `for`, with the codes asked for."""
+    values = iter(values)
+
+    def reply(url, params, *args, **kwargs):
+        header = params["get"].split(",")
+        geo = {}
+        for part in (params.get("in") or "").split(" "):
+            if part:
+                level, _, code = part.partition(":")
+                geo[level] = code
+        level, _, code = params["for"].rpartition(":")
+        geo[level] = "001" if code == "*" else code
+        if levels:
+            geo = {name: geo.get(name, "001") for name in levels}
+        value = next(values)
+        return [header + list(geo), [value] * len(header) + list(geo.values())], 200
+
+    return reply
+
 # --- 1. Mock Data ---
 
 SIMPLE_PRODUCTS_JSON = {
@@ -276,10 +301,7 @@ def test_get_data_handles_microdata_correctly(mock_get_json, mock_get_json_statu
         SIMPLE_VARIABLES_JSON,
     ]
     # Mock the data calls with (data, status_code) tuples
-    mock_get_json_status.side_effect = [
-        ([["PUMA", "state"], ["01301", "08"]], 200),
-        ([["PUMA", "state"], ["01302", "08"]], 200),
-    ]
+    mock_get_json_status.side_effect = replies_with_geography(["01301", "01302"])
 
     cdh.set_products(titles="PUMS Household Data (2022/acs/acs5/pums)")
     cdh.set_geos(values="public use microdata area", by="desc")
@@ -347,10 +369,9 @@ def test_get_data_expands_within_clauses_correctly(mock_get_json, mock_get_combo
         SIMPLE_VARIABLES_JSON,
     ]
     # Mock data responses with (data, status_code) tuples
-    mock_get_json_status.side_effect = [
-        ([["B01001_001E"], ["100"]], 200),
-        ([["B01001_001E"], ["200"]], 200),
-    ]
+    mock_get_json_status.side_effect = replies_with_geography(
+        ["100", "200"], levels=["state", "county", "tract"]
+    )
     mock_get_combos.return_value = [{"state": "08", "county": "123"}]
 
     cdh.set_products(titles="American Community Survey (2022/acs/acs5)")
@@ -374,12 +395,9 @@ def test_get_data_handles_complex_list_expansion(mock_get_json, mock_get_combos,
         SIMPLE_VARIABLES_JSON,
     ]
     # Mock 4 data responses with (data, status_code) tuples
-    mock_get_json_status.side_effect = [
-        ([["B01001_001E"], ["1"]], 200),
-        ([["B01001_001E"], ["2"]], 200),
-        ([["B01001_001E"], ["3"]], 200),
-        ([["B01001_001E"], ["4"]], 200),
-    ]
+    mock_get_json_status.side_effect = replies_with_geography(
+        ["1", "2", "3", "4"], levels=["state", "county", "tract"]
+    )
     mock_get_combos.return_value = [{}]
 
     cdh.set_products(titles="American Community Survey (2022/acs/acs5)")

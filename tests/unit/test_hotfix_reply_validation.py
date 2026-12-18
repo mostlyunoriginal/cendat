@@ -439,7 +439,11 @@ def test_discovered_key_is_never_sent_to_tigerweb(monkeypatch, capsys):
         p for b, p, _ in api.sent if is_data_call(b, p) and FAKE_KEY in p.get("in", "")
     ]
     assert response.complete is False
-    assert [f["stage"] for f in response.failures] == ["discovery"]
+    # TIGERweb counts no tracts here, so the tract row has no geometry: since
+    # WP2.7 that is also recorded (geometry completeness follows coverage).
+    assert [(f["stage"], f["kind"]) for f in response.failures] == [
+        ("discovery", "invalid_code"), ("geometry", "incomplete_geometry"),
+    ]
     assert key_free(out)
     assert key_free(json.dumps(response.failures))
 

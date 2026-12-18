@@ -123,7 +123,7 @@ def test_failed_metadata_for_one_vintage_is_recorded(monkeypatch, capsys, endpoi
     assert vintages_with_rows(response) == [2023]
     assert not [b for b, _ in data_calls(api) if b == ACS5_2022_URL]
     assert response.complete is False
-    [failure] = planning(response, "metadata_unavailable")
+    [failure] = planning(response, "product_not_covered")
     assert failure["vintage"] == [2022]
     assert "2022/acs/acs5" in failure["product"]
     assert endpoint in failure["reason"] or endpoint in (failure["url"] or "")
@@ -164,7 +164,7 @@ def test_group_mode_with_a_failed_variables_fetch_is_recorded(monkeypatch, capsy
 
     assert vintages_with_rows(response) == [2023]
     assert response.complete is False
-    [failure] = planning(response, "metadata_unavailable")
+    [failure] = planning(response, "product_not_covered")
     assert failure["vintage"] == [2022]
     for item in response._data:
         assert item["vintage"] == [int(item["url"].split("/")[4])]
@@ -187,7 +187,7 @@ def test_group_mode_does_not_reuse_metadata_from_an_earlier_run(monkeypatch, cap
     assert data_calls(api) == []
     assert rows(response) == []
     assert response.complete is False
-    assert planning(response, "metadata_unavailable")
+    assert planning(response, "product_not_covered")
 
 
 def test_variables_that_are_a_list_are_treated_as_unavailable(monkeypatch, capsys):
@@ -196,7 +196,7 @@ def test_variables_that_are_a_list_are_treated_as_unavailable(monkeypatch, capsy
     response = cdh.get_data(within=DE)
     assert vintages_with_rows(response) == [2023]
     assert response.complete is False
-    [failure] = planning(response, "metadata_unavailable")
+    [failure] = planning(response, "product_not_covered")
     assert failure["vintage"] == [2022]
     assert "variables" in failure["reason"]
 
@@ -210,7 +210,7 @@ def test_metadata_without_its_list_is_treated_as_unavailable(monkeypatch, capsys
     cdh = two_vintage_helper(group="B01001" if endpoint == "groups" else None)
     response = cdh.get_data(within=DE)
     assert vintages_with_rows(response) == [2023]
-    [failure] = planning(response, "metadata_unavailable")
+    [failure] = planning(response, "product_not_covered")
     assert failure["vintage"] == [2022]
 
 
@@ -669,7 +669,7 @@ def test_groups_problem_marks_a_group_mode_run(monkeypatch, capsys):
     cdh.set_groups("B01001")  # 2022 fails again: group mode depends on it
     response = cdh.get_data(within=DE)
     assert vintages_with_rows(response) == [2023]
-    [failure] = planning(response, "metadata_unavailable")
+    [failure] = planning(response, "product_not_covered")
     assert failure["vintage"] == [2022]
     # Back to named variables: the groups problem no longer counts.
     cdh.set_variables("B01001_001E")
@@ -688,7 +688,7 @@ def test_set_products_empties_the_downstream_listings(monkeypatch, capsys):
     cdh.set_products()
     capsys.readouterr()
     cdh.set_geos()
-    assert "Run `list_geos` first" in capsys.readouterr().out
+    assert "made under a different product or group selection" in capsys.readouterr().out
     assert cdh.geos == [] and "set_geos" in cdh._failed_setters
     cdh.set_variables()
     assert cdh.variables == []
