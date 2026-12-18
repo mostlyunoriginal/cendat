@@ -1,0 +1,31 @@
+{
+ "body": [
+  [
+   "NAME",
+   "state",
+   "county",
+   "tract"
+  ],
+  [
+   "Census Tract 401.01; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040101"
+  ],
+  [
+   "Census Tract 401.02; Newport County; Rhode Island",
+   "44",
+   "005",
+   "040102"
+  ]
+ ],
+ "note": "hand-built in the API's shape; replace by recording with CENSUS_API_KEY set",
+ "params": {
+  "for": "tract:*",
+  "get": "NAME",
+  "in": "state:44 county:005"
+ },
+ "provenance": "synthetic",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

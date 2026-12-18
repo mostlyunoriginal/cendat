@@ -1,0 +1,203 @@
+{
+ "case": "19_acs5_2023_block_groups_de_ri_geometry",
+ "data_calls": [
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:10 county:001 tract:*"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:10 county:003 tract:*"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:10 county:005 tract:*"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:001 tract:030100"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:001 tract:030200"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:003 tract:020101"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:003 tract:020102"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:005 tract:040101"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:005 tract:040102"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:007 tract:000101"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:007 tract:000102"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:009 tract:041500"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "block group:*",
+    "get": "GEO_ID,B01001_001E",
+    "in": "state:44 county:009 tract:050102"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  }
+ ],
+ "geometry_tasks": [
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('10') AND COUNTY IN ('001')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('10') AND COUNTY IN ('003')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('10') AND COUNTY IN ('005')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('001') AND TRACT IN ('030100')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('001') AND TRACT IN ('030200')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('003') AND TRACT IN ('020101')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('003') AND TRACT IN ('020102')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('005') AND TRACT IN ('040101')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('005') AND TRACT IN ('040102')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('007') AND TRACT IN ('000101')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('007') AND TRACT IN ('000102')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('009') AND TRACT IN ('041500')"
+  },
+  {
+   "layer_id": 10,
+   "map_server": "TIGERweb/tigerWMS_ACS2023",
+   "param_index": 0,
+   "where_clause": "STATE IN ('44') AND COUNTY IN ('009') AND TRACT IN ('050102')"
+  }
+ ],
+ "n_calls": 13
+}

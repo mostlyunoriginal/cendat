@@ -1,0 +1,15 @@
+{
+ "case": "01_acs5_2023_states_us",
+ "data_calls": [
+  {
+   "param_index": 0,
+   "params": {
+    "for": "state:*",
+    "get": "B01001_001E"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  }
+ ],
+ "geometry_tasks": [],
+ "n_calls": 1
+}

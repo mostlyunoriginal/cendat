@@ -1,0 +1,38 @@
+{
+ "body": {
+  "default": [
+   {
+    "isDefault": "true"
+   }
+  ],
+  "fips": [
+   {
+    "geoLevelDisplay": "020",
+    "name": "region",
+    "referenceDate": "2012-01-01"
+   },
+   {
+    "geoLevelDisplay": "030",
+    "name": "division",
+    "referenceDate": "2012-01-01"
+   },
+   {
+    "geoLevelDisplay": "040",
+    "name": "state",
+    "referenceDate": "2012-01-01"
+   },
+   {
+    "geoLevelDisplay": "795",
+    "name": "public use microdata area",
+    "referenceDate": "2012-01-01",
+    "requires": [
+     "state"
+    ]
+   }
+  ]
+ },
+ "params": {},
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2022/acs/acs1/pums/geography.json"
+}

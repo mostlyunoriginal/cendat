@@ -1,0 +1,10 @@
+{
+ "body": {
+  "groups": []
+ },
+ "note": "trimmed",
+ "params": {},
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2022/acs/acs1/pums/groups.json"
+}

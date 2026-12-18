@@ -1,0 +1,31 @@
+{
+ "body": [
+  [
+   "NAME",
+   "state",
+   "county",
+   "tract"
+  ],
+  [
+   "Census Tract 301; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030100"
+  ],
+  [
+   "Census Tract 302; Bristol County; Rhode Island",
+   "44",
+   "001",
+   "030200"
+  ]
+ ],
+ "note": "hand-built in the API's shape; replace by recording with CENSUS_API_KEY set",
+ "params": {
+  "for": "tract:*",
+  "get": "NAME",
+  "in": "state:44 county:001"
+ },
+ "provenance": "synthetic",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

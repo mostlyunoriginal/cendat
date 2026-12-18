@@ -1,50 +1,102 @@
-import polars as pl
+"""Live checks that get_data plans the expected number of calls and returns
+every geography, against the 2020 Decennial DHC.
+
+These tests make thousands of live API calls and need ``CENSUS_API_KEY`` (in
+the environment or in ``.env``); without it every test is skipped. Nothing
+touches the network at import or collection time: the helper is built by a
+module-scoped fixture. Run with ``pytest -m integration tests/integration``.
+"""
+
 import os
-from dotenv import load_dotenv
+from pathlib import Path
+
+import polars as pl
 import pytest
+from dotenv import load_dotenv
+
 from cendat import CenDatHelper
 
-load_dotenv()
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
-confirm_src = {
-    type: pl.read_csv(f"tests/data/{type}.txt", separator=delim)
-    for type, delim in zip(
-        [
-            "block_groups",
-            "tracts",
-            "counties",
-            "county_subs",
-            "places",
-            "places_by_county",
-        ],
-        [
-            ",",
-            ",",
-            ",",
-            "|",
-            "|",
-            "|",
-        ],
+# Product titles end in the API path. Census used to advertise http access
+# URLs, which cendat strips to "(2020/dec/dhc)"; today they are https and the
+# full URL is kept (F02). Match both forms.
+DHC_2020_PATTERN = r"\((https://api\.census\.gov/data/)?2020/dec/dhc\)"
+
+
+@pytest.fixture(scope="module")
+def confirm_src():
+    """Reference geography lists from tests/data, keyed by level."""
+    return {
+        type: pl.read_csv(DATA_DIR / f"{type}.txt", separator=delim)
+        for type, delim in zip(
+            [
+                "block_groups",
+                "tracts",
+                "counties",
+                "county_subs",
+                "places",
+                "places_by_county",
+            ],
+            [
+                ",",
+                ",",
+                ",",
+                "|",
+                "|",
+                "|",
+            ],
+        )
+    }
+
+
+@pytest.fixture(scope="module")
+def states(confirm_src):
+    return (
+        confirm_src["counties"]
+        .filter(pl.col.STATEFP != 9)
+        .select(pl.col.STATEFP.cast(str).str.zfill(2).alias("STATEFP"))
+        .get_column("STATEFP")
+        .unique()
+        .to_list()
     )
-}
 
-states = (
-    confirm_src["counties"]
-    .filter(pl.col.STATEFP != 9)
-    .select(pl.col.STATEFP.cast(str).str.zfill(2).alias("STATEFP"))
-    .get_column("STATEFP")
-    .unique()
-    .to_list()
-)
 
-c = CenDatHelper(key=os.getenv("CENSUS_API_KEY"))
-c.list_products(2020, r"\(2020/dec/dhc\)", False)
-c.set_products()
-c.set_variables("H9_001N")
+def census_key():
+    """Return ``(key, None)``, or ``(None, reason)`` when there is no usable key.
+
+    A missing or empty ``CENSUS_API_KEY`` is no key, and so is the placeholder
+    shipped in ``.env`` (any value starting with ``REPLACE``, any case). The
+    value itself is never included in the reason.
+    """
+    key = (os.getenv("CENSUS_API_KEY") or "").strip()
+    if not key:
+        return None, "CENSUS_API_KEY is not set"
+    if key.upper().startswith("REPLACE"):
+        return None, "CENSUS_API_KEY holds the placeholder value, not a real key"
+    return key, None
+
+
+@pytest.fixture(scope="module")
+def c():
+    """A helper set to DHC 2020 / H9_001N; skips without an API key."""
+    load_dotenv()
+    key, reason = census_key()
+    if key is None:
+        pytest.skip(
+            f"{reason}: these integration tests make thousands "
+            "of live calls and must never run keyless."
+        )
+    helper = CenDatHelper(key=key)
+    titles = helper.list_products(2020, DHC_2020_PATTERN, False)
+    assert titles, f"No product title matched {DHC_2020_PATTERN!r}"
+    helper.set_products()
+    helper.set_variables("H9_001N")
+    return helper
 
 
 @pytest.mark.integration
-def test_n_calls_counties():
+def test_n_calls_counties(c, confirm_src):
 
     check_calls = confirm_src["counties"].height
 
@@ -59,7 +111,7 @@ def test_n_calls_counties():
 
 
 @pytest.mark.integration
-def test_n_calls_county_subs():
+def test_n_calls_county_subs(c, confirm_src):
 
     check_calls = (
         confirm_src["county_subs"]
@@ -78,7 +130,7 @@ def test_n_calls_county_subs():
 
 
 @pytest.mark.integration
-def test_n_calls_tracts():
+def test_n_calls_tracts(c, confirm_src):
 
     check_calls = confirm_src["tracts"].height
 
@@ -93,7 +145,7 @@ def test_n_calls_tracts():
 
 
 @pytest.mark.integration
-def test_n_calls_block_groups():
+def test_n_calls_block_groups(c, confirm_src):
 
     check_calls = confirm_src["block_groups"].height
 
@@ -108,7 +160,7 @@ def test_n_calls_block_groups():
 
 
 @pytest.mark.integration
-def test_n_calls_places():
+def test_n_calls_places(c, confirm_src):
 
     check_calls = (
         confirm_src["places"]
@@ -127,7 +179,7 @@ def test_n_calls_places():
 
 
 @pytest.mark.integration
-def test_n_calls_places_by_county():
+def test_n_calls_places_by_county(c, confirm_src):
 
     check_calls = (
         confirm_src["places_by_county"]

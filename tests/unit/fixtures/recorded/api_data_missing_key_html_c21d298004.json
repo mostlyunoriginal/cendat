@@ -1,0 +1,8 @@
+{
+ "body": "<html style=\"font-size: 14px;\">\n\n<head>\n    <title>Missing Key</title>\n    <link rel=\"icon\" type=\"image/x-icon\" href=\"favicon.ico\">\n    <link rel=\"stylesheet\" type=\"text/css\" href=\"assets/styles.css\">\n    <script type=\"text/javascript\" src=\"assets/jquery-1.4.4.min.js\"></script>\n    <script type=\"tex",
+ "note": "trimmed to the first 300 characters",
+ "params": {},
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/missing_key.html"
+}

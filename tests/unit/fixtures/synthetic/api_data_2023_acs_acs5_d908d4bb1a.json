@@ -1,0 +1,37 @@
+{
+ "body": [
+  [
+   "GEO_ID",
+   "B01001_001E",
+   "state",
+   "county"
+  ],
+  [
+   "0500000US10001",
+   "181851",
+   "10",
+   "001"
+  ],
+  [
+   "0500000US10003",
+   "575494",
+   "10",
+   "003"
+  ],
+  [
+   "0500000US10005",
+   "247527",
+   "10",
+   "005"
+  ]
+ ],
+ "note": "hand-built in the API's shape; replace by recording with CENSUS_API_KEY set",
+ "params": {
+  "for": "county:*",
+  "get": "GEO_ID,B01001_001E",
+  "in": "state:10"
+ },
+ "provenance": "synthetic",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

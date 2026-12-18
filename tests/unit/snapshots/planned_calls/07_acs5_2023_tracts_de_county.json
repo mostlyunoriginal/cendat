@@ -1,0 +1,16 @@
+{
+ "case": "07_acs5_2023_tracts_de_county",
+ "data_calls": [
+  {
+   "param_index": 0,
+   "params": {
+    "for": "tract:*",
+    "get": "B01001_001E",
+    "in": "state:10 county:003"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  }
+ ],
+ "geometry_tasks": [],
+ "n_calls": 1
+}

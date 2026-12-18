@@ -1,0 +1,25 @@
+{
+ "case": "05_acs5_2023_specific_counties",
+ "data_calls": [
+  {
+   "param_index": 0,
+   "params": {
+    "for": "county:001",
+    "get": "B01001_001E",
+    "in": "state:10"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  },
+  {
+   "param_index": 0,
+   "params": {
+    "for": "county:003",
+    "get": "B01001_001E",
+    "in": "state:10"
+   },
+   "url": "https://api.census.gov/data/2023/acs/acs5"
+  }
+ ],
+ "geometry_tasks": [],
+ "n_calls": 2
+}
