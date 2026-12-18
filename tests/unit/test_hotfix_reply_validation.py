@@ -1,4 +1,4 @@
-"""Regression tests for WP2.6a, fixes from the independent review of 0.8.2.
+"""Regression tests for fixes from the first independent review of this release (0.9.0).
 
 * R1: a reply that is valid JSON but not a usable Census table (an error
   object, ``null``, ``[]``, a short row, a missing requested column, a
@@ -440,7 +440,7 @@ def test_discovered_key_is_never_sent_to_tigerweb(monkeypatch, capsys):
     ]
     assert response.complete is False
     # TIGERweb counts no tracts here, so the tract row has no geometry: since
-    # WP2.7 that is also recorded (geometry completeness follows coverage).
+    # the second fix round that is also recorded (geometry completeness follows coverage).
     assert [(f["stage"], f["kind"]) for f in response.failures] == [
         ("discovery", "invalid_code"), ("geometry", "incomplete_geometry"),
     ]

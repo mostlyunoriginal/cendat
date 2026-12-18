@@ -13,8 +13,8 @@ plan is sorted into a deterministic order and compared with
 ``pytest tests/unit/test_planned_calls.py --update-snapshots`` to rewrite the
 snapshots after an intended change, and review the diff.
 
-These tests pin today's behaviour, defects included; comments name the finding
-IDs from PLAN.md where a pinned behaviour is a known defect.
+These tests pin today's behaviour, defects included; comments name a short
+finding ID (such as F07) where a pinned behaviour is a known defect.
 """
 
 import difflib
@@ -85,7 +85,7 @@ CASES = {
         years=2023, pattern=ACS5, geos="050", group="B19013",
         get_data=dict(within=DE),
     ),
-    # F07(c), fixed in 0.8.2: attribute names are requested in sorted order,
+    # F07(c), fixed in 0.9.0: attribute names are requested in sorted order,
     # so `get` is pinned exactly.
     "13_acs5_2023_counties_de_names_geoids_attributes": dict(
         years=2023, pattern=ACS5, geos="050", variables="B01001_001E",

@@ -1,4 +1,4 @@
-"""Regression tests for WP2.4, query integrity guards, fixed in 0.8.2.
+"""Regression tests for query integrity guards, fixed in 0.9.0.
 
 * F20, stale state: a failed setter, or a query with no geographies, left the
   previous query in place and ``get_data`` ran it. Unknown names in a mixed
@@ -359,7 +359,7 @@ def test_within_is_never_silently_broadened(monkeypatch, plan, capsys, within, e
 
 def test_a_real_level_not_needed_by_one_selected_level_is_ignored_for_it(monkeypatch, plan, capsys):
     """Regions do not nest in states: the state code restricts the counties and
-    is ignored for the regions, as before, but no longer silently (WP2.7): one
+    is ignored for the regions, as before, but no longer silently: one
     note names the key and the level it does not restrict."""
     FakeAPI(monkeypatch, answer_data)
     cdh = acs5_helper(["020", "050"])

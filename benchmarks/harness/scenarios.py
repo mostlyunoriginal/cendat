@@ -352,7 +352,7 @@ TABULATIONS = {
 
 
 class _HidePolars:
-    """Make ``import polars`` fail, so 0.8.x ``tabulate`` falls back to pandas."""
+    """Make ``import polars`` fail, so 0.8.1 ``tabulate`` falls back to pandas."""
 
     def __enter__(self):
         self.saved = {k: v for k, v in sys.modules.items()
@@ -383,7 +383,7 @@ def tabulate_cases(**_):
     weighted, stratified, and weighted with a ``where`` filter, each on the
     Polars and the pandas backend. The printed table is captured and discarded.
 
-    Headline: time per tabulation. In 0.8.x every tabulation destrings all
+    Headline: time per tabulation. In 0.8.1 every tabulation destrings all
     variable cells in Python first, and ``where`` filters row by row (F06d, F06e).
     """
     cases = []

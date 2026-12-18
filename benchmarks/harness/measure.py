@@ -30,7 +30,7 @@ Metrics:
 * ``threads_started``: exact number of ``Thread.start()`` calls during one timed
   run (counts the short-lived threads that sampling can miss).
 * ``status`` / ``error``: a run that raises, makes a request the fake transport
-  cannot answer, or prints a line starting with "❌" (0.8.x reports many failures
+  cannot answer, or prints a line starting with "❌" (0.8.1 reports many failures
   only by printing) is an error; ``error`` holds the phase, the exception type
   (``PrintedError`` for a printed one) and the first line of the message.
 """

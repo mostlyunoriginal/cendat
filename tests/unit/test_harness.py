@@ -5,8 +5,8 @@
 * End-to-end runs of ``get_data`` against real recorded responses (see
   ``tests/unit/replay.py``); the values asserted are the API's own.
 * F18: what the code does when the API refuses a request for want of a key
-  (HTTP 302 to ``missing_key.html``). Since WP2.2 the redirect is not followed;
-  since WP2.3 it is reported as a missing key and recorded as a failure.
+  (HTTP 302 to ``missing_key.html``). Since 0.9.0 the redirect is not followed,
+  and it is reported as a missing key and recorded as a failure.
 """
 
 import socket
@@ -54,7 +54,7 @@ def test_backoff_sleeps_are_recorded_not_slept(recorded_sleeps, monkeypatch):
 
 def test_low_failure_rate_is_retried(recorded_sleeps, monkeypatch):
     """F05(b): with 10% or fewer server errors the failures used to be
-    dropped; since WP2.3 they are retried like any other retryable failure."""
+    dropped; since 0.9.0 they are retried like any other retryable failure."""
     cdh = CenDatHelper()
     cdh.params = [{}]
     responses = iter([(None, 503)] + [([["X"], ["1"]], 200)] * 10)
@@ -149,8 +149,8 @@ def test_f18_redirect_is_followed_to_html(replay_http):
 
 
 def test_f18_status_variant_reports_the_redirect_status(replay_http, capsys):
-    """F18: the redirect is not followed (WP2.2), so the key error comes back
-    as (None, 302), no longer as an empty (None, 200). Since WP2.3 it is
+    """F18: the redirect is not followed, so the key error comes back
+    as (None, 302), no longer as an empty (None, 200). It is now
     classified as a missing key and left for the batch, which reports it once
     (see test_hotfix_failure_visibility.py) instead of once per request."""
     cdh = CenDatHelper()
@@ -166,9 +166,9 @@ def test_f18_status_variant_reports_the_redirect_status(replay_http, capsys):
 
 
 def test_f18_plain_variant_reports_unfollowed_redirect(replay_http, capsys):
-    """F18: the redirect is reported as a failed request (WP2.2), no longer
+    """F18: the redirect is reported as a failed request, no longer
     as a JSON failure blamed on an 'in' geography special case, and names the
-    missing key as the cause, with advice (WP2.3)."""
+    missing key as the cause, with advice."""
     assert CenDatHelper()._get_json_from_url(PROBE_URL, dict(PROBE_PARAMS)) is None
     out = capsys.readouterr().out
     assert "❌" in out
@@ -181,8 +181,8 @@ def test_f18_plain_variant_reports_unfollowed_redirect(replay_http, capsys):
 
 
 def test_f18_get_data_returns_empty_result_and_reports_redirect(replay_http, capsys):
-    """F18: get_data still returns no rows, but since WP2.2 the unfollowed
-    redirect is reported, and since WP2.3 it is named as a missing key and
+    """F18: get_data still returns no rows, but since 0.9.0 the unfollowed
+    redirect is reported, named as a missing key and
     recorded, so the response says it is incomplete."""
     cdh = acs5_2023_helper("040", "B01001_001E")
     response = cdh.get_data(within={"state": "44"})

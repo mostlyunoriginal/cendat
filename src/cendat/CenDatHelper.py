@@ -23,9 +23,10 @@ from importlib.util import find_spec
 #
 # The API key is attached in exactly one place, CenDatHelper._request_with_retry,
 # and only for HTTPS requests to api.census.gov on the default port. Redirects
-# are never followed. Everything this module prints goes through the `print`
-# defined below, which removes any loaded key and any `key=` URL parameter, and
-# every exception that leaves the sending path is scrubbed the same way.
+# are never followed. Everything this module (CenDatHelper.py) prints goes
+# through the `print` defined below, which removes any loaded key and any `key=`
+# URL parameter, and every exception that leaves the sending path is scrubbed the
+# same way. What CenDatResponse prints does not pass through it and is not cleaned.
 
 _KEY_ORIGIN_HOST = "api.census.gov"
 _REDACTED = "[REDACTED]"
@@ -3495,7 +3496,10 @@ class CenDatHelper:
             max_workers (int, optional): The size limit of each thread pool
                 that sends requests. Data and geometry are fetched by two pools
                 side by side, so with `include_geometry=True` up to twice this
-                many requests can be in flight. Defaults to 25.
+                many requests can be in flight. The lookup of parent geographies
+                opens its own pool for each geography it expands, and these pools
+                nest, so a lookup that descends three or more levels can also
+                have more than this many requests in flight. Defaults to 25.
             timeout (int): Request timeout in seconds for each API call.
                 Defaults to 30.
             preview_only (bool): If True, builds the list of API calls but does

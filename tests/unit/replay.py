@@ -25,7 +25,7 @@ A recording with a 3xx status and a ``Location`` header is followed to the
 recording of the target URL only when ``allow_redirects`` is true, which is
 ``requests.get``'s default; with ``allow_redirects=False`` the 3xx response
 itself is returned, as ``requests.get`` does. cendat sends every request with
-``allow_redirects=False`` (WP2.2), so it is the code under test that decides.
+``allow_redirects=False``, so it is the code under test that decides.
 
 This module is shared by the recorder and by ``tests/unit/conftest.py``, so it
 imports nothing beyond the standard library and ``requests``.

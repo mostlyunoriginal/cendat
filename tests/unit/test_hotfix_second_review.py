@@ -1,6 +1,6 @@
-"""Regression tests for WP2.7, fixes from the second independent review of 0.8.2.
+"""Regression tests for fixes from the second independent review of this release (0.9.0).
 
-These close the seven new findings of ``reviews/2026-12-18-hotfix-0.8.2-rereview.md``:
+These close the seven new findings of that review:
 
 * S1: completeness followed the most recent metadata fetch, not the selection:
   a product that dropped out while a setter ran was forgotten once a later
@@ -790,7 +790,7 @@ def test_valid_geometry_query_is_complete(monkeypatch, capsys):
     assert len(response._data[0]["geometry"]) == 3
 
 
-# --- WP2.7 follow-up: verification findings -----------------------------------------
+# --- Second fix round, follow-up: verification findings ----------------------------
 
 
 CBP_VARIABLES = {

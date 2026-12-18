@@ -1,7 +1,7 @@
-"""Regression tests for WP2.6b, selection and scope integrity, fixed in 0.8.2.
+"""Regression tests for selection and scope integrity, fixed in 0.9.0.
 
-These close findings 2, 4, 5, 7 and 8 of the independent review of the 0.8.2
-hotfix (``reviews/2026-12-18-hotfix-0.8.2.md``):
+These close findings 2, 4, 5, 7 and 8 of the first independent review of this
+release:
 
 * R2: a product whose metadata could not be fetched (or was not what it should
   be) dropped out of the selection without a word, and the response claimed to
@@ -642,7 +642,7 @@ def test_get_data_still_attaches_failures(monkeypatch, capsys):
     assert response.failures and response.complete is False
 
 
-# --- WP2.6b follow-ups ------------------------------------------------------------------
+# --- Selection and scope integrity: follow-ups ----------------------------------------
 
 
 def test_groups_problem_does_not_mark_a_named_variables_run(monkeypatch, capsys):

@@ -1,4 +1,4 @@
-"""Regression tests for WP2.2, key hygiene, fixed in 0.8.2.
+"""Regression tests for key hygiene, fixed in 0.9.0.
 
 * F03: the API key reached printed output and exception text when a request
   failed (the params dict was printed, and ``requests`` exception text carries

@@ -4,7 +4,7 @@ They need a real key in the ``CENSUS_API_KEY`` environment variable: missing,
 empty, or starting with ``REPLACE`` (the placeholder in a fresh ``.env``) counts as
 no key, and ``run.py`` refuses to start. The harness never reads ``.env`` itself.
 
-The key never appears in results or on screen. The 0.8.x package can print it
+The key never appears in results or on screen. The 0.8.1 package can print it
 when a request fails (F03), so every live run's output is captured, and every
 string that leaves the worker (printed-error lines, exception messages, the
 results JSON, the worker's own stderr) passes through ``scrub`` first.

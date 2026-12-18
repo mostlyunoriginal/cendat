@@ -1,4 +1,4 @@
-"""Regression tests for WP2.3, failure visibility, fixed in 0.8.2.
+"""Regression tests for failure visibility, fixed in 0.9.0.
 
 * F05: a non-retryable HTTP error (such as a 400 for an unknown variable) was
   treated as "no data"; retryable failures affecting 10% or less of a batch

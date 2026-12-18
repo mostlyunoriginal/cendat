@@ -17,7 +17,7 @@ def replies_with_geography(values, levels=None):
     """A stand-in for `_get_json_from_url_with_status` answering each data
     request with one row: the next of `values` for every requested name, then
     the request's own geography columns and codes (or, as the API does, every
-    level of `levels`, '001' where the request named none). Since WP2.7 a
+    level of `levels`, '001' where the request named none). Since 0.9.0 a
     reply must have the level asked `for`, with the codes asked for."""
     values = iter(values)
 

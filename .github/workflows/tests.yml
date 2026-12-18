@@ -24,7 +24,7 @@ env:
   # Pinned so every job resolves and installs with the same uv; bump deliberately.
   UV_VERSION: "0.14.0"
   # Measured 73.19% (lines plus branches, per .coveragerc) on 2026-12-18 at
-  # d27e34e; 76.4% with the 0.8.2 hotfix tests in progress. Raise it
+  # d27e34e; 76.4% with the 0.9.0 hotfix tests in progress. Raise it
   # as coverage grows; never lower it to make a change pass.
   COVERAGE_FLOOR: "72"
   PIP_AUDIT_VERSION: "2.10.1"

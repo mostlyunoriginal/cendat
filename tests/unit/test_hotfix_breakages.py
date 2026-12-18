@@ -1,4 +1,4 @@
-"""Regression tests for WP2.1, the verified breakages fixed in 0.8.2.
+"""Regression tests for the verified breakages of 0.8.1, fixed in 0.9.0.
 
 * F01: ``to_polars(destring=True)`` (and so unfiltered ``tabulate``) failed on
   current Polars because the destring path passed ``orient="dicts"``.
@@ -152,7 +152,7 @@ def test_f02_title_is_short_whatever_the_scheme(monkeypatch, scheme):
     monkeypatch.setattr(cdh, "_get_json_from_url", lambda *a, **k: catalog)
     products = cdh.list_products(patterns=ACS5_2023_SHORT)
     assert [p["title"] for p in products] == ["American Community Survey (2023/acs/acs5)"]
-    # WP2.2 (F04): an http access URL is upgraded, since the key is sent to it.
+    # F04: an http access URL is upgraded, since the key is sent to it.
     assert products[0]["url"] == "https://api.census.gov/data/2023/acs/acs5"
 
 

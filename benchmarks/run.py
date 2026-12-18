@@ -56,7 +56,7 @@ Each case runs in its own worker process: optional warm-up, ``N`` timed runs,
 then one run under ``tracemalloc``. Without ``--repeats`` each case uses its own
 default: 5 for metadata_workflow and plan_discovery, 3 for execute_many and for
 conversions of up to 100k rows, 1 for 500k-row conversions, tabulate and live.
-With these defaults a full offline run of 0.8.x takes about 19 minutes (16-core
+With these defaults a full offline run of 0.8.1 takes about 19 minutes (16-core
 x86-64, WSL2), almost all of it in the 500k-row destring and tabulate cases and
 their tracemalloc runs; ``--sizes 10k,100k`` or ``--scenario`` shortens it.
 Run-to-run noise on the sub-second cases is up to about 20%: use ``--repeats 5``
