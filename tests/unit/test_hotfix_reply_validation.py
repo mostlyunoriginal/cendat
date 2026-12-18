@@ -364,9 +364,13 @@ def test_geometry_is_reconciled_with_its_count(monkeypatch, capsys, case):
     assert len(geometry) == n_features
     if n_features:
         assert geometry["GEOID"].is_unique
-    failures = [f for f in response.failures if f["stage"] == "geometry"]
+    # Per-request records carry a URL; the coverage summary (no URL) is
+    # recorded alongside them whenever a data row has no geometry (0.9.0).
+    failures = [f for f in response.failures if f["stage"] == "geometry" and f["url"]]
+    summaries = [f for f in response.failures if f["stage"] == "geometry" and not f["url"]]
     if should_fail:
         assert len(failures) == 1, response.failures
+        assert len(summaries) == (1 if n_features < 3 else 0), response.failures
         assert response.complete is False
     else:
         assert response.failures == []
@@ -377,7 +381,7 @@ def test_geometry_is_reconciled_with_its_count(monkeypatch, capsys, case):
 def test_shortfall_reason_says_expected_and_received(monkeypatch, capsys):
     FakeAPI(monkeypatch, geometry_route(3, lambda p: collection([feature("10001")])))
     response = acs5_helper("050").get_data(within=DE, include_geometry=True)
-    [failure] = response.failures
+    [failure] = [f for f in response.failures if f["url"]]  # the per-request record
     assert "3" in failure["reason"] and "1" in failure["reason"]
     assert "expected" in failure["reason"]
 

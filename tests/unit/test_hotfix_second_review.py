@@ -555,7 +555,10 @@ def test_tigerweb_page_with_http_206_is_a_failure(monkeypatch, capsys):
     response = acs5_helper("050").get_data(within=DE, include_geometry=True)
     assert len(rows(response)) == 3
     assert response.complete is False
-    assert [f["stage"] for f in response.failures] == ["geometry"]
+    # The refused page, then the coverage summary for the rows it left bare.
+    assert [(f["stage"], f["kind"]) for f in response.failures] == [
+        ("geometry", "unexpected_status"), ("geometry", "incomplete_geometry"),
+    ]
 
 
 # --- S6: a re-entrant get_data is refused, not deadlocked ---------------------------------
@@ -974,3 +977,88 @@ def test_microdata_geometry_is_refused_once_per_parameter_set(monkeypatch, capsy
     assert [(f["stage"], f["kind"]) for f in response.failures] == [
         ("planning", "geometry_unsupported")
     ]
+
+
+# --- Geometry coverage summary, always ----------------------------------------------
+#
+# Live TIGERweb (December 2026) answered the same query inconsistently: some
+# counts came back 0 although the data had rows there, some pages came back
+# empty although their count was positive. The summary must count every data
+# row left without geometry, whatever the per-request failures say.
+
+STATE_COUNTIES = {"10": ("001", "003"), "44": ("001", "003"), "24": ("001", "003")}
+
+
+def flaky_tigerweb_route(counts, pages):
+    """Counties of three states; TIGERweb answers state by state with
+    `counts[state]` and the features listed in `pages[state]`."""
+
+    def route(base, params):
+        if is_data(base, params):
+            state = params["in"].split(":")[1]
+            header = params["get"].split(",") + ["state", "county"]
+            return 200, [header] + [
+                [f"0500000US{state}{c}" if n == "GEO_ID" else "5" for n in header[:-2]]
+                + [state, c]
+                for c in STATE_COUNTIES[state]
+            ]
+        if base == COUNTY_QUERY:
+            state = params["where"].split("'")[1]
+            if params.get("returnCountOnly") == "true":
+                return 200, {"count": counts[state]}
+            return 200, collection([feature(g) for g in pages[state]])
+        return None
+
+    return route
+
+
+def test_summary_counts_every_row_without_geometry(monkeypatch, capsys):
+    counts = {"10": 0, "44": 2, "24": 2}
+    pages = {"10": [], "44": [], "24": ["24001", "24003"]}
+    FakeAPI(monkeypatch, flaky_tigerweb_route(counts, pages))
+    cdh = acs5_helper("050")
+    capsys.readouterr()
+    response = cdh.get_data(within=[DE, RI, {"state": "24"}], include_geometry=True)
+    out = capsys.readouterr().out
+
+    assert len(rows(response)) == 6
+    assert response.complete is False
+    per_request = [f for f in response.failures if f["url"]]
+    assert [f["kind"] for f in per_request] == ["incomplete_geometry"]
+    assert "STATE IN ('44')" in per_request[0]["params"]["where"]
+    [summary] = [f for f in response.failures if f["url"] is None]
+    assert summary["kind"] == "incomplete_geometry"
+    assert summary["reason"].startswith("4 of 6 data rows have no geometry")
+    assert "running the query again" in summary["reason"]
+    assert response.failures[-1] == summary
+    geometry_lines = [line for line in out.splitlines() if line.startswith("❌")]
+    assert "4 of 6 data rows" in geometry_lines[-1]
+    with capsys.disabled():  # shown with `pytest -s`
+        print("\n--- printed report ---\n" + out)
+
+
+def test_summary_survives_many_distinct_request_reasons(monkeypatch, capsys):
+    # Nine states, each with a different shortfall: more distinct reasons than
+    # the report prints one by one; the summary is still printed.
+    states = [f"{n:02d}" for n in (1, 2, 4, 5, 6, 8, 9, 10, 11)]
+    for s in states:
+        STATE_COUNTIES.setdefault(s, ("001", "003"))
+    counts = {s: 3 + i for i, s in enumerate(states)}
+    pages = {s: [] for s in states}
+    FakeAPI(monkeypatch, flaky_tigerweb_route(counts, pages))
+    capsys.readouterr()
+    response = acs5_helper("050").get_data(
+        within=[{"state": s} for s in states], include_geometry=True
+    )
+    out = capsys.readouterr().out
+    assert "18 of 18 data rows have no geometry" in out
+    assert response.complete is False
+
+
+def test_no_summary_when_every_row_has_geometry(monkeypatch, capsys):
+    counts = {"10": 2, "44": 2}
+    pages = {"10": ["10001", "10003"], "44": ["44001", "44003"]}
+    FakeAPI(monkeypatch, flaky_tigerweb_route(counts, pages))
+    response = acs5_helper("050").get_data(within=[DE, RI], include_geometry=True)
+    assert len(rows(response)) == 4
+    assert response.failures == [] and response.complete is True

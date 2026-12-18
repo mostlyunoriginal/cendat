@@ -456,10 +456,19 @@ def test_tigerweb_error_objects_are_recorded(monkeypatch, capsys, where):
     df = response.to_pandas(concat=True)
     assert sorted(df["county"]) == ["001", "003", "005"]
     assert response.complete is False
-    geometry = [f for f in response.failures if f["stage"] == "geometry"]
+    # Per-request records carry a URL; since 0.9.0 a geometry request that
+    # failed also leaves its data rows without geometry, which one coverage
+    # summary (no URL) counts.
+    geometry = [f for f in response.failures if f["stage"] == "geometry" and f["url"]]
     assert len(geometry) == 1
     assert "Unable to complete operation" in geometry[0]["reason"]
     assert geometry[0]["kind"] == "error_object"
+    summaries = [f for f in response.failures if f["stage"] == "geometry" and not f["url"]]
+    if where in ("preflight", "page"):
+        [summary] = summaries
+        assert summary["reason"].startswith("3 of 3 data rows have no geometry")
+    else:
+        assert summaries == []  # no geometry was planned
     assert ".failures" in out
     assert_failures_clean(response.failures)
 

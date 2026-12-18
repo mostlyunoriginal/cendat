@@ -279,8 +279,9 @@ if not response.complete:
   No geometry problem discards the data.
 - A geometry feature with no `GEOID`, or with no geometry, is not stored.
   Geometry counts as complete only when every data row has a feature.
-  Otherwise one `incomplete_geometry` failure says how many rows have none,
-  and the data is kept.
+  Whenever any data row has none, one `incomplete_geometry` failure for that result set
+  says how many rows have none, alongside any failures of single geometry requests,
+  and is printed last. The data is kept.
 - With `include_geometry=True`, a scope whose `within` names a level TIGERweb cannot
   filter by, or a code that fails the check under "Security", gets no geometry.
   This is reported, and the data for that scope is still fetched.
@@ -344,6 +345,13 @@ These defects are known and are not fixed in 0.9.0.
   levels (for example state, then county, then tract) can have more than `max_workers`
   requests in flight.
 - A TIGERweb count lower than the number of features received is accepted without a report.
+- TIGERweb can answer the same query differently from one request to the next.
+  In December 2026 its block-group layer returned anything from none to all of the features
+  for queries that filter by tract or by several counties, while single-state and
+  single-county queries were stable.
+  `cendat` reports the data rows left without geometry (`incomplete_geometry`),
+  but does not retry such answers. Running the query again may fill the gaps.
+  0.8.1 returned the partial geometry without notice.
 - Time-series datasets, such as `timeseries/poverty/saipe`, are not listed by `list_products`,
   so they cannot be queried. `list_products` keeps only catalog entries marked as aggregate
   data or microdata. This is the same in 0.8.1.

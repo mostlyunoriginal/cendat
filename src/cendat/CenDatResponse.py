@@ -33,9 +33,10 @@ class CenDatResponse:
               206 partial reply, from the Census API or TIGERweb) or
               'error_object' (a TIGERweb error reply). For a reply that
               failed a check: 'schema_mismatch', 'invalid_code' or
-              'incomplete_geometry' (fewer geometry features than TIGERweb
-              counted, or data rows left without a usable geometry with the
-              same identifier). For a part of the query that was not
+              'incomplete_geometry' (for one request: fewer geometry features
+              than TIGERweb counted; and, whenever any data row is left
+              without a usable geometry with its identifier, one summary per
+              result set, with no ``url``, saying how many rows have none). For a part of the query that was not
               planned: 'failed_selection', 'no_parameters', 'no_calls',
               'invalid_scope', 'product_not_covered' (a selected product
               that contributed no API call, for example because its

@@ -396,6 +396,16 @@ def _sent_note(sent: int) -> str:
     return f"; sent {sent} times" if isinstance(sent, int) and sent > 1 else ""
 
 
+def _is_coverage_summary(record: Dict) -> bool:
+    """True for the per-parameter-set geometry coverage summary (an
+    'incomplete_geometry' record that belongs to no single request)."""
+    return (
+        record.get("stage") == "geometry"
+        and record.get("kind") == "incomplete_geometry"
+        and record.get("url") is None
+    )
+
+
 def _row_key(row):
     """A hashable stand-in for a data row, to spot exact duplicates."""
     key = tuple(row)
@@ -1319,12 +1329,6 @@ class CenDatHelper:
             if not isinstance(getattr(self, "failures", None), list):
                 self.failures = []
             self.failures.append(record)
-            if stage == "geometry" and isinstance(param_index, int):
-                # Parameter sets whose geometry is already known to be
-                # incomplete (see the coverage check in _get_data).
-                failed = getattr(self, "_geometry_failed_params", None)
-                if isinstance(failed, set):
-                    failed.add(param_index)
 
     def _attach_param_info(self, start: int, param_index: int) -> None:
         """Fill product / vintage / sumlev on records added since `start`."""
@@ -1344,6 +1348,7 @@ class CenDatHelper:
             self.failures,
             key=lambda f: (
                 _STAGE_ORDER.get(f["stage"], 9),
+                _is_coverage_summary(f),
                 f["url"] or "",
                 json.dumps(f["params"], sort_keys=True, default=str),
             ),
@@ -1376,7 +1381,10 @@ class CenDatHelper:
     def _print_failure_report(self, failures: List[Dict]) -> None:
         """One line per distinct reason, with a count and a few scopes."""
         groups = {}
+        summaries = [r for r in failures if _is_coverage_summary(r)]
         for record in failures:
+            if _is_coverage_summary(record):
+                continue
             group_key = (record["stage"], record["reason"])
             groups.setdefault(group_key, []).append(record)
         for n, ((stage, reason), records) in enumerate(groups.items()):
@@ -1401,6 +1409,13 @@ class CenDatHelper:
                 else ""
             )
             print(f"   e.g. {scopes}{more}")
+        # Geometry coverage summaries come last and are never cut off by the
+        # limit above: they say how much of the result lacks geometry.
+        for record in summaries:
+            print(
+                f"❌ Geometry is incomplete ({self._failure_scope(record)}): "
+                f"{record['reason']}"
+            )
         if any(r["kind"] in _KEY_ERROR_LABELS for r in failures):
             print(_KEY_ADVICE)
         total = len(failures)
@@ -3422,13 +3437,14 @@ class CenDatHelper:
 
     def _check_geometry_coverage(self, indices) -> None:
         """Record, for each parameter set in `indices` whose geometry was
-        fetched without a recorded failure, one 'incomplete_geometry' failure
-        if any data row has no geometry: no stored feature with the row's
-        identifier (from GEO_ID, as `to_gpd` derives it) and a usable
-        geometry. The data is kept either way."""
-        failed = getattr(self, "_geometry_failed_params", set())
+        planned and fetched, one 'incomplete_geometry' summary if any data row
+        has no geometry: no stored feature with the row's identifier (from
+        GEO_ID, as `to_gpd` derives it) and a usable geometry. It is recorded
+        whatever per-request geometry failures were recorded for that set:
+        those say what went wrong, the summary says how much is missing. The
+        data is kept either way."""
         for i in sorted(indices):
-            if i in failed or not 0 <= i < len(self.params):
+            if not 0 <= i < len(self.params):
                 continue
             param = self.params[i]
             data = param.get("data") or []
@@ -3454,7 +3470,9 @@ class CenDatHelper:
                         "geometry", None, None, None, "incomplete_geometry",
                         f"{len(missing)} of {len(data)} data rows have no geometry "
                         "(no feature with the same GEOID and a usable geometry), "
-                        f"for example {shown}{more}; the data is kept",
+                        f"for example {shown}{more}; the data is kept. TIGERweb can "
+                        "answer the same query incompletely: running the query "
+                        "again may fill the gaps",
                         i,
                     )
             except Exception as exc:
@@ -3547,8 +3565,11 @@ class CenDatHelper:
             used, and the rows of other requests are kept. A geometry
             problem never discards the data: geometry is complete only if
             every data row has a feature with its identifier (from GEO_ID)
-            and a usable geometry, else one 'incomplete_geometry' failure
-            says how many rows have none.
+            and a usable geometry, else one 'incomplete_geometry' summary
+            per parameter set says how many rows have none, alongside any
+            per-request geometry failures; it is printed last. TIGERweb can
+            answer the same query incompletely, so running the query again
+            may fill the gaps.
 
             `get_data` does not run at all, and returns an empty, incomplete
             response (a 'planning' failure of kind 'failed_selection'), if
@@ -3690,7 +3711,6 @@ class CenDatHelper:
     ) -> "CenDatResponse":
         """The body of get_data(), run under the helper's retrieval lock."""
         self.failures = []
-        self._geometry_failed_params = set()
         # Nothing is planned yet: a refused or failed run leaves no count behind.
         self.n_calls = 0
 
