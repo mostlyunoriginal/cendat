@@ -57,7 +57,10 @@ def test_fetch_shows_dataset_count(app, make_window, server):
     assert window.fetch_button.isEnabled()
 
 
-def test_cancel_releases_the_window_at_once(app, make_window, server):
+def test_cancel_releases_the_window_at_once(app, make_window, server, monkeypatch):
+    from cendat_gui import fetch
+
+    monkeypatch.setattr(fetch, "_free_socket", lambda sock: None)  # as on Windows
     window = make_window(f"{server}/stall")
     window.fetch_button.click()
     assert window.cancel_button.isEnabled()

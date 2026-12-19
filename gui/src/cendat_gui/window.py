@@ -306,7 +306,7 @@ class MainWindow(QMainWindow):
             self._job.cancel()
         for thread, _ in list(self._threads):
             thread.quit()
-            thread.wait(20000)
+            thread.wait(3000)  # run() returns promptly after cancel()
         super().closeEvent(event)
 
     # -- key ------------------------------------------------------------------

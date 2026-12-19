@@ -9,7 +9,9 @@ The window has:
 
 - **Fetch catalog**: downloads `https://api.census.gov/data.json` (public, no key) on a
   worker thread with a progress bar and a Cancel button, and shows how many datasets the
-  catalog lists. TLS verification is always on; the window shows which certificate bundle
+  catalog lists. Cancel (and smoke mode's time limit) abandons the download: the call
+  returns at once, and a read still blocked in the network stack is left to finish or
+  time out (15 s per read) on a background thread whose result is discarded. TLS verification is always on; the window shows which certificate bundle
   was used (certifi's, which PyInstaller copies into the build).
 - **API key**: stores, reads back (shown only as dots and a length) and deletes a secret
   in the system keychain through `keyring` (service `cendat-gui`). If no keychain is
@@ -17,6 +19,14 @@ The window has:
 - **Export sample CSV**: writes a small CSV to a path chosen in a save dialog, atomically
   (a temporary file in the same folder, then a rename).
 - A line with the app, Python, Qt and platform versions.
+
+## Placeholders to decide before any release
+
+The bundle identifier (`io.github.mostlyunoriginal.cendat`, in
+`packaging/cendat-gui.spec`) and the keychain service name (`cendat-gui`, in
+`src/cendat_gui/keychain.py`) are **placeholders** in this proof. Saved API keys, and
+later the app's settings, hang off them: changing either after a release strands what
+users have already saved. Decide both before the first release.
 
 ## Layout
 
@@ -95,9 +105,11 @@ docstring of `packaging/build.py`. Output:
 
 Signing with a real identity and notarization run only when their variables are set
 (listed in `packaging/build.py`); otherwise those stages log that they were skipped and
-succeed. CI (`.github/workflows/gui-build.yml`) builds both platforms on every push to
-`update/**` or `spike/**` that touches `gui/`, smoke-tests the unpacked zip / dmg, and
-keeps them as workflow artifacts for 7 days.
+succeed. CI (`.github/workflows/gui-build.yml`) builds Windows x64 and macOS 15 and 26 on
+every push to
+`update/**` or `spike/**` that touches `gui/`, smoke-tests the unpacked zip / dmg, logs
+the unpacked and packed sizes and the largest entries of the bundle (also in the job
+summary), and keeps the zip / dmg and the smoke report as workflow artifacts for 7 days.
 
 PyInstaller choices: one-folder rather than one-file (faster start, nothing unpacked to a
 temporary folder at each launch, fewer antivirus false positives), windowed (no console
@@ -110,11 +122,12 @@ pyinstaller-hooks-contrib.
 
 The app pins PySide6 6.12, which wraps Qt 6.12:
 
-- **macOS**: PySide6 6.12 wheels are tagged `macosx_14_0` (universal2), so macOS 14 is
-  the lowest that installs them; Qt 6.12 lists **macOS 14.4 or later** as supported
-  ([Qt 6.12 supported platforms](https://doc.qt.io/qt-6/supported-platforms.html)). The
-  bundle's `LSMinimumSystemVersion` is 14.0. The build targets Apple silicon (the runner
-  is arm64); the wheels are universal2 but an Intel build has not been made or tested.
+- **macOS**: **macOS 15 or later on Apple silicon, tested in CI on 15 and 26.** The
+  bundle's `LSMinimumSystemVersion` and the build's deployment target are 15.0. (PySide6
+  6.12 itself would allow less: its wheels are tagged `macosx_14_0` and Qt 6.12 lists
+  macOS 14.4 or later, per
+  [Qt 6.12 supported platforms](https://doc.qt.io/qt-6/supported-platforms.html).)
+  An Intel build has not been made or tested.
 - **Windows**: Qt 6.12 supports **Windows 10 (1809 or later) and Windows 11**, x64 (same
   page). Qt 6.12 is the last Qt release that supports Windows 10. The app targets
   Windows 11 x64.

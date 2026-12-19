@@ -1,4 +1,8 @@
 import json
+import subprocess
+import sys
+import textwrap
+import time
 
 from keyring.backends import fail
 
@@ -103,3 +107,45 @@ def test_keychain_error_is_recorded_without_secret(tmp_path, server, memory_keyc
     assert code == 0
     assert report["steps"]["keychain"]["status"] == "error"
     assert "***" in report["steps"]["keychain"]["message"]
+
+
+def test_time_limit_holds_and_the_process_exits_with_a_read_still_blocked(tmp_path):
+    """The smoke run's fetch limit holds even if freeing the socket does nothing,
+    and the process exits although the abandoned read is still blocked."""
+    script = textwrap.dedent(
+        """
+        import http.server, sys, threading, time
+        from cendat_gui import fetch, smoke
+
+        class Stall(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Length", "100000")
+                self.end_headers()
+                self.wfile.write(b"{")
+                self.wfile.flush()
+                time.sleep(60)
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Stall)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        fetch._free_socket = lambda sock: None
+        url = f"http://127.0.0.1:{srv.server_port}/"
+        sys.exit(smoke.run_smoke(
+            sys.argv[1],
+            make_job=lambda: fetch.FetchJob(url, time_limit=1.0),
+            window_step=lambda: {"ok": True},
+        ))
+        """
+    )
+    report_path = tmp_path / "report.json"
+    started = time.monotonic()
+    completed = subprocess.run([sys.executable, "-c", script, str(report_path)], timeout=30, check=False)
+    elapsed = time.monotonic() - started
+    report = json.loads(report_path.read_text())
+    assert completed.returncode == 1
+    assert report["steps"]["fetch"]["error"] == "FetchTimedOut"
+    assert elapsed < 15

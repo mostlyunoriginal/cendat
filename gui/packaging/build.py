@@ -40,6 +40,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -48,6 +49,9 @@ SPEC = HERE / "cendat-gui.spec"
 NAME = "cendat"
 STAGES = ("build", "sign", "package", "notarize")
 TIMESTAMP_URL_WINDOWS = "http://timestamp.digicert.com"
+# The app's macOS minimum; LSMinimumSystemVersion in cendat-gui.spec matches.
+# Nothing in the build compiles code today, but anything that does will target it.
+MACOS_DEPLOYMENT_TARGET = "15.0"
 
 
 def log(message: str) -> None:
@@ -58,6 +62,19 @@ def run(cmd: list[str], *, secret_args: tuple[str, ...] = ()) -> None:
     shown = " ".join("***" if part in secret_args else part for part in cmd)
     log(f"$ {shown}")
     subprocess.run(cmd, check=True)
+
+
+def run_with_retry(cmd: list[str], *, tries: int = 3, delay: float = 5.0) -> None:
+    """For hdiutil, which on CI runners sometimes fails with "Resource busy"."""
+    for attempt in range(1, tries + 1):
+        try:
+            run(cmd)
+            return
+        except subprocess.CalledProcessError as exc:
+            if attempt == tries:
+                raise
+            log(f"attempt {attempt} of {tries} failed (exit {exc.returncode}); retrying in {delay:g} s")
+            time.sleep(delay)
 
 
 def version() -> str:
@@ -93,6 +110,9 @@ class Paths:
 
 
 def stage_build(p: Paths) -> None:
+    if sys.platform == "darwin":
+        os.environ["MACOSX_DEPLOYMENT_TARGET"] = MACOS_DEPLOYMENT_TARGET
+        log(f"MACOSX_DEPLOYMENT_TARGET={MACOS_DEPLOYMENT_TARGET}")
     for path in (p.dist, p.work):
         shutil.rmtree(path, ignore_errors=True)
     run([
@@ -189,7 +209,7 @@ def stage_package(p: Paths) -> Path:
         with tempfile.TemporaryDirectory(dir=p.out) as staging:
             run(["ditto", str(p.app), str(Path(staging) / p.app.name)])
             os.symlink("/Applications", Path(staging) / "Applications")
-            run([
+            run_with_retry([
                 "hdiutil", "create", "-volname", NAME, "-srcfolder", staging,
                 "-fs", "HFS+", "-format", "UDZO", "-ov", str(p.dmg),
             ])
@@ -205,12 +225,55 @@ def stage_package(p: Paths) -> Path:
         artifact = p.tgz
     size = artifact.stat().st_size / 1_000_000
     log(f"packaged {artifact} ({size:.1f} MB)")
+    report_sizes(p, artifact)
     (p.out / "artifact.txt").write_text(str(artifact) + "\n", encoding="utf-8")
     github_output = os.environ.get("GITHUB_OUTPUT")
     if github_output:
         with open(github_output, "a", encoding="utf-8") as handle:
             handle.write(f"artifact={artifact}\n")
     return artifact
+
+
+def tree_size(path: Path) -> int:
+    """Bytes on disk under path; links are counted as links, not followed."""
+    if path.is_symlink() or not path.is_dir():
+        return path.lstat().st_size
+    total = 0
+    for folder, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            total += (Path(folder) / name).lstat().st_size
+    return total
+
+
+def report_sizes(p: Paths, artifact: Path) -> None:
+    """Log what the app weighs, and add it to the GitHub job summary."""
+    bundle = p.app if sys.platform == "darwin" else p.folder
+    # Where PyInstaller puts the payload: _internal/ next to the executable;
+    # in a .app, Contents/Frameworks (binaries) and Contents/Resources (data),
+    # cross-linked. Links are counted as links, so nothing is counted twice.
+    if sys.platform == "darwin":
+        payloads = [bundle / "Contents" / "Frameworks", bundle / "Contents" / "Resources"]
+    else:
+        payloads = [bundle / "_internal"]
+    mb = 1_000_000
+    lines = [
+        f"unpacked bundle {bundle.name}: {tree_size(bundle) / mb:.1f} MB",
+        f"artifact {artifact.name}: {artifact.stat().st_size / mb:.1f} MB",
+    ]
+    entries = sorted(
+        (tree_size(e), f"{folder.name}/{e.name}")
+        for folder in payloads
+        if folder.is_dir()
+        for e in folder.iterdir()
+    )[::-1]
+    lines.append(f"ten largest of {len(entries)} entries in {', '.join(f.name + '/' for f in payloads)}:")
+    lines += [f"  {size / mb:8.1f} MB  {name}" for size, name in entries[:10]]
+    for line in lines:
+        log(line)
+    summary = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary:
+        with open(summary, "a", encoding="utf-8") as handle:
+            handle.write(f"### Size ({platform_tag()})\n\n```\n" + "\n".join(lines) + "\n```\n")
 
 
 def stage_notarize(p: Paths) -> None:

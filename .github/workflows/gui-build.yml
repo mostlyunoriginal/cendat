@@ -1,7 +1,7 @@
 name: GUI build
 
 # Builds the desktop app in gui/ (the separate distribution cendat-gui) with
-# PyInstaller on Windows x64 and Apple-silicon macOS, runs the packaged app in
+# PyInstaller on Windows x64 and Apple-silicon macOS (15 and 26), runs the packaged app in
 # smoke mode from the unpacked zip / dmg, and keeps the zip / dmg and the smoke
 # report as workflow artifacts for 7 days.
 #
@@ -46,8 +46,13 @@ jobs:
         include:
           - os: windows-latest
             name: windows-x64
-          - os: macos-14
-            name: macos-arm64
+          # The app's minimum is macOS 15 (LSMinimumSystemVersion and deployment
+          # target 15.0); build and test on the oldest and newest Apple-silicon
+          # images available.
+          - os: macos-15
+            name: macos15-arm64
+          - os: macos-26
+            name: macos26-arm64
     defaults:
       run:
         shell: bash
@@ -90,6 +95,8 @@ jobs:
         if: vars.CENDAT_GUI_SIGNING != 'enabled'
         run: echo "::notice title=Unsigned build::Real signing and notarization skipped (repository variable CENDAT_GUI_SIGNING is not 'enabled'); this build is unsigned on Windows and ad-hoc signed on macOS."
 
+      # Also logs the unpacked and packed sizes and the largest entries of the
+      # bundle, and adds them to the job summary.
       - name: Package (dmg on macOS, zip on Windows)
         id: package
         run: uv run --locked --no-sync python packaging/build.py package --out "$RUNNER_TEMP/gui-build"
@@ -127,5 +134,6 @@ jobs:
         with:
           name: cendat-gui-smoke-report-${{ matrix.name }}
           path: ${{ runner.temp }}/smoke-report.json
-          if-no-files-found: warn
+          # Absent when the job failed before the smoke step.
+          if-no-files-found: ignore
           retention-days: 7

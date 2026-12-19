@@ -17,6 +17,7 @@ VERSION = re.search(
     re.M,
 ).group(1)
 NAME = "cendat"
+MACOS_MINIMUM = "15.0"  # keep in step with MACOSX_DEPLOYMENT_TARGET in build.py
 
 a = Analysis(  # noqa: F821
     [str(Path(SPECPATH) / "entry.py")],  # noqa: F821
@@ -60,7 +61,7 @@ if sys.platform == "darwin":
             "CFBundleDisplayName": NAME,
             "CFBundleShortVersionString": VERSION,
             "CFBundleVersion": VERSION,
-            "LSMinimumSystemVersion": "14.0",
+            "LSMinimumSystemVersion": MACOS_MINIMUM,
             "NSHighResolutionCapable": True,
             "NSRequiresAquaSystemAppearance": False,
         },

@@ -38,6 +38,17 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"{" + b" " * 2048)
             self.wfile.flush()
             self.server.stall_release.wait(20)
+        elif self.path == "/late":
+            # Part of a valid catalog, then the rest once the test releases it.
+            body = json.dumps(CATALOG).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body[:10])
+            self.wfile.flush()
+            self.server.late_release.wait(20)
+            self.wfile.write(body[10:])
+            self.wfile.flush()
         else:
             self.send_response(404)
             self.send_header("Content-Length", "0")
@@ -48,16 +59,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 @pytest.fixture
-def server():
+def server(request):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     srv.daemon_threads = True
     srv.stall_release = threading.Event()
+    srv.late_release = threading.Event()
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
+        request.node.http_server = srv
         yield f"http://127.0.0.1:{srv.server_port}"
     finally:
         srv.stall_release.set()
+        srv.late_release.set()
         srv.shutdown()
         srv.server_close()
         thread.join(5)

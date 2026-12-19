@@ -15,10 +15,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -30,20 +32,42 @@ def log(message: str) -> None:
     print(f"[smoke] {message}", flush=True)
 
 
+def run_with_retry(cmd: list[str], *, tries: int = 3, delay: float = 5.0) -> None:
+    """For hdiutil, which on CI runners sometimes fails with "Resource busy"."""
+    for attempt in range(1, tries + 1):
+        log("$ " + " ".join(cmd))
+        completed = subprocess.run(cmd, check=False)
+        if completed.returncode == 0:
+            return
+        if attempt == tries:
+            raise subprocess.CalledProcessError(completed.returncode, cmd)
+        log(f"attempt {attempt} of {tries} failed (exit {completed.returncode}); retrying in {delay:g} s")
+        time.sleep(delay)
+
+
+def detach(mount: Path) -> None:
+    """Detach the dmg if it is mounted; never raises."""
+    if not os.path.ismount(mount):
+        return
+    try:
+        run_with_retry(["hdiutil", "detach", str(mount)])
+    except subprocess.CalledProcessError:
+        subprocess.run(["hdiutil", "detach", "-force", str(mount)], check=False)
+
+
 def unpack(artifact: Path, dest: Path) -> Path:
     """Unpack and return the path of the app's executable."""
     suffixes = "".join(artifact.suffixes[-2:])
     if artifact.suffix == ".dmg":
         mount = dest / "mnt"
         mount.mkdir()
-        subprocess.run(
-            ["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(artifact)],
-            check=True,
-        )
+        # The app is copied out and the image detached before the app runs, as
+        # a user would install it; the finally detaches after any failure too.
         try:
+            run_with_retry(["hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", str(mount), str(artifact)])
             subprocess.run(["ditto", str(mount / f"{NAME}.app"), str(dest / f"{NAME}.app")], check=True)
         finally:
-            subprocess.run(["hdiutil", "detach", str(mount)], check=False)
+            detach(mount)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(dest / f"{NAME}.app")], check=True)
         return dest / f"{NAME}.app" / "Contents" / "MacOS" / NAME
     if artifact.suffix == ".zip":
@@ -83,23 +107,30 @@ def main(argv: list[str] | None = None) -> int:
     report_path.unlink(missing_ok=True)
     if args.workdir is not None:
         args.workdir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="cendat-smoke-", dir=args.workdir) as tmp:
+    problems: list[str] = []
+    returncode: int | None = None
+    with tempfile.TemporaryDirectory(prefix="cendat-smoke-", dir=args.workdir, ignore_cleanup_errors=True) as tmp:
         exe = unpack(args.artifact.resolve(), Path(tmp))
         if not exe.is_file():
             raise SystemExit(f"executable not found after unpacking: {exe}")
         log(f"running {exe} --smoke {report_path}")
         # subprocess waits for a windowed (GUI-subsystem) .exe as well.
-        completed = subprocess.run([str(exe), "--smoke", str(report_path)], timeout=args.timeout, check=False)
-        log(f"exit status {completed.returncode}")
+        try:
+            returncode = subprocess.run(
+                [str(exe), "--smoke", str(report_path)], timeout=args.timeout, check=False
+            ).returncode
+            log(f"exit status {returncode}")
+        except subprocess.TimeoutExpired:  # subprocess.run kills the app first
+            problems.append(f"the app did not exit within {args.timeout:g} s")
 
-    if not report_path.is_file():
-        log("no report was written")
-        return 1
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    print(json.dumps(report, indent=2), flush=True)
-    problems = check(report)
-    if completed.returncode != 0:
-        problems.append(f"the app exited with status {completed.returncode}")
+    if report_path.is_file():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        print(json.dumps(report, indent=2), flush=True)
+        problems += check(report)
+    else:
+        problems.append("no report was written")
+    if returncode not in (0, None):
+        problems.append(f"the app exited with status {returncode}")
     for problem in problems:
         log(f"FAIL: {problem}")
     if not problems:
