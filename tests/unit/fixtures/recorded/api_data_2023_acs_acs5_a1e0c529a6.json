@@ -1,0 +1,15 @@
+{
+ "body": "",
+ "headers": {
+  "Location": "https://api.census.gov/data/missing_key.html",
+  "x-datawebapi-keyerror": "1"
+ },
+ "note": "keyless data query; the API redirects to missing_key.html (F18)",
+ "params": {
+  "for": "state:44",
+  "get": "B01001_001E"
+ },
+ "provenance": "recorded",
+ "status": 302,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

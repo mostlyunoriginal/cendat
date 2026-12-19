@@ -1,8 +1,46 @@
 import re
+import sys
 import operator
 import ast
 from collections import defaultdict
 from typing import List, Union, Dict, Optional, Callable
+
+
+def _write_line(*args, sep=" ", end="\n", file=None, flush=False):
+    """The builtin print, except that it never raises for an encoding reason.
+
+    The whole text (the arguments joined with `sep`, plus `end`) is built
+    first and written once. If the stream cannot encode it (on Windows, a
+    file or pipe that uses a legacy code page such as cp1252 cannot encode
+    "✅"), the same text is written with every character the stream cannot
+    encode replaced by "?", so nothing is written twice and only those
+    characters are lost. On a stream that can encode the text, the output is
+    what the builtin print writes.
+    """
+    if sep is not None and not isinstance(sep, str):
+        raise TypeError(f"sep must be None or a string, not {type(sep).__name__}")
+    if end is not None and not isinstance(end, str):
+        raise TypeError(f"end must be None or a string, not {type(end).__name__}")
+    if file is None:
+        file = sys.stdout
+        if file is None:  # no console at all (pythonw): the builtin prints nothing
+            return
+    text = (" " if sep is None else sep).join(str(arg) for arg in args)
+    text += "\n" if end is None else end
+    try:
+        file.write(text)
+    except UnicodeEncodeError:
+        encoding = getattr(file, "encoding", None) or "ascii"
+        try:
+            text = text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+        except LookupError:
+            text = text.encode("ascii", errors="replace").decode("ascii")
+        file.write(text)
+    if flush:
+        file.flush()
+
+
+print = _write_line  # noqa: A001 - every print in this module goes through it
 
 
 class CenDatResponse:
@@ -16,6 +54,68 @@ class CenDatResponse:
     Attributes:
         _data (List[Dict]): The raw data structure from the API calls.
         all_columns (set): A set of all unique column names found in the data.
+        failures (List[Dict]): The failure records of the ``get_data`` run
+            that produced this response: one plain dict per request that did
+            not end as data or an API-confirmed empty result, and per part
+            of the query that could not be planned (empty when everything
+            worked). Keys:
+
+            - ``stage``: 'planning' (never became a request), 'discovery'
+              (lookup of parent geographies), 'data' or 'geometry'.
+            - ``kind``: a short machine-readable label. For a failed
+              request: 'connection_error', 'server_error', 'http_error',
+              'redirect', 'missing_key', 'invalid_key', 'malformed_reply'
+              (not valid JSON, not a usable table, or a table without the
+              columns, group or geography that were asked for),
+              'unexpected_status' (an HTTP status other than 200, such as a
+              206 partial reply, from the Census API or TIGERweb) or
+              'error_object' (a TIGERweb error reply). For a reply that
+              failed a check: 'schema_mismatch', 'invalid_code' or
+              'incomplete_geometry' (for one request: fewer geometry features
+              than TIGERweb counted; and, whenever any data row is left
+              without a usable geometry with its identifier, one summary per
+              result set, with no ``url``, saying how many rows have none). For a part of the query that was not
+              planned: 'failed_selection', 'no_parameters', 'no_calls',
+              'invalid_scope', 'product_not_covered' (a selected product
+              that contributed no API call, for example because its
+              metadata could not be fetched), 'name_not_in_product' (a
+              variable given to ``set_variables`` that a selected product
+              lacks, so that product's results miss the column),
+              'unknown_name', 'missing_dependency', 'geometry_unsupported',
+              'geometry_unavailable' or 'reentrant_call' (``get_data``
+              called from inside a running ``get_data`` on the same helper,
+              and refused). For an unexpected error: 'exception'.
+            - ``url``: without its query string, or None.
+            - ``params``: the request's parameters, never the API key.
+            - ``status``: the HTTP status, or None.
+            - ``reason``: a readable explanation, including the API's own
+              message where there is one, and how many times a retried
+              request was really sent.
+            - ``product``, ``vintage`` and ``sumlev``: None when not known.
+
+            No record ever contains the API key.
+        complete (bool): True only when ``failures`` is empty. When it is
+            False, the data that could be fetched is still in the response,
+            but some of what was asked for is missing: a request failed or
+            its reply was unusable, a ``within`` clause was rejected, a
+            selected product contributed no API call (for example because
+            its metadata could not be used) or lacks a variable named in
+            ``set_variables``, a name given to a setter matched nothing,
+            geometry was requested but not fetched or does not cover every
+            data row, or ``get_data`` refused to run (after a failed setter
+            call, or when called from inside its own run).
+
+    ``get_data`` calls on one ``CenDatHelper`` run one at a time, so each
+    response holds the failures of its own run only; a call made from inside
+    a running one on the same helper is refused ('reentrant_call').
+
+    Example:
+        ```python
+        response = cdh.get_data()
+        if not response.complete:
+            for failure in response.failures:
+                print(failure["stage"], failure["status"], failure["reason"])
+        ```
     """
 
     def __init__(self, data: List[Dict]):
@@ -25,8 +125,12 @@ class CenDatResponse:
         Args:
             data (List[Dict]): The list of dictionaries representing the
                                  API response data, typically from CenDatHelper.
+
+        ``failures`` starts empty; ``CenDatHelper.get_data`` sets it to the
+        failure records of the run that produced ``data``.
         """
         self._data = data
+        self.failures: List[Dict] = []
         self.OPERATOR_MAP = {
             ">": operator.gt,
             "<": operator.lt,
@@ -41,6 +145,12 @@ class CenDatResponse:
         self.all_columns = set(
             col for item in self._data for col in item.get("schema", [])
         )
+
+    @property
+    def complete(self) -> bool:
+        """True only when every planned request ended as data or an
+        API-confirmed empty result (that is, `failures` is empty)."""
+        return not self.failures
 
     def _build_safe_checker(self, condition_string: str) -> Callable:
         """
@@ -249,10 +359,12 @@ class CenDatResponse:
         for item, processed_data, orient in self._prepare_dataframe_data(
             destring, _data
         ):
+            # Polars accepts only "row" or "col" for `orient`; for a list of dicts
+            # (the destring path) the orientation is implied, so pass None.
             df = pl.DataFrame(
                 processed_data,
                 schema=item["schema"],
-                orient=orient,
+                orient=orient if orient == "row" else None,
                 schema_overrides=schema_overrides,
                 infer_schema_length=None,
             )

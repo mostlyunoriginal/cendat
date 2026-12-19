@@ -1,0 +1,17 @@
+{
+ "body": {
+  "count": 3
+ },
+ "params": {
+  "f": "geojson",
+  "outFields": "GEOID,NAME",
+  "outSR": "4326",
+  "returnCountOnly": "true",
+  "returnGeometry": "false",
+  "timeout": "30",
+  "where": "STATE IN ('10')"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/tigerWMS_ACS2023/MapServer/82/query"
+}

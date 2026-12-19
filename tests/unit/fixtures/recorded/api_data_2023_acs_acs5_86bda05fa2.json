@@ -1,0 +1,888 @@
+{
+ "body": [
+  [
+   "NAME",
+   "state",
+   "county",
+   "tract"
+  ],
+  [
+   "Census Tract 1.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000101"
+  ],
+  [
+   "Census Tract 1.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000102"
+  ],
+  [
+   "Census Tract 2; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000200"
+  ],
+  [
+   "Census Tract 3.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000301"
+  ],
+  [
+   "Census Tract 3.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000302"
+  ],
+  [
+   "Census Tract 4; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000400"
+  ],
+  [
+   "Census Tract 5; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000500"
+  ],
+  [
+   "Census Tract 6; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000600"
+  ],
+  [
+   "Census Tract 7; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000700"
+  ],
+  [
+   "Census Tract 8; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000800"
+  ],
+  [
+   "Census Tract 9; Providence County; Rhode Island",
+   "44",
+   "007",
+   "000900"
+  ],
+  [
+   "Census Tract 10; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001000"
+  ],
+  [
+   "Census Tract 11; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001100"
+  ],
+  [
+   "Census Tract 12; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001200"
+  ],
+  [
+   "Census Tract 13; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001300"
+  ],
+  [
+   "Census Tract 14; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001400"
+  ],
+  [
+   "Census Tract 15; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001500"
+  ],
+  [
+   "Census Tract 16.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001601"
+  ],
+  [
+   "Census Tract 16.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001602"
+  ],
+  [
+   "Census Tract 17; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001700"
+  ],
+  [
+   "Census Tract 18; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001800"
+  ],
+  [
+   "Census Tract 19; Providence County; Rhode Island",
+   "44",
+   "007",
+   "001900"
+  ],
+  [
+   "Census Tract 20; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002000"
+  ],
+  [
+   "Census Tract 21.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002101"
+  ],
+  [
+   "Census Tract 21.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002102"
+  ],
+  [
+   "Census Tract 22; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002200"
+  ],
+  [
+   "Census Tract 23; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002300"
+  ],
+  [
+   "Census Tract 24; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002400"
+  ],
+  [
+   "Census Tract 25; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002500"
+  ],
+  [
+   "Census Tract 26; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002600"
+  ],
+  [
+   "Census Tract 27; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002700"
+  ],
+  [
+   "Census Tract 28.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002801"
+  ],
+  [
+   "Census Tract 28.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002802"
+  ],
+  [
+   "Census Tract 29; Providence County; Rhode Island",
+   "44",
+   "007",
+   "002900"
+  ],
+  [
+   "Census Tract 31; Providence County; Rhode Island",
+   "44",
+   "007",
+   "003100"
+  ],
+  [
+   "Census Tract 32; Providence County; Rhode Island",
+   "44",
+   "007",
+   "003200"
+  ],
+  [
+   "Census Tract 33; Providence County; Rhode Island",
+   "44",
+   "007",
+   "003300"
+  ],
+  [
+   "Census Tract 34; Providence County; Rhode Island",
+   "44",
+   "007",
+   "003400"
+  ],
+  [
+   "Census Tract 35; Providence County; Rhode Island",
+   "44",
+   "007",
+   "003500"
+  ],
+  [
+   "Census Tract 36.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "003601"
+  ],
+  [
+   "Census Tract 36.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "003602"
+  ],
+  [
+   "Census Tract 37; Providence County; Rhode Island",
+   "44",
+   "007",
+   "003700"
+  ],
+  [
+   "Census Tract 101.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010101"
+  ],
+  [
+   "Census Tract 101.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010102"
+  ],
+  [
+   "Census Tract 102; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010200"
+  ],
+  [
+   "Census Tract 103; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010300"
+  ],
+  [
+   "Census Tract 104; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010400"
+  ],
+  [
+   "Census Tract 105.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010501"
+  ],
+  [
+   "Census Tract 105.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010502"
+  ],
+  [
+   "Census Tract 106; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010600"
+  ],
+  [
+   "Census Tract 107.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010701"
+  ],
+  [
+   "Census Tract 107.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010702"
+  ],
+  [
+   "Census Tract 108; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010800"
+  ],
+  [
+   "Census Tract 109; Providence County; Rhode Island",
+   "44",
+   "007",
+   "010900"
+  ],
+  [
+   "Census Tract 110; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011000"
+  ],
+  [
+   "Census Tract 111; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011100"
+  ],
+  [
+   "Census Tract 112; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011200"
+  ],
+  [
+   "Census Tract 113.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011301"
+  ],
+  [
+   "Census Tract 113.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011302"
+  ],
+  [
+   "Census Tract 114.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011402"
+  ],
+  [
+   "Census Tract 114.03; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011403"
+  ],
+  [
+   "Census Tract 114.04; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011404"
+  ],
+  [
+   "Census Tract 114.05; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011405"
+  ],
+  [
+   "Census Tract 115; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011500"
+  ],
+  [
+   "Census Tract 116; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011600"
+  ],
+  [
+   "Census Tract 117.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011701"
+  ],
+  [
+   "Census Tract 117.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011702"
+  ],
+  [
+   "Census Tract 118; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011800"
+  ],
+  [
+   "Census Tract 119.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011901"
+  ],
+  [
+   "Census Tract 119.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "011902"
+  ],
+  [
+   "Census Tract 120; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012000"
+  ],
+  [
+   "Census Tract 121.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012102"
+  ],
+  [
+   "Census Tract 121.03; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012103"
+  ],
+  [
+   "Census Tract 121.04; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012104"
+  ],
+  [
+   "Census Tract 122; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012200"
+  ],
+  [
+   "Census Tract 123; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012300"
+  ],
+  [
+   "Census Tract 124.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012401"
+  ],
+  [
+   "Census Tract 124.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012402"
+  ],
+  [
+   "Census Tract 125; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012500"
+  ],
+  [
+   "Census Tract 126.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012601"
+  ],
+  [
+   "Census Tract 126.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012602"
+  ],
+  [
+   "Census Tract 127.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012701"
+  ],
+  [
+   "Census Tract 127.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012702"
+  ],
+  [
+   "Census Tract 128.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012801"
+  ],
+  [
+   "Census Tract 128.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012802"
+  ],
+  [
+   "Census Tract 128.03; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012803"
+  ],
+  [
+   "Census Tract 129; Providence County; Rhode Island",
+   "44",
+   "007",
+   "012900"
+  ],
+  [
+   "Census Tract 130.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013001"
+  ],
+  [
+   "Census Tract 130.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013002"
+  ],
+  [
+   "Census Tract 131.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013101"
+  ],
+  [
+   "Census Tract 131.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013102"
+  ],
+  [
+   "Census Tract 132.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013201"
+  ],
+  [
+   "Census Tract 132.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013202"
+  ],
+  [
+   "Census Tract 133; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013300"
+  ],
+  [
+   "Census Tract 134; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013400"
+  ],
+  [
+   "Census Tract 135; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013500"
+  ],
+  [
+   "Census Tract 136; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013600"
+  ],
+  [
+   "Census Tract 137.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013701"
+  ],
+  [
+   "Census Tract 137.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013702"
+  ],
+  [
+   "Census Tract 138; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013800"
+  ],
+  [
+   "Census Tract 139; Providence County; Rhode Island",
+   "44",
+   "007",
+   "013900"
+  ],
+  [
+   "Census Tract 140; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014000"
+  ],
+  [
+   "Census Tract 141; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014100"
+  ],
+  [
+   "Census Tract 142; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014200"
+  ],
+  [
+   "Census Tract 143; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014300"
+  ],
+  [
+   "Census Tract 144; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014400"
+  ],
+  [
+   "Census Tract 145.01; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014501"
+  ],
+  [
+   "Census Tract 145.02; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014502"
+  ],
+  [
+   "Census Tract 146; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014600"
+  ],
+  [
+   "Census Tract 147; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014700"
+  ],
+  [
+   "Census Tract 148; Providence County; Rhode Island",
+   "44",
+   "007",
+   "014800"
+  ],
+  [
+   "Census Tract 150; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015000"
+  ],
+  [
+   "Census Tract 151; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015100"
+  ],
+  [
+   "Census Tract 152; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015200"
+  ],
+  [
+   "Census Tract 153; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015300"
+  ],
+  [
+   "Census Tract 154; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015400"
+  ],
+  [
+   "Census Tract 155; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015500"
+  ],
+  [
+   "Census Tract 156; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015600"
+  ],
+  [
+   "Census Tract 157; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015700"
+  ],
+  [
+   "Census Tract 158; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015800"
+  ],
+  [
+   "Census Tract 159; Providence County; Rhode Island",
+   "44",
+   "007",
+   "015900"
+  ],
+  [
+   "Census Tract 160; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016000"
+  ],
+  [
+   "Census Tract 161; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016100"
+  ],
+  [
+   "Census Tract 163; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016300"
+  ],
+  [
+   "Census Tract 164; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016400"
+  ],
+  [
+   "Census Tract 165; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016500"
+  ],
+  [
+   "Census Tract 166; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016600"
+  ],
+  [
+   "Census Tract 167; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016700"
+  ],
+  [
+   "Census Tract 168; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016800"
+  ],
+  [
+   "Census Tract 169; Providence County; Rhode Island",
+   "44",
+   "007",
+   "016900"
+  ],
+  [
+   "Census Tract 170; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017000"
+  ],
+  [
+   "Census Tract 171; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017100"
+  ],
+  [
+   "Census Tract 173; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017300"
+  ],
+  [
+   "Census Tract 174; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017400"
+  ],
+  [
+   "Census Tract 175; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017500"
+  ],
+  [
+   "Census Tract 176; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017600"
+  ],
+  [
+   "Census Tract 177; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017700"
+  ],
+  [
+   "Census Tract 178; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017800"
+  ],
+  [
+   "Census Tract 179; Providence County; Rhode Island",
+   "44",
+   "007",
+   "017900"
+  ],
+  [
+   "Census Tract 180; Providence County; Rhode Island",
+   "44",
+   "007",
+   "018000"
+  ],
+  [
+   "Census Tract 181; Providence County; Rhode Island",
+   "44",
+   "007",
+   "018100"
+  ],
+  [
+   "Census Tract 182; Providence County; Rhode Island",
+   "44",
+   "007",
+   "018200"
+  ],
+  [
+   "Census Tract 183; Providence County; Rhode Island",
+   "44",
+   "007",
+   "018300"
+  ],
+  [
+   "Census Tract 184; Providence County; Rhode Island",
+   "44",
+   "007",
+   "018400"
+  ],
+  [
+   "Census Tract 185; Providence County; Rhode Island",
+   "44",
+   "007",
+   "018500"
+  ]
+ ],
+ "params": {
+  "for": "tract:*",
+  "get": "NAME",
+  "in": "state:44 county:007"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

@@ -1,0 +1,42 @@
+{
+ "body": [
+  [
+   "NAME",
+   "state",
+   "county"
+  ],
+  [
+   "Bristol County, Rhode Island",
+   "44",
+   "001"
+  ],
+  [
+   "Kent County, Rhode Island",
+   "44",
+   "003"
+  ],
+  [
+   "Newport County, Rhode Island",
+   "44",
+   "005"
+  ],
+  [
+   "Providence County, Rhode Island",
+   "44",
+   "007"
+  ],
+  [
+   "Washington County, Rhode Island",
+   "44",
+   "009"
+  ]
+ ],
+ "params": {
+  "for": "county:*",
+  "get": "NAME",
+  "in": "state:44"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

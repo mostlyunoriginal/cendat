@@ -27,7 +27,7 @@ cendat is built around a simple, four-step pattern:
 ```python
 from cendat import CenDatHelper
 
-# Initialize with your API key (recommended to avoid rate limits)
+# Initialize with your API key (data queries need one)
 cdh = CenDatHelper(years=[2023], key="your-api-key")
 
 # Find and select a product
@@ -75,7 +75,7 @@ pip install cendat[all]
 
 ## Getting an API Key
 
-While cendat works without an API key, requests are subject to stricter rate limits. Get a free key at [api.census.gov/data/key_signup.html](https://api.census.gov/data/key_signup.html).
+Data queries need an API key: the Census API currently redirects keyless data queries to a "Missing Key" page. You can browse products, geographies, groups and variables without one. Get a free key at [api.census.gov/data/key_signup.html](https://api.census.gov/data/key_signup.html).
 
 Load your key when initializing:
 

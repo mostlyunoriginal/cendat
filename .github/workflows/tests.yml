@@ -1,0 +1,233 @@
+name: Tests
+
+# Offline checks only. This workflow uses no secrets and has read-only access
+# to the repository. The live, keyed integration tests (-m integration) are
+# never run in CI.
+
+on:
+  push:
+    branches:
+      - main
+      - "release/**"
+      - "update/**"
+      - "spike/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned so every job resolves and installs with the same uv; bump deliberately.
+  UV_VERSION: "0.14.0"
+  # Measured 73.19% (lines plus branches, per .coveragerc) on 2026-12-18 at
+  # d27e34e; 76.4% with the 0.9.0 hotfix tests in progress. Raise it
+  # as coverage grows; never lower it to make a change pass.
+  COVERAGE_FLOOR: "72"
+  PIP_AUDIT_VERSION: "2.10.1"
+
+jobs:
+  unit:
+    name: unit (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        include:
+          - os: windows-latest
+            python: "3.13"
+          - os: macos-latest
+            python: "3.13"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ matrix.python }}
+
+      - name: Install the package and the test group from the lock file
+        run: uv sync --locked --no-default-groups --group test
+
+      - name: Unit tests with coverage
+        run: >-
+          uv run --locked --no-sync python -m pytest -q
+          --cov=cendat --cov-report=term
+          --cov-fail-under=${{ env.COVERAGE_FLOOR }}
+
+  lowest:
+    name: lowest direct dependencies (Python 3.9)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Resolve the declared lower bounds of the package and the test group
+        run: |
+          uv venv --python 3.9 "$RUNNER_TEMP/lowest"
+          VIRTUAL_ENV="$RUNNER_TEMP/lowest" uv pip install \
+            --resolution lowest-direct -e . --group test
+          VIRTUAL_ENV="$RUNNER_TEMP/lowest" uv pip list
+
+      - name: Unit tests
+        run: '"$RUNNER_TEMP/lowest/bin/python" -m pytest -q'
+
+  no-extras:
+    name: no optional dependencies
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Install only the package and its required dependencies
+        run: |
+          uv venv --python 3.13 "$RUNNER_TEMP/bare"
+          VIRTUAL_ENV="$RUNNER_TEMP/bare" uv pip install .
+          VIRTUAL_ENV="$RUNNER_TEMP/bare" uv pip list
+
+      - name: Smoke check
+        # Run from outside the checkout so only the installed package is importable.
+        working-directory: ${{ runner.temp }}
+        run: '"$RUNNER_TEMP/bare/bin/python" -I "$GITHUB_WORKSPACE/.github/scripts/smoke_no_extras.py"'
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.13"
+
+      - name: Install the lint group from the lock file
+        run: uv sync --locked --no-default-groups --group lint
+
+      - name: Ruff lint (blocking; rule set in pyproject.toml)
+        run: uv run --locked --no-sync ruff check --output-format=github
+
+      - name: Ruff format check (advisory)
+        continue-on-error: true
+        run: uv run --locked --no-sync ruff format --check
+
+      - name: Type check with mypy (advisory)
+        continue-on-error: true
+        run: uv run --locked --no-sync mypy src/cendat
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      - name: Export the locked dependency sets
+        run: |
+          uv export --locked --no-default-groups --all-extras --no-emit-project \
+            --format requirements-txt -o "$RUNNER_TEMP/runtime.txt"
+          uv export --locked --all-groups --all-extras --no-emit-project \
+            --format requirements-txt -o "$RUNNER_TEMP/development.txt"
+
+      - name: Audit runtime dependencies, optional extras included (blocking)
+        run: >-
+          uvx "pip-audit@${PIP_AUDIT_VERSION}" --progress-spinner off
+          --disable-pip --require-hashes -r "$RUNNER_TEMP/runtime.txt"
+
+      - name: Audit the full development set (advisory)
+        continue-on-error: true
+        run: >-
+          uvx "pip-audit@${PIP_AUDIT_VERSION}" --progress-spinner off
+          --disable-pip --require-hashes -r "$RUNNER_TEMP/development.txt"
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.13"
+
+      - name: Build the sdist and wheel
+        run: uv build --out-dir dist
+
+      - name: Check the distribution metadata
+        run: uv run --locked --no-default-groups --group release twine check --strict dist/*
+
+      - name: Check the archive contents
+        run: python3 -I .github/scripts/check_dist_contents.py dist
+
+  sdist-tests:
+    name: unit tests from the unpacked sdist
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.13"
+
+      - name: Build the sdist and unpack it outside the checkout
+        run: |
+          set -euo pipefail
+          uv build --sdist --out-dir "$RUNNER_TEMP/dist"
+          mkdir "$RUNNER_TEMP/unpacked"
+          tar -xzf "$RUNNER_TEMP"/dist/cendat-*.tar.gz -C "$RUNNER_TEMP/unpacked" --strip-components=1
+          find "$RUNNER_TEMP/unpacked" -maxdepth 2 | sort
+
+      # The environment gets the locked test dependencies but not cendat
+      # itself, so the package can only come from the unpacked src/.
+      - name: Install the test group's locked dependencies, without the package
+        run: |
+          set -euo pipefail
+          uv export --locked --no-default-groups --group test --no-emit-project \
+            --format requirements-txt -o "$RUNNER_TEMP/test-requirements.txt"
+          uv venv --python 3.13 "$RUNNER_TEMP/sdist-venv"
+          VIRTUAL_ENV="$RUNNER_TEMP/sdist-venv" uv pip install --require-hashes \
+            -r "$RUNNER_TEMP/test-requirements.txt"
+
+      - name: Run the unpacked tree's unit tests against its own source
+        working-directory: ${{ runner.temp }}/unpacked
+        env:
+          PYTHONPATH: ${{ runner.temp }}/unpacked/src
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/sdist-venv/bin/python"
+          "$py" -c 'import cendat, pathlib, sys; f = pathlib.Path(cendat.__file__).resolve(); print("cendat from", f); sys.exit(0 if f.is_relative_to(pathlib.Path("src").resolve()) else "cendat was not imported from the unpacked src/")'
+          "$py" -m pytest -q -p no:cacheprovider -rs

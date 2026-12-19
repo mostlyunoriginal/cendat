@@ -1,0 +1,32 @@
+{
+ "body": [
+  [
+   "NAME",
+   "state",
+   "county"
+  ],
+  [
+   "Kent County, Delaware",
+   "10",
+   "001"
+  ],
+  [
+   "New Castle County, Delaware",
+   "10",
+   "003"
+  ],
+  [
+   "Sussex County, Delaware",
+   "10",
+   "005"
+  ]
+ ],
+ "params": {
+  "for": "county:*",
+  "get": "NAME",
+  "in": "state:10"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

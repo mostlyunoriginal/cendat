@@ -1,0 +1,23 @@
+{
+ "body": {
+  "groups": [
+   {
+    "description": "Sex by Age",
+    "name": "B01001",
+    "universe ": "Total population",
+    "variables": "https://api.census.gov/data/2022/acs/acs5/groups/B01001.json"
+   },
+   {
+    "description": "Median Household Income in the Past 12 Months (in 2022 Inflation-Adjusted Dollars)",
+    "name": "B19013",
+    "universe ": "Households",
+    "variables": "https://api.census.gov/data/2022/acs/acs5/groups/B19013.json"
+   }
+  ]
+ },
+ "note": "trimmed",
+ "params": {},
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2022/acs/acs5/groups.json"
+}

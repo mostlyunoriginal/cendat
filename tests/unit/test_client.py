@@ -2,9 +2,40 @@
 
 import pytest
 import re
+import sys
 from unittest.mock import patch, Mock
 
 from cendat import CenDatHelper, CenDatResponse
+
+# ``cendat.CenDatHelper`` is the class (re-exported by cendat/__init__.py), which
+# shadows the module of the same name; dotted patch strings through it fail on
+# Python 3.9 and 3.10. Reach the module through sys.modules and patch objects.
+helper_module = sys.modules["cendat.CenDatHelper"]
+
+
+def replies_with_geography(values, levels=None):
+    """A stand-in for `_get_json_from_url_with_status` answering each data
+    request with one row: the next of `values` for every requested name, then
+    the request's own geography columns and codes (or, as the API does, every
+    level of `levels`, '001' where the request named none). Since 0.9.0 a
+    reply must have the level asked `for`, with the codes asked for."""
+    values = iter(values)
+
+    def reply(url, params, *args, **kwargs):
+        header = params["get"].split(",")
+        geo = {}
+        for part in (params.get("in") or "").split(" "):
+            if part:
+                level, _, code = part.partition(":")
+                geo[level] = code
+        level, _, code = params["for"].rpartition(":")
+        geo[level] = "001" if code == "*" else code
+        if levels:
+            geo = {name: geo.get(name, "001") for name in levels}
+        value = next(values)
+        return [header + list(geo), [value] * len(header) + list(geo.values())], 200
+
+    return reply
 
 # --- 1. Mock Data ---
 
@@ -190,7 +221,7 @@ def tabulation_response():
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_list_products_filters_unsupported_types(mock_get, cdh):
     mock_response = Mock()
     mock_response.json.return_value = SIMPLE_PRODUCTS_JSON
@@ -202,7 +233,7 @@ def test_list_products_filters_unsupported_types(mock_get, cdh):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_list_variables_with_patterns_and_logic(mock_get, cdh):
     """Tests that the search and filter parameters work correctly."""
     mock_product_response = Mock()
@@ -229,9 +260,9 @@ def test_list_variables_with_patterns_and_logic(mock_get, cdh):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch(
-    "cendat.CenDatHelper.CenDatHelper._get_json_from_url"
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(
+    CenDatHelper, "_get_json_from_url"
 )  # Patch the internal helper
 def test_get_data_preview_only_skips_fetching(mock_get_json, mock_get_combos, cdh):
     """Tests that preview_only=True sets n_calls but does not fetch data."""
@@ -259,8 +290,8 @@ def test_get_data_preview_only_skips_fetching(mock_get_json, mock_get_combos, cd
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_handles_microdata_correctly(mock_get_json, mock_get_json_status, cdh):
     """Tests that the microdata workflow constructs the correct API call."""
     # Mock the setup calls (products, geos, variables)
@@ -270,10 +301,7 @@ def test_get_data_handles_microdata_correctly(mock_get_json, mock_get_json_statu
         SIMPLE_VARIABLES_JSON,
     ]
     # Mock the data calls with (data, status_code) tuples
-    mock_get_json_status.side_effect = [
-        ([["PUMA", "state"], ["01301", "08"]], 200),
-        ([["PUMA", "state"], ["01302", "08"]], 200),
-    ]
+    mock_get_json_status.side_effect = replies_with_geography(["01301", "01302"])
 
     cdh.set_products(titles="PUMS Household Data (2022/acs/acs5/pums)")
     cdh.set_geos(values="public use microdata area", by="desc")
@@ -299,7 +327,7 @@ def test_get_data_handles_microdata_correctly(mock_get_json, mock_get_json_statu
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_set_geos_requires_message(mock_get, cdh, capsys):
     mock_product_response = Mock()
     mock_product_response.json.return_value = {
@@ -331,9 +359,9 @@ def test_set_geos_requires_message(mock_get, cdh, capsys):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_expands_within_clauses_correctly(mock_get_json, mock_get_combos, mock_get_json_status, cdh):
     mock_get_json.side_effect = [
         SIMPLE_PRODUCTS_JSON,
@@ -341,10 +369,9 @@ def test_get_data_expands_within_clauses_correctly(mock_get_json, mock_get_combo
         SIMPLE_VARIABLES_JSON,
     ]
     # Mock data responses with (data, status_code) tuples
-    mock_get_json_status.side_effect = [
-        ([["B01001_001E"], ["100"]], 200),
-        ([["B01001_001E"], ["200"]], 200),
-    ]
+    mock_get_json_status.side_effect = replies_with_geography(
+        ["100", "200"], levels=["state", "county", "tract"]
+    )
     mock_get_combos.return_value = [{"state": "08", "county": "123"}]
 
     cdh.set_products(titles="American Community Survey (2022/acs/acs5)")
@@ -358,9 +385,9 @@ def test_get_data_expands_within_clauses_correctly(mock_get_json, mock_get_combo
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_handles_complex_list_expansion(mock_get_json, mock_get_combos, mock_get_json_status, cdh):
     mock_get_json.side_effect = [
         SIMPLE_PRODUCTS_JSON,
@@ -368,12 +395,9 @@ def test_get_data_handles_complex_list_expansion(mock_get_json, mock_get_combos,
         SIMPLE_VARIABLES_JSON,
     ]
     # Mock 4 data responses with (data, status_code) tuples
-    mock_get_json_status.side_effect = [
-        ([["B01001_001E"], ["1"]], 200),
-        ([["B01001_001E"], ["2"]], 200),
-        ([["B01001_001E"], ["3"]], 200),
-        ([["B01001_001E"], ["4"]], 200),
-    ]
+    mock_get_json_status.side_effect = replies_with_geography(
+        ["1", "2", "3", "4"], levels=["state", "county", "tract"]
+    )
     mock_get_combos.return_value = [{}]
 
     cdh.set_products(titles="American Community Survey (2022/acs/acs5)")
@@ -513,8 +537,8 @@ def test_tabulate_with_multiple_where_clauses_and_any_logic(
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(helper_module.requests, "get")
 def test_get_data_with_specific_target_geos(mock_get, mock_get_combos, cdh):
     """
     Tests that get_data bypasses the parent combination search when the
@@ -567,9 +591,9 @@ def test_get_data_with_specific_target_geos(mock_get, mock_get_combos, cdh):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_uses_wildcard_correctly(mock_get_json, mock_get_combos, mock_get_json_status, cdh):
     """
     Tests that get_data correctly uses a wildcard for the most granular,
@@ -608,9 +632,9 @@ def test_get_data_uses_wildcard_correctly(mock_get_json, mock_get_combos, mock_g
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_uses_wildcard_correctly2(mock_get_json, mock_get_combos, mock_get_json_status, cdh):
     """
     Tests that get_data correctly uses a wildcard for the most granular,
@@ -650,9 +674,9 @@ def test_get_data_uses_wildcard_correctly2(mock_get_json, mock_get_combos, mock_
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_wildcard_with_us_scope(mock_get_json, mock_get_combos, mock_get_json_status, cdh):
     """
     Tests the 'Everything' case: a granular geo with no 'within' clause,
@@ -697,9 +721,9 @@ def test_get_data_wildcard_with_us_scope(mock_get_json, mock_get_combos, mock_ge
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_no_requirements_bypasses_wildcard(
     mock_get_json, mock_get_combos, mock_get_json_status, cdh
 ):
@@ -732,9 +756,9 @@ def test_get_data_no_requirements_bypasses_wildcard(
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_parent_geo_combinations")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_parent_geo_combinations")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_single_requirement_uses_wildcard(mock_get_json, mock_get_combos, mock_get_json_status, cdh):
     """
     Tests that a geo with a single requirement uses a wildcard for that
@@ -765,8 +789,8 @@ def test_get_data_single_requirement_uses_wildcard(mock_get_json, mock_get_combo
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url_with_status")
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url_with_status")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_get_data_include_names_adds_name_to_api_call(mock_get_json, mock_get_json_status, cdh):
     """
     Tests that get_data(include_names=True) correctly prepends 'NAME' to the
@@ -804,7 +828,7 @@ def test_get_data_include_names_adds_name_to_api_call(mock_get_json, mock_get_js
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_list_groups(mock_get, cdh):
     """Tests the list_groups method for correctness and filtering."""
     mock_product_response = Mock()
@@ -832,7 +856,7 @@ def test_list_groups(mock_get, cdh):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_set_groups(mock_get, cdh):
     """Tests the set_groups method."""
     mock_product_response = Mock()
@@ -861,7 +885,7 @@ def test_set_groups(mock_get, cdh):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_list_variables_with_group_filters(mock_get, cdh):
     """Tests the group filtering logic in list_variables."""
     mock_product_response = Mock()
@@ -902,7 +926,7 @@ def test_list_variables_with_group_filters(mock_get, cdh):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_describe_groups(mock_get, cdh, capsys):
     """Tests the describe_groups method for correct formatting and output."""
     mock_product_response = Mock()
@@ -954,7 +978,7 @@ def test_describe_groups(mock_get, cdh, capsys):
     ],
     ids=["include_attributes=True", "include_attributes=False"],
 )
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_get_data_handles_include_attributes(
     mock_get, cdh, include_flag, expected_vars_set
 ):
@@ -999,7 +1023,7 @@ def test_get_data_handles_include_attributes(
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.requests.get")
+@patch.object(helper_module.requests, "get")
 def test_get_data_handles_names_and_attributes_together(mock_get, cdh):
     """
     Tests that `get_data` correctly includes both NAME and attribute
@@ -1053,7 +1077,7 @@ def test_set_years_validation(cdh):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_list_geos_filtering(mock_get_json, cdh):
     """Tests listing geographies with filtering."""
     mock_get_json.side_effect = [
@@ -1068,7 +1092,7 @@ def test_list_geos_filtering(mock_get_json, cdh):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_set_geos_errors(mock_get_json, cdh, capsys):
     """Tests error handling in set_geos."""
     mock_get_json.return_value = SIMPLE_PRODUCTS_JSON
@@ -1086,7 +1110,7 @@ def test_set_geos_errors(mock_get_json, cdh, capsys):
 
 
 @pytest.mark.unit
-@patch("cendat.CenDatHelper.CenDatHelper._get_json_from_url")
+@patch.object(CenDatHelper, "_get_json_from_url")
 def test_describe_groups_output(mock_get_json, cdh, capsys):
     """Tests the output of describe_groups."""
     mock_get_json.side_effect = [

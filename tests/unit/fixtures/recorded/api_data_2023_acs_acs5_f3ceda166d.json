@@ -1,0 +1,32 @@
+{
+ "body": [
+  [
+   "B01001_001E",
+   "state",
+   "county"
+  ],
+  [
+   "185043",
+   "10",
+   "001"
+  ],
+  [
+   "573030",
+   "10",
+   "003"
+  ],
+  [
+   "247799",
+   "10",
+   "005"
+  ]
+ ],
+ "params": {
+  "for": "county:*",
+  "get": "B01001_001E",
+  "in": "state:10"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

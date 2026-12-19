@@ -1,3 +1,45 @@
 .env
 .venv
 client.py
+
+# --- Workspace memory & agent tooling (local only; never published) ---------
+CLAUDE.md
+HANDOFF.md
+PLAN.md
+NOTES.md
+DECISIONS.md
+NoteAttachments/
+reviews/
+tools/ringboard/
+ringboard.cmd
+ringboard.sh
+.claude/
+
+# --- Markdown policy: ignored by default -------------------------------------
+# Only markdown written for package users is tracked. Add an explicit
+# exception below when a new user-facing document is created.
+*.md
+!README.md
+!CHANGELOG.md
+!docs/*.md
+!docs/**/*.md
+
+# --- Python build output, caches and virtualenvs -----------------------------
+# Generated files; rebuilt on demand and never committed.
+__pycache__/
+*.py[cod]
+dist/
+build/
+*.egg-info/
+site/
+.cache/
+README_files/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+venv/
+benchmarks/results/

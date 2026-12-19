@@ -1,0 +1,162 @@
+{
+ "body": {
+  "currentVersion": 11.5,
+  "folders": [],
+  "services": [
+   {
+    "name": "TIGERweb/AIANNHA",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/CBSA",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Hydro",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Labels",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Legislative",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Places_CouSub_ConCity_SubMCD",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/PUMA_TAD_TAZ_UGA_ZCTA",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Region_Division",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/School",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Special_Land_Use_Areas",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/State_County",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2012",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2013",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2014",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2015",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2016",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2017",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2018",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2019",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2021",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2022",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2023",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2024",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2025",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ACS2026",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_Census2010",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_Census2020",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_CurrentBlocks",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_Current",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_ECON2012",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/tigerWMS_PhysicalFeatures",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Tracts_Blocks",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Transportation",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/TribalTracts",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/Urban",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/US_InternationalBoundary_Line",
+    "type": "MapServer"
+   },
+   {
+    "name": "TIGERweb/USLandmass",
+    "type": "MapServer"
+   }
+  ]
+ },
+ "params": {
+  "f": "pjson"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb"
+}

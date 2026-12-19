@@ -1,0 +1,313 @@
+{
+ "body": {
+  "@context": "https://project-open-data.cio.gov/v1.1/schema/catalog.jsonld",
+  "@id": "https://api.census.gov/data.json",
+  "@type": "Catalog",
+  "conformsTo": {
+   "@id": "https://project-open-data.cio.gov/v1.1/schema",
+   "@type": "Standard"
+  },
+  "dataset": [
+   {
+    "@type": "Dataset",
+    "bureauCode": [
+     "006:07"
+    ],
+    "c_dataset": [
+     "dec",
+     "dhc"
+    ],
+    "c_examplesLink": "https://api.census.gov/data/2020/dec/dhc/examples.json",
+    "c_geographyLink": "https://api.census.gov/data/2020/dec/dhc/geography.json",
+    "c_groupsLink": "https://api.census.gov/data/2020/dec/dhc/groups.json",
+    "c_isAggregate": true,
+    "c_isAvailable": true,
+    "c_isCube": true,
+    "c_sorts_url": "https://api.census.gov/data/2020/dec/dhc/sorts.json",
+    "c_tagsLink": "https://api.census.gov/data/2020/dec/dhc/tags.json",
+    "c_variablesLink": "https://api.census.gov/data/2020/dec/dhc/variables.json",
+    "c_vintage": 2020,
+    "contactPoint": {
+     "fn": "Census Bureau Call Center",
+     "hasEmail": "mailto:pio@census.gov"
+    },
+    "description": "This product will include topics such as age, sex, race, Hispanic or Latino origin, household type, family type, relationship to householder, group quarters population, housing occupancy and housing tenure. Some tables will be iterated by race and ethnicity.",
+    "distribution": [
+     {
+      "@type": "dcat:Distribution",
+      "accessURL": "https://api.census.gov/data/2020/dec/dhc",
+      "description": "API endpoint",
+      "format": "API",
+      "mediaType": "application/json",
+      "title": "API endpoint"
+     }
+    ],
+    "identifier": "https://api.census.gov/data/id/DECENNIALDHC2020",
+    "keyword": [
+     "census"
+    ],
+    "license": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modified": "2022-09-16 00:00:00.0",
+    "programCode": [
+     "006:004"
+    ],
+    "publisher": {
+     "@type": "org:Organization",
+     "name": "U.S. Census Bureau",
+     "subOrganizationOf": {
+      "@type": "org:Organization",
+      "name": "U.S. Department Of Commerce",
+      "subOrganizationOf": {
+       "@type": "org:Organization",
+       "name": "U.S. Government"
+      }
+     }
+    },
+    "references": [
+     "https://www.census.gov/developers/"
+    ],
+    "rights": "public",
+    "spatial": [
+     {
+      "@type": "Location",
+      "description": "United States"
+     }
+    ],
+    "temporal": [
+     {
+      "@type": "PeriodOfTime",
+      "description": "2020/2020"
+     }
+    ],
+    "title": "Decennial Census: Demographic and Housing Characteristics"
+   },
+   {
+    "@type": "Dataset",
+    "bureauCode": [
+     "006:07"
+    ],
+    "c_dataset": [
+     "acs",
+     "acs1",
+     "pums"
+    ],
+    "c_examplesLink": "https://api.census.gov/data/2022/acs/acs1/pums/examples.json",
+    "c_geographyLink": "https://api.census.gov/data/2022/acs/acs1/pums/geography.json",
+    "c_groupsLink": "https://api.census.gov/data/2022/acs/acs1/pums/groups.json",
+    "c_isAvailable": true,
+    "c_isCube": true,
+    "c_isMicrodata": true,
+    "c_sorts_url": "https://api.census.gov/data/2022/acs/acs1/pums/sorts.json",
+    "c_tagsLink": "https://api.census.gov/data/2022/acs/acs1/pums/tags.json",
+    "c_variablesLink": "https://api.census.gov/data/2022/acs/acs1/pums/variables.json",
+    "c_vintage": 2022,
+    "contactPoint": {
+     "fn": "American Community Survey Office",
+     "hasEmail": "mailto:acso.users.support@census.gov"
+    },
+    "description": "The American Community Survey (ACS) Public Use Microdata Sample (PUMS) contains a sample of responses to the ACS. The ACS PUMS dataset includes variables for nearly every question on the survey, as well as many new variables that were derived after the fact from multiple survey responses (such as poverty status). Each record in the file represents a single person, or, in the household-level dataset, a single housing unit. In the person-level file, individuals are organized into households, making possible the study of people within the contexts of their families and other household members. Individuals living in Group Quarters, such as nursing facilities or college facilities, are also included on the person file. ACS PUMS data are available at the nation, state, and Public Use Microdata Area (PUMA) levels. PUMAs are special non-overlapping areas that partition each state into contiguous geographic units containing roughly 100,000 people each. ACS PUMS files for an individual year, such as 2022, contain data on approximately one percent of the United States population.",
+    "distribution": [
+     {
+      "@type": "dcat:Distribution",
+      "accessURL": "https://api.census.gov/data/2022/acs/acs1/pums",
+      "description": "API endpoint",
+      "format": "API",
+      "mediaType": "application/json",
+      "title": "API endpoint"
+     }
+    ],
+    "identifier": "https://api.census.gov/data/id/ACSPUMS1Y2022",
+    "keyword": [
+     "census"
+    ],
+    "license": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modified": "2023-06-08 10:03:42.0",
+    "programCode": [
+     "006:004"
+    ],
+    "publisher": {
+     "@type": "org:Organization",
+     "name": "U.S. Census Bureau",
+     "subOrganizationOf": {
+      "@type": "org:Organization",
+      "name": "U.S. Department Of Commerce",
+      "subOrganizationOf": {
+       "@type": "org:Organization",
+       "name": "U.S. Government"
+      }
+     }
+    },
+    "references": [
+     "https://www.census.gov/developers/"
+    ],
+    "rights": "public",
+    "spatial": [
+     {
+      "@type": "Location",
+      "description": "US"
+     }
+    ],
+    "temporal": [
+     {
+      "@type": "PeriodOfTime",
+      "description": "2022/2022"
+     }
+    ],
+    "title": "2022 American Community Survey: 1-Year Estimates - Public Use Microdata Sample"
+   },
+   {
+    "@type": "Dataset",
+    "bureauCode": [
+     "006:07"
+    ],
+    "c_dataset": [
+     "acs",
+     "acs5"
+    ],
+    "c_examplesLink": "https://api.census.gov/data/2022/acs/acs5/examples.json",
+    "c_geographyLink": "https://api.census.gov/data/2022/acs/acs5/geography.json",
+    "c_groupsLink": "https://api.census.gov/data/2022/acs/acs5/groups.json",
+    "c_isAggregate": true,
+    "c_isAvailable": true,
+    "c_isCube": true,
+    "c_sorts_url": "https://api.census.gov/data/2022/acs/acs5/sorts.json",
+    "c_tagsLink": "https://api.census.gov/data/2022/acs/acs5/tags.json",
+    "c_variablesLink": "https://api.census.gov/data/2022/acs/acs5/variables.json",
+    "c_vintage": 2022,
+    "contactPoint": {
+     "fn": "American Community Survey Office",
+     "hasEmail": "mailto:acso.users.support@census.gov"
+    },
+    "description": "The American Community Survey (ACS) is an ongoing survey that provides data every year -- giving communities the current information they need to plan investments and services. The ACS covers a broad range of topics about social, economic, demographic, and housing characteristics of the U.S. population. Summary files include the following geographies: nation, all states (including DC and Puerto Rico), all metropolitan areas, all congressional districts, all counties, all places, and all tracts and block groups. Summary files contain the most detailed cross-tabulations, many of which are published down to block groups. The data are population and housing counts. There are over 64,000 variables in this dataset.",
+    "distribution": [
+     {
+      "@type": "dcat:Distribution",
+      "accessURL": "https://api.census.gov/data/2022/acs/acs5",
+      "description": "API endpoint",
+      "format": "API",
+      "mediaType": "application/json",
+      "title": "API endpoint"
+     }
+    ],
+    "identifier": "https://api.census.gov/data/id/ACSDT5Y2022",
+    "keyword": [
+     "census"
+    ],
+    "license": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modified": "2023-09-05 12:01:39.0",
+    "programCode": [
+     "006:004"
+    ],
+    "publisher": {
+     "@type": "org:Organization",
+     "name": "U.S. Census Bureau",
+     "subOrganizationOf": {
+      "@type": "org:Organization",
+      "name": "U.S. Department Of Commerce",
+      "subOrganizationOf": {
+       "@type": "org:Organization",
+       "name": "U.S. Government"
+      }
+     }
+    },
+    "references": [
+     "https://www.census.gov/developers/"
+    ],
+    "rights": "public",
+    "spatial": [
+     {
+      "@type": "Location",
+      "description": "US"
+     }
+    ],
+    "temporal": [
+     {
+      "@type": "PeriodOfTime",
+      "description": "2022/2022"
+     }
+    ],
+    "title": "American Community Survey: 5-Year Estimates: Detailed Tables 5-Year"
+   },
+   {
+    "@type": "Dataset",
+    "bureauCode": [
+     "006:07"
+    ],
+    "c_dataset": [
+     "acs",
+     "acs5"
+    ],
+    "c_examplesLink": "https://api.census.gov/data/2023/acs/acs5/examples.json",
+    "c_geographyLink": "https://api.census.gov/data/2023/acs/acs5/geography.json",
+    "c_groupsLink": "https://api.census.gov/data/2023/acs/acs5/groups.json",
+    "c_isAggregate": true,
+    "c_isAvailable": true,
+    "c_isCube": true,
+    "c_sorts_url": "https://api.census.gov/data/2023/acs/acs5/sorts.json",
+    "c_tagsLink": "https://api.census.gov/data/2023/acs/acs5/tags.json",
+    "c_variablesLink": "https://api.census.gov/data/2023/acs/acs5/variables.json",
+    "c_vintage": 2023,
+    "contactPoint": {
+     "fn": "American Community Survey Office",
+     "hasEmail": "mailto:acso.users.support@census.gov"
+    },
+    "description": "The American Community Survey (ACS) is an ongoing survey that provides data every year -- giving communities the current information they need to plan investments and services. The ACS covers a broad range of topics about social, economic, demographic, and housing characteristics of the U.S. population. Summary files include the following geographies: nation, all states (including DC and Puerto Rico), all metropolitan areas, all congressional districts, all counties, all places, and all tracts and block groups. Summary files contain the most detailed cross-tabulations, many of which are published down to block groups. The data are population and housing counts. There are over 64,000 variables in this dataset.",
+    "distribution": [
+     {
+      "@type": "dcat:Distribution",
+      "accessURL": "https://api.census.gov/data/2023/acs/acs5",
+      "description": "API endpoint",
+      "format": "API",
+      "mediaType": "application/json",
+      "title": "API endpoint"
+     }
+    ],
+    "identifier": "https://api.census.gov/data/id/ACSDT5Y2023",
+    "keyword": [
+     "census"
+    ],
+    "license": "https://creativecommons.org/publicdomain/zero/1.0/",
+    "modified": "2024-09-06 17:27:47.0",
+    "programCode": [
+     "006:004"
+    ],
+    "publisher": {
+     "@type": "org:Organization",
+     "name": "U.S. Census Bureau",
+     "subOrganizationOf": {
+      "@type": "org:Organization",
+      "name": "U.S. Department Of Commerce",
+      "subOrganizationOf": {
+       "@type": "org:Organization",
+       "name": "U.S. Government"
+      }
+     }
+    },
+    "references": [
+     "https://www.census.gov/developers/"
+    ],
+    "rights": "public",
+    "spatial": [
+     {
+      "@type": "Location",
+      "description": "US"
+     }
+    ],
+    "temporal": [
+     {
+      "@type": "PeriodOfTime",
+      "description": "2023/2023"
+     }
+    ],
+    "title": "ACS 5-Year Detailed Tables"
+   }
+  ],
+  "describedBy": "https://project-open-data.cio.gov/v1.1/schema/catalog.json",
+  "homepage": "https://www.census.gov/developer/"
+ },
+ "note": "trimmed to the test products",
+ "params": {},
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data.json"
+}

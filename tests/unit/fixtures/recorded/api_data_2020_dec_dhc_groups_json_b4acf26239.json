@@ -1,0 +1,17 @@
+{
+ "body": {
+  "groups": [
+   {
+    "description": "HOUSEHOLD SIZE",
+    "name": "H9",
+    "universe ": "Occupied housing units",
+    "variables": "https://api.census.gov/data/2020/dec/dhc/groups/H9.json"
+   }
+  ]
+ },
+ "note": "trimmed",
+ "params": {},
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2020/dec/dhc/groups.json"
+}
