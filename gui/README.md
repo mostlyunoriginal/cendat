@@ -83,10 +83,13 @@ window, fetch and export steps succeeded. An unavailable keychain is reported
 (`"status": "timed_out"`, with the `operation` it was waiting on), or an error; none of
 these fails the run. The report never contains the throwaway value.
 
-A smoke run cannot hang: after 90 seconds (a normal run takes under 10)
-`faulthandler` prints every thread's stack to stderr (to `<report>.hang.txt` when the
-build has no stderr, as a windowed Windows build does) and ends the process, and once
-the report is written the process ends at once, whatever threads are still blocked.
+A smoke run cannot hang: after 90 seconds (a normal run takes under 10) a watchdog
+prints every thread's stack to stderr (to `<report>.hang.txt` when the build has no
+stderr, as a windowed Windows build does) and exits with status **86**, which no other
+outcome uses; once the report is written the process ends at once, whatever threads
+are still blocked. Smoke mode also prints a timestamped line to stderr before and after
+each step, and the report records each step's `step_seconds`, the window step's
+`qt_import_seconds` and `written_at`. Qt is loaded only by the window step.
 `packaging/run_smoke.py` prints the app's output and any hang dump.
 
 Use it to check a downloaded build on a real machine: run the packaged executable with

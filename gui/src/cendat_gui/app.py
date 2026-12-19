@@ -45,15 +45,15 @@ def main(argv: list[str] | None = None) -> int:
 def run_smoke_process(report: str, real_stderr: bool) -> None:
     """Run the smoke checks and end the process; never returns.
 
-    A hang is bounded: after HANG_LIMIT seconds faulthandler prints every
-    thread's stack (to stderr, or to <report>.hang.txt when the build has no
-    stderr) and ends the process. The process ends with os._exit once the
-    report is written, so no abandoned thread (a blocked read or keychain
-    call) and no interpreter or Qt teardown can keep it alive.
+    Progress lines go to stderr. A hang is bounded by a Watchdog: after
+    HANG_LIMIT seconds it prints every thread's stack (to stderr, or to
+    <report>.hang.txt when the build has no stderr) and exits with status
+    WATCHDOG_EXIT. Once the report is written the process ends with os._exit,
+    so no abandoned thread (a blocked read or keychain call) and no
+    interpreter or Qt teardown can keep it alive.
     """
-    import faulthandler
-
-    from .smoke import HANG_LIMIT, run_smoke
+    from .smoke import HANG_LIMIT, run_smoke, stderr_tracer
+    from .watchdog import Watchdog
 
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     hang_file = None
@@ -62,15 +62,18 @@ def run_smoke_process(report: str, real_stderr: bool) -> None:
     else:
         hang_file = open(f"{report}.hang.txt", "w", encoding="utf-8")  # noqa: SIM115
         target = hang_file
-    faulthandler.dump_traceback_later(HANG_LIMIT, exit=True, file=target)
+    watchdog = Watchdog(HANG_LIMIT, file=target).start()
+    trace = stderr_tracer()
+    trace(f"--smoke: start ({APP_NAME} {__version__}, watchdog {HANG_LIMIT:g} s)")
     try:
-        code = run_smoke(report)
+        code = run_smoke(report, trace=trace)
     except BaseException:  # noqa: BLE001 - report it, then still end the process
         import traceback
 
         traceback.print_exc()
         code = 2
-    faulthandler.cancel_dump_traceback_later()
+    watchdog.stop()
+    trace(f"--smoke: exiting with status {code}")
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.flush()

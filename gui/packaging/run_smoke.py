@@ -26,6 +26,7 @@ from pathlib import Path
 
 NAME = "cendat"
 REQUIRED = ("window", "fetch", "export")
+WATCHDOG_EXIT = 86  # cendat_gui.watchdog.WATCHDOG_EXIT: the app's hang guard fired
 
 
 def log(message: str) -> None:
@@ -116,8 +117,8 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"executable not found after unpacking: {exe}")
         log(f"running {exe} --smoke {report_path}")
         # subprocess waits for a windowed (GUI-subsystem) .exe as well.
-        # The app's own hang guard (faulthandler, 90 s) prints every thread's
-        # stack and ends it; this timeout is only the last resort.
+        # The app's own watchdog (90 s) prints every thread's stack and exits
+        # with WATCHDOG_EXIT; this timeout is only the last resort.
         output = ""
         try:
             completed = subprocess.run(
@@ -127,13 +128,15 @@ def main(argv: list[str] | None = None) -> int:
             returncode = completed.returncode
             output = (completed.stdout or "") + (completed.stderr or "")
             log(f"exit status {returncode}")
+            if returncode == WATCHDOG_EXIT:
+                problems.append("the app hung: its watchdog dumped every thread's stack (see the app output)")
         except subprocess.TimeoutExpired as exc:  # subprocess.run kills the app first
             problems.append(f"the app did not exit within {args.timeout:g} s")
             output = _text(exc.stdout) + _text(exc.stderr)
         _print_block("app output (stdout and stderr)", output)
         hang_file = Path(f"{report_path}.hang.txt")
         if hang_file.is_file():
-            problems.append("the app hung; faulthandler dumped its threads")
+            problems.append("the app hung: its watchdog dumped every thread's stack (see the hang dump)")
             _print_block(f"hang dump {hang_file.name}", hang_file.read_text(encoding="utf-8", errors="replace"))
 
     if report_path.is_file():
@@ -142,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         problems += check(report)
     else:
         problems.append("no report was written")
-    if returncode not in (0, None):
+    if returncode not in (0, None, WATCHDOG_EXIT):
         problems.append(f"the app exited with status {returncode}")
     for problem in problems:
         log(f"FAIL: {problem}")

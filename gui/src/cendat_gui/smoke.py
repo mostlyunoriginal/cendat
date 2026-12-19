@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -24,8 +25,9 @@ from .fetch import FetchJob
 from .keychain import Keychain, KeychainTimedOut, KeychainUnavailable
 
 FETCH_TIME_LIMIT = 30.0
-# A hang anywhere in a smoke run dumps every thread's stack and ends the
-# process after this long; a normal run takes well under 10 seconds.
+# A hang anywhere in a --smoke run dumps every thread's stack and ends the
+# process (status WATCHDOG_EXIT) after this long; a normal run takes well
+# under 10 seconds once Qt is loaded.
 HANG_LIMIT = 90.0
 REQUIRED_STEPS = ("window", "fetch", "export")
 
@@ -40,9 +42,12 @@ def _error(exc: BaseException, secret: str | None = None) -> dict[str, object]:
 def step_window() -> dict[str, object]:
     """Construct the main window without showing it (offscreen platform)."""
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    import_started = time.monotonic()
     from PySide6.QtWidgets import QApplication
 
     from .window import MainWindow, apply_dark_theme
+
+    qt_import_seconds = round(time.monotonic() - import_started, 3)
 
     app = QApplication.instance() or QApplication([info.APP_NAME])
     apply_dark_theme(app)
@@ -52,7 +57,7 @@ def step_window() -> dict[str, object]:
     window.close()
     window.deleteLater()
     app.processEvents()
-    return {"ok": True, "qt_platform": platform_name, "buttons": buttons}
+    return {"ok": True, "qt_platform": platform_name, "buttons": buttons, "qt_import_seconds": qt_import_seconds}
 
 
 def step_fetch(make_job: Callable[[], FetchJob]) -> dict[str, object]:
@@ -148,19 +153,42 @@ def step_export() -> dict[str, object]:
     return result
 
 
+Trace = Callable[[str], None]
+
+
+def stderr_tracer(stream=None) -> Trace:
+    """Timestamped progress lines: wall clock, and seconds since this tracer began."""
+    origin = time.monotonic()
+
+    def trace(message: str) -> None:
+        out = stream if stream is not None else sys.stderr
+        try:
+            out.write(f"[smoke {time.time():.3f} +{time.monotonic() - origin:6.2f}s] {message}\n")
+            out.flush()
+        except Exception:  # noqa: BLE001 - tracing must never break a run
+            pass
+
+    return trace
+
+
 def run_smoke(
     report_path: str | os.PathLike[str],
     *,
     make_job: Callable[[], FetchJob] | None = None,
     keychain: Keychain | None = None,
     window_step: Callable[[], dict[str, object]] | None = None,
+    trace: Trace | None = None,
 ) -> int:
+    """Run the steps, write the report, return the exit status.
+
+    Qt is imported only inside the real window step. The environment (which
+    reports the Qt version if Qt is loaded) is collected after the steps.
+    Each step records ``step_seconds``; ``written_at`` is the wall-clock time
+    just before the report is written.
+    """
+    note = trace or (lambda message: None)
     started = time.monotonic()
     report: dict[str, object] = {"smoke": True}
-    try:
-        report.update(info.environment())
-    except Exception as exc:  # noqa: BLE001
-        report["environment_error"] = _error(exc)
 
     steps: dict[str, dict[str, object]] = {}
     plan: list[tuple[str, Callable[[], dict[str, object]]]] = [
@@ -170,19 +198,31 @@ def run_smoke(
         ("export", step_export),
     ]
     for name, func in plan:
+        note(f"step {name}: start")
+        step_started = time.monotonic()
         try:
-            steps[name] = func()
+            result = func()
         except Exception as exc:  # noqa: BLE001
-            steps[name] = {**_error(exc), "where": _where(exc)}
+            result = {**_error(exc), "where": _where(exc)}
+        result["step_seconds"] = round(time.monotonic() - step_started, 3)
+        steps[name] = result
+        note(f"step {name}: {'ok' if result.get('ok') else result.get('status') or result.get('error')}"
+             f" in {result['step_seconds']:.2f} s")
+    try:
+        report.update(info.environment())
+    except Exception as exc:  # noqa: BLE001
+        report["environment_error"] = _error(exc)
     report["steps"] = steps
     passed = all(steps.get(name, {}).get("ok") is True for name in REQUIRED_STEPS)
     report["required_steps"] = list(REQUIRED_STEPS)
     report["passed"] = passed
     report["seconds"] = round(time.monotonic() - started, 3)
+    report["written_at"] = round(time.time(), 3)
 
     path = Path(report_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    note(f"report written: {path.name} (passed: {passed})")
     return 0 if passed else 1
 
 

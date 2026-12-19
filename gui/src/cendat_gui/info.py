@@ -1,6 +1,6 @@
 """Facts about the running app, for the window and the smoke report.
 
-Importing this module does not import Qt; ``qt_versions`` does, lazily.
+Nothing here imports Qt; ``qt_versions`` reports it only once it is loaded.
 """
 
 from __future__ import annotations
@@ -27,6 +27,10 @@ def platform_name() -> str:
 
 
 def qt_versions() -> dict[str, str]:
+    """Versions of the loaded Qt. Never imports Qt itself: smoke runs and the
+    plain modules must not pay for loading it."""
+    if "PySide6" not in sys.modules:
+        return {"pyside6": "not loaded", "qt": "not loaded"}
     try:
         import PySide6
         from PySide6 import QtCore
