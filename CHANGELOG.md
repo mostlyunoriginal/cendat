@@ -8,8 +8,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This release fixes defects in 0.8.1 and keeps the same public API:
 every method and its signature is unchanged from 0.8.1.
 It is a minor release, not a patch, because a number of behaviors change.
-The changes are described under "Security", "Fixed" and "Changed".
-"Changed" lists what a script that worked on 0.8.1 may notice.
+The main changes are described under "Security", "Fixed" and "Changed".
+This changelog does not list every difference from 0.8.1:
+"Changed" lists what a script that worked on 0.8.1 is most likely to notice.
 Some results can differ from 0.8.1, because some queries that used to return
 wrong or incomplete data now report the problem instead.
 Read "Changed" before you upgrade a script that worked on 0.8.1.
@@ -25,7 +26,8 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   so a partly encoded copy is removed as well as a plain or fully encoded one.
   Every field of every failure record is cleaned, at any depth,
   for example inside a `within` dict in `params`, including inside a set.
-  A failure record holds only plain data: anything else in it is stored as text.
+  A failure record holds only text, `None`, and exact `bool`, `int` and `float` values:
+  anything else in it, a subclass of a number such as an `IntEnum` included, is stored as text.
   See "Known limitations" for what is not cleaned.
 - The API key is sent only to `https://api.census.gov`.
   Requests to other hosts, such as TIGERweb, never carry it.
@@ -67,8 +69,10 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   data rows. Each feature is now kept once per result set, matched by `GEOID`.
 - A request the API rejected, such as one naming an unknown variable,
   used to look like an empty result. It is now reported.
-  For an HTTP error that is not retried, such as HTTP 400, the reason includes the API's
-  message, shortened to one line of at most 300 characters.
+  For an HTTP error status other than a redirect and other than the retryable 429, 500, 502,
+  503 and 504, such as HTTP 400, the reason includes the API's message, shortened to one line
+  of at most 300 characters. A retryable status is reported without it, even with
+  `auto_retry=False`.
 - Data requests that still failed after the last retry were dropped without notice.
   They are now reported.
 - When only a few data requests in a batch failed with a server error, they were never retried.
@@ -78,7 +82,8 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   could be used as data or as an empty result. It is now reported, and none of its rows are used.
   See "Changed" for what makes a data reply usable.
 - A missing or invalid API key used to produce an empty result with no error.
-  It is now reported as a missing or invalid key, with advice on how to load one.
+  When the API redirects to its missing-key or invalid-key page, or marks its reply with its
+  key-error header, this is now reported as a missing or invalid key, with advice on how to load one.
   It is not retried.
 - A failed lookup of parent geographies meant some data calls were never made, without notice.
   It is now reported.
@@ -105,8 +110,10 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   products (only those of the selected groups, if any).
   A later argument-less call then set all of it instead of what you had listed.
   Setters now leave your listings as they were.
-- A `within` value with an unrecognized string or key ran as a nationwide query.
-  It is now rejected.
+- A `within` string other than `"us"` ran as a nationwide query for aggregate data
+  (for microdata, a scope that was not a dict was refused).
+  A `within` key that no selected level uses was ignored, so the query ran without that
+  restriction and with the others. Both are now rejected.
 - An empty or missing code in `within`, such as `{"county": ""}` or `{"county": None}`,
   and an empty `within` list could run as a wildcard or a nationwide query.
   They are now rejected.
@@ -132,8 +139,8 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   both are listed and set, as in 0.8.1.
 - With `include_geometry=True` and states selected, a nationwide query repeated the
   calls for every other selected geography level once per state. It no longer does.
-- With `include_geometry=True` and more than one `within` scope, every scope after the first
-  was planned one geography level deeper than the first.
+- With `include_geometry=True` and more than one `within` scope, each scope after the first
+  lost one more wildcard level, so later scopes could be planned deeper than the first.
   For example, with block groups selected and `within={"state": "44", "county": ["001", "007"]}`,
   county 001 took one data request and county 007 took 145, one per tract,
   with a TIGERweb request for each. Every scope is now planned as the first one is.
@@ -196,10 +203,12 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   When `get_data` stops before fetching (it refused to run, nothing could be planned,
   `preview_only=True`, or a needed package is missing), or when fetching fails as a whole,
   it returns an empty response carrying the failures, with or without `in_place=True`.
-- When a run is incomplete, `get_data` prints one line per distinct reason, with a count
-  (at most eight; the rest are counted on one line), then one line for each result set
-  whose geometry is incomplete, and ends with a line saying that the result is incomplete.
-- Setters now name the values they did not recognize.
+- When a run is incomplete, `get_data` prints one line per distinct stage and reason,
+  with a count and a few examples (at most eight; the rest are counted on one line),
+  then one line for each result set whose geometry is incomplete, and ends with a line
+  saying that the result is incomplete and giving the number of failure records.
+- `set_geos`, `set_groups` and `set_variables` now name the values they did not recognize,
+  as `set_products` already did.
   For example, `set_variables(["B01001_001E", "TYPO"])` sets the known variable
   and warns that `'TYPO'` was not found.
 
@@ -234,7 +243,8 @@ if not response.complete:
   so a long tuple makes many more requests.
 - `get_data` refuses to run after a failed `set_products`, `set_geos`, `set_groups`
   or `set_variables` call, including one that raised an exception.
-  It prints why and returns an empty, incomplete response.
+  It prints why and returns an empty, incomplete response, whose failures name only the
+  failed setter.
   - A failed setter also clears its own selection and the selections that depend on it.
     A failed `set_products` clears the products, geographies, groups and variables.
     A failed `set_groups` clears the groups and variables.
@@ -256,7 +266,7 @@ if not response.complete:
     A listing of variables applies under the same condition and, while groups are selected,
     only if the group of each of its variables has the name of a selected group,
     for any of the selected products. This is how `list_variables` itself filters by
-    the selected groups, so a listing just made always applies.
+    the selected groups, so a listing just made under the selected groups applies.
     With no group selected, any listing of variables for the selected products applies.
   - An argument-less setter refuses a listing that does not apply, and says so, such as
     ``❌ Error: The last `list_variables` result was made under a different product or group selection. Run `list_variables` again.``
@@ -265,7 +275,8 @@ if not response.complete:
     A `list_...` call that fails, raises, or is given an invalid pattern or `match_in`
     empties its listing. (`list_products` checks `match_in` only when patterns are given.)
 - A name given to a setter that matches nothing, such as a misspelled variable,
-  is still skipped with a warning when other names given in the same call match.
+  is still skipped when other names given in the same call match, now with a warning from
+  every setter (see "Added").
   Each later `get_data` now also records it as a failure of kind `unknown_name`,
   so the result is marked incomplete.
   This lasts until that setter succeeds again with every name matched,
@@ -273,6 +284,9 @@ if not response.complete:
   (for `set_variables`, a successful `set_groups` also ends it).
   If no name given to a setter matches, the setter fails, and `get_data` refuses to run
   (see above).
+  A name that the variable metadata lists only as an attribute of another variable,
+  such as a margin of error `B01001_001M`, counts as not found, although
+  `include_attributes=True` requests that column.
 - Names given to a setter are text. An item that is not, such as a number or a dict
   returned by a `list_...` method, is treated as a name that was not found: it is skipped,
   with a warning that names are text, and recorded as `unknown_name`.
@@ -296,7 +310,8 @@ if not response.complete:
     `set_variables()` with no argument.
   - Metadata that cannot be fetched while you only browse with `list_...`
     does not by itself mark a later result incomplete.
-- A `within` string other than `"us"` is rejected, where 0.8.1 ran it as a nationwide query.
+- A `within` string other than `"us"` is rejected, where 0.8.1 ran it as a nationwide query
+  for aggregate data.
   `"us"` is now accepted in any case, such as `"US"`.
 - A `within` key that does not apply to any selected geography level is rejected,
   where 0.8.1 ignored it and ran a broader query.
@@ -331,8 +346,10 @@ if not response.complete:
   result set is dropped. A line says how many, such as
   ``ℹ️ Dropped 3 duplicate rows: overlapping `within` clauses returned the same geography more than once.``
   Microdata is never de-duplicated.
-- With `include_attributes=True`, attribute columns are requested in sorted order.
-  The column order is now the same on every run, but it may differ from what you saw before.
+- With `include_attributes=True`, attribute columns are requested in sorted order,
+  which may differ from what you saw before.
+  The column order of a result set follows the first reply used; later replies are
+  realigned to it.
 - With `auto_retry=True`, the default, data requests and TIGERweb geometry requests that fail
   with a retryable error (HTTP 429, 500, 502, 503 and 504, and connection errors) are retried
   in batch passes, up to `max_retries` times, whatever share of the batch failed.
@@ -350,7 +367,9 @@ if not response.complete:
   `HTTP 503 server error; retries exhausted: sent 4 times over 4 batch passes`.
   A request that was retried and then failed for a reason that is not retried,
   such as HTTP 400, has a reason ending in `; sent 2 times`.
-  A reply that arrived but failed the checks below does not say how often its request was sent.
+  Only data and geometry requests carry these counts. A reply that arrived but failed
+  the checks below, the lookup of parent geographies, metadata requests and the TIGERweb lists
+  of map servers and layers do not say how often they were sent.
 - A data reply is used only if it is an HTTP 200 JSON table that holds what was asked for:
   - a header row of column names, and rows as long as the header;
   - every column the query named, including `NAME` and `GEO_ID` when they are requested
@@ -378,7 +397,8 @@ if not response.complete:
 - Geometry is checked against the count TIGERweb reports.
   A count that is not a non-negative integer, or fewer distinct features than counted,
   is reported. The geometry received is still returned.
-  No geometry problem discards the data.
+  No geometry problem discards the data. As in 0.8.1, `include_geometry=True` without
+  GeoPandas and pandas installed stops before anything is fetched.
 - A geometry feature with no `GEOID`, or with no geometry, is not stored.
   Geometry counts as complete only when every data row has a feature.
   For each result set whose geometry was planned and fetched, if any data row has none,
@@ -386,6 +406,7 @@ if not response.complete:
   alongside any failures of single geometry requests, and is printed last. The data is kept.
 - With `include_geometry=True`, a scope whose `within` names a level TIGERweb cannot
   filter by, or a code that fails the check under "Security", gets no geometry.
+  Only the keys that apply to the level being fetched count.
   This is reported, and the data for that scope is still fetched.
 - Product titles end in the short path again, such as `(2023/acs/acs5)`.
   If you changed a pattern to match the full URL on 0.8.1, change it back.
@@ -406,9 +427,12 @@ if not response.complete:
   and geometry that arrived incomplete or does not cover every data row.
   The data that could be fetched is still returned.
 - A query for which no parameters or API calls could be built now returns a response
-  whose `failures` names the reason.
-- `n_calls` is `0` after a `get_data` call that was refused or planned no API calls.
-  In 0.8.1 it kept the count of an earlier run.
+  whose `failures` names the reason, unless the API confirmed that the scope holds no
+  geographies (see above).
+- `n_calls` is `0` after a `get_data` call that was refused after a failed setter or planned
+  no API calls. In 0.8.1 it kept the count of an earlier run.
+  A call refused as `reentrant_call` leaves the helper's `n_calls` and `failures`
+  as the running call sets them.
 - `get_data` calls on one helper run one at a time.
   A call made from another thread while one is running waits for it to finish
   (see "Known limitations" for a case where it waits forever).
@@ -430,11 +454,17 @@ if not response.complete:
 - `cendat` requires `requests` 2.27 or later. 0.8.1 declared no minimum.
 - Building `cendat` from its source distribution needs `hatchling` 1.19 or later.
   `pip` fetches it for you.
+- With `include_geometry=True`, a result set for which TIGERweb returned no features
+  holds an empty GeoDataFrame under `geometry`, where 0.8.1 could leave the key out.
+- The private request methods no longer add the key to the parameter dict they are given:
+  they send a copy, from which a `key` entry is dropped; the helper's own key is added
+  only for `https://api.census.gov`.
 - Private methods (names starting with `_`) changed. A subclass that overrides one may
   need updating: for example, `_data_fetching` takes a new keyword argument, `dedupe_rows`.
 - For packagers and contributors:
   - The source distribution holds only the package, the offline unit tests with their
-    recorded replies, `pytest.ini`, `README.md`, `LICENSE` and `CHANGELOG.md`.
+    recorded replies and `tests/conftest.py`, `pytest.ini`, `pyproject.toml`, `PKG-INFO`,
+    `.gitignore`, `README.md`, `LICENSE` and `CHANGELOG.md`.
     0.8.1's held the whole repository, including the documentation and its built site.
   - `requirements.txt` and `requirements.in` are gone. Development dependencies are
     dependency groups in `pyproject.toml`: `test`, `docs`, `release`, `lint`,
@@ -487,7 +517,9 @@ These defects are known and are not fixed in 0.9.0.
 - `tabulate()` on the pandas backend leaves rows with a missing group value out of the table
   but keeps them in the totals, so percentages may not add up to 100.
   The Polars backend keeps those rows as their own group.
-- `destring=True` treats zero-padded codes inconsistently:
+- `destring=True` converts the selected variables, their attributes and a group's columns
+  (not geography columns such as `state`) by Python's literal rules,
+  so zero-padded codes come out inconsistently:
   `"10"` becomes the number `10`, `"000"` becomes `0`, but `"01"` stays text.
   Pass `schema_overrides` (Polars) or `dtypes` (pandas) to fix the type of code columns.
 - Converting a response to a DataFrame can change the raw result stored on the response:
@@ -516,7 +548,7 @@ These defects are known and are not fixed in 0.9.0.
 - Connection errors and timeouts are retried up to 3 times inside each request,
   in addition to the batch retries. A request can therefore be sent more times than
   `max_retries` suggests: up to 4 times in each batch pass.
-  The messages and failure reasons state the real number.
+  For data and geometry requests, the messages and failure reasons state the real number.
 - `load_key(None)` and `load_key("")` print a warning but do not clear a key loaded earlier.
   That key is still sent. To stop using it, create a new `CenDatHelper`.
 - `get_data` waits for another `get_data` on the same helper, but `list_...` and `set_...`
@@ -532,7 +564,8 @@ These defects are known and are not fixed in 0.9.0.
   in the 2022 geography metadata and not in 2023, is fetched only where it exists.
   No failure is recorded as long as each product contributes something to the query.
 - A helper pickled with 0.8.1 cannot be used after it is restored with 0.9.0:
-  its methods raise `AttributeError`. Create a new `CenDatHelper`.
+  apart from `list_products` and `load_key`, its methods raise `AttributeError`.
+  Create a new `CenDatHelper`.
 - `tabulate()` with a `where` condition naming a column that one of the result sets lacks
   raises `KeyError`. This can happen when different products are selected.
   This is the same in 0.8.1.
