@@ -114,8 +114,22 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   with counties selected, was sent as Python text, `state:('06', '08')`.
   A tuple now behaves like the same list (see "Changed").
 - Repeated codes in `within`, such as `{"state": ["08", "08"]}`, returned duplicate rows.
-  Each distinct `within` clause is now planned once,
-  and identical data requests for the same product and summary level are sent once.
+  Each distinct `within` clause is now planned once, and when planning produces the same
+  data request twice for one parameter set (a product, a summary level, and its variables
+  or group), it is sent once.
+  Parameter sets themselves are not compared: no two are alike, because a selection
+  holds each product, level, group and variable once (see the next entry).
+- A product, geography level, group or variable given twice to a setter, or listed twice,
+  was selected twice. For example, `set_products([title, title])` selected the product twice,
+  a later `list_geos()` listed each of its levels twice, and an argument-less `set_geos()`
+  then built two identical parameter sets: every row was fetched and returned twice,
+  and the result looked complete.
+  A selection now holds each product once (by URL), and each level, group and variable
+  once per product, keeping the first occurrence and the order given.
+  A listing likewise holds each item once. A name given twice is not an error.
+  Two geography levels of one product that share a summary-level code but differ in name
+  or in the levels they require, as some products' metadata has, are different levels:
+  both are listed and set, as in 0.8.1.
 - With `include_geometry=True` and states selected, a nationwide query repeated the
   calls for every other selected geography level once per state. It no longer does.
 - With `include_geometry=True` and more than one `within` scope, every scope after the first
@@ -171,8 +185,9 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
     - `name_not_in_product`: a name given explicitly to `set_variables` is not in one of the
       selected products that otherwise contributes to the query, so that product's rows
       lack the column.
-    - `reentrant_call`: `get_data` was called from inside a running `get_data`
-      on the same helper, and refused.
+    - `reentrant_call`: `get_data` was called from inside a running `get_data`,
+      on the same helper or on another helper that was running a `get_data` of its own,
+      and refused.
   - `kind` is `exception` for an unexpected error.
 - `CenDatResponse.complete`: `True` only when `failures` is empty.
 - `CenDatHelper.failures`: the failures of the last `get_data` run.
@@ -239,7 +254,9 @@ if not response.complete:
   - A listing of geographies or groups applies while the same products are selected,
     in any order.
     A listing of variables applies under the same condition and, while groups are selected,
-    only if each of its variables belongs to a selected group of its own product.
+    only if the group of each of its variables has the name of a selected group,
+    for any of the selected products. This is how `list_variables` itself filters by
+    the selected groups, so a listing just made always applies.
     With no group selected, any listing of variables for the selected products applies.
   - An argument-less setter refuses a listing that does not apply, and says so, such as
     ``❌ Error: The last `list_variables` result was made under a different product or group selection. Run `list_variables` again.``
@@ -256,6 +273,11 @@ if not response.complete:
   (for `set_variables`, a successful `set_groups` also ends it).
   If no name given to a setter matches, the setter fails, and `get_data` refuses to run
   (see above).
+- Names given to a setter are text. An item that is not, such as a number or a dict
+  returned by a `list_...` method, is treated as a name that was not found: it is skipped,
+  with a warning that names are text, and recorded as `unknown_name`.
+  For a dict, the warning says how to list names as text, such as
+  `list_variables(to_dicts=False)`. 0.8.1 also skipped such items, without saying why.
 - Completeness follows the selection: every selected product must contribute to the query.
   - A selected product that contributes nothing is recorded as `product_not_covered`,
     with the reason, and the result is marked incomplete.
@@ -297,6 +319,10 @@ if not response.complete:
   For example, with states and regions selected and `within={"state": "10"}`,
   the regions are returned for the whole country. This is not a failure.
   0.8.1 ignored the key for those levels without saying so.
+  Whether a key restricts a level is decided for each selected product and summary level,
+  as the requests are planned: a key restricts the level it names and the levels that require it.
+  When two selected levels share a name, the note names each with its summary level,
+  such as `county (summary level 050)`. One note is printed per key.
 - `within=[]` is rejected, because it names no scope. Use `"us"` for the whole country.
 - Repeated codes no longer repeat rows. If your script removed duplicates itself,
   or relied on the row count, check it.
@@ -386,7 +412,12 @@ if not response.complete:
 - `get_data` calls on one helper run one at a time.
   A call made from another thread while one is running waits for it to finish
   (see "Known limitations" for a case where it waits forever).
-  Different helpers never wait for each other.
+  Different helpers run side by side.
+- A `get_data` call made from inside a running `get_data` never waits.
+  On another helper that is idle, it runs. On another helper that is running a `get_data`
+  of its own, it is refused at once as `reentrant_call`.
+  So two helpers whose runs call each other, for example from overridden methods,
+  cannot wait for each other forever. 0.8.1 had no lock, and such calls ran side by side.
 - A `get_data` call made from inside a running `get_data` on the same helper,
   for example from a subclass that overrides a method, or from one of that run's
   worker threads, is refused at once instead of waiting for itself.
@@ -492,10 +523,11 @@ These defects are known and are not fixed in 0.9.0.
   calls, and `load_key`, made from another thread while `get_data` runs are not
   synchronized with it.
   Do not change a helper's selection while it is fetching data.
-- A `get_data` call made from a thread that the helper's own running `get_data` waits for,
+- A `get_data` call made from a thread that a running `get_data` waits for,
   such as a thread started and joined inside a callback or an overridden method,
-  waits forever. Only calls from the run's own thread and from its worker threads
-  are refused as `reentrant_call`.
+  counts as a call from an ordinary thread. On the running helper, it waits for the run
+  that is waiting for it, so both wait forever.
+  Only calls from a run's own thread and from its worker threads never wait.
 - A geography level that exists in only some of the selected products, such as a level
   in the 2022 geography metadata and not in 2023, is fetched only where it exists.
   No failure is recorded as long as each product contributes something to the query.

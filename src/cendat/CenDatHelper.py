@@ -102,10 +102,11 @@ def _redact_deep(value):
     """`value` as plain data with every string inside it redacted, at any
     depth: dict keys and values, and the items of lists, tuples, sets and
     frozensets (all stored as lists; a set's items in a stable order).
-    Numbers, booleans and None are returned as they are. A dict key that is
-    not a string is stored as its redacted `repr`, and so is any other
-    object, so a record never holds anything but plain data."""
-    if value is None or isinstance(value, (bool, int, float)):
+    None and exact `bool`, `int` and `float` values are returned as they
+    are. A dict key that is not a string is stored as its redacted `repr`,
+    and so is any other object, a subclass of a number (such as an IntEnum)
+    included, so a record never holds anything but plain data."""
+    if value is None or type(value) in (bool, int, float):
         return value
     if isinstance(value, str):
         return _redact(value)
@@ -119,6 +120,32 @@ def _redact_deep(value):
     if isinstance(value, (set, frozenset)):
         return [_redact_deep(v) for v in sorted(value, key=repr)]
     return _redact(repr(value))
+
+
+# What defines a geography level of a product: real metadata can give two
+# different levels the same summary-level code (geoLevelDisplay).
+_GEO_IDENTITY = ("url", "sumlev", "desc", "requires", "wildcard", "optionalWithWCFor")
+
+
+def _unique(items, *fields) -> List:
+    """`items` with each item kept once, the first occurrence, in order. Two
+    dicts are the same item when they agree on `fields` (such as the product
+    URL and the summary level); anything else is compared by identity."""
+    seen = set()
+    kept = []
+    for item in items:
+        if isinstance(item, dict):
+            key = ("dict",) + tuple(item.get(f) for f in fields)
+            try:
+                hash(key)
+            except TypeError:
+                key = ("text",) + tuple(_sort_text(item.get(f)) for f in fields)
+        else:
+            key = ("other", id(item))
+        if key not in seen:
+            seen.add(key)
+            kept.append(item)
+    return kept
 
 
 def _sort_text(value) -> str:
@@ -556,8 +583,9 @@ def _realign_order(header: List[str], schema: List[str]) -> Optional[List[int]]:
 # A listing of products can always be used. A listing of geographies, groups
 # or variables remembers the set of products it was made under and is used
 # only while the same set (by product URL, in any order) is selected; a
-# variables listing is used while groups are selected only if each of its
-# variables belongs to a selected group of its product. Otherwise an
+# variables listing is used while groups are selected only if the group of
+# each of its variables has the name of a selected group (as list_variables
+# filters). Otherwise an
 # argument-less setter refuses, so a listing can never be used stale.
 #
 # A setter that fails clears its own selection and the selections downstream
@@ -891,8 +919,8 @@ class CenDatHelper:
 
         A products listing always applies. Any other listing applies if it
         was made under the set of products selected now. A variables listing
-        must also, while groups are selected, hold only variables of a
-        selected group of their own product.
+        must also, while groups are selected, hold only variables whose group
+        name is the name of a selected group.
         """
         listing = getattr(self, cache, None)
         if not listing:
@@ -903,13 +931,10 @@ class CenDatHelper:
         if cache not in under or under[cache] != self._selection_key(cache):
             return []
         if cache == "_filtered_variables_cache" and self.groups:
-            selected = {
-                (g.get("url"), g.get("name")) for g in self.groups if isinstance(g, dict)
-            }
-            if not all(
-                isinstance(v, dict) and (v.get("url"), v.get("group")) in selected
-                for v in listing
-            ):
+            # By group name, exactly as list_variables filters by the
+            # selected groups.
+            selected = {g.get("name") for g in self.groups if isinstance(g, dict)}
+            if not all(isinstance(v, dict) and v.get("group") in selected for v in listing):
                 return []
         return listing
 
@@ -1003,6 +1028,50 @@ class CenDatHelper:
         }
         return None
 
+    def _remember_shared_names(self, url, fips) -> None:
+        """Record which names more than one summary level of product `url`
+        uses, from its geography metadata `fips`: an explicit target on such
+        a level needs care (see _get_data)."""
+        levels_by_name = defaultdict(set)
+        for geo_info in fips:
+            if (
+                isinstance(geo_info, dict)
+                and isinstance(geo_info.get("name"), str)
+                and geo_info.get("geoLevelDisplay")
+            ):
+                levels_by_name[geo_info["name"]].add(str(geo_info["geoLevelDisplay"]))
+        if not isinstance(getattr(self, "_shared_level_names", None), dict):
+            self._shared_level_names = {}
+        self._shared_level_names[url] = frozenset(
+            name for name, levels in levels_by_name.items() if len(levels) > 1
+        )
+
+    def _shared_names_of(self, product: Dict, looked_up: set) -> frozenset:
+        """The names more than one summary level of `product` uses.
+
+        Recorded by list_geos in every ordinary flow. For a product the
+        helper has no record of (a selection assigned to the helper
+        directly), the geography metadata is fetched once per run, quietly
+        and without touching the user's listings or the metadata problems a
+        run reports; if that fails, no name counts as shared, as before.
+        """
+        url = product.get("url")
+        known = getattr(self, "_shared_level_names", None) or {}
+        if url in known:
+            return known[url]
+        if url not in looked_up:
+            looked_up.add(url)
+            base = product.get("base_url") or url
+            try:
+                data, status, failure, _ = self._fetch_json(f"{base}/geography.json")
+            except Exception:
+                data, status, failure = None, None, True
+            fips = data.get("fips") if isinstance(data, dict) else None
+            if failure is None and status == 200 and isinstance(fips, list):
+                self._remember_shared_names(url, fips)
+                return self._shared_level_names[url]
+        return frozenset()
+
     def _record_coverage(self, group_mode: bool) -> None:
         """Record every selected product that contributes no parameter set
         ('product_not_covered'), and, for names given explicitly to
@@ -1074,6 +1143,34 @@ class CenDatHelper:
                     f"`{setter}()` was given '{name}', which matched nothing; "
                     "it was skipped",
                 )
+
+    @staticmethod
+    def _given_names(values, noun: str, hint: str) -> Tuple[List[str], List[str]]:
+        """Split what a setter was given into its names (text, each once, in
+        order) and descriptions of the items that are not text.
+
+        An item that is not text is a name that was not found: it is skipped
+        with a warning, which for a dict (an entry of a listing) says how to
+        list names as text. Nothing here raises for the type of an item.
+        """
+        if isinstance(values, (str, dict)) or not hasattr(values, "__iter__"):
+            items = [values]
+        else:
+            items = list(values)
+        names = list(dict.fromkeys(v for v in items if isinstance(v, str)))
+        others = [v for v in items if not isinstance(v, str)]
+        if not others:
+            return names, []
+        shown = [_short_text(repr(v), 60) for v in others]
+        message = (
+            f"⚠️ Warning: {noun} are text; {len(others)} "
+            f"{'item that is' if len(others) == 1 else 'items that are'} not text "
+            f"{'was' if len(others) == 1 else 'were'} skipped: {', '.join(shown)}."
+        )
+        if any(isinstance(v, dict) for v in others):
+            message += f" {hint}"
+        print(message)
+        return names, list(dict.fromkeys(shown))
 
     @staticmethod
     def _warn_unknown(what: str, unknown: List) -> None:
@@ -1667,6 +1764,10 @@ class CenDatHelper:
                 self._filtered_products_cache = []
                 return []
 
+        # A listing holds each catalog entry once (by URL and title, so no
+        # title a user could select disappears); a selection then holds
+        # each product URL once (see set_products).
+        filtered = _unique(filtered, "url", "title")
         self._store_listing("_filtered_products_cache", filtered)
         return filtered if to_dicts else [p["title"] for p in filtered]
 
@@ -1689,7 +1790,10 @@ class CenDatHelper:
                 self._setter_failed("set_products")
                 return
         else:
-            title_list = [titles] if isinstance(titles, str) else titles
+            title_list, unknown = self._given_names(
+                titles, "Product titles",
+                "`list_products(to_dicts=False)` returns the titles as text.",
+            )
             # An internal listing: the user's own is left as it was.
             with self._keeping_listings("_filtered_products_cache"):
                 all_prods = self.list_products(to_dicts=True, years=self.years or [])
@@ -1704,6 +1808,8 @@ class CenDatHelper:
                     continue
                 prods_to_set.extend(matching_products)
 
+        # A selection holds each product once (by URL), in the order given.
+        prods_to_set = _unique(prods_to_set, "url")
         if not prods_to_set:
             print("❌ Error: No valid products were found to set.")
             self._setter_failed("set_products")
@@ -1764,19 +1870,7 @@ class CenDatHelper:
             fips = self._product_metadata(product, "geography")
             if fips is None:
                 continue
-            # Which names more than one summary level of this product uses:
-            # an explicit target on such a level needs care (see _get_data).
-            levels_by_name = defaultdict(set)
-            for geo_info in fips:
-                if (
-                    isinstance(geo_info, dict)
-                    and isinstance(geo_info.get("name"), str)
-                    and geo_info.get("geoLevelDisplay")
-                ):
-                    levels_by_name[geo_info["name"]].add(str(geo_info["geoLevelDisplay"]))
-            self._shared_level_names[product.get("url")] = frozenset(
-                name for name, levels in levels_by_name.items() if len(levels) > 1
-            )
+            self._remember_shared_names(product.get("url"), fips)
             for geo_info in fips:
                 if not isinstance(geo_info, dict):
                     continue
@@ -1812,6 +1906,10 @@ class CenDatHelper:
                 print(f"❌ Invalid regex pattern: {e}")
                 self._filtered_geos_cache = []
                 return []
+        # A listing holds each level of each product once. Two entries are
+        # the same level only if they agree on everything that defines it:
+        # a summary-level code alone can be shared by two different levels.
+        result_list = _unique(result_list, *_GEO_IDENTITY)
         self._store_listing("_filtered_geos_cache", result_list)
         return (
             result_list
@@ -1851,15 +1949,22 @@ class CenDatHelper:
                 self._setter_failed("set_geos")
                 return
         else:
-            value_list = [values] if isinstance(values, str) else values
+            value_list, not_text = self._given_names(
+                values, "Geography values",
+                "`list_geos()` returns summary levels as text (its default, "
+                "`to_dicts=False`).",
+            )
             # An internal listing: the user's own is left as it was.
             with self._keeping_listings("_filtered_geos_cache"):
                 all_geos = self.list_geos(to_dicts=True)
             geos_to_set = [g for g in all_geos if g.get(by) in value_list]
             known = {g.get(by) for g in all_geos}
-            unknown = [v for v in dict.fromkeys(value_list) if v not in known]
+            unknown = [v for v in value_list if v not in known]
             self._warn_unknown(f"geography with {by}", unknown)
+            unknown += not_text
 
+        # A selection holds each level of each product once (see list_geos).
+        geos_to_set = _unique(geos_to_set, *_GEO_IDENTITY)
         if not geos_to_set:
             print("❌ Error: No valid geographies were found to set.")
             self._setter_failed("set_geos")
@@ -1975,6 +2080,8 @@ class CenDatHelper:
                 self._filtered_groups_cache = []
                 return []
 
+        # A listing holds each group of each product once.
+        result_list = _unique(result_list, "url", "name")
         self._store_listing("_filtered_groups_cache", result_list)
         return (
             result_list
@@ -2004,15 +2111,21 @@ class CenDatHelper:
                 self._setter_failed("set_groups")
                 return
         else:
-            name_list = [names] if isinstance(names, str) else names
+            name_list, not_text = self._given_names(
+                names, "Group names",
+                "`list_groups(to_dicts=False)` returns the names as text.",
+            )
             # An internal listing: the user's own is left as it was.
             with self._keeping_listings("_filtered_groups_cache"):
                 all_groups = self.list_groups(to_dicts=True)
             groups_to_set = [g for g in all_groups if g.get("name") in name_list]
             known = {g.get("name") for g in all_groups}
-            unknown = [n for n in dict.fromkeys(name_list) if n not in known]
+            unknown = [n for n in name_list if n not in known]
             self._warn_unknown("group named", unknown)
+            unknown += not_text
 
+        # A selection holds each group of each product once.
+        groups_to_set = _unique(groups_to_set, "url", "name")
         if not groups_to_set:
             print("❌ Error: No valid groups were found to set.")
             self._setter_failed("set_groups")
@@ -2222,6 +2335,8 @@ class CenDatHelper:
                 self._filtered_variables_cache = []
                 return []
 
+        # A listing holds each variable of each product once.
+        result_list = _unique(result_list, "url", "name")
         self._store_listing("_filtered_variables_cache", result_list)
         return (
             result_list
@@ -2254,14 +2369,20 @@ class CenDatHelper:
                 self._setter_failed("set_variables")
                 return
         else:
-            name_list = [names] if isinstance(names, str) else names
+            name_list, not_text = self._given_names(
+                names, "Variable names",
+                "`list_variables(to_dicts=False)` returns the names as text.",
+            )
             # An internal listing: the user's own is left as it was.
             with self._keeping_listings("_filtered_variables_cache"):
                 all_vars = self.list_variables(to_dicts=True, patterns=None)
             vars_to_set = [v for v in all_vars if v.get("name") in name_list]
             known = {v.get("name") for v in all_vars}
-            unknown = [n for n in dict.fromkeys(name_list) if n not in known]
+            unknown = [n for n in name_list if n not in known]
             self._warn_unknown("variable named", unknown)
+            unknown += not_text
+        # A selection holds each variable of each product once.
+        vars_to_set = _unique(vars_to_set, "url", "name")
         if not vars_to_set:
             print("❌ Error: No valid variables were found to set.")
             self._setter_failed("set_variables")
@@ -2401,11 +2522,6 @@ class CenDatHelper:
                 # The user's variables listing is left as it was.
                 with self._keeping_listings("_filtered_variables_cache"):
                     listed = self.list_variables()
-                    # Only the variables of a group selected for their own
-                    # product (list_variables filters by group name alone).
-                    selected = {(g.get("url"), g.get("name")) for g in self.groups}
-                    listed = [v for v in listed if (v.get("url"), v.get("group")) in selected]
-                    self._store_listing("_filtered_variables_cache", listed)
                     self.set_variables()
             finally:
                 self._failed_setters = failed_setters
@@ -3702,10 +3818,18 @@ class CenDatHelper:
             example in an overridden method, or from one of that run's worker
             threads) is refused at once: it returns an empty, incomplete
             response with a 'planning' failure of kind 'reentrant_call'.
-            Different helpers never wait for each other, whatever their class
-            defines for equality or hashing: each helper object has its own
-            lock, so a `get_data` call on one helper from inside a run of
-            another runs normally. `list_...` and
+            Each helper object has its own lock, whatever its class defines
+            for equality or hashing, so different helpers run side by side.
+            A call made from inside a running `get_data` (its thread or one
+            of its worker threads) never waits: on another helper that is
+            idle it runs normally; on another helper that is running a
+            `get_data` of its own it is refused at once, as 'reentrant_call'.
+            So helpers that call each other cannot wait for each other
+            forever. Calls from ordinary threads wait their turn. A thread
+            that is not part of a run, started by code inside the run (for
+            example a callback) and waited for there, is an ordinary thread:
+            if it calls `get_data` on the running helper, it waits for a run
+            that is waiting for it. `list_...` and
             `set_...` calls, and `load_key`, made from another thread while
             `get_data` runs are not synchronized with it.
 
@@ -3730,10 +3854,25 @@ class CenDatHelper:
         the last run, on `CenDatHelper.failures`.
         """
         lock = _retrieval_lock(self)
-        if lock in _active_runs():
+        saved = _active_runs()
+        if lock in saved:
             return self._refuse_reentry()
-        with lock:
-            saved = _active_runs()
+        # Only a call made outside every running get_data() may wait for a
+        # busy helper. A call made from inside a run (its own thread or one
+        # of its workers) takes a free lock or is refused at once, so a
+        # thread that holds a lock never waits for another: no cycle of
+        # helpers waiting for each other can form.
+        if saved:
+            if not lock.acquire(blocking=False):
+                return self._refuse_reentry(
+                    "get_data() was called on this helper from inside a running "
+                    "get_data() of another helper, while this helper was running a "
+                    "get_data() of its own; a call made from inside a running "
+                    "get_data() does not wait, so it was refused"
+                )
+        else:
+            lock.acquire()
+        try:
             _outcome.runs = saved | {lock}
             try:
                 return self._get_data(
@@ -3753,12 +3892,15 @@ class CenDatHelper:
                 )
             finally:
                 _outcome.runs = saved
+        finally:
+            lock.release()
 
-    def _refuse_reentry(self) -> "CenDatResponse":
-        """The answer to get_data() called from inside a run of the same
-        helper (its own thread, or a worker of that run): an empty,
-        incomplete response. Nothing of the running run is touched."""
-        reason = (
+    def _refuse_reentry(self, reason: Optional[str] = None) -> "CenDatResponse":
+        """The answer to get_data() called from inside a running get_data()
+        that may not wait: on the same helper (its own thread, or a worker of
+        that run), or on a helper that is busy. An empty, incomplete
+        response; nothing of any running run is touched."""
+        reason = reason or (
             "get_data() was called on this helper from inside its own running "
             "get_data() (from the same thread or one of its workers); it was refused "
             "rather than wait for itself"
@@ -4108,20 +4250,32 @@ class CenDatHelper:
 
         # A key that applies to some selected levels but not to others does
         # not restrict those others: say so once per key (a note, not a
-        # failure).
-        applies_to = defaultdict(set)
-        all_levels = []
-        for geo in self.geos:
-            level = geo.get("desc")
+        # failure). What applies is decided per parameter set (product and
+        # summary level), as the planner decides it: the level itself and the
+        # parents it requires. A level whose name another selected level
+        # shares is named with its summary level.
+        names_by_level = defaultdict(set)
+        for param in self.params:
+            if isinstance(param.get("desc"), str):
+                names_by_level[param["desc"]].add(param.get("sumlev"))
+        level_labels = []
+        applies_to = defaultdict(list)
+        for param in self.params:
+            level = param.get("desc")
             if not isinstance(level, str):
                 continue
-            if level not in all_levels:
-                all_levels.append(level)
-            applies_to[level].add(level)
-            for field in ("requires", "wildcard", "optionalWithWCFor"):
-                value = geo.get(field)
-                values = value if isinstance(value, list) else [value]
-                applies_to[level].update(v for v in values if isinstance(v, str))
+            label = (
+                f"{level} (summary level {param.get('sumlev')})"
+                if len(names_by_level[level]) > 1
+                else level
+            )
+            if label not in level_labels:
+                level_labels.append(label)
+            requires = param.get("requires")
+            requires = requires if isinstance(requires, list) else [requires]
+            applies_to[label].append(
+                {level} | {v for v in requires if isinstance(v, str)}
+            )
         noted = []
         for clause in raw_within_clauses:
             if not isinstance(clause, builtins.dict):
@@ -4129,7 +4283,10 @@ class CenDatHelper:
             for key in clause:
                 if key in noted:
                     continue
-                unrestricted = [lv for lv in all_levels if key not in applies_to[lv]]
+                unrestricted = [
+                    lv for lv in level_labels
+                    if any(key not in keys for keys in applies_to[lv])
+                ]
                 if unrestricted:
                     noted.append(key)
                     one = len(unrestricted) == 1
@@ -4179,6 +4336,9 @@ class CenDatHelper:
             unique_clauses.setdefault(_sort_text(clause), clause)
         expanded_within_clauses = list(unique_clauses.values())
 
+        # Products whose shared level names this run looked up (see
+        # _shared_names_of): each is looked up at most once.
+        shared_lookups = set()
         # Iterate through each parameter set (a unique product/vintage/geo combination)
         # and each `within` clause to build the full list of API calls.
         for i, param in enumerate(self.params):
@@ -4345,10 +4505,9 @@ class CenDatHelper:
             context = {"param_index": i}
             # The level's own wildcard metadata, before geometry narrows it.
             own_wildcard = param.get("wildcard") if isinstance(param.get("wildcard"), list) else []
-            # A name more than one level of this product uses (see list_geos).
-            shared_name = target_geo in (
-                (getattr(self, "_shared_level_names", None) or {}).get(vintage_url) or ()
-            )
+            # Whether more than one level of this product uses this name
+            # (decided when a clause names the level; see _shared_names_of).
+            shared_name = None
             # With geometry, the first wildcard level is dropped (so the
             # parents above the level being fetched are discovered) once per
             # parameter set, the first time a clause needs it: every clause
@@ -4431,6 +4590,10 @@ class CenDatHelper:
                         # nor wildcardable, the API would answer for the
                         # other level. Refuse the clause rather than return
                         # those rows under this level.
+                        if shared_name is None:
+                            shared_name = target_geo in self._shared_names_of(
+                                product_info, shared_lookups
+                            )
                         missing = [
                             g for g in required_geos
                             if g not in within_clause and g not in own_wildcard
