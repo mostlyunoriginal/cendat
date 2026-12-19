@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 
 from PySide6.QtCore import QObject, Qt, QThread, Signal, Slot
@@ -23,7 +24,7 @@ from PySide6.QtWidgets import (
 from . import APP_NAME, info
 from .export import write_sample
 from .fetch import FetchCancelled, FetchJob, ca_bundle_path
-from .keychain import Keychain, mask
+from .keychain import Keychain, KeychainTimedOut, mask
 
 
 def apply_dark_theme(app: QApplication) -> None:
@@ -87,6 +88,12 @@ class FetchWorker(QObject):
             self.done.emit()
 
 
+class _KeyBridge(QObject):
+    """Carries a keychain task's result from its thread to the GUI thread."""
+
+    done = Signal(int, str, bool)  # token, text, enable the key buttons
+
+
 class MainWindow(QMainWindow):
     def __init__(
         self,
@@ -104,6 +111,10 @@ class MainWindow(QMainWindow):
         self._job: FetchJob | None = None
         self._generation = 0
         self._threads: list[tuple[QThread, FetchWorker]] = []
+        self._key_bridge = _KeyBridge(self)
+        self._key_bridge.done.connect(self._on_key_done)
+        self._key_token = 0
+        self._key_busy = False
 
         central = QWidget()
         layout = QVBoxLayout(central)
@@ -165,22 +176,14 @@ class MainWindow(QMainWindow):
         for button in (self.store_button, self.read_button, self.delete_button):
             row.addWidget(button)
         col.addLayout(row)
-        status = self._keychain.status()
-        backend_text = (
-            f"Keychain: {status.name}"
-            if status.usable
-            else f"No usable keychain: {status.reason}"
-        )
-        self.key_status = QLabel(backend_text)
+        self.key_status = QLabel("")
         self.key_status.setObjectName("keyStatus")
         self.key_status.setWordWrap(True)
         col.addWidget(self.key_status)
-        if not status.usable:
-            for button in (self.store_button, self.read_button, self.delete_button):
-                button.setEnabled(False)
         self.store_button.clicked.connect(self.store_key)
         self.read_button.clicked.connect(self.read_key)
         self.delete_button.clicked.connect(self.delete_key)
+        self._run_key_task(self._describe_keychain, "Checking the keychain…")
         return box
 
     def _build_export(self) -> QGroupBox:
@@ -311,11 +314,63 @@ class MainWindow(QMainWindow):
 
     # -- key ------------------------------------------------------------------
 
-    def _key_action(self, action: Callable[[], str]) -> None:
-        try:
-            self.key_status.setText(action())
-        except Exception as exc:  # noqa: BLE001
-            self.key_status.setText(f"{type(exc).__name__}: {exc}")
+    # Keychain calls never run on the GUI thread: a keychain can wait for a
+    # prompt (for example an unlock dialog) for as long as it likes. Each call
+    # runs on a daemon thread, is bounded by the keychain's time limit, and
+    # posts its text back through _KeyBridge.
+
+    def key_busy(self) -> bool:
+        return self._key_busy
+
+    def _key_buttons(self) -> tuple[QPushButton, ...]:
+        return (self.store_button, self.read_button, self.delete_button)
+
+    def _run_key_task(self, action: Callable[[], tuple[str, bool]], waiting: str) -> None:
+        if self._key_busy:
+            return
+        self._key_busy = True
+        self._key_token += 1
+        token = self._key_token
+        for button in self._key_buttons():
+            button.setEnabled(False)
+        self.key_status.setText(waiting)
+        bridge = self._key_bridge
+        limit = self._keychain.time_limit
+
+        def work() -> None:
+            try:
+                text, enable = action()
+            except KeychainTimedOut:
+                text, enable = (
+                    f"The keychain did not answer within {limit:g} s, so nothing was changed. "
+                    "It may be locked or waiting for a prompt; try again.",
+                    True,
+                )
+            except Exception as exc:  # noqa: BLE001 - shown to the user
+                text, enable = f"{type(exc).__name__}: {exc}", True
+            try:
+                bridge.done.emit(token, text, enable)
+            except RuntimeError:  # the window is gone
+                pass
+
+        threading.Thread(target=work, name="cendat-keychain-task", daemon=True).start()
+
+    @Slot(int, str, bool)
+    def _on_key_done(self, token: int, text: str, enable: bool) -> None:
+        if token != self._key_token:
+            return
+        self._key_busy = False
+        self.key_status.setText(text)
+        for button in self._key_buttons():
+            button.setEnabled(enable)
+
+    def _describe_keychain(self) -> tuple[str, bool]:
+        status = self._keychain.status()
+        if status.timed_out:
+            raise KeychainTimedOut(status.reason)
+        if status.usable:
+            return f"Keychain: {status.name}", True
+        return f"No usable keychain: {status.reason}", False
 
     @Slot()
     def store_key(self) -> None:
@@ -325,19 +380,21 @@ class MainWindow(QMainWindow):
             self.key_status.setText("Nothing to store.")
             return
 
-        def act() -> str:
+        def act() -> tuple[str, bool]:
             self._keychain.store(secret)
-            return f"Stored: {mask(secret)}"
+            return f"Stored: {mask(secret)}", True
 
-        self._key_action(act)
+        self._run_key_task(act, "Storing…")
 
     @Slot()
     def read_key(self) -> None:
-        self._key_action(lambda: f"Read back: {mask(self._keychain.read())}")
+        self._run_key_task(lambda: (f"Read back: {mask(self._keychain.read())}", True), "Reading…")
 
     @Slot()
     def delete_key(self) -> None:
-        self._key_action(lambda: "Deleted." if self._keychain.delete() else "Nothing was stored.")
+        self._run_key_task(
+            lambda: ("Deleted." if self._keychain.delete() else "Nothing was stored.", True), "Deleting…"
+        )
 
     # -- export ---------------------------------------------------------------
 

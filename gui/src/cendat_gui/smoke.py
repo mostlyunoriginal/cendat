@@ -12,6 +12,7 @@ import json
 import os
 import secrets
 import tempfile
+import threading
 import time
 import traceback
 from collections.abc import Callable
@@ -20,9 +21,12 @@ from pathlib import Path
 from . import info
 from .export import SAMPLE_ROWS, write_sample
 from .fetch import FetchJob
-from .keychain import Keychain, KeychainUnavailable
+from .keychain import Keychain, KeychainTimedOut, KeychainUnavailable
 
 FETCH_TIME_LIMIT = 30.0
+# A hang anywhere in a smoke run dumps every thread's stack and ends the
+# process after this long; a normal run takes well under 10 seconds.
+HANG_LIMIT = 90.0
 REQUIRED_STEPS = ("window", "fetch", "export")
 
 
@@ -66,25 +70,46 @@ def step_fetch(make_job: Callable[[], FetchJob]) -> dict[str, object]:
 
 
 def step_keychain(keychain: Keychain) -> dict[str, object]:
+    """Store, read back and delete a random throwaway value.
+
+    Informational: ``status`` is ok, unavailable, timed_out (the keychain did
+    not answer within its limit, for example because it waits for a prompt
+    on a machine with no user session) or error. After a time-out the run does
+    not wait on the keychain again: clean-up runs on a thread nobody waits
+    for, and a store that lands late is undone by the wrapper.
+    """
     status = keychain.status()
-    base: dict[str, object] = {"backend": status.name}
+    base: dict[str, object] = {"backend": status.name, "time_limit": keychain.time_limit}
+    if status.timed_out:
+        return {**base, "ok": False, "status": "timed_out", "operation": "status", "message": status.reason}
     if not status.usable:
         return {**base, "ok": False, "status": "unavailable", "message": status.reason}
     account = f"smoke-test-{secrets.token_hex(4)}"
     value = secrets.token_urlsafe(24)
     stored = False
+    operation = "store"
     try:
         keychain.store(value, account)
         stored = True
+        operation = "read"
         read_back = keychain.read(account)
         matched = read_back == value
+        operation = "delete"
         deleted = keychain.delete(account)
         stored = False
+        operation = "read after delete"
         gone = keychain.read(account) is None
+    except KeychainTimedOut as exc:
+        if stored:
+            # Nobody waits for this: a keychain that does not answer must not
+            # hold up the run, but the throwaway entry should not linger.
+            threading.Thread(target=_quiet_delete, args=(keychain, account), daemon=True).start()
+            stored = False
+        return {**base, **_error(exc, value), "status": "timed_out", "operation": operation}
     except KeychainUnavailable as exc:
-        return {**base, **_error(exc, value), "status": "unavailable"}
+        return {**base, **_error(exc, value), "status": "unavailable", "operation": operation}
     except Exception as exc:  # noqa: BLE001
-        return {**base, **_error(exc, value), "status": "error"}
+        return {**base, **_error(exc, value), "status": "error", "operation": operation}
     finally:
         if stored:
             try:
@@ -100,6 +125,13 @@ def step_keychain(keychain: Keychain) -> dict[str, object]:
         "deleted": deleted,
         "absent_after_delete": gone,
     }
+
+
+def _quiet_delete(keychain: Keychain, account: str) -> None:
+    try:
+        keychain.delete(account)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def step_export() -> dict[str, object]:

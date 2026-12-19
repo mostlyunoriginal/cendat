@@ -77,34 +77,61 @@ def server(request):
         thread.join(5)
 
 
-@pytest.fixture
-def memory_keychain():
-    from keyring.backend import KeyringBackend
+def _memory_keyring_class():
     from keyring.errors import PasswordDeleteError
 
-    from cendat_gui.keychain import Keychain
-
-    class MemoryKeyring(KeyringBackend):
+    # Not a KeyringBackend subclass: those register themselves with keyring
+    # and could be picked as the default backend later in the session.
+    class MemoryKeyring:
         priority = 1
 
         def __init__(self):
-            super().__init__()
             self.store = {}
+            # Cleared: every call blocks until the test sets it (like a keychain
+            # waiting for a prompt nobody can answer).
+            self.gate = threading.Event()
+            self.gate.set()
+
+        def _wait(self):
+            self.gate.wait(30)
 
         def set_password(self, service, username, password):
+            self._wait()
             self.store[(service, username)] = password
 
         def get_password(self, service, username):
+            self._wait()
             return self.store.get((service, username))
 
         def delete_password(self, service, username):
+            self._wait()
             try:
                 del self.store[(service, username)]
             except KeyError:
                 raise PasswordDeleteError("not found") from None
 
-    backend = MemoryKeyring()
+    return MemoryKeyring
+
+
+@pytest.fixture
+def memory_keychain():
+    from cendat_gui.keychain import Keychain
+
+    backend = _memory_keyring_class()()
     return Keychain(backend=backend), backend
+
+
+@pytest.fixture
+def blocking_keychain():
+    """A keychain whose backend calls block until the gate opens; limit 0.3 s."""
+    from cendat_gui.keychain import Keychain
+
+    backend = _memory_keyring_class()()
+    backend.gate.clear()
+    try:
+        yield Keychain(backend=backend, time_limit=0.3), backend
+    finally:
+        backend.gate.set()
 
 
 def wait_until(predicate, timeout=5.0, app=None):

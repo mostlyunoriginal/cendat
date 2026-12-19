@@ -105,6 +105,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report_path = args.report.resolve()
     report_path.unlink(missing_ok=True)
+    Path(f"{report_path}.hang.txt").unlink(missing_ok=True)
     if args.workdir is not None:
         args.workdir.mkdir(parents=True, exist_ok=True)
     problems: list[str] = []
@@ -115,13 +116,25 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"executable not found after unpacking: {exe}")
         log(f"running {exe} --smoke {report_path}")
         # subprocess waits for a windowed (GUI-subsystem) .exe as well.
+        # The app's own hang guard (faulthandler, 90 s) prints every thread's
+        # stack and ends it; this timeout is only the last resort.
+        output = ""
         try:
-            returncode = subprocess.run(
-                [str(exe), "--smoke", str(report_path)], timeout=args.timeout, check=False
-            ).returncode
+            completed = subprocess.run(
+                [str(exe), "--smoke", str(report_path)],
+                timeout=args.timeout, check=False, capture_output=True, text=True, errors="replace",
+            )
+            returncode = completed.returncode
+            output = (completed.stdout or "") + (completed.stderr or "")
             log(f"exit status {returncode}")
-        except subprocess.TimeoutExpired:  # subprocess.run kills the app first
+        except subprocess.TimeoutExpired as exc:  # subprocess.run kills the app first
             problems.append(f"the app did not exit within {args.timeout:g} s")
+            output = _text(exc.stdout) + _text(exc.stderr)
+        _print_block("app output (stdout and stderr)", output)
+        hang_file = Path(f"{report_path}.hang.txt")
+        if hang_file.is_file():
+            problems.append("the app hung; faulthandler dumped its threads")
+            _print_block(f"hang dump {hang_file.name}", hang_file.read_text(encoding="utf-8", errors="replace"))
 
     if report_path.is_file():
         report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -135,7 +148,40 @@ def main(argv: list[str] | None = None) -> int:
         log(f"FAIL: {problem}")
     if not problems:
         log("PASS")
+    _summary(problems, report_path)
     return 1 if problems else 0
+
+
+def _text(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    return data if isinstance(data, str) else data.decode("utf-8", "replace")
+
+
+def _print_block(title: str, text: str) -> None:
+    text = text.strip()
+    log(f"--- {title}: {'(empty)' if not text else ''}")
+    if text:
+        print(text, flush=True)
+        log(f"--- end of {title}")
+
+
+def _summary(problems: list[str], report_path: Path) -> None:
+    """Add the result, and the keychain outcome, to the GitHub job summary."""
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not target:
+        return
+    keychain = ""
+    if report_path.is_file():
+        step = json.loads(report_path.read_text(encoding="utf-8")).get("steps", {}).get("keychain", {})
+        keychain = f"\n\nKeychain (informational): {step.get('status')} via {step.get('backend')}"
+        if step.get("status") != "ok":
+            where = f"{step['operation']}: " if step.get("operation") else ""
+            keychain += f" ({where}{step.get('message')})"
+    lines = "\n".join(f"- {p}" for p in problems)
+    result = "PASS" if not problems else f"FAIL\n\n{lines}"
+    with open(target, "a", encoding="utf-8") as handle:
+        handle.write(f"### Packaged smoke test\n\n{result}{keychain}\n")
 
 
 if __name__ == "__main__":

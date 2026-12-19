@@ -73,7 +73,11 @@ jobs:
       - name: Show the build machine
         run: uv run --locked --no-sync python -c "import platform, sys; print(platform.platform(), platform.machine(), sys.version)"
 
+      # A test failure must not hide the packaging result: the build, package,
+      # smoke test and uploads still run, and the last step fails the job.
       - name: Unit tests (offscreen Qt)
+        id: tests
+        continue-on-error: true
         env:
           QT_QPA_PLATFORM: offscreen
         run: uv run --locked --no-sync python -m pytest -q -rs
@@ -137,3 +141,14 @@ jobs:
           # Absent when the job failed before the smoke step.
           if-no-files-found: ignore
           retention-days: 7
+
+      - name: Fail the job if the unit tests failed
+        if: always()
+        env:
+          TESTS_OUTCOME: ${{ steps.tests.outcome }}
+        run: |
+          printf '### Unit tests\n\n%s\n' "$TESTS_OUTCOME" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$TESTS_OUTCOME" != "success" ]; then
+            echo "::error title=Unit tests::The unit-test step finished with outcome '$TESTS_OUTCOME' (see its log above)."
+            exit 1
+          fi

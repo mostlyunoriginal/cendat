@@ -15,7 +15,11 @@ The window has:
   was used (certifi's, which PyInstaller copies into the build).
 - **API key**: stores, reads back (shown only as dots and a length) and deletes a secret
   in the system keychain through `keyring` (service `cendat-gui`). If no keychain is
-  usable, the window says so and the buttons are disabled.
+  usable, the window says so and the buttons are disabled. Keychain calls never run on
+  the GUI thread and are abandoned after 15 seconds (a keychain can wait indefinitely
+  for an unlock or access prompt, for example on a machine with no user session); the
+  window then says the keychain did not answer, and a store that completes later is
+  deleted again so the key is not silently saved.
 - **Export sample CSV**: writes a small CSV to a path chosen in a save dialog, atomically
   (a temporary file in the same folder, then a rename).
 - A line with the app, Python, Qt and platform versions.
@@ -75,8 +79,15 @@ exports a CSV to a temporary folder. It then writes a JSON report: each step's r
 (`ok`, or the error class and message), the versions, the certificate bundle path, and
 whether the app ran from a packaged build (`frozen`). The exit status is 0 only if the
 window, fetch and export steps succeeded. An unavailable keychain is reported
-(`"status": "unavailable"`) but does not fail the run. The report never contains the
-throwaway value.
+(`"status": "unavailable"`), as is one that does not answer within 15 seconds
+(`"status": "timed_out"`, with the `operation` it was waiting on), or an error; none of
+these fails the run. The report never contains the throwaway value.
+
+A smoke run cannot hang: after 90 seconds (a normal run takes under 10)
+`faulthandler` prints every thread's stack to stderr (to `<report>.hang.txt` when the
+build has no stderr, as a windowed Windows build does) and ends the process, and once
+the report is written the process ends at once, whatever threads are still blocked.
+`packaging/run_smoke.py` prints the app's output and any hang dump.
 
 Use it to check a downloaded build on a real machine: run the packaged executable with
 `--smoke` and read the report.
@@ -107,7 +118,8 @@ Signing with a real identity and notarization run only when their variables are 
 (listed in `packaging/build.py`); otherwise those stages log that they were skipped and
 succeed. CI (`.github/workflows/gui-build.yml`) builds Windows x64 and macOS 15 and 26 on
 every push to
-`update/**` or `spike/**` that touches `gui/`, smoke-tests the unpacked zip / dmg, logs
+`update/**` or `spike/**` that touches `gui/`, smoke-tests the unpacked zip / dmg (a unit-test failure still lets the
+build, smoke test and uploads run, then fails the job at the end), logs
 the unpacked and packed sizes and the largest entries of the bundle (also in the job
 summary), and keeps the zip / dmg and the smoke report as workflow artifacts for 7 days.
 

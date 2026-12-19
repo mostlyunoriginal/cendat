@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
@@ -71,17 +73,49 @@ def test_cancel_releases_the_window_at_once(app, make_window, server, monkeypatc
     assert wait_until(lambda: window.running_threads() == 0, 5, app)
 
 
+def _key_idle(app, window):
+    assert wait_until(lambda: not window.key_busy(), 5, app)
+
+
 def test_key_buttons_never_show_the_secret(app, make_window, server):
     window = make_window(f"{server}/catalog")
+    _key_idle(app, window)
+    assert window.key_status.text().startswith("Keychain:")
     window.key_input.setText("my-secret-key")
     window.store_button.click()
     assert window.key_input.text() == ""
+    _key_idle(app, window)
     assert "13 characters" in window.key_status.text()
     window.read_button.click()
+    _key_idle(app, window)
     assert "13 characters" in window.key_status.text()
     assert "my-secret" not in window.key_status.text()
     window.delete_button.click()
+    _key_idle(app, window)
     assert window.key_status.text() == "Deleted."
+
+
+def test_a_keychain_that_does_not_answer_never_blocks_the_window(app, blocking_keychain, tmp_path, server):
+    keychain, backend = blocking_keychain
+    window = MainWindow(make_job=lambda: FetchJob(f"{server}/catalog"), keychain=keychain)
+    try:
+        # Construction did not wait for the keychain.
+        assert window.key_status.text() == "Checking the keychain…"
+        _key_idle(app, window)
+        backend.gate.clear()
+        window.key_input.setText("abc")
+        t0 = time.monotonic()
+        window.store_button.click()
+        assert time.monotonic() - t0 < 0.2  # the click returned at once
+        assert not window.store_button.isEnabled()
+        _key_idle(app, window)
+        assert "did not answer" in window.key_status.text()
+        assert window.store_button.isEnabled()
+    finally:
+        backend.gate.set()
+        window.close()
+        window.deleteLater()
+        app.processEvents()
 
 
 def test_export_button_writes_the_file(app, make_window, server, tmp_path):

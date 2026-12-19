@@ -9,11 +9,16 @@ import sys
 from . import APP_NAME, __version__
 
 
-def _ensure_streams() -> None:
-    # A windowed build on Windows has no console: stdout and stderr are None.
+def _ensure_streams() -> bool:
+    """Give a windowed build somewhere to print. Returns whether stderr is real.
+
+    A windowed build on Windows has no console: stdout and stderr are None.
+    """
+    real_stderr = sys.stderr is not None
     for name in ("stdout", "stderr"):
         if getattr(sys, name) is None:
             setattr(sys, name, open(os.devnull, "w", encoding="utf-8"))  # noqa: SIM115
+    return real_stderr
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -30,14 +35,55 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _ensure_streams()
+    real_stderr = _ensure_streams()
     args = parse_args(argv)
     if args.smoke:
-        os.environ["QT_QPA_PLATFORM"] = "offscreen"
-        from .smoke import run_smoke
-
-        return run_smoke(args.smoke)
+        run_smoke_process(args.smoke, real_stderr)
     return run_gui()
+
+
+def run_smoke_process(report: str, real_stderr: bool) -> None:
+    """Run the smoke checks and end the process; never returns.
+
+    A hang is bounded: after HANG_LIMIT seconds faulthandler prints every
+    thread's stack (to stderr, or to <report>.hang.txt when the build has no
+    stderr) and ends the process. The process ends with os._exit once the
+    report is written, so no abandoned thread (a blocked read or keychain
+    call) and no interpreter or Qt teardown can keep it alive.
+    """
+    import faulthandler
+
+    from .smoke import HANG_LIMIT, run_smoke
+
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    hang_file = None
+    if real_stderr:
+        target = sys.stderr
+    else:
+        hang_file = open(f"{report}.hang.txt", "w", encoding="utf-8")  # noqa: SIM115
+        target = hang_file
+    faulthandler.dump_traceback_later(HANG_LIMIT, exit=True, file=target)
+    try:
+        code = run_smoke(report)
+    except BaseException:  # noqa: BLE001 - report it, then still end the process
+        import traceback
+
+        traceback.print_exc()
+        code = 2
+    faulthandler.cancel_dump_traceback_later()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    if hang_file is not None:
+        hang_file.close()
+        try:
+            if os.path.getsize(hang_file.name) == 0:
+                os.remove(hang_file.name)
+        except OSError:
+            pass
+    os._exit(code)
 
 
 def run_gui() -> int:

@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from keyring.backends import fail
 
@@ -5,10 +7,13 @@ from cendat_gui.keychain import (
     SERVICE,
     Keychain,
     KeychainError,
+    KeychainTimedOut,
     KeychainUnavailable,
     backend_status,
     mask,
 )
+
+from .conftest import wait_until
 
 
 def test_round_trip(memory_keychain):
@@ -55,3 +60,54 @@ def test_backend_errors_are_wrapped_without_the_secret(memory_keychain):
         keychain.store("topsecret")
     assert "topsecret" not in str(info.value)
     assert "***" in str(info.value)
+
+
+def test_a_blocked_store_times_out_and_a_late_store_is_undone(blocking_keychain):
+    keychain, backend = blocking_keychain
+    t0 = time.monotonic()
+    with pytest.raises(KeychainTimedOut):
+        keychain.store("late-value")
+    assert time.monotonic() - t0 < 1.0
+    backend.gate.set()  # the keychain answers after the caller gave up
+    assert wait_until(lambda: backend.store == {}, 3)
+
+
+def test_a_blocked_read_and_delete_time_out(blocking_keychain):
+    keychain, backend = blocking_keychain
+    backend.store[(SERVICE, "census-api-key")] = "kept"
+    for call in (keychain.read, keychain.delete):
+        t0 = time.monotonic()
+        with pytest.raises(KeychainTimedOut):
+            call()
+        assert time.monotonic() - t0 < 1.0
+    backend.gate.set()
+
+
+def test_a_blocked_status_reports_timed_out():
+    import threading
+
+    gate = threading.Event()
+
+    class SlowPriority:
+        @property
+        def priority(self):
+            gate.wait(30)
+            return 1
+
+        def set_password(self, *a):
+            pass
+
+        def get_password(self, *a):
+            return None
+
+        def delete_password(self, *a):
+            pass
+
+    keychain = Keychain(backend=SlowPriority(), time_limit=0.3)
+    try:
+        status = keychain.status()
+        assert status.timed_out and not status.usable
+        with pytest.raises(KeychainTimedOut):
+            keychain.read()
+    finally:
+        gate.set()
