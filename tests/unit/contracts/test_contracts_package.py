@@ -50,6 +50,14 @@ def test_imports_only_the_standard_library_and_itself(path):
 
 
 @pytest.mark.parametrize("path", MODULES, ids=lambda p: p.name)
+def test_imports_neither_the_engine_nor_the_testing_package(path):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+        for name in names:
+            assert not name.startswith(("cendat.engine", "cendat.testing", "cendat.CenDat")), f"{path.name} imports {name}"
+
+
+@pytest.mark.parametrize("path", MODULES, ids=lambda p: p.name)
 def test_parses_with_python_3_9_grammar(path):
     ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 9))
 

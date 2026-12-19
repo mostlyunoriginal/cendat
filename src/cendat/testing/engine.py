@@ -1,0 +1,1552 @@
+"""The reference engine: simple, sequential and correct.
+
+It implements :class:`cendat.engine.Engine` over a
+:class:`~cendat.testing.Scenario` instead of the network, and drives the real
+run handle, event dispatcher, ledger operations and result storage. Each run
+has one thread of its own that resolves (lookups are a cancellable phase),
+plans, then executes the work in plan order, one request at a time, with
+one retry budget per work item; boundaries are fetched and reconciled
+after the data. Waits go through the injected clock (a
+:class:`~cendat.engine.VirtualClock` by default, so retries never sleep) and
+a stall waits on a :class:`~cendat.testing.Gate`, never on a timer.
+
+What it covers: missing codes in a batch (the partition is split; each
+missing code is confirmed on its own), an asserted code missing from a
+wildcard reply, subdividing an over-long batch, column chunks and their
+join (including a join that fails), boundaries with some rows unmatched,
+budgets (``limit_exceeded``), an invalid key, an internal error mid-run,
+cancellation at every checkpoint, and retry of an incomplete result into a
+new result that shares the rows its parent had settled.
+
+Every request it would have sent is logged in :attr:`ReferenceEngine.sent`.
+"""
+
+from __future__ import annotations
+
+import logging
+import threading
+from collections import deque
+from dataclasses import dataclass, replace
+from typing import Any, Optional, Sequence
+
+from cendat.contracts import (
+    ALL,
+    Attempt,
+    AttemptFinished,
+    CendatError,
+    Column,
+    CredentialError,
+    EngineSettings,
+    FailureRecord,
+    Issue,
+    MetadataUnavailableError,
+    Notice,
+    OperationCancelled,
+    Partition,
+    Plan,
+    PlanLimitError,
+    Progress,
+    QueryError,
+    Result,
+    RetryScheduled,
+    RetrySelector,
+    RunSettings,
+    RunState,
+    RunStateError,
+    SelectionError,
+    Work,
+    WorkAdded,
+    WorkFinished,
+    WorkRecord,
+    failure_code,
+    new_run_id,
+    partition_id,
+    work_id,
+)
+from cendat.contracts.coverage import UNRESOLVED_WORK_STATES
+from cendat.engine import ledger as L
+from cendat.engine.base import Engine, check_settings, check_what
+from cendat.engine.clock import Clock, VirtualClock
+from cendat.engine.credential import CancelToken, Credential
+from cendat.engine.dispatch import EventDispatcher
+from cendat.engine.run import Run, RunControl
+from cendat.engine.store import (
+    Segment,
+    StoredFragment,
+    StoredResult,
+    StoredSet,
+    effective_columns,
+)
+
+from . import planner as P
+from .catalog import ScenarioCatalog
+from .scenario import (
+    Auto,
+    Case,
+    Drop,
+    Empty,
+    Fatal,
+    InternalError,
+    LookupBranch,
+    MissingFeatures,
+    Region,
+    Retryable,
+    Rows,
+    Scenario,
+    Stall,
+    TooLong,
+    Unlistable,
+)
+
+logger = logging.getLogger("cendat.testing")
+
+MAX_SUBDIVIDE_DEPTH = 3
+MAX_RETRY_WAIT = 120.0
+API_ORIGIN = "https://api.census.gov"
+TIGER_URL = "https://tigerweb.geo.census.gov/arcgis/rest/services"
+
+
+class _Cancelled(Exception):
+    """The run's cancel token was seen at a checkpoint."""
+
+
+class _CancelledBeforePlan(Exception):
+    def __init__(self, columns_known: bool, lookups: list) -> None:
+        super().__init__("cancelled before the plan was fixed")
+        self.columns_known = columns_known
+        self.lookups = lookups
+
+
+class _Internal(Exception):
+    """An error inside the engine while handling a reply."""
+
+
+@dataclass(frozen=True)
+class SentRequest:
+    """One send the reference engine made (an attempt of a work item)."""
+
+    run_id: str
+    work_id: str
+    kind: str
+    target: int
+    path: tuple
+    codes: Any
+    get: tuple
+    partitions: tuple
+
+
+class _Resolution:
+    def __init__(self, case: Case, intents: tuple, columns: tuple, partitions: tuple, lookups: tuple,
+                 notices: tuple, next_work: int) -> None:
+        self.case = case
+        self.intents = intents
+        self.columns = columns
+        self.partitions = partitions
+        self.lookups = lookups
+        self.notices = notices
+        self.next_work = next_work
+
+
+class _WorkState:
+    """A work item while its run goes on."""
+
+    __slots__ = ("work", "state", "attempts", "rows", "children", "failure", "target", "found")
+
+    def __init__(self, work: Work, target: int) -> None:
+        self.work = work
+        self.target = target
+        self.state: Optional[str] = None
+        self.attempts: list = []
+        self.rows: Optional[int] = None
+        self.children: list = []
+        self.failure: Optional[FailureRecord] = None
+        self.found: tuple = ()
+
+    @property
+    def finished(self) -> bool:
+        return self.state is not None
+
+    def record(self) -> WorkRecord:
+        return WorkRecord(
+            work=self.work,
+            state=self.state or "not_attempted",
+            attempts=tuple(self.attempts),
+            rows=self.rows,
+            children=tuple(self.children),
+            failure=self.failure,
+        )
+
+
+class _Emitter:
+    """Events of a planning call, which is not a run."""
+
+    def __init__(self, run_id: str, dispatcher: EventDispatcher, clock: Clock) -> None:
+        self.run_id = run_id
+        self.dispatcher = dispatcher
+        self.clock = clock
+        self.started = clock.monotonic()
+
+    def elapsed(self) -> float:
+        return max(0.0, self.clock.monotonic() - self.started)
+
+    def emit(self, cls: type, **fields: Any) -> None:
+        self.dispatcher.emit(cls(run_id=self.run_id, seq=1, at=self.elapsed(), **fields))
+
+
+def _issue(code: str, message: str, **kw: Any) -> Issue:
+    return Issue(code=code, message=message, **kw)
+
+
+def _params(request: Any) -> tuple:
+    if request is None or request.endpoint != "data":
+        return ()
+    out = [("get", ",".join(request.get) if request.get else f"group({request.group})")]
+    name, codes = request.for_
+    out.append(("for", f"{name}:{'*' if codes is ALL else ','.join(codes)}"))
+    if request.in_:
+        out.append(("in", " ".join(f"{n}:{'*' if c is ALL else ','.join(c)}" for n, c in request.in_)))
+    return tuple(out)
+
+
+def _stage(kind: str) -> str:
+    if kind == "lookup":
+        return "discovery"
+    if kind.startswith("geometry"):
+        return "geometry"
+    return "data"
+
+
+# --------------------------------------------------------------------------
+# The engine
+# --------------------------------------------------------------------------
+
+
+class ReferenceEngine(Engine):
+    """An engine that answers from a :class:`~cendat.testing.Scenario`.
+
+    ``clock`` defaults to a :class:`~cendat.engine.VirtualClock`;
+    ``dispatcher_options`` are passed to every run's
+    :class:`~cendat.engine.EventDispatcher` (capacity, pacing).
+    """
+
+    def __init__(self, scenario: Scenario, credential: Optional[Credential] = None, *,
+                 settings: EngineSettings = EngineSettings(), clock: Optional[Clock] = None,
+                 dispatcher_options: Optional[dict] = None) -> None:
+        if credential is not None and not isinstance(credential, Credential):
+            raise TypeError("credential is a Credential or None")
+        if not isinstance(settings, EngineSettings):
+            raise TypeError("settings is an EngineSettings")
+        self._scenario = scenario
+        self._credential = credential
+        self._settings = settings
+        self._clock = clock or VirtualClock()
+        self._catalog = ScenarioCatalog(scenario)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._runs: dict = {}
+        self._threads: list = []  # every thread started, until it has ended
+        self._plans: list = []
+        self._run_credentials: dict = {}
+        self._in_flight = threading.BoundedSemaphore(settings.max_in_flight)
+        self._dispatcher_options = dict(dispatcher_options or {})
+        self.sent: list = []
+
+    # -- interface -----------------------------------------------------------
+
+    @property
+    def catalog(self) -> ScenarioCatalog:
+        return self._catalog
+
+    @property
+    def clock(self) -> Clock:
+        return self._clock
+
+    @property
+    def scenario(self) -> Scenario:
+        return self._scenario
+
+    def set_credential(self, credential: Optional[Credential]) -> None:
+        if credential is not None and not isinstance(credential, Credential):
+            raise TypeError("credential is a Credential or None")
+        with self._lock:
+            self._credential = credential
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RunStateError(_issue("run.bad_state", "This engine has been closed."))
+
+    def _snapshot_credential(self) -> Optional[Credential]:
+        with self._lock:
+            credential = self._credential
+        if credential is None and self._scenario.requires_key:
+            raise CredentialError(_issue("credential.missing", "Data requests need an API key and none is loaded.", field="key"))
+        return credential
+
+    def _case(self, query: Any) -> Case:
+        case = self._scenario.case_for(query)
+        if case is None:
+            raise SelectionError(
+                tuple(
+                    _issue("selection.unknown_product", f"{t.product} is not available to this engine.", field="products", product=t.product)
+                    for t in query.targets
+                )
+            )
+        return case
+
+    def plan(self, query: Any, *, settings: RunSettings = RunSettings(), cancel: Optional[CancelToken] = None,
+             on_event: Any = None) -> Plan:
+        self._check_open()
+        if not hasattr(query, "targets") or isinstance(query, Plan):
+            raise QueryError(_issue("query.bad_value", "plan() takes a Query.", field="targets"))
+        check_settings(settings)
+        credential = self._snapshot_credential()
+        case = self._case(query)
+        run_id = new_run_id()
+        dispatcher = EventDispatcher(run_id, on_event, **self._dispatcher_options)
+        emitter = _Emitter(run_id, dispatcher, self._clock)
+        try:
+            from cendat.contracts import PhaseChanged, PlanReady, RunStarted
+
+            emitter.emit(RunStarted, query_digest=query.digest())
+            emitter.emit(PhaseChanged, phase="resolving")
+            ctx = _Context(self, run_id, case, settings, credential, cancel or CancelToken(), emitter)
+            try:
+                resolution = ctx.resolve()
+            except _CancelledBeforePlan:
+                raise OperationCancelled(_issue("operation.cancelled", "Planning was cancelled.")) from None
+            emitter.emit(PhaseChanged, phase="planning")
+            plan = ctx.initial_plan(resolution)
+            emitter.emit(
+                PlanReady,
+                intents=len(plan.intents),
+                work=len(plan.work),
+                requests_exact=plan.estimates.requests_exact,
+                requests_estimated=plan.estimates.requests_estimated,
+                warnings=plan.warnings,
+            )
+        finally:
+            dispatcher.close()
+            if not dispatcher.join(5.0):
+                with self._lock:
+                    self._threads.append(dispatcher.thread)
+        with self._lock:
+            self._plans.append((plan, resolution))
+            del self._plans[:-64]
+        return plan
+
+    def start(self, what: Any, *, settings: RunSettings = RunSettings(), on_event: Any = None) -> Run:
+        self._check_open()
+        check_what(what)
+        check_settings(settings)
+        resolution = None
+        plan = None
+        if isinstance(what, Plan):
+            with self._lock:
+                found = [r for p, r in self._plans if p is what]
+            if not found:
+                raise QueryError(
+                    _issue("query.bad_value", "This plan was not made by this engine in this process; run its query instead.", field="targets")
+                )
+            plan, resolution = what, found[0]
+            query = what.query
+        else:
+            query = what
+        credential = self._snapshot_credential()
+        return self._launch(query, settings, on_event, credential, plan=plan, resolution=resolution)
+
+    def retry(self, result: Any, *, which: RetrySelector = RetrySelector(), settings: Optional[RunSettings] = None,
+              on_event: Any = None) -> Run:
+        self._check_open()
+        if not isinstance(which, RetrySelector):
+            raise QueryError(_issue("settings.out_of_range", "which is a RetrySelector.", field="settings"))
+        settings = check_settings(settings if settings is not None else RunSettings())
+        if not isinstance(result, Result):
+            raise QueryError(_issue("query.bad_value", "retry() takes a Result.", field="targets"))
+        policy = result.policy_version
+        capability = result.capability_version
+        if policy != settings.plan.version or capability != self._scenario.capability_version:
+            raise RunStateError(
+                _issue(
+                    "retry.incompatible",
+                    f"This result was made by planner policy {policy} and capability map {capability}; "
+                    f"this engine uses {settings.plan.version} and {self._scenario.capability_version}. Run its query again instead.",
+                )
+            )
+        credential = self._snapshot_credential()
+        with self._lock:
+            earlier = self._run_credentials.get(result.run_id, "unknown")
+        key_replaced = earlier == "unknown" or earlier is not credential
+        needs = None
+        if result.plan_digest is not None:
+            needs = L.retry_needs(result.coverage, which, key_replaced=key_replaced)
+        return self._launch(result.query, settings, on_event, credential, parent=result, needs=needs)
+
+    def _launch(self, query: Any, settings: RunSettings, on_event: Any, credential: Optional[Credential], *,
+                plan: Optional[Plan] = None, resolution: Optional[_Resolution] = None, parent: Any = None,
+                needs: Any = None) -> Run:
+        control = RunControl(
+            new_run_id(),
+            query,
+            clock=self._clock,
+            on_event=on_event,
+            retry=self.retry,
+            parent_run_id=None if parent is None else parent.run_id,
+            dispatcher_options=self._dispatcher_options,
+        )
+        driver = _Driver(self, control, query, settings, credential, plan=plan, resolution=resolution, parent=parent, needs=needs)
+        thread = threading.Thread(target=driver.run, name=f"cendat-run-{control.run_id}", daemon=True)
+        with self._lock:
+            if self._closed:
+                raise RunStateError(_issue("run.bad_state", "This engine has been closed."))
+            for run_id in [k for k, (c, t) in self._runs.items() if c.state.terminal and not t.is_alive()]:
+                del self._runs[run_id]
+            self._threads = [t for t in self._threads if t.is_alive()]
+            self._threads.append(thread)
+            if control.dispatcher.thread is not None:
+                self._threads.append(control.dispatcher.thread)
+            self._runs[control.run_id] = (control, thread)
+            self._run_credentials[control.run_id] = credential
+        thread.start()
+        return control.run
+
+    def close(self, timeout: float = 5.0) -> tuple:
+        with self._lock:
+            self._closed = True
+            runs = list(self._runs.values())
+            threads = list(self._threads)
+        for control, _thread in runs:
+            control.cancel_token.cancel()
+        clock = Clock()
+        deadline = clock.monotonic() + timeout
+        # Run threads first: a run that ends emits RunFinished, which ends
+        # its delivery thread once the callback has had it.
+        for thread in sorted(threads, key=lambda t: not t.name.startswith("cendat-run-")):
+            thread.join(max(0.0, deadline - clock.monotonic()))
+        left = tuple(t.name for t in threads if t.is_alive())
+        if left:
+            logger.warning("cendat: the engine closed but gave up waiting for %d thread(s): %s", len(left), ", ".join(left))
+        return left
+
+    def runs(self) -> tuple:
+        """The handles of the runs in progress, and of those that ended since
+        the last run was started."""
+        with self._lock:
+            return tuple(c.run for c, _ in self._runs.values())
+
+    def _log(self, entry: SentRequest) -> None:
+        with self._lock:
+            self.sent.append(entry)
+
+
+# --------------------------------------------------------------------------
+# Sending: one place for the retry budget
+# --------------------------------------------------------------------------
+
+
+class _Context:
+    """What one run (or planning call) sends, and how it records attempts."""
+
+    def __init__(self, engine: ReferenceEngine, run_id: str, case: Case, settings: RunSettings,
+                 credential: Optional[Credential], cancel: CancelToken, emitter: Any) -> None:
+        self.engine = engine
+        self.run_id = run_id
+        self.case = case
+        self.settings = settings
+        self.credential = credential
+        self.cancel = cancel
+        self.emitter = emitter
+        self.clock = engine.clock
+
+    def emit(self, cls: type, **fields: Any) -> None:
+        self.emitter.emit(cls, **fields)
+
+    def checkpoint(self) -> None:
+        if self.cancel.cancelled:
+            raise _Cancelled()
+
+    def _acquire(self) -> None:
+        sem = self.engine._in_flight
+        while not sem.acquire(timeout=0.05):
+            self.checkpoint()
+
+    def attempt(self, ws: Optional[_WorkState], outcome: str, *, status: Optional[int] = None, kind: Optional[str] = None,
+                rows: Optional[int] = None, nbytes: Optional[int] = None, started: float = 0.0,
+                wait: Optional[float] = None) -> None:
+        if ws is None:
+            return
+        at = max(0.0, started - self.emitter_start())
+        seconds = max(0.0, self.clock.monotonic() - started)
+        ws.attempts.append(
+            Attempt(n=len(ws.attempts) + 1, at=at, seconds=seconds, outcome=outcome, status=status, kind=kind,
+                    rows=rows, bytes=nbytes, wait_before_next=wait)
+        )
+        self.emit(AttemptFinished, work_id=ws.work.id, attempt=len(ws.attempts), outcome=outcome, status=status,
+                  rows=rows, bytes=nbytes, seconds=seconds)
+
+    def emitter_start(self) -> float:
+        return self.clock.monotonic() - self.emitter.elapsed()
+
+    def send(self, ws: Optional[_WorkState], kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None,
+             request: Any = None) -> tuple:
+        """Attempt a request until it gives an answer, fails for good or
+        runs out of retries: ``("ok", outcome, started)``,
+        ``("failed", outcome, started)`` or ``("toolong", outcome,
+        started)``. Raises ``_Cancelled`` at a checkpoint, and ``_Internal``
+        for an injected internal error."""
+        budget = 1 + self.settings.retries
+        n = 0
+        while True:
+            n += 1
+            self.checkpoint()
+            self._acquire()
+            try:
+                self.checkpoint()
+                outcome = self.case.next_outcome(kind, target, path, codes, chunk)
+                started = self.clock.monotonic()
+                if ws is not None:
+                    self.engine._log(
+                        SentRequest(self.run_id, ws.work.id, ws.work.kind, target, path, codes,
+                                    tuple(request.get) if request is not None else (), tuple(ws.work.partitions))
+                    )
+                while isinstance(outcome, Stall):
+                    if not outcome.gate.enter(self.cancel):
+                        self.attempt(ws, "cancelled", started=started)
+                        raise _Cancelled()
+                    outcome = outcome.then
+            finally:
+                self.engine._in_flight.release()
+            if isinstance(outcome, InternalError):
+                raise _Internal(outcome.message)
+            if isinstance(outcome, Retryable):
+                last = n >= budget
+                delay = None
+                if not last:
+                    delay = min(MAX_RETRY_WAIT, outcome.retry_after if outcome.retry_after is not None else float(2 ** (n - 1)))
+                self.attempt(ws, "retryable", status=outcome.status, kind=outcome.kind, started=started, wait=delay)
+                if last:
+                    return "failed", outcome, started
+                if ws is not None:
+                    self.emit(RetryScheduled, work_id=ws.work.id, attempt=n, delay=delay, reason=outcome.kind)
+                if self.clock.sleep(delay, self.cancel):
+                    raise _Cancelled()
+                continue
+            if isinstance(outcome, Fatal):
+                self.attempt(ws, "refused" if outcome.kind == "invalid_key" else "fatal", status=outcome.status,
+                             kind=outcome.kind, started=started)
+                return "failed", outcome, started
+            if isinstance(outcome, TooLong):
+                self.attempt(ws, "fatal", status=outcome.status, kind="http_error", started=started)
+                return "toolong", outcome, started
+            return "ok", outcome, started
+
+    # -- resolving -----------------------------------------------------------
+
+    def resolve(self, *, first_work: int = 1) -> _Resolution:
+        """Metadata, then each branch in order, lookups included."""
+        case = self.case
+        query = case.query
+        try:
+            status, outcome, _ = self.send(None, "metadata", 0, (), None)
+        except _Cancelled:
+            raise _CancelledBeforePlan(False, []) from None
+        if status != "ok":
+            raise MetadataUnavailableError(
+                _issue("metadata.unavailable", "Metadata could not be read.", retryable=isinstance(outcome, Retryable),
+                       status=getattr(outcome, "status", None))
+            )
+        budgets = self.settings.budgets
+        if len(case.branches) > budgets.partitions:
+            raise PlanLimitError(_issue("plan.too_large", f"The query would need more than {budgets.partitions:,} partitions."))
+        intents = _intents(query)
+        drafts: list = []  # (partition, lookup index or None)
+        lookups: list = []
+        n = first_work
+        notices: list = []
+        for branch in case.branches:
+            try:
+                self.checkpoint()
+            except _Cancelled:
+                raise _CancelledBeforePlan(True, lookups) from None
+            if isinstance(branch, Region):
+                drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
+                                         path=branch.path, codes=branch.codes, asserted=branch.asserted), None))
+            elif isinstance(branch, Unlistable):
+                reason = _issue("scope.parent_not_listable",
+                                "A parent of this branch cannot be listed; supply its codes in the scope.", field="within")
+                drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
+                                         path=branch.path, codes=ALL, state="unresolved", reason=reason), None))
+            elif isinstance(branch, LookupBranch):
+                ws = self.lookup(n, branch)
+                n += 1
+                lookups.append(ws)
+                k = len(lookups) - 1
+                if ws.state == "cancelled":
+                    raise _CancelledBeforePlan(True, lookups)
+                if ws.state == "answered":
+                    for code in ws.found:
+                        drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
+                                                 path=branch.path + ((branch.parent, code),), codes=branch.codes), k))
+                elif ws.state == "empty":
+                    drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
+                                             path=branch.path, codes=ALL, state="empty"), k))
+                else:
+                    reason = _issue(failure_code("lookup_failed"), "The codes of a parent level could not be listed.", retryable=True)
+                    drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
+                                             path=branch.path, codes=ALL, state="unresolved", reason=reason), k))
+            else:  # pragma: no cover - a scenario error
+                raise TypeError(f"unknown branch {branch!r}")
+        if len(drafts) > budgets.partitions:
+            raise PlanLimitError(_issue("plan.too_large", f"The query needs more than {budgets.partitions:,} partitions."))
+        drafts.sort(key=lambda d: (d[0].sort_key(), L._codes_key(d[0].codes)))
+        partitions = []
+        served: dict = {}
+        for i, (draft, k) in enumerate(drafts):
+            p = replace(draft, id=partition_id(i + 1))
+            partitions.append(p)
+            if k is not None:
+                served.setdefault(k, []).append(p.id)
+        records = []
+        for k, ws in enumerate(lookups):
+            ws.work = replace(ws.work, partitions=tuple(served.get(k, ())) or ws.work.partitions)
+            records.append(ws)
+        return _Resolution(case, intents, case.columns, tuple(partitions), tuple(records), tuple(notices), n)
+
+    def lookup(self, n: int, branch: LookupBranch, partitions: Sequence[str] = ("p000000",)) -> _WorkState:
+        """List the codes of ``branch.parent`` under ``branch.path``. The work
+        state carries ``found`` codes when answered."""
+        target = self.case.query.targets[branch.target]
+        ws = _WorkState(P.lookup_work(n, target, branch.path, branch.parent, partitions), branch.target)
+        try:
+            status, outcome, started = self.send(ws, "lookup", branch.target, branch.path, None, request=ws.work.request)
+        except _Cancelled:
+            ws.state = "cancelled"
+            ws.failure = _failure(ws, "cancelled", "The run was cancelled during this lookup.")
+            return ws
+        if status != "ok":
+            ws.state = "failed"
+            ws.failure = _failure(ws, "lookup_failed", f"The lookup failed: {getattr(outcome, 'kind', 'error')}.",
+                                  status=getattr(outcome, "status", None), retryable=True)
+            return ws
+        universe = self.case.universes[branch.target]
+        if isinstance(outcome, Empty):
+            codes = []
+        elif isinstance(outcome, Rows):
+            pos = list(outcome.header).index(branch.parent)
+            codes = [r[pos] for r in outcome.rows]
+        else:
+            pos = universe.position(branch.parent)
+            codes = [row[pos] for row in universe.select(P._predicates(branch.path))]
+            if isinstance(outcome, Drop):
+                codes = [c for c in codes if c not in outcome.codes]
+        found = tuple(sorted(set(c for c in codes if c is not None)))
+        self.attempt(ws, "ok" if found else "empty", status=200 if found else 204, rows=len(found), nbytes=sum(map(len, found)),
+                     started=started)
+        ws.found = found
+        ws.state = "answered" if found else "empty"
+        ws.rows = len(found)
+        return ws
+
+    def initial_plan(self, resolution: _Resolution) -> Plan:
+        query = self.case.query
+        geometry = [p.id for p in resolution.partitions if p.state == "resolved" and resolution.intents[p.target].geometry]
+        return P.make_plan(
+            query=query,
+            intents=resolution.intents,
+            columns=tuple(tuple(c.name for c in cols) for cols in resolution.columns),
+            partitions=resolution.partitions,
+            policy=self.settings.plan,
+            capability_version=self.engine._scenario.capability_version,
+            catalog_generation=self.engine.catalog.generation,
+            first_work=resolution.next_work,
+            data=[p.id for p in resolution.partitions if p.state == "resolved"],
+            geometry=geometry,
+            lookups_sent=sum(len(w.attempts) for w in resolution.lookups),
+        )
+
+
+def _intents(query: Any) -> tuple:
+    from cendat.contracts import intents_for
+
+    return intents_for(query)
+
+
+def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = None, retryable: bool = False) -> FailureRecord:
+    w = ws.work
+    request = w.request
+    url = None
+    product = None
+    if request is not None and request.product is not None:
+        url = f"{API_ORIGIN}/data/{request.product.api_path}"
+        product = request.product
+    elif request is not None and request.tiger is not None:
+        url = TIGER_URL
+    if status is None:
+        status = next((a.status for a in reversed(ws.attempts) if a.status is not None), None)
+    return FailureRecord(
+        stage=_stage(w.kind),
+        kind=kind,
+        reason=reason,
+        url=url,
+        params=_params(request),
+        status=status,
+        product=product,
+        level=w.expects.level,
+        work_id=w.id,
+        attempts=len(ws.attempts),
+        retryable=retryable,
+    )
+
+
+# --------------------------------------------------------------------------
+# A run
+# --------------------------------------------------------------------------
+
+
+class _Driver:
+    """Runs one run on its own thread, start to finish."""
+
+    def __init__(self, engine: ReferenceEngine, control: RunControl, query: Any, settings: RunSettings,
+                 credential: Optional[Credential], *, plan: Optional[Plan], resolution: Optional[_Resolution],
+                 parent: Any, needs: Any) -> None:
+        self.engine = engine
+        self.control = control
+        self.query = query
+        self.settings = settings
+        self.credential = credential
+        self.plan = plan
+        self.resolution = resolution
+        self.parent = parent
+        self.needs = needs
+        self.started_at = engine.clock.now()
+        self.ctx: Optional[_Context] = None
+
+    def run(self) -> None:
+        control = self.control
+        try:
+            control.begin(self.query.digest())
+            case = self.engine._case(self.query)
+            self.ctx = _Context(self.engine, control.run_id, case, self.settings, self.credential, control.cancel_token, control)
+            if self.parent is not None and self.needs is not None:
+                self._run_retry(case)
+            else:
+                self._run_fresh(case)
+        except _CancelledBeforePlan as stop:
+            self._finish_cancelled_before_plan(stop)
+        except CendatError as error:
+            self._finish_failed(error)
+        except Exception as exc:  # noqa: BLE001 - a run never dies without a terminal state
+            logger.exception("cendat: run %s stopped by an internal error", control.run_id)
+            self._finish_failed(CendatError(_issue("engine.internal", f"An internal error stopped the run before any data request: {type(exc).__name__}.")))
+
+    # -- fresh runs ----------------------------------------------------------
+
+    def _run_fresh(self, case: Case) -> None:
+        control = self.control
+        if self.plan is None:
+            control.advance(RunState.RESOLVING)
+            control.phase("resolving")
+            resolution = self.ctx.resolve()
+            control.phase("planning")
+            plan = self.ctx.initial_plan(resolution)
+        else:
+            plan, resolution = self.plan, self.resolution
+        control.planned(plan)
+        execution = _Execution(
+            self,
+            plan=plan,
+            intents=resolution.intents,
+            columns=resolution.columns,
+            partitions=list(resolution.partitions),
+            prior=[ws.record() for ws in resolution.lookups],
+            segments={},
+            fragments={},
+            features={},
+            notices=list(resolution.notices),
+        )
+        self._execute(execution)
+
+    # -- retries -------------------------------------------------------------
+
+    def _run_retry(self, case: Case) -> None:
+        control = self.control
+        parent, needs = self.parent, self.needs
+        carried = L.carry_settled(parent.coverage)
+        intents = tuple(parent.coverage.intents)
+        columns = tuple(s.columns if s.columns is not None else case.columns[i] for i, s in enumerate(parent.sets))
+        segments = {pid: list(parent.segments_of(pid)) for pid in carried.settled}
+        fragments: dict = {}
+        for s in parent.sets:
+            for f in s.fragments:
+                fragments.setdefault(f.partition, []).append(f)
+        features: dict = {}
+        for i, s in enumerate(parent.sets):
+            if s.geometry is not None:
+                features[i] = {f.geoid: f for f in s.geometry.features()}
+        notices = []
+        for pid, reason in needs.left:
+            notices.append(_issue("retry.not_retryable", f"Partition {pid} is left as it is: trying again cannot change '{reason}'."))
+        prior = list(carried.work)
+        next_work = carried.next_work
+        by_id = {p.id: p for p in carried.partitions}
+        data = list(needs.data)
+        # A partition fetched again in full starts afresh; one re-joined
+        # keeps the chunks that arrived.
+        for pid in set(data) - set(needs.rejoin):
+            fragments.pop(pid, None)
+        partitions = list(carried.partitions)
+        if needs.relookup:
+            control.advance(RunState.RESOLVING)
+            control.phase("resolving")
+            for pid in needs.relookup:
+                p = by_id[pid]
+                branch = next((b for b in case.branches if isinstance(b, LookupBranch) and b.target == p.target and b.path == p.path), None)
+                if branch is None:
+                    data.remove(pid)
+                    notices.append(_issue("retry.not_retryable", f"Partition {pid} cannot be resolved again by this engine."))
+                    continue
+                ws = self.ctx.lookup(next_work, branch, (pid,))
+                next_work += 1
+                prior.append(ws.record())
+                if ws.state == "cancelled":
+                    stop = _CancelledBeforePlan(True, [])
+                    stop.retry_state = (carried, prior, segments, fragments, features, notices, intents, columns)  # type: ignore[attr-defined]
+                    raise stop
+                if ws.state == "answered":
+                    kids = L.split_refined(p, branch.parent, ws.found, ws.work.id, codes=branch.codes)
+                    partitions.extend(kids)
+                    by_id.update((k.id, k) for k in kids)
+                    at = data.index(pid)
+                    data[at:at + 1] = [k.id for k in kids]
+                else:
+                    data.remove(pid)
+        control.phase("planning")
+        owed = {i.target for i in intents if i.geometry}
+        wanted = set(needs.geometry) | {pid for pid in data if by_id[pid].target in owed}
+        geometry = [p.id for p in L.leaves(partitions) if p.id in wanted]
+        held = {pid: [f.id for f in frags] for pid, frags in fragments.items()}
+        plan = P.make_plan(
+            query=self.query,
+            intents=intents,
+            columns=tuple(tuple(c.name for c in cols) for cols in columns),
+            partitions=tuple(partitions),
+            policy=self.settings.plan,
+            capability_version=self.engine._scenario.capability_version,
+            catalog_generation=self.engine.catalog.generation,
+            first_work=next_work,
+            data=data,
+            geometry=geometry,
+            rejoin={pid: (_coverage_of(parent, pid).columns_unresolved, tuple(held.get(pid, ())))
+                    for pid in needs.rejoin if pid in data},
+            held_fragments={f for ids in held.values() for f in ids},
+            lookups_sent=sum(1 for _ in needs.relookup),
+        )
+        control.planned(plan)
+        execution = _Execution(
+            self,
+            plan=plan,
+            intents=intents,
+            columns=columns,
+            partitions=partitions,
+            prior=prior,
+            segments=segments,
+            fragments=fragments,
+            features=features,
+            notices=notices,
+            holders=parent.holders,
+        )
+        self._execute(execution)
+
+    # -- endings -------------------------------------------------------------
+
+    def _execute(self, execution: "_Execution") -> None:
+        control = self.control
+        control.advance(RunState.EXECUTING)
+        control.phase("executing")
+        execution.run()
+        control.phase("finishing")
+        result, state = execution.assemble(self.started_at, self.engine.clock.now())
+        control.finish(state, result=result, summary=result.coverage.summary())
+
+    def _finish_failed(self, error: CendatError) -> None:
+        control = self.control
+        if control.state.terminal:
+            return
+        if control.state == RunState.EXECUTING:  # pragma: no cover - execution never raises
+            raise error
+        control.finish(RunState.FAILED, error=error)
+
+    def _finish_cancelled_before_plan(self, stop: _CancelledBeforePlan) -> None:
+        """A result for a run cancelled before its plan was fixed: a set per
+        target (columns unknown until metadata was read), no rows, and every
+        intent unresolved with ``cancelled``."""
+        control = self.control
+        case = self.ctx.case
+        query = self.query
+        retry_state = getattr(stop, "retry_state", None)
+        if retry_state is not None:
+            carried, prior, segments, fragments, features, notices, intents, columns = retry_state
+            partitions = list(carried.partitions)
+            plan_free = _Execution(self, plan=None, intents=intents, columns=columns, partitions=partitions,
+                                   prior=prior, segments=segments, fragments=fragments, features=features,
+                                   notices=notices, holders=self.parent.holders)
+            result, _ = plan_free.assemble(self.started_at, self.engine.clock.now(), digest=None)
+            control.finish(RunState.CANCELLED, result=result, summary=result.coverage.summary())
+            return
+        intents = _intents(query)
+        partitions = []
+        for i, intent in enumerate(intents):
+            partitions.append(
+                Partition(id=partition_id(i + 1), target=i, clauses=intent.clauses, path=(), codes=ALL, state="unresolved",
+                          reason=_issue(failure_code("cancelled"), "The run was cancelled before its plan was fixed."))
+            )
+        prior = []
+        for ws in stop.lookups:
+            own = tuple(p.id for p in partitions if p.target == ws.target) or (partitions[0].id,)
+            ws.work = replace(ws.work, partitions=own)
+            if ws.state is None:
+                ws.state = "cancelled"
+            if ws.state in UNRESOLVED_WORK_STATES and ws.failure is None:
+                ws.failure = _failure(ws, ws.state, "The run was cancelled.")
+            prior.append(ws.record())
+        columns = tuple(case.columns[i] if stop.columns_known else None for i in range(len(query.targets)))
+        execution = _Execution(self, plan=None, intents=intents, columns=columns, partitions=partitions, prior=prior,
+                               segments={}, fragments={}, features={}, notices=[])
+        result, _ = execution.assemble(self.started_at, self.engine.clock.now(), digest=None, cancelled_lookups=True)
+        control.finish(RunState.CANCELLED, result=result, summary=result.coverage.summary())
+
+
+def _coverage_of(result: Any, pid: str) -> Any:
+    return next(pc for pc in result.coverage.partitions if pc.id == pid)
+
+
+# --------------------------------------------------------------------------
+# Execution
+# --------------------------------------------------------------------------
+
+
+class _Execution:
+    """The work of one run after its plan is fixed, and the assembly of its
+    result."""
+
+    def __init__(self, driver: _Driver, *, plan: Optional[Plan], intents: tuple, columns: tuple, partitions: list,
+                 prior: list, segments: dict, fragments: dict, features: dict, notices: list,
+                 holders: tuple = ()) -> None:
+        self.driver = driver
+        self.ctx = driver.ctx
+        self.control = driver.control
+        self.settings = driver.settings
+        self.plan = plan
+        self.query = driver.query
+        self.intents = intents
+        self.columns = columns
+        self.partitions = partitions
+        self.by_id = {p.id: p for p in partitions}
+        self.prior = list(prior)
+        self.states: dict = {}
+        self.order: list = []
+        self.segments = {k: list(v) for k, v in segments.items()}
+        self.fragments = {k: list(v) for k, v in fragments.items()}
+        self.features = {k: dict(v) for k, v in features.items()}
+        self.notices = list(notices)
+        self.holders = tuple(holders)
+        self.chunks: dict = {}
+        self.queue: deque = deque()
+        self.geometry_queue: deque = deque()
+        self.invalid_key = False
+        self.cancelled = False
+        self.rows_total = sum(s.n_rows for v in self.segments.values() for s in v)
+        self.bytes_total = 0
+        self.failures = 0
+        self.done = 0
+        self.expanded_from: dict = {}
+        self.join_of: dict = {}
+        self.sends = 0
+        self.next_work = 1 + max([int(r.work.id[1:]) for r in self.prior] + [int(w.id[1:]) for w in (plan.work if plan else ())] + [0])
+        if plan is not None:
+            for w in plan.work:
+                ws = self._add(w)
+                (self.geometry_queue if w.kind.startswith("geometry") else self.queue).append(ws)
+
+    # -- bookkeeping ---------------------------------------------------------
+
+    def _target(self, w: Work) -> int:
+        return self.by_id[w.partitions[0]].target
+
+    def _add(self, w: Work) -> _WorkState:
+        ws = _WorkState(w, self._target(w))
+        self.states[w.id] = ws
+        self.order.append(w.id)
+        if w.kind == "join":
+            for d in w.depends_on:
+                self.join_of[d] = ws
+        return ws
+
+    def _new_id(self) -> str:
+        wid = work_id(self.next_work)
+        self.next_work += 1
+        return wid
+
+    def _total(self) -> int:
+        return len(self.states)
+
+    def _progress(self) -> None:
+        estimated = any(ws.work.may_expand for ws in self.states.values() if not ws.finished)
+        self.control.emit(Progress, done=min(self.done, self._total()), total=self._total(), estimated=estimated,
+                          rows=self.rows_total, bytes=self.bytes_total, failures=self.failures)
+
+    def _end(self, ws: _WorkState, state: str, *, kind: Optional[str] = None, reason: str = "", rows: Optional[int] = None,
+             retryable: bool = False) -> None:
+        ws.state = state
+        if rows is not None:
+            ws.rows = rows
+        if state in UNRESOLVED_WORK_STATES:
+            ws.failure = _failure(ws, kind or state, reason or f"The work ended {state}.", retryable=retryable)
+            self.failures += 1
+        self.done += 1
+        self.control.emit(WorkFinished, work_id=ws.work.id, state=state, rows=ws.rows)
+        self._progress()
+
+    def _notice(self, issue: Issue) -> None:
+        self.notices.append(issue)
+        self.control.emit(Notice, issue=issue)
+
+    def _expansion_room(self, ws: _WorkState, kind: str, wanted: int) -> int:
+        root = ws.work.id
+        while self.states[root].work.parent is not None and self.states[root].work.parent in self.states:
+            root = self.states[root].work.parent
+        limit = next((x.limit for x in self.states[root].work.may_expand if x.kind == kind), 0)
+        used = self.expanded_from.get(root, 0)
+        allowed = max(0, min(wanted, limit - used))
+        self.expanded_from[root] = used + wanted
+        return allowed
+
+    # -- the loop ------------------------------------------------------------
+
+    def run(self) -> None:
+        current: Optional[_WorkState] = None
+        try:
+            while self.queue:
+                current = self.queue.popleft()
+                if not current.finished:
+                    self._do(current)
+            current = None
+            if self.geometry_queue:
+                self.control.phase("reconciling")
+            while self.geometry_queue:
+                current = self.geometry_queue.popleft()
+                if not current.finished:
+                    self._geometry(current)
+            current = None
+        except _Cancelled:
+            self.cancelled = True
+            for ws in self.states.values():
+                if not ws.finished:
+                    self._end(ws, "cancelled", reason="The run was cancelled before this work finished.")
+        except _Internal as exc:
+            if current is not None and not current.finished:
+                current.attempts.append(
+                    Attempt(n=len(current.attempts) + 1, at=self.control.elapsed(), seconds=0.0, outcome="fatal", kind="exception")
+                )
+                self._end(current, "failed", kind="exception", reason=f"An internal error interrupted this work: {exc}.")
+            for ws in self.states.values():
+                if not ws.finished:
+                    self._end(ws, "not_attempted", reason="Not attempted: an internal error stopped the run.")
+
+    def _budget_work(self, ws: _WorkState) -> bool:
+        if self.sends >= self.settings.budgets.work:
+            self._end(ws, "limit_exceeded", reason="The run's budget of work items was reached.")
+            return False
+        self.sends += 1
+        return True
+
+    def _do(self, ws: _WorkState) -> None:
+        w = ws.work
+        if w.kind == "join":
+            self._join(ws)
+            return
+        if self.invalid_key and w.request is not None and w.request.keyed:
+            self._end(ws, "not_attempted", reason="Not attempted: the API refused the key.")
+            return
+        if not self._budget_work(ws):
+            return
+        p = self.by_id[w.partitions[0]]
+        join = self.join_of.get(w.id)
+        siblings = [join] if join is not None else []
+        chunk = join.work.depends_on.index(w.id) + 1 if join is not None else None
+        kind = "confirm" if w.kind == "confirm" else "data"
+        status, outcome, started = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request)
+        if status == "failed":
+            fkind = outcome.kind
+            if fkind == "invalid_key":
+                self.invalid_key = True
+            if w.kind == "confirm":
+                fkind = "code_unconfirmed"
+            self._end(ws, "failed", kind=fkind, reason=f"The request failed: {outcome.kind}.", retryable=isinstance(outcome, Retryable))
+            return
+        if status == "toolong":
+            self._subdivide(ws, p)
+            return
+        header, rows, http = self._answer(ws, p, outcome)
+        if not rows:
+            self.ctx.attempt(ws, "empty", status=http, rows=0, nbytes=0, started=started)
+            self._end(ws, "empty", rows=0)
+            if siblings:
+                self.chunks[w.id] = (header, [])
+            elif p.codes is not ALL:
+                for code in p.codes:
+                    self._notice(_issue("scope.code_returned_nothing", f"Code {code!r} returned nothing; a code typed without its leading zeros is the usual cause.",
+                                        field="within", value=code))
+            return
+        nbytes = sum(len(c) for r in rows for c in r if c is not None)
+        self.ctx.attempt(ws, "ok", status=200, rows=len(rows), nbytes=nbytes, started=started)
+        problem = _check(header, rows, w, self.query.targets[p.target])
+        if problem is not None:
+            kind, why = problem
+            ws.attempts[-1] = replace(ws.attempts[-1], outcome="fatal", kind=kind)
+            self._end(ws, "failed", kind=kind, reason=why, retryable=kind == "malformed_reply")
+            return
+        if siblings:
+            self.chunks[w.id] = (header, rows)
+            self.bytes_total += nbytes
+            self._end(ws, "answered", rows=len(rows))
+            return
+        self._settle_rows(ws, p, header, rows, nbytes)
+
+    def _answer(self, ws: _WorkState, p: Partition, outcome: Any) -> tuple:
+        """The reply as ``(header, rows, status)``."""
+        w = ws.work
+        req = w.request
+        target = self.query.targets[p.target]
+        header = list(req.get if req.group is None else P.get_names(target, [c.name for c in self.columns[p.target]]))
+        header += [n for n, _ in req.in_] + [req.for_[0]]
+        if isinstance(outcome, Empty):
+            return header, [], outcome.status
+        if isinstance(outcome, Rows):
+            return list(outcome.header), [tuple(r) for r in outcome.rows], 200
+        universe = self.ctx.case.universes[p.target]
+        where = list(req.in_) + [req.for_]
+        positions = [universe.position(h) for h in header]
+        rows = [tuple(None if q is None else row[q] for q in positions) for row in universe.select(where)]
+        if isinstance(outcome, Drop):
+            k = header.index(req.for_[0])
+            rows = [r for r in rows if r[k] not in outcome.codes]
+        return header, rows, 200 if rows else 204
+
+    # -- settling rows -------------------------------------------------------
+
+    def _positions(self, target: int, header: Sequence[str]) -> list:
+        index: dict = {}
+        seen: dict = {}
+        for i, h in enumerate(header):
+            seen[h] = seen.get(h, 0) + 1
+            index[(h, seen[h])] = i
+        return [index.get((c.name, c.occurrence)) for c in self.columns[target]]
+
+    def _store(self, pid: str, wid: str, target: int, header: Sequence[str], rows: list, nbytes: int) -> bool:
+        budgets = self.settings.budgets
+        if nbytes > budgets.reply_bytes or nbytes > budgets.bytes_in_flight:
+            return False
+        if self.rows_total + len(rows) > budgets.rows:
+            return False
+        seg = Segment.from_rows(rows, self._positions(target, header), partition=pid, work=wid)
+        retained = sum(s.nbytes for v in self.segments.values() for s in v)
+        if retained + seg.nbytes > budgets.retained_bytes:
+            return False
+        self.segments.setdefault(pid, []).append(seg)
+        self.rows_total += len(rows)
+        self.bytes_total += nbytes
+        return True
+
+    def _settle_rows(self, ws: _WorkState, p: Partition, header: Sequence[str], rows: list, nbytes: int) -> None:
+        """Store rows for ``p`` (a reply or a join), splitting it first when
+        some codes it asked for did not come back."""
+        w = ws.work
+        target = self.query.targets[p.target]
+        level = target.level.name
+        k = list(header).index(level)
+        returned = {r[k] for r in rows}
+        holder = p
+        children: list = []
+        if p.codes is not ALL:
+            missing = [c for c in p.codes if c not in returned]
+            if missing:
+                kids = L.split_explicit(p, [sorted(returned & set(p.codes))] + [[c] for c in missing])
+                holder, children = kids[0], [(kid, kid.codes) for kid in kids[1:]]
+        elif p.asserted:
+            names = [n for n, _ in p.path] + [level]
+            positions = [list(header).index(n) for n in names]
+            present = {tuple(r[q] for q in positions) for r in rows}
+            lacking = [a for a in p.asserted if not any(_entry_in(a, row) for row in present)]
+            if lacking:
+                kids = L.split_wildcard(p, lacking)
+                holder, children = kids[0], [(kid, kid.codes) for kid in kids[1:]]
+        if not self._store(holder.id, w.id, p.target, header, rows, nbytes):
+            self._end(ws, "limit_exceeded", reason="A budget of the run (rows, reply bytes or retained memory) was reached.")
+            return
+        if not children:
+            if w.kind == "confirm" and p.codes is not ALL:
+                self._notice(_issue("scope.code_recovered", f"Code {', '.join(p.codes)} was missing from a batched reply but returned rows when asked alone.",
+                                    field="within", value=",".join(p.codes)))
+            self._end(ws, "answered", rows=len(rows))
+            return
+        self._add_partitions([holder] + [c for c, _ in children])
+        room = self._expansion_room(ws, "confirm", len(children))
+        names = [c.name for c in self.columns[p.target]]
+        added = []
+        for i, (child, _codes) in enumerate(children):
+            if len(P.chunk_columns(target, names, self.settings.plan.max_columns)) == 1:
+                items = [Work(
+                    id=self._new_id(),
+                    kind="confirm",
+                    partitions=(child.id,),
+                    parent=w.id,
+                    request=P.data_request(target, child.path, child.codes, P.get_names(target, names)),
+                    expects=replace(w.expects, path=child.path, codes=child.codes, asserted=(), columns=tuple(names)),
+                )]
+            else:  # a code missing from joined chunks is asked for again, in chunks
+                items = P.data_work(self.next_work, child, target, names, self.settings.plan.max_columns, parent=w.id)
+                self.next_work += len(items)
+            for item in items:
+                cws = self._add(item)
+                added.append(cws)
+                if i >= room:
+                    self._end(cws, "limit_exceeded", reason="The planned limit on work added at run time was reached.")
+        ws.children = [c.work.id for c in added]
+        ws.rows = len(rows)
+        self.control.emit(WorkAdded, parent=w.id, work=tuple(ws.children))
+        self._end(ws, "expanded", rows=len(rows))
+        for cws in reversed(added):
+            if not cws.finished:
+                self.queue.appendleft(cws)
+
+    def _add_partitions(self, parts: Sequence[Partition]) -> None:
+        for p in parts:
+            if p.id not in self.by_id:
+                self.partitions.append(p)
+                self.by_id[p.id] = p
+
+    def _subdivide(self, ws: _WorkState, p: Partition) -> None:
+        w = ws.work
+        depth = p.id.count(".")
+        if p.codes is ALL or len(p.codes) < 2 or depth >= MAX_SUBDIVIDE_DEPTH:
+            self._end(ws, "failed", kind="http_error", reason="The request was too long and cannot be divided further.")
+            return
+        half = len(p.codes) // 2
+        kids = L.split_explicit(p, [p.codes[:half], p.codes[half:]])
+        if self._expansion_room(ws, "subdivide", 2) < 2:
+            self._end(ws, "limit_exceeded", reason="The planned limit on work added at run time was reached.")
+            return
+        self._add_partitions(kids)
+        added = []
+        for kid in kids:
+            cw = Work(
+                id=self._new_id(),
+                kind="data",
+                partitions=(kid.id,),
+                parent=w.id,
+                request=replace(w.request, for_=(w.request.for_[0], kid.codes)),
+                expects=replace(w.expects, codes=kid.codes, asserted=kid.asserted),
+            )
+            added.append(self._add(cw))
+        ws.children = [c.work.id for c in added]
+        self.control.emit(WorkAdded, parent=w.id, work=tuple(ws.children))
+        self._end(ws, "expanded")
+        for cws in reversed(added):
+            self.queue.appendleft(cws)
+
+    # -- joins ---------------------------------------------------------------
+
+    def _join(self, ws: _WorkState) -> None:
+        w = ws.work
+        p = self.by_id[w.partitions[0]]
+        target = self.query.targets[p.target]
+        deps = [self.states[d] for d in w.depends_on]
+        replies = []
+        for d in deps:
+            if d.state in ("answered", "empty") and d.work.id in self.chunks:
+                replies.append((d.work.id,) + self.chunks[d.work.id])
+        failed = [d for d in deps if d.state not in ("answered", "empty")]
+        kept = [f for f in self.fragments.get(p.id, []) if f.id in w.fragments]
+        for f in kept:
+            page = f.page(0, f.n_rows)
+            replies.append((f.work_id, [c.name for c in f.columns], [tuple(r) for r in page.rows]))
+        if failed:
+            self._keep_fragments(p, replies)
+            self._end(ws, "cancelled" if any(d.state == "cancelled" for d in failed) else "not_attempted",
+                      reason="Not joined: a chunk of columns did not arrive.")
+            return
+        if all(not rows for _, _, rows in replies):
+            self.fragments.pop(p.id, None)
+            self._end(ws, "empty", rows=0)
+            return
+        joined = _join_rows(replies, target)
+        if isinstance(joined, str):
+            self._keep_fragments(p, replies)
+            self._end(ws, "failed", kind="chunk_join_failed", reason=joined)
+            return
+        header, rows = joined
+        self.fragments.pop(p.id, None)
+        nbytes = sum(len(c) for r in rows for c in r if c is not None)
+        self._settle_rows(ws, p, header, rows, nbytes)
+
+    def _keep_fragments(self, p: Partition, replies: list) -> None:
+        frags = []
+        names = {c.name: c for c in self.columns[p.target]}
+        geo = set(self.query.targets[p.target].level.hierarchy)
+        for wid, header, rows in replies:
+            cols = tuple(
+                Column(index=i, name=h, role="geography" if h in geo else names[h].role if h in names else "measure")
+                for i, h in enumerate(header)
+            )
+            seg = Segment.from_rows(rows, list(range(len(header))), partition=p.id, work=wid)
+            frags.append(StoredFragment(wid, p.id, cols, seg))
+        self.fragments[p.id] = frags
+
+    # -- geometry ------------------------------------------------------------
+
+    def _geometry(self, ws: _WorkState) -> None:
+        w = ws.work
+        p = self.by_id[w.partitions[0]]
+        status, outcome, started = self.ctx.send(ws, "geometry", p.target, p.path, p.codes, None, request=w.request)
+        if status != "ok":
+            self._end(ws, "failed", kind="geometry_unavailable", reason="The boundaries could not be fetched.",
+                      retryable=isinstance(outcome, Retryable))
+            return
+        universe = self.ctx.case.universes[p.target]
+        pos = universe.position("GEO_ID")
+        level = self.query.targets[p.target].level.name
+        where = list(P._predicates(p.path)) + [(level, p.codes)]
+        geoids = [] if pos is None or isinstance(outcome, Empty) else [row[pos] for row in universe.select(where)]
+        if isinstance(outcome, MissingFeatures):
+            geoids = [g for g in geoids if g not in outcome.geoids]
+        found = {}
+        for g in geoids:
+            f = self.ctx.case.feature(p.target, g)
+            if f is not None and g not in self.ctx.case.conflicting:
+                found[g] = f
+        held = self.features.setdefault(p.target, {})
+        if len(set(held) | set(found)) > self.settings.budgets.features:
+            self.ctx.attempt(ws, "ok", status=200, rows=len(found), started=started)
+            self._end(ws, "limit_exceeded", reason="The run's budget of boundary features was reached.")
+            return
+        for g, f in found.items():
+            held.setdefault(g, f)
+        self.ctx.attempt(ws, "ok" if found else "empty", status=200, rows=len(found), nbytes=sum(len(f.geojson) for f in found.values()),
+                         started=started)
+        self._end(ws, "answered" if found else "empty", rows=len(found))
+
+    # -- the result ----------------------------------------------------------
+
+    def _records(self) -> list:
+        return list(self.prior) + [self.states[wid].record() for wid in self.order]
+
+    def _geometry_facts(self, records: list, rows: dict) -> dict:
+        owed = {i.target for i in self.intents if i.geometry}
+        latest: dict = {}
+        for r in records:
+            if r.work.kind.startswith("geometry"):
+                for pid in r.work.partitions:
+                    if pid not in latest or int(r.work.id[1:]) > int(latest[pid].work.id[1:]):
+                        latest[pid] = r
+        facts = {}
+        for leaf in L.leaves(self.partitions):
+            if leaf.target not in owed or not rows.get(leaf.id):
+                continue
+            g = None
+            node: Optional[str] = leaf.id
+            while node is not None:
+                if node in latest:
+                    g = latest[node]
+                    break
+                node = self.by_id[node].split_from
+            if g is None:
+                facts[leaf.id] = L.GeometryFacts(kind="not_attempted")
+                continue
+            if g.state not in ("answered", "empty"):
+                facts[leaf.id] = L.GeometryFacts(kind=g.failure.kind if g.failure else g.state)
+                continue
+            held = self.features.get(leaf.target, {})
+            missing = []
+            for seg in self.segments.get(leaf.id, ()):
+                gcol = next((c.index for c in self.columns[leaf.target] if c.role == "geoid"), None)
+                ids = seg.columns[gcol].cells(0, seg.n_rows) if gcol is not None else [None] * seg.n_rows
+                missing.extend(g2 for g2 in ids if g2 is None or g2 not in held)
+            facts[leaf.id] = L.GeometryFacts(rows_without=len(missing), missing_geoids=tuple(x for x in missing if x is not None))
+        return facts
+
+    def assemble(self, started_at: Any, finished_at: Any, *, digest: Any = "plan", cancelled_lookups: bool = False) -> tuple:
+        records = self._records()
+        rows = {pid: sum(s.n_rows for s in segs) for pid, segs in self.segments.items()}
+        facts = self._geometry_facts(records, rows)
+        coverage = L.build_coverage(self.intents, self.partitions, records, rows=rows, geometry=facts)
+        leaves = [pc for pc in coverage.partitions if pc.is_leaf]
+        notices = list(self.notices)
+        sets = []
+        for i, target in enumerate(self.query.targets):
+            own = [pc for pc in leaves if pc.partition.target == i]
+            segs = [s for pc in own for s in self.segments.get(pc.id, ())]
+            columns = self.columns[i]
+            if columns is not None:
+                columns, fallbacks = effective_columns(tuple(columns), segs)
+                for name, bad in fallbacks:
+                    notices.append(_issue("type.fallback_text", f"Column {name} is read as text: {bad} cell(s) are not numbers.", value=name))
+            n = sum(s.n_rows for s in segs)
+            unresolved = any(pc.data == "unresolved" for pc in own)
+            state = ("partial" if n else "unresolved") if unresolved else ("data" if n else "empty")
+            frags = tuple(f for pc in own for f in self.fragments.get(pc.id, ()))
+            owed = self.intents[i].geometry if i < len(self.intents) else False
+            sets.append(StoredSet(target=target, columns=columns, segments=segs, fragments=frags, state=state,
+                                  features=dict(self.features.get(i, {})) if owed and columns is not None else None))
+        failures = _failures(coverage, records, self.query)
+        plan_digest = None if digest is None or self.plan is None else self.plan.digest()
+        result = StoredResult(
+            run_id=self.control.run_id,
+            parent_run_id=self.driver.parent.run_id if self.driver.parent is not None else None,
+            query=self.query,
+            plan_digest=plan_digest,
+            catalog_generation=self.driver.engine.catalog.generation,
+            started_at=started_at,
+            finished_at=finished_at,
+            sets=tuple(sets),
+            coverage=coverage,
+            failures=failures,
+            notices=tuple(notices),
+            policy_version=self.settings.plan.version,
+            capability_version=self.driver.engine._scenario.capability_version,
+            holders=self.holders,
+        )
+        if self.cancelled or cancelled_lookups or digest is None:
+            state = RunState.CANCELLED
+        else:
+            state = RunState.COMPLETED if coverage.complete else RunState.INCOMPLETE
+        return result, state
+
+
+def _entry_in(asserted: tuple, row_codes: tuple) -> bool:
+    return all(a is ALL or a == r for a, r in zip(asserted, row_codes))
+
+
+def _check(header: Sequence[str], rows: list, w: Work, target: Any) -> Optional[tuple]:
+    """The reply checks: ``(kind, why)`` for the first that fails, or None."""
+    width = len(header)
+    if any(len(r) != width for r in rows):
+        return "malformed_reply", "A row is not as long as the header."
+    expected = set(w.expects.columns)
+    if set(header) != expected:
+        return "schema_mismatch", "The reply's columns are not the columns asked for."
+    req = w.request
+    predicates = list(req.in_) + [req.for_]
+    for name, codes in predicates:
+        k = list(header).index(name)
+        for r in rows:
+            if r[k] is None:
+                return "malformed_reply", f"A {name} code is null."
+            if codes is not ALL and r[k] not in codes:
+                return "schema_mismatch", f"The reply holds a {name} code that was not asked for."
+    seen: dict = {}
+    for i, h in enumerate(header):
+        if h in seen:
+            j = seen[h]
+            if any(r[i] != r[j] for r in rows):
+                return "schema_mismatch", f"The repeated column {h} holds different values."
+        seen[h] = i
+    sumlev = target.level.sumlev
+    if "GEO_ID" in seen and sumlev:
+        k = seen["GEO_ID"]
+        if any(r[k] is not None and not r[k].startswith(sumlev) for r in rows):
+            return "level_mismatch", f"A GEO_ID does not begin with the summary level {sumlev}."
+    return None
+
+
+def _join_rows(replies: list, target: Any) -> Any:
+    """Join chunk replies on the geography (and GEO_ID where present): the
+    joined ``(header, rows)``, or why the join is refused."""
+    geo = list(target.level.hierarchy)
+    ident = [n for n in ("GEO_ID", "NAME") if all(n in h for _, h, _ in replies)]
+    keyed = []
+    for wid, header, rows in replies:
+        if any(g not in header for g in geo):
+            return f"Chunk {wid} lacks the geography columns to join on."
+        pos = [list(header).index(g) for g in geo]
+        keys = [tuple(r[q] for q in pos) for r in rows]
+        if any(None in k for k in keys):
+            return f"Chunk {wid} has a null geography code."
+        if len(set(keys)) != len(keys):
+            return f"Chunk {wid} repeats a geography, so its rows cannot be joined."
+        keyed.append((header, dict(zip(keys, rows)), keys))
+    first_keys = keyed[0][2]
+    if any(set(k[2]) != set(first_keys) for k in keyed[1:]):
+        return "The chunks hold different geographies."
+    for name in ident:
+        values = None
+        for header, by_key, _ in keyed:
+            q = list(header).index(name)
+            mine = {k: r[q] for k, r in by_key.items()}
+            if values is not None and mine != values:
+                return f"The chunks disagree on {name}."
+            values = mine
+    out_header: list = []
+    sources = []
+    for k, (header, _by_key, _) in enumerate(keyed):
+        for i, h in enumerate(header):
+            if h not in out_header:
+                out_header.append(h)
+                sources.append((k, i))
+    rows = [tuple(keyed[k][1][key][i] for k, i in sources) for key in first_keys]
+    return out_header, rows
+
+
+def _failures(coverage: Any, records: list, query: Any) -> tuple:
+    """One record per unresolved work item that bears on a partition still
+    unresolved, one per unresolved partition with no such work, and one
+    summary per target whose rows lack boundaries; by stage, then plan
+    order."""
+    by_id = {pc.id: pc for pc in coverage.partitions}
+    children: dict = {}
+    for pc in coverage.partitions:
+        if pc.partition.split_from is not None:
+            children.setdefault(pc.partition.split_from, []).append(pc.id)
+
+    def open_below(pid: str) -> bool:
+        pc = by_id.get(pid)
+        if pc is None:
+            return False
+        if pc.is_leaf:
+            return pc.unresolved
+        return any(open_below(c) for c in children.get(pid, ()))
+
+    order = {r.work.id: k for k, r in enumerate(records)}
+    out = []
+    covered: set = set()
+    for r in records:
+        if r.failure is None:
+            continue
+        if any(open_below(pid) for pid in r.work.partitions):
+            out.append((r.failure.sort_key(order[r.work.id]), r.failure))
+            covered.update(r.work.partitions)
+    n = len(records)
+    for k, pc in enumerate(coverage.partitions):
+        if pc.is_leaf and pc.data == "unresolved" and pc.id not in covered:
+            p = pc.partition
+            kind = pc.reason if pc.reason in _kinds() else "not_attempted" if pc.reason is None else (
+                "parent_not_listable" if pc.reason == "scope.parent_not_listable" else "not_attempted")
+            target = query.targets[p.target]
+            rec = FailureRecord(stage="discovery" if kind in ("parent_not_listable", "lookup_failed") else "planning",
+                                kind=kind, reason=f"Partition {p.id} is unresolved: {pc.reason}.",
+                                product=target.product, level=target.level)
+            out.append((rec.sort_key(n + k), rec))
+    for i, target in enumerate(query.targets):
+        tc = coverage.for_target(i)
+        if tc.rows_without_geometry:
+            rec = FailureRecord(stage="geometry", kind="incomplete_geometry",
+                                reason=f"{tc.rows_without_geometry} row(s) of set {i} have no boundaries.",
+                                product=target.product, level=target.level)
+            out.append((rec.sort_key(2 * n + i), rec))
+    out.sort(key=lambda kv: kv[0])
+    return tuple(rec for _, rec in out)
+
+
+def _kinds() -> frozenset:
+    from cendat.contracts import FAILURE_KINDS
+
+    return FAILURE_KINDS

@@ -36,6 +36,7 @@ from ._json import (
 )
 from .ids import (
     ALL,
+    FRAGMENT_ID_RE,
     INTENT_ID_RE,
     PARTITION_ID_RE,
     WORK_ID_RE,
@@ -229,6 +230,8 @@ class Partition:
     split_from: Optional[str] = None
     state: str = "resolved"
     reason: Optional[E.Issue] = None
+    #: On a child of a refinement: the lookup work whose reply listed it.
+    found_by: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require(isinstance(self.id, str) and PARTITION_ID_RE.fullmatch(self.id) is not None, "Partition.id is a partition id")
@@ -246,6 +249,11 @@ class Partition:
             self.split_from is None or (isinstance(self.split_from, str) and PARTITION_ID_RE.fullmatch(self.split_from) is not None),
             "Partition.split_from is a partition id or None",
         )
+        _require(
+            self.found_by is None or (isinstance(self.found_by, str) and WORK_ID_RE.fullmatch(self.found_by) is not None),
+            "Partition.found_by is a work id or None",
+        )
+        _require(self.found_by is None or self.split_from is not None, "only a split child is found by a lookup")
         _require(self.state in PARTITION_STATES, f"Partition.state is one of {PARTITION_STATES}")
         _require(self.reason is None or isinstance(self.reason, E.Issue), "Partition.reason is an Issue or None")
         _require(self.state != "unresolved" or self.reason is not None, "an unresolved partition has a reason")
@@ -260,7 +268,7 @@ class Partition:
         return (self.target, tuple((name, code_sort_key(code)) for name, code in self.path))
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "id": self.id,
             "target": self.target,
             "clauses": list(self.clauses),
@@ -271,6 +279,9 @@ class Partition:
             "state": self.state,
             "reason": None if self.reason is None else self.reason.to_json(),
         }
+        if self.found_by is not None:  # written only when set, so other digests are unchanged
+            out["found_by"] = self.found_by
+        return out
 
 
 # --------------------------------------------------------------------------
@@ -573,9 +584,16 @@ class Work:
     request: Optional[Request] = None
     expects: Expectation = Expectation()
     may_expand: tuple = ()
+    #: For a join: the ids of fragments kept from an earlier result that it
+    #: combines with the chunks it depends on.
+    fragments: tuple = ()
 
     def __post_init__(self) -> None:
         _require(isinstance(self.id, str) and WORK_ID_RE.fullmatch(self.id) is not None, "Work.id is a work id")
+        fragments = _ids(self.fragments, FRAGMENT_ID_RE, "Work.fragments")
+        _require(len(set(fragments)) == len(fragments), "Work.fragments names each fragment once")
+        _require(not fragments or self.kind == "join", "only a join combines kept fragments")
+        object.__setattr__(self, "fragments", fragments)
         _require(self.kind in WORK_KINDS, f"Work.kind is one of {WORK_KINDS}")
         partitions = _ids(self.partitions, PARTITION_ID_RE, "Work.partitions")
         _require(len(partitions) > 0, "Work serves at least one partition")
@@ -597,7 +615,7 @@ class Work:
         object.__setattr__(self, "may_expand", may_expand)
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "id": self.id,
             "kind": self.kind,
             "partitions": list(self.partitions),
@@ -607,6 +625,9 @@ class Work:
             "expects": self.expects.to_json(),
             "may_expand": [x.to_json() for x in self.may_expand],
         }
+        if self.fragments:  # written only when set, so other digests are unchanged
+            out["fragments"] = list(self.fragments)
+        return out
 
 
 # --------------------------------------------------------------------------
@@ -852,7 +873,7 @@ def _read_intent(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_partition(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("id", "target", "clauses", "path", "codes"), ("asserted", "split_from", "state", "reason"))
+    o = r.obj(value, path, ("id", "target", "clauses", "path", "codes"), ("asserted", "split_from", "state", "reason", "found_by"))
     if o is BAD:
         return BAD
     reason = o.get("reason")
@@ -868,6 +889,7 @@ def _read_partition(r: Reader, value: Any, path: tuple) -> Any:
         split_from=r.text(o.get("split_from"), path + ("split_from",), nullable=True),
         state=r.text(o.get("state", "resolved"), path + ("state",)),
         reason=None if reason is None else read_issue(r, reason, path + ("reason",)),
+        found_by=r.text(o.get("found_by"), path + ("found_by",), nullable=True),
     )
 
 
@@ -948,7 +970,7 @@ def _read_expansion(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_work(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("id", "kind", "partitions"), ("parent", "depends_on", "request", "expects", "may_expand"))
+    o = r.obj(value, path, ("id", "kind", "partitions"), ("parent", "depends_on", "request", "expects", "may_expand", "fragments"))
     if o is BAD:
         return BAD
     request = o.get("request")
@@ -963,6 +985,7 @@ def _read_work(r: Reader, value: Any, path: tuple) -> Any:
         request=None if request is None else _read_request(r, request, path + ("request",)),
         expects=_read_expectation(r, o.get("expects", {}), path + ("expects",)),
         may_expand=r.array(o.get("may_expand", []), path + ("may_expand",), lambda v, p: _read_expansion(r, v, p)),
+        fragments=r.array(o.get("fragments", []), path + ("fragments",), r.text),
     )
 
 

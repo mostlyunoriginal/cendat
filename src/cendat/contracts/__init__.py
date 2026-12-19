@@ -12,7 +12,7 @@ read-only view; no value holds a list, a dict or a set. ``Selection``,
 
 from __future__ import annotations
 
-from ._json import FrozenMap, canonical_json, digest_of
+from ._json import FrozenMap, canonical_json, digest_of, load_document
 from .coverage import (
     Attempt,
     Coverage,
@@ -75,6 +75,7 @@ from .ids import (
     LevelRef,
     ProductRef,
     child_partition_id,
+    fragment_id,
     intent_id,
     is_code,
     is_name,
@@ -233,6 +234,7 @@ __all__ = [
     "clause_applies",
     "digest_of",
     "failure_code",
+    "fragment_id",
     "intent_id",
     "intents_for",
     "is_code",
@@ -240,6 +242,7 @@ __all__ = [
     "is_data_complete",
     "is_editable",
     "is_name",
+    "load_document",
     "new_run_id",
     "parse_condition",
     "parse_where",

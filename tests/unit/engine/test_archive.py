@@ -1,0 +1,492 @@
+"""Saving a result and loading it back: layout, losslessness, the overwrite
+rule, leftovers, untrusted loading and closing."""
+
+import hashlib
+import json
+import os
+import shutil
+
+import pytest
+
+from cendat.contracts import ArchiveInfo, QueryError, QueryFileError, RetrySelector, RunState, RunStateError, assert_conserved
+from cendat.engine import archive_info, ledger, load_result
+from cendat.engine import archive as A
+from cendat.testing import TEST_KEY, Fatal, MissingFeatures, ReferenceEngine, Retryable, Scenario, county_case, wide_case
+
+STATES = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
+
+
+@pytest.fixture
+def engine(key):
+    case = county_case(STATES, geometry=True, codes={"10": ["001", "003", "999"], "44": ["001", "003", "005", "007", "009"]})
+    case.on("data", Fatal(), where={"state": "44"})
+    case.on("geometry", MissingFeatures(("0500000US10003",)), where={"state": "10"})
+    wide = wide_case(60, {"10": ["001", "003"], "44": ["001"]})
+    wide.on("data", Fatal(), where={"state": "44"}, chunk=2)
+    e = ReferenceEngine(Scenario(case, wide), key)
+    e.cases = (case, wide)
+    yield e
+    e.close()
+
+
+def run(engine, case):
+    return engine.start(case.query).result(timeout=10)
+
+
+def same(a, b):
+    assert a.query == b.query and a.run_id == b.run_id and a.parent_run_id == b.parent_run_id
+    assert a.plan_digest == b.plan_digest and a.catalog_generation == b.catalog_generation
+    assert a.started_at == b.started_at and a.finished_at == b.finished_at
+    assert a.coverage == b.coverage and a.failures == b.failures and a.notices == b.notices
+    assert a.complete == b.complete and a.policy_version == b.policy_version and a.capability_version == b.capability_version
+    for x, y in zip(a.sets, b.sets):
+        assert x.columns == y.columns and x.state == y.state and x.n_rows == y.n_rows
+        if x.columns is None:
+            continue
+        assert x.page(0, x.n_rows).rows == y.page(0, y.n_rows).rows
+        assert x.page(0, x.n_rows, typed=True).rows == y.page(0, y.n_rows, typed=True).rows
+        assert [x.geoid(i) for i in range(x.n_rows)] == [y.geoid(i) for i in range(y.n_rows)]
+        assert [(s.partition, s.work, s.n_rows) for s in x.segments] == [(s.partition, s.work, s.n_rows) for s in y.segments]
+        assert [(f.id, f.work_id, f.partition, f.columns, f.page(0, f.n_rows).rows) for f in x.fragments] == [
+            (f.id, f.work_id, f.partition, f.columns, f.page(0, f.n_rows).rows) for f in y.fragments
+        ]
+        if x.geometry is None:
+            assert y.geometry is None
+        else:
+            assert sorted(x.geometry.features(), key=lambda f: f.geoid) == sorted(y.geometry.features(), key=lambda f: f.geoid)
+            assert (x.geometry.matched_rows, x.geometry.unmatched_rows) == (y.geometry.matched_rows, y.geometry.unmatched_rows)
+    va, vb = a.view(), b.view()
+    assert va.page(0, va.n_rows).rows == vb.page(0, vb.n_rows).rows
+    assert [va.row_id(i) for i in range(va.n_rows)] == [vb.row_id(i) for i in range(vb.n_rows)]
+
+
+def test_save_and_load_are_lossless(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    assert not result.complete and result.failures and result.notices
+    info = result.save(tmp_path / "a")
+    assert isinstance(info, ArchiveInfo) and info.n_rows == sum(s.n_rows for s in result.sets) and not info.complete
+    assert info.n_features == result[0].geometry.n_features and info.leftovers == ()
+    loaded = load_result(tmp_path / "a")
+    try:
+        same(result, loaded)
+        assert_conserved(ledger.intended_regions(pc.partition for pc in result.coverage.partitions), loaded.coverage.partitions)
+    finally:
+        loaded.close()
+
+
+def test_fragments_survive_saving(engine, tmp_path):
+    result = run(engine, engine.cases[1])
+    assert result[0].fragments
+    result.save(tmp_path / "w")
+    with load_result(tmp_path / "w") as loaded:
+        same(result, loaded)
+
+
+def test_the_layout_on_disk(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    result.save(tmp_path / "a")
+    names = sorted(str(p.relative_to(tmp_path / "a")) for p in (tmp_path / "a").rglob("*") if p.is_file())
+    assert names == ["geometry/0000.jsonl", "manifest.json", "sets/0000.bin"]
+    manifest = json.loads((tmp_path / "a" / "manifest.json").read_text())
+    for key in ("schema", "query", "run_id", "parent_run_id", "started_at", "finished_at", "policy_version",
+                "capability_version", "coverage", "failures", "notices", "sets", "n_rows", "n_features", "files"):
+        assert key in manifest
+    assert manifest["coverage"]["work"][0]["attempts"]
+    for entry in manifest["files"]:
+        data = (tmp_path / "a" / entry["path"]).read_bytes()
+        assert len(data) == entry["bytes"] and hashlib.sha256(data).hexdigest() == entry["sha256"]
+    assert (tmp_path / "a" / "sets" / "0000.bin").read_bytes()[:8] == A.SIGNATURE
+
+
+def test_the_key_never_reaches_an_archive(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    result.save(tmp_path / "a")
+    for p in (tmp_path / "a").rglob("*"):
+        if p.is_file():
+            assert TEST_KEY.encode() not in p.read_bytes().lower()
+
+
+def test_the_size_estimate_is_close_to_what_is_written(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    estimate = result.estimate_archive_bytes()
+    info = result.save(tmp_path / "a")
+    assert abs(estimate - info.bytes_on_disk) <= 64
+
+
+def test_an_existing_folder_is_replaced_only_when_asked(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    result.save(tmp_path / "a")
+    with pytest.raises(QueryError) as info:
+        result.save(tmp_path / "a")
+    assert info.value.codes == ("file.exists",)
+    (tmp_path / "a" / "stale.txt").write_text("old")
+    second = run(engine, engine.cases[1])
+    second.save(tmp_path / "a", overwrite=True)
+    assert not (tmp_path / "a" / "stale.txt").exists()
+    assert archive_info(tmp_path / "a").query == second.query
+    assert sorted(os.listdir(tmp_path)) == ["a"]
+    (tmp_path / "f").write_text("a file")
+    with pytest.raises(QueryError):
+        result.save(tmp_path / "f", overwrite=True)
+    with pytest.raises(QueryFileError) as missing:
+        result.save(tmp_path / "no" / "such")
+    assert missing.value.codes == ("file.not_found",)
+
+
+def test_a_failed_save_leaves_nothing_behind(engine, tmp_path, monkeypatch):
+    result = run(engine, engine.cases[0])
+
+    def boom(*a, **k):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(A, "_write_file", boom)
+    with pytest.raises(OSError):
+        result.save(tmp_path / "a")
+    assert os.listdir(tmp_path) == []
+
+
+def test_a_failed_swap_puts_the_old_archive_back(engine, tmp_path, monkeypatch):
+    result = run(engine, engine.cases[0])
+    result.save(tmp_path / "a")
+    real = os.rename
+    calls = []
+
+    def flaky(src, dst):
+        calls.append((str(src), str(dst)))
+        if len(calls) == 2:
+            raise OSError("in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(A.os, "rename", flaky)
+    with pytest.raises(OSError):
+        result.save(tmp_path / "a", overwrite=True)
+    monkeypatch.setattr(A.os, "rename", real)
+    assert sorted(os.listdir(tmp_path)) == ["a"]
+    assert archive_info(tmp_path / "a").n_rows == sum(s.n_rows for s in result.sets)
+
+
+def test_leftovers_are_ignored_by_load_and_reported_by_info(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    result.save(tmp_path / "a")
+    (tmp_path / ".a.tmp-0badf00d").mkdir()
+    (tmp_path / ".a.old-12345678").mkdir()
+    (tmp_path / ".b.tmp-00000000").mkdir()
+    info = archive_info(tmp_path / "a")
+    assert sorted(os.path.basename(x) for x in info.leftovers) == [".a.old-12345678", ".a.tmp-0badf00d"]
+    with load_result(tmp_path / "a") as loaded:
+        assert loaded.run_id == result.run_id
+
+
+def test_closing_releases_the_files_and_reads_then_fail(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    result.save(tmp_path / "a")
+    loaded = load_result(tmp_path / "a")
+    holder = loaded.holders[0]
+    loaded.close()
+    assert holder.closed
+    with pytest.raises(RunStateError):
+        loaded[0].page(0, 1)
+    shutil.rmtree(tmp_path / "a")
+
+
+def test_a_retry_of_a_loaded_result_keeps_its_rows_readable_after_the_parent_closes(engine, tmp_path):
+    case = engine.cases[0]
+    result = run(engine, case)
+    result.save(tmp_path / "a")
+    loaded = load_result(tmp_path / "a")
+    child = engine.retry(loaded, which=RetrySelector(what="data")).result(timeout=10)
+    loaded.close()
+    assert not loaded.holders and child.holders
+    assert child[0].page(0, child[0].n_rows).rows
+    holder = child.holders[0]
+    child.close()
+    assert holder.closed
+
+
+def test_retrying_a_loaded_result_recompiles_from_the_query_and_the_ledger(engine, tmp_path):
+    case = engine.cases[0]
+    result = run(engine, case)
+    result.save(tmp_path / "a")
+    manifest_path = tmp_path / "a" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    # Tamper with a stored request: it is history and is never sent again.
+    for w in manifest["coverage"]["work"]:
+        if w["work"]["request"] and w["work"]["request"]["endpoint"] == "data":
+            w["work"]["request"]["get"] = ["TAMPERED"]
+    manifest_path.write_text(json.dumps(manifest))
+    with load_result(tmp_path / "a") as loaded:
+        before = len(engine.sent)
+        child = engine.retry(loaded).result(timeout=10)
+        sends = engine.sent[before:]
+        assert sends and all("TAMPERED" not in s.get for s in sends)
+        assert child.parent_run_id == loaded.run_id
+        child.close()
+
+
+# --------------------------------------------------------------------------
+# Untrusted loading
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def saved(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    result.save(tmp_path / "a")
+    return tmp_path / "a"
+
+
+def codes_of(folder):
+    with pytest.raises(QueryFileError) as info:
+        load_result(folder)
+    return info.value.codes
+
+
+def rewrite(folder, change):
+    path = folder / "manifest.json"
+    manifest = json.loads(path.read_text())
+    change(manifest)
+    path.write_text(json.dumps(manifest))
+
+
+def test_a_missing_archive_manifest_or_file_is_missing(tmp_path, saved):
+    assert codes_of(tmp_path / "nope") == ("file.not_found",)
+    (tmp_path / "plain").write_text("x")
+    assert codes_of(tmp_path / "plain") == ("file.not_found",)
+    os.remove(saved / "sets" / "0000.bin")
+    assert codes_of(saved) == ("file.not_found",)
+    os.remove(saved / "manifest.json")
+    assert codes_of(saved) == ("file.not_found",)
+
+
+def test_a_changed_byte_is_damage(saved):
+    path = saved / "sets" / "0000.bin"
+    data = bytearray(path.read_bytes())
+    data[-1] ^= 0xFF
+    path.write_bytes(bytes(data))
+    assert codes_of(saved) == ("file.damaged",)
+
+
+def test_a_changed_length_is_damage(saved):
+    with open(saved / "geometry" / "0000.jsonl", "ab") as f:
+        f.write(b"\n")
+    assert codes_of(saved) == ("file.damaged",)
+
+
+def test_a_newer_schema_is_told_apart(saved):
+    rewrite(saved, lambda m: m.update(schema=99))
+    assert codes_of(saved) == ("file.newer_schema",)
+    with pytest.raises(QueryFileError):
+        archive_info(saved)
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        (lambda m: m.update(extra=1), "file.unknown_field"),
+        (lambda m: m.pop("coverage"), "file.missing_field"),
+        (lambda m: m.update(kind="something else"), "file.malformed"),
+        (lambda m: m.update(schema="1"), "file.malformed"),
+        (lambda m: m.update(created_at="yesterday"), "file.malformed"),
+        (lambda m: m.update(files=[{"path": "../../etc/passwd", "bytes": 1, "sha256": "0" * 64}]), "file.malformed"),
+        (lambda m: m.update(files=[{"path": "sets/0000.bin"}]), "file.malformed"),
+        (lambda m: m.update(files=m["files"] + m["files"][:1]), "file.malformed"),
+        (lambda m: m["files"][0].update(sha256="xyz"), "file.malformed"),
+        (lambda m: m["files"][0].update(bytes=-1), "file.malformed"),
+        (lambda m: m.update(files="all"), "file.malformed"),
+        (lambda m: m.update(sets=m["sets"][:0]), "file.damaged"),
+        (lambda m: m["sets"][0].update(target=5), "file.malformed"),
+        (lambda m: m["sets"][0].update(state="great"), "file.malformed"),
+        (lambda m: m["sets"][0].update(n_rows=1), "file.damaged"),
+        (lambda m: m["sets"][0].update(file="sets/0009.bin"), "file.damaged"),
+        (lambda m: m["sets"][0]["geometry"].update(file="geometry/0009.jsonl"), "file.damaged"),
+        (lambda m: m["sets"][0]["segments"][0].update(partition="p999999"), "file.damaged"),
+        (lambda m: m["sets"][0]["segments"][0].update(columns=[]), "file.damaged"),
+        (lambda m: m["sets"][0]["segments"][0].update(partition=None), "file.malformed"),
+        (lambda m: m["sets"][0]["segments"][0].update(n_rows=-3), "file.malformed"),
+        (lambda m: m["sets"][0]["segments"][0]["columns"][0].update(kind="zip"), "file.malformed"),
+        (lambda m: m["sets"][0]["segments"][0]["columns"].__setitem__(0, "x"), "file.malformed"),
+        (lambda m: m["sets"][0]["segments"].__setitem__(0, "x"), "file.malformed"),
+        (lambda m: m["sets"][0]["fragments"].append("x"), "file.malformed"),
+        (lambda m: m["sets"][0]["columns"][0].update(index=7), "file.damaged"),
+        (lambda m: m["sets"][0].update(columns=[{"index": 0}]), "file.missing_field"),
+        (lambda m: m["coverage"]["partitions"][0]["partition"].update(id="bad id"), "file.malformed"),
+        (lambda m: m.update(run_id=""), "file.malformed"),
+        (lambda m: m.update(complete="yes"), "file.malformed"),
+    ],
+)
+def test_a_manifest_that_cannot_be_trusted_is_refused(saved, change, code):
+    rewrite(saved, change)
+    assert code in codes_of(saved)
+
+
+def _first_column(manifest, kind):
+    for seg in manifest["sets"][0]["segments"]:
+        for col in seg["columns"]:
+            if col["kind"] == kind:
+                return col
+    raise LookupError(kind)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda m: _first_column(m, "dict")["codes"].update(offset=3),
+        lambda m: _first_column(m, "dict")["codes"].update(offset=10**9),
+        lambda m: _first_column(m, "dict")["codes"].update(offset=0),
+        lambda m: _first_column(m, "dict")["codes"].update(count=10**6),
+        lambda m: _first_column(m, "dict")["codes"].update(type="z"),
+        lambda m: _first_column(m, "dict").update(values=[]),
+        lambda m: _first_column(m, "dict").update(values=[None]),
+        lambda m: _first_column(m, "dict").update(codes="x"),
+    ],
+)
+def test_buffers_outside_their_file_or_out_of_range_are_damage(saved, change):
+    rewrite(saved, change)
+    with pytest.raises(QueryFileError):
+        load_result(saved)
+
+
+def test_text_and_integer_buffers_are_checked(engine, tmp_path):
+    case = county_case({"10": ["001", "003", "005"]}, variables=("B01001_001E",), name="text")
+    rows = engine.start(engine.cases[0].query)  # keep the engine busy with something real
+    rows.result(timeout=10)
+    from cendat.engine import Segment, StoredResult, StoredSet
+
+    del case
+    big = [str(10**6 + i * 7) for i in range(300)]
+    text = [f"name {i}" for i in range(300)]
+    seg = Segment.from_rows(list(zip(big, text, ["10"] * 300, [f"{i:03d}" for i in range(300)])), range(4), partition="p000001", work="w000001")
+    assert [c.kind for c in seg.columns][:2] == ["int", "text"]
+    base = rows.result()
+    from cendat.contracts import Column
+
+    cols = (Column(index=0, name="B01001_001E", declared_type="int", effective_type="int"), Column(index=1, name="NAME", role="name"),
+            Column(index=2, name="state", role="geography"), Column(index=3, name="county", role="geography"))
+    leaf = next(pc.id for pc in base.coverage.partitions if pc.is_leaf and pc.data == "answered")
+    seg = Segment(seg.columns, seg.n_rows, leaf, "w000001")
+    synthetic = StoredResult(run_id=base.run_id, parent_run_id=None, query=base.query, plan_digest=base.plan_digest,
+                             catalog_generation=1, started_at=base.started_at, finished_at=base.finished_at,
+                             sets=(StoredSet(target=base.query.targets[0], columns=cols, segments=[seg]),),
+                             coverage=base.coverage)
+    synthetic.save(tmp_path / "s")
+    with load_result(tmp_path / "s") as loaded:
+        assert loaded[0].page(0, 300).rows == synthetic[0].page(0, 300).rows
+        assert loaded[0].column(0, typed=True)[:2] == (1000000, 1000007)
+
+    def bad_ends(m):
+        m["sets"][0]["segments"][0]["columns"][1]["ends"]["type"] = "B"
+        m["sets"][0]["segments"][0]["columns"][1]["ends"]["count"] = 300
+
+    for change in (
+        bad_ends,
+        lambda m: m["sets"][0]["segments"][0]["columns"][1]["blob"].update(length=1),
+        lambda m: m["sets"][0]["segments"][0]["columns"][1].update(wide=True),
+        lambda m: m["sets"][0]["segments"][0]["columns"][0]["data"].update(type="B", count=300),
+        lambda m: m["sets"][0]["segments"][0]["columns"][1]["blob"].update(length=-1),
+        lambda m: m["sets"][0]["segments"][0]["columns"][1].update(blob=[]),
+    ):
+        shutil.copytree(tmp_path / "s", tmp_path / "t")
+        rewrite(tmp_path / "t", change)
+        with pytest.raises(QueryFileError):
+            load_result(tmp_path / "t")
+        shutil.rmtree(tmp_path / "t")
+
+
+def test_a_damaged_feature_line_is_damage(saved):
+    path = saved / "geometry" / "0000.jsonl"
+    path.write_bytes(b"not json\n")
+    data = path.read_bytes()
+    rewrite(saved, lambda m: [f.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest()) for f in m["files"] if f["path"].startswith("geometry/")])
+    assert codes_of(saved) == ("file.damaged",)
+
+
+def test_a_bad_signature_is_damage(saved):
+    path = saved / "sets" / "0000.bin"
+    data = b"XXXXXXXX" + path.read_bytes()[8:]
+    path.write_bytes(data)
+    rewrite(saved, lambda m: [f.update(sha256=hashlib.sha256(data).hexdigest()) for f in m["files"] if f["path"].startswith("sets/")])
+    assert codes_of(saved) == ("file.damaged",)
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="no symbolic links")
+def test_symbolic_links_are_refused(saved, tmp_path):
+    outside = tmp_path / "outside.bin"
+    shutil.copy(saved / "sets" / "0000.bin", outside)
+    os.remove(saved / "sets" / "0000.bin")
+    os.symlink(outside, saved / "sets" / "0000.bin")
+    assert codes_of(saved) == ("file.damaged",)
+    os.remove(saved / "sets" / "0000.bin")
+    shutil.copy(outside, saved / "sets" / "0000.bin")
+    shutil.move(str(saved / "sets"), str(tmp_path / "real_sets"))
+    os.symlink(tmp_path / "real_sets", saved / "sets")
+    assert codes_of(saved) == ("file.damaged",)
+    os.symlink(saved, tmp_path / "link")
+    assert codes_of(tmp_path / "link") == ("file.not_found",)
+    os.remove(saved / "sets")
+    shutil.move(str(tmp_path / "real_sets"), str(saved / "sets"))
+    manifest = saved / "manifest.json"
+    shutil.move(str(manifest), str(tmp_path / "m.json"))
+    os.symlink(tmp_path / "m.json", manifest)
+    assert codes_of(saved) == ("file.damaged",)
+
+
+def test_limits(saved, monkeypatch):
+    monkeypatch.setattr(A, "MAX_FILES", 1)
+    assert codes_of(saved) == ("query.too_large",)
+    monkeypatch.setattr(A, "MAX_FILES", 100)
+    monkeypatch.setattr(A, "MAX_MANIFEST_BYTES", 10)
+    assert codes_of(saved) == ("query.too_large",)
+    monkeypatch.setattr(A, "MAX_MANIFEST_BYTES", 10**9)
+    monkeypatch.setattr(A, "MAX_GEOMETRY_LINE", 4)
+    assert codes_of(saved) == ("query.too_large",)
+
+
+def test_a_directory_where_a_data_file_should_be_is_damage(saved):
+    os.remove(saved / "sets" / "0000.bin")
+    (saved / "sets" / "0000.bin").mkdir()
+    assert codes_of(saved) == ("file.damaged",)
+
+
+def test_archive_info_reads_the_manifest_only(saved):
+    os.remove(saved / "sets" / "0000.bin")
+    info = archive_info(saved)
+    assert info.schema == 1 and info.path == str(saved) and info.bytes_on_disk > 0
+    assert info.created_at.utcoffset().total_seconds() == 0
+
+
+def test_a_cancelled_before_plan_result_saves_and_loads(engine, tmp_path):
+    from cendat.testing import Gate, Stall
+
+    case = engine.cases[0]
+    gate = Gate()
+    case.on("metadata", Stall(gate))
+    r = engine.start(case.query)
+    assert gate.wait_entered(5)
+    r.cancel()
+    result = r.result(timeout=5)
+    assert r.state == RunState.CANCELLED and result[0].columns is None
+    result.save(tmp_path / "c")
+    with load_result(tmp_path / "c") as loaded:
+        same(result, loaded)
+
+
+def test_a_retryable_scenario_retry_after_loading_completes(key, tmp_path):
+    case = county_case({"10": ["001", "003"]})
+    case.on("data", *[Retryable()] * 4)
+    e = ReferenceEngine(Scenario(case), key)
+    try:
+        first = e.start(case.query).result(timeout=5)
+        first.save(tmp_path / "r")
+        with load_result(tmp_path / "r") as loaded:
+            second = e.retry(loaded).result(timeout=5)
+            assert second.complete and second[0].n_rows == 2
+            second.close()
+    finally:
+        e.close()
+
+
+def test_a_fragment_without_a_good_id_is_refused(engine, tmp_path):
+    result = run(engine, engine.cases[1])
+    result.save(tmp_path / "w")
+    rewrite(tmp_path / "w", lambda m: m["sets"][0]["fragments"][0].update(id="w000002"))
+    assert codes_of(tmp_path / "w") == ("file.malformed",)

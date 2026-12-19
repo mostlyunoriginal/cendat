@@ -14,15 +14,17 @@ is a programming error and raises ``ValueError``.
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
 from . import errors as E
+from ._json import BAD, Reader, load_document
 from .ids import ALL, PARTITION_ID_RE, WORK_ID_RE, is_code, is_level_name
-from .plan import Intent, Partition, Work
+from .plan import Intent, Partition, Work, _read_intent, _read_partition, _read_work
 from .query import Query
-from .result import FailureRecord
+from .result import FailureRecord, read_failure
 
 WORK_STATES = ("answered", "empty", "failed", "cancelled", "not_attempted", "limit_exceeded", "expanded")
 #: Work states that end unresolved and carry a failure record.
@@ -33,6 +35,8 @@ GEOMETRY_OUTCOMES = ("answered", "empty", "unresolved", "not_owed", "split")
 #: The most row identifiers a partition lists as lacking geometry; the count
 #: in ``rows_without_geometry`` stays exact.
 MISSING_GEOIDS_CAP = 1000
+#: The largest coverage document ``Coverage.from_json`` reads.
+MAX_COVERAGE_JSON_BYTES = 512 * 1024 * 1024
 
 
 def _require(condition: bool, message: str) -> None:
@@ -91,6 +95,19 @@ class Attempt:
         _require(_opt_nonneg_int(self.bytes), "Attempt.bytes is None or a non-negative int")
         _require(self.wait_before_next is None or _nonneg_number(self.wait_before_next), "Attempt.wait_before_next is None or a non-negative number")
 
+    def to_json(self) -> dict:
+        return {
+            "n": self.n,
+            "at": self.at,
+            "seconds": self.seconds,
+            "outcome": self.outcome,
+            "status": self.status,
+            "kind": self.kind,
+            "rows": self.rows,
+            "bytes": self.bytes,
+            "wait_before_next": self.wait_before_next,
+        }
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WorkRecord:
@@ -129,6 +146,16 @@ class WorkRecord:
         )
         object.__setattr__(self, "attempts", attempts)
         object.__setattr__(self, "children", children)
+
+    def to_json(self) -> dict:
+        return {
+            "work": self.work.to_json(),
+            "state": self.state,
+            "attempts": [a.to_json() for a in self.attempts],
+            "rows": self.rows,
+            "children": list(self.children),
+            "failure": None if self.failure is None else self.failure.to_json(),
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -183,6 +210,19 @@ class PartitionCoverage:
     @property
     def id(self) -> str:
         return self.partition.id
+
+    def to_json(self) -> dict:
+        return {
+            "partition": self.partition.to_json(),
+            "data": self.data,
+            "columns_unresolved": list(self.columns_unresolved),
+            "geometry": self.geometry,
+            "reason": self.reason,
+            "rows": self.rows,
+            "rows_without_geometry": self.rows_without_geometry,
+            "missing_geoids": list(self.missing_geoids),
+            "work": list(self.work),
+        }
 
     @property
     def is_leaf(self) -> bool:
@@ -296,6 +336,22 @@ class Coverage:
         own = tuple(p for p in self.partitions if p.partition.target == i)
         return TargetCoverage(target=i, partitions=own, **_counts(own))
 
+    def to_json(self) -> dict:
+        return {
+            "intents": [i.to_json() for i in self.intents],
+            "partitions": [p.to_json() for p in self.partitions],
+            "work": [w.to_json() for w in self.work],
+        }
+
+    @classmethod
+    def from_json(cls, data: Any) -> "Coverage":
+        """Read an untrusted coverage document: JSON text, bytes or a mapping.
+        Structural problems raise :class:`~.errors.QueryFileError`; a record
+        that is well-formed but inconsistent is reported the same way."""
+        document = load_document(data, limit_bytes=MAX_COVERAGE_JSON_BYTES, what="coverage")
+        r = Reader()
+        return r.finish(read_coverage(r, document, ()))
+
     def summary(self) -> CoverageSummary:
         return CoverageSummary(
             partitions=len(self.partitions),
@@ -311,10 +367,10 @@ class Coverage:
 def _coverage_inconsistencies(partitions: tuple, work: tuple) -> list:
     problems: list = []
     ids = [p.id for p in partitions]
-    for pid in sorted({i for i in ids if ids.count(i) > 1}):
+    for pid in sorted(i for i, n in Counter(ids).items() if n > 1):
         problems.append(f"partition id {pid} appears more than once")
     wids = [w.work.id for w in work]
-    for wid in sorted({i for i in wids if wids.count(i) > 1}):
+    for wid in sorted(i for i, n in Counter(wids).items() if n > 1):
         problems.append(f"work id {wid} appears more than once")
     known_p, known_w = set(ids), set(wids)
     has_children = {p.partition.split_from for p in partitions if p.partition.split_from is not None}
@@ -371,6 +427,83 @@ def _dependency_cycles(work: tuple) -> list:
     return found
 
 
+# --------------------------------------------------------------------------
+# Reading JSON
+# --------------------------------------------------------------------------
+
+
+def read_attempt(r: Reader, value: Any, path: tuple) -> Any:
+    fields = ("status", "kind", "rows", "bytes", "wait_before_next")
+    o = r.obj(value, path, ("n", "at", "seconds", "outcome"), fields)
+    if o is BAD:
+        return BAD
+    return r.build(
+        path,
+        Attempt,
+        n=r.integer(o["n"], path + ("n",)),
+        at=r.number(o["at"], path + ("at",)),
+        seconds=r.number(o["seconds"], path + ("seconds",)),
+        outcome=r.text(o["outcome"], path + ("outcome",)),
+        status=r.integer(o.get("status"), path + ("status",), nullable=True),
+        kind=r.text(o.get("kind"), path + ("kind",), nullable=True),
+        rows=r.integer(o.get("rows"), path + ("rows",), nullable=True),
+        bytes=r.integer(o.get("bytes"), path + ("bytes",), nullable=True),
+        wait_before_next=r.number(o.get("wait_before_next"), path + ("wait_before_next",), nullable=True),
+    )
+
+
+def read_work_record(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("work", "state"), ("attempts", "rows", "children", "failure"))
+    if o is BAD:
+        return BAD
+    failure = o.get("failure")
+    return r.build(
+        path,
+        WorkRecord,
+        work=_read_work(r, o["work"], path + ("work",)),
+        state=r.text(o["state"], path + ("state",)),
+        attempts=r.array(o.get("attempts", []), path + ("attempts",), lambda v, p: read_attempt(r, v, p)),
+        rows=r.integer(o.get("rows"), path + ("rows",), nullable=True),
+        children=r.array(o.get("children", []), path + ("children",), r.text),
+        failure=None if failure is None else read_failure(r, failure, path + ("failure",)),
+    )
+
+
+def read_partition_coverage(r: Reader, value: Any, path: tuple) -> Any:
+    fields = ("columns_unresolved", "geometry", "reason", "rows", "rows_without_geometry", "missing_geoids", "work")
+    o = r.obj(value, path, ("partition", "data"), fields)
+    if o is BAD:
+        return BAD
+    return r.build(
+        path,
+        PartitionCoverage,
+        partition=_read_partition(r, o["partition"], path + ("partition",)),
+        data=r.text(o["data"], path + ("data",)),
+        columns_unresolved=r.array(o.get("columns_unresolved", []), path + ("columns_unresolved",), r.text),
+        geometry=r.text(o.get("geometry", "not_owed"), path + ("geometry",)),
+        reason=r.text(o.get("reason"), path + ("reason",), nullable=True),
+        rows=r.integer(o.get("rows", 0), path + ("rows",)),
+        rows_without_geometry=r.integer(o.get("rows_without_geometry", 0), path + ("rows_without_geometry",)),
+        missing_geoids=r.array(o.get("missing_geoids", []), path + ("missing_geoids",), r.text),
+        work=r.array(o.get("work", []), path + ("work",), r.text),
+    )
+
+
+def read_coverage(r: Reader, value: Any, path: tuple) -> Any:
+    """Read a :class:`Coverage` from parsed, untrusted JSON with a
+    :class:`~._json.Reader`."""
+    o = r.obj(value, path, ("intents", "partitions"), ("work",))
+    if o is BAD:
+        return BAD
+    return r.build(
+        path,
+        Coverage,
+        intents=r.array(o["intents"], path + ("intents",), lambda v, p: _read_intent(r, v, p)),
+        partitions=r.array(o["partitions"], path + ("partitions",), lambda v, p: read_partition_coverage(r, v, p)),
+        work=r.array(o.get("work", []), path + ("work",), lambda v, p: read_work_record(r, v, p)),
+    )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResolvedQuery:
     """A query checked against metadata, with its ledger and the lookups that
@@ -423,7 +556,7 @@ class ResolvedQuery:
 
 
 class _Entry:
-    __slots__ = ("pid", "target", "path", "codes", "asserted", "parent", "outcome", "coverage", "children")
+    __slots__ = ("pid", "target", "path", "codes", "asserted", "parent", "outcome", "coverage", "children", "found_by")
 
     def __init__(self, item: Any) -> None:
         if isinstance(item, PartitionCoverage):
@@ -442,6 +575,7 @@ class _Entry:
         self.codes = partition.codes
         self.asserted = partition.asserted
         self.parent = partition.split_from
+        self.found_by = partition.found_by
         self.children: list = []
 
 
@@ -513,7 +647,7 @@ def check_conservation(intended: Any, ledger: Iterable) -> tuple:
       parent with an outcome of its own, an unknown or cyclic ``split_from``,
       or a duplicate id.
 
-    Splits follow one rule. A partition with explicit codes splits into
+    Splits follow these rules. A partition with explicit codes splits into
     children whose atoms add up to its own. A wildcard partition splits into
     a remainder (a child with the same path and ``ALL``) and explicit
     children carved out of it: a child with explicit codes under the same
@@ -522,6 +656,14 @@ def check_conservation(intended: Any, ledger: Iterable) -> tuple:
     means "everything under this path except its explicit siblings", so a
     remainder and a carved child, and their descendants, are not an overlap.
     Two carved children covering the same code are.
+
+    A wildcard partition whose branch could not be listed may also be
+    *refined* once a lookup lists it: into one child per code found at its
+    first wildcard parent position, each extending its explicit path by
+    exactly that position, all with the same ``found_by`` (the lookup's work
+    id), and no remainder. The children stand for the parent on the lookup's
+    authority, so the parent counts as covered; two children with the same
+    code still overlap.
     """
     if isinstance(intended, Mapping):
         intended_by_target = {int(k): [_normalize_region(r) for r in v] for k, v in intended.items()}
@@ -622,8 +764,12 @@ def _check_target(target: int, regions: list, entries: list, all_entries: dict, 
     # Each split is covered exactly by its children.
     carved: dict = {}  # pid of a carve-out child -> pid of its wildcard parent
     remainder_of: dict = {}  # pid of a remainder child -> pid of its parent
+    refined: set = set()  # atoms of parents covered by a refinement, on a lookup's authority
     for e in sorted(entries, key=lambda x: x.pid):
         if not e.children or e.pid in cyclic:
+            continue
+        if _is_refinement(e, atoms_of, names):
+            refined.update(atoms_of[e.pid])
             continue
         parent_atoms = set(atoms_of[e.pid])
         asserted = {_asserted_prefix(a, names) for a in e.asserted}
@@ -675,9 +821,10 @@ def _check_target(target: int, regions: list, entries: list, all_entries: dict, 
                         f"both cover {_show_prefix(names, atom)}"
                     )
 
-    # Gaps: every intended atom lies inside some leaf atom.
+    # Gaps: every intended atom lies inside some leaf atom, or inside a
+    # parent that a lookup refined.
     for atom in sorted(set(intended_atoms), key=_prefix_sort_key):
-        if not any(atom[:j] in index for j in range(len(atom) + 1)):
+        if not any(atom[:j] in index or atom[:j] in refined for j in range(len(atom) + 1)):
             out.append(f"{tag}: gap: {_show_prefix(names, atom)} is intended but no leaf partition covers it")
 
     # Nothing beyond the intent: every leaf atom lies inside some intended atom.
@@ -688,6 +835,30 @@ def _check_target(target: int, regions: list, entries: list, all_entries: dict, 
                 f"{tag}: partition {', '.join(sorted(owners))} covers {_show_prefix(names, atom)}, which was not intended"
             )
     return out
+
+
+def _is_refinement(e: Any, atoms_of: dict, names: tuple) -> bool:
+    """Whether a split is a refinement: a parent with a wildcard at some
+    parent position, split into children that each extend its explicit path
+    by exactly that one position, all listed by the same lookup, with no
+    remainder."""
+    parent = atoms_of[e.pid]
+    if e.codes is not ALL or len(parent) != 1:
+        return False
+    (prefix,) = parent
+    k = len(prefix)
+    if k >= len(names):
+        return False
+    found = {c.found_by for c in e.children}
+    if len(found) != 1 or None in found:
+        return False
+    for c in e.children:
+        explicit = [v for _, v in c.path if v is not ALL]
+        if len(explicit) != k + 1 or tuple(n for n, _ in c.path[: k + 1]) != names[: k + 1]:
+            return False
+        if any(v is ALL for _, v in c.path[: k + 1]) or tuple(v for _, v in c.path[:k]) != prefix:
+            return False
+    return True
 
 
 def _asserted_prefix(asserted: tuple, names: tuple) -> tuple:

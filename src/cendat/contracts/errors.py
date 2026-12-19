@@ -39,6 +39,9 @@ FILE_MALFORMED = "file.malformed"
 FILE_UNKNOWN_FIELD = "file.unknown_field"
 FILE_MISSING_FIELD = "file.missing_field"
 FILE_NEWER_SCHEMA = "file.newer_schema"
+FILE_NOT_FOUND = "file.not_found"
+FILE_DAMAGED = "file.damaged"
+FILE_EXISTS = "file.exists"
 
 # The selection is incomplete or names something that does not exist.
 SELECTION_NO_PRODUCTS = "selection.no_products"
@@ -64,6 +67,7 @@ SCOPE_CLAUSE_APPLIES_TO_NOTHING = "scope.clause_applies_to_nothing"
 SCOPE_KEY_NOT_IN_HIERARCHY = "scope.key_not_in_hierarchy"
 SCOPE_CODE_RETURNED_NOTHING = "scope.code_returned_nothing"
 SCOPE_PARENT_NOT_LISTABLE = "scope.parent_not_listable"
+SCOPE_CODE_RECOVERED = "scope.code_recovered"
 
 # Planning limits.
 PLAN_TOO_LARGE = "plan.too_large"
@@ -84,9 +88,11 @@ CONVERT_FAILED = "convert.failed"
 CONVERT_TYPE_MISMATCH = "convert.type_mismatch"
 TYPE_FALLBACK_TEXT = "type.fallback_text"
 RETRY_INCOMPATIBLE = "retry.incompatible"
+RETRY_NOT_RETRYABLE = "retry.not_retryable"
 RUN_BAD_STATE = "run.bad_state"
 OPERATION_CANCELLED = "operation.cancelled"
 TRANSPORT_POLICY = "transport.policy"
+ENGINE_INTERNAL = "engine.internal"
 SETTINGS_OUT_OF_RANGE = "settings.out_of_range"
 
 #: Kinds of recorded failure: what a ``FailureRecord`` or a failed attempt
@@ -158,6 +164,7 @@ def _declared_codes() -> frozenset:
             "OPERATION",
             "TRANSPORT",
             "SETTINGS",
+            "ENGINE",
         }
     }
     names.update("failure." + kind for kind in FAILURE_KINDS)
@@ -264,6 +271,16 @@ class Issue:
             "retryable": self.retryable,
             "status": self.status,
         }
+
+    @classmethod
+    def from_json(cls, data: Any) -> "Issue":
+        """Read an untrusted issue document: JSON text, bytes or a mapping."""
+        from ._json import Reader, load_document
+        from .query import read_issue
+
+        document = load_document(data, limit_bytes=1_000_000, what="issue")
+        reader = Reader()
+        return reader.finish(read_issue(reader, document, ()))
 
 
 def describe_value(value: Any) -> str:

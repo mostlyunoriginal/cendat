@@ -27,6 +27,7 @@ INTENT_ID_RE = re.compile(r"i[0-9]{4,}")
 WORK_ID_RE = re.compile(r"w[0-9]{6,}")
 PARTITION_ID_RE = re.compile(r"p[0-9]{6,}(\.[0-9]+)*")
 RUN_ID_RE = re.compile(r"r-[0-9a-f]{8,64}")
+FRAGMENT_ID_RE = re.compile(r"f[0-9]{6,}")
 
 MIN_VINTAGE = 1900
 MAX_VINTAGE = 2199
@@ -308,6 +309,14 @@ def work_id(n: int) -> str:
 def partition_id(n: int) -> str:
     """The identifier of the ``n``-th partition of a ledger (``p000004``)."""
     return f"p{_check_n(n):06d}"
+
+
+def fragment_id(work: str) -> str:
+    """The identifier of the fragment kept from the reply to work ``work``
+    (``w000123`` gives ``f000123``)."""
+    if not isinstance(work, str) or not WORK_ID_RE.fullmatch(work):
+        raise ValueError(f"not a work id: {work!r}")
+    return "f" + work[1:]
 
 
 def child_partition_id(parent: str, k: int) -> str:

@@ -26,7 +26,9 @@ if TYPE_CHECKING:  # pragma: no cover
     from .errors import Issue
     from .query import Query, Target
 
-COLUMN_ROLES = ("geography", "measure", "name", "geoid")
+#: ``context`` marks the columns a combined view adds before the data
+#: columns: ``product``, ``vintage``, ``sumlev`` and ``desc``.
+COLUMN_ROLES = ("geography", "measure", "name", "geoid", "context")
 DECLARED_TYPES = ("int", "float", "string")
 SET_STATES = ("data", "empty", "partial", "unresolved")
 FAILURE_STAGES = ("planning", "discovery", "data", "geometry")
@@ -100,7 +102,7 @@ class Column:
         _require(self.declared_type is None or self.declared_type in DECLARED_TYPES, "Column.declared_type is int, float, string or None")
         _require(self.effective_type in DECLARED_TYPES, "Column.effective_type is int, float or string")
         _require(
-            self.role == "measure" or self.effective_type == "string",
+            self.role in ("measure", "context") or self.effective_type == "string",
             "geography codes, NAME and GEO_ID are always text",
         )
         object.__setattr__(self, "value_labels", _labels(self.value_labels, "Column.value_labels"))
@@ -108,6 +110,30 @@ class Column:
     @property
     def labels(self):
         return mapping_view(self.value_labels)
+
+    def to_json(self) -> dict:
+        return {
+            "index": self.index,
+            "name": self.name,
+            "occurrence": self.occurrence,
+            "role": self.role,
+            "label": self.label,
+            "concept": self.concept,
+            "group": self.group,
+            "declared_type": self.declared_type,
+            "effective_type": self.effective_type,
+            "attribute_of": self.attribute_of,
+            "value_labels": [list(p) for p in self.value_labels],
+        }
+
+    @classmethod
+    def from_json(cls, data: Any) -> "Column":
+        """Read an untrusted column document: JSON text, bytes or a mapping."""
+        from ._json import Reader, load_document
+
+        document = load_document(data, limit_bytes=_RECORD_JSON_BYTES, what="column")
+        r = Reader()
+        return r.finish(read_column(r, document, ()))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -239,6 +265,30 @@ class FailureRecord(Mapping):
         """Stage order (planning, discovery, data, geometry), then plan order."""
         return (FAILURE_STAGES.index(self.stage), plan_order)
 
+    def to_json(self) -> dict:
+        return {
+            "stage": self.stage,
+            "kind": self.kind,
+            "reason": self.reason,
+            "url": self.url,
+            "params": [list(p) for p in self.params],
+            "status": self.status,
+            "product": None if self.product is None else self.product.to_json(),
+            "level": None if self.level is None else self.level.to_json(),
+            "work_id": self.work_id,
+            "attempts": self.attempts,
+            "retryable": self.retryable,
+        }
+
+    @classmethod
+    def from_json(cls, data: Any) -> "FailureRecord":
+        """Read an untrusted failure document: JSON text, bytes or a mapping."""
+        from ._json import Reader, load_document
+
+        document = load_document(data, limit_bytes=_RECORD_JSON_BYTES, what="failure record")
+        r = Reader()
+        return r.finish(read_failure(r, document, ()))
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ArchiveInfo:
@@ -252,6 +302,9 @@ class ArchiveInfo:
     n_features: int
     bytes_on_disk: int
     complete: bool
+    #: Temporary or set-aside folders a save left beside the archive (an
+    #: interrupted save); ``load_result`` ignores them.
+    leftovers: tuple = ()
 
     def __post_init__(self) -> None:
         from .query import Query
@@ -266,6 +319,85 @@ class ArchiveInfo:
         for field in ("n_rows", "n_features", "bytes_on_disk"):
             _require(_is_int(getattr(self, field)) and getattr(self, field) >= 0, f"ArchiveInfo.{field} is a non-negative int")
         _require(isinstance(self.complete, bool), "ArchiveInfo.complete is a bool")
+        leftovers = tuple(self.leftovers) if isinstance(self.leftovers, list) else self.leftovers
+        _require(isinstance(leftovers, tuple) and all(isinstance(x, str) for x in leftovers), "ArchiveInfo.leftovers holds paths")
+        object.__setattr__(self, "leftovers", leftovers)
+
+
+# --------------------------------------------------------------------------
+# Reading JSON
+# --------------------------------------------------------------------------
+
+#: The largest single column or failure document ``from_json`` reads.
+_RECORD_JSON_BYTES = 4_000_000
+
+
+def _read_pairs(r: Any, value: Any, path: tuple) -> Any:
+    def pair(v: Any, p: tuple) -> Any:
+        if not isinstance(v, list) or len(v) != 2:
+            return r.fail(p, "A pair is [text, text].")
+        a = r.text(v[0], p + (0,))
+        b = r.text(v[1], p + (1,))
+        from ._json import BAD
+
+        return BAD if BAD in (a, b) else (a, b)
+
+    return r.array(value, path, pair)
+
+
+def read_column(r: Any, value: Any, path: tuple) -> Any:
+    """Read a :class:`Column` from parsed, untrusted JSON with a
+    :class:`~._json.Reader`."""
+    from ._json import BAD
+
+    fields = ("label", "concept", "group", "declared_type", "attribute_of", "value_labels", "occurrence", "role", "effective_type")
+    o = r.obj(value, path, ("index", "name"), fields)
+    if o is BAD:
+        return BAD
+    return r.build(
+        path,
+        Column,
+        index=r.integer(o["index"], path + ("index",)),
+        name=r.text(o["name"], path + ("name",)),
+        occurrence=r.integer(o.get("occurrence", 1), path + ("occurrence",)),
+        role=r.text(o.get("role", "measure"), path + ("role",)),
+        label=r.text(o.get("label"), path + ("label",), nullable=True),
+        concept=r.text(o.get("concept"), path + ("concept",), nullable=True),
+        group=r.text(o.get("group"), path + ("group",), nullable=True),
+        declared_type=r.text(o.get("declared_type"), path + ("declared_type",), nullable=True),
+        effective_type=r.text(o.get("effective_type", "string"), path + ("effective_type",)),
+        attribute_of=r.text(o.get("attribute_of"), path + ("attribute_of",), nullable=True),
+        value_labels=_read_pairs(r, o.get("value_labels", []), path + ("value_labels",)),
+    )
+
+
+def read_failure(r: Any, value: Any, path: tuple) -> Any:
+    """Read a :class:`FailureRecord` from parsed, untrusted JSON with a
+    :class:`~._json.Reader`."""
+    from ._json import BAD
+    from .query import read_level, read_product
+
+    fields = ("url", "params", "status", "product", "level", "work_id", "attempts", "retryable")
+    o = r.obj(value, path, ("stage", "kind", "reason"), fields)
+    if o is BAD:
+        return BAD
+    product = o.get("product")
+    level = o.get("level")
+    return r.build(
+        path,
+        FailureRecord,
+        stage=r.text(o["stage"], path + ("stage",)),
+        kind=r.text(o["kind"], path + ("kind",)),
+        reason=r.text(o["reason"], path + ("reason",)),
+        url=r.text(o.get("url"), path + ("url",), nullable=True),
+        params=_read_pairs(r, o.get("params", []), path + ("params",)),
+        status=r.integer(o.get("status"), path + ("status",), nullable=True),
+        product=None if product is None else read_product(r, product, path + ("product",)),
+        level=None if level is None else read_level(r, level, path + ("level",)),
+        work_id=r.text(o.get("work_id"), path + ("work_id",), nullable=True),
+        attempts=r.integer(o.get("attempts", 0), path + ("attempts",)),
+        retryable=r.boolean(o.get("retryable", False), path + ("retryable",)),
+    )
 
 
 # --------------------------------------------------------------------------
@@ -297,8 +429,11 @@ class GeometrySet(Protocol):
 @runtime_checkable
 class Fragment(Protocol):
     """A reply that arrived but could not be joined with its sibling chunks.
-    Kept for inspection and retry; never part of rows, views or exports."""
+    Kept for inspection and retry; never part of rows, views or exports.
+    ``id`` is stable across saving and loading; a join names the kept
+    fragments it combines by these ids."""
 
+    id: str
     work_id: str
     partition: str
     columns: tuple
@@ -362,6 +497,10 @@ class Result(Protocol):
     finished_at: datetime
     sets: tuple
     coverage: "Coverage"
+    #: What made the result: a retry by a different planner policy or
+    #: capability map is refused.
+    policy_version: int
+    capability_version: int
     complete: bool
     data_complete: bool
     failures: tuple

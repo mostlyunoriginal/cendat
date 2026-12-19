@@ -1,0 +1,432 @@
+"""Scenarios: what the reference engine's world looks like and how its
+requests are answered.
+
+A :class:`Scenario` holds catalog records and one :class:`Case` per query
+the engine can run. A case says:
+
+* how the query resolves: its **branches** (:class:`Region`, a partition
+  as is; :class:`LookupBranch`, a parent level listed first, one partition
+  per code found; :class:`Unlistable`, a branch that cannot be listed);
+* each target's **columns** and its **universe**: the rows that exist, from
+  which every data request, lookup and confirmation is answered;
+* each target's **features** (boundaries), keyed by ``GEO_ID``;
+* **scripts**: for requests that match a rule, the outcomes of their next
+  attempts, in order, consumed across runs. Anything unscripted is answered
+  from the universe (:class:`Auto`).
+
+Outcomes are plain values: :class:`Auto`, :class:`Rows`, :class:`Drop`,
+:class:`Empty`, :class:`Retryable`, :class:`Fatal`, :class:`TooLong`,
+:class:`Stall` (until cancelled or its :class:`Gate` is released),
+:class:`InternalError` and, for boundaries, :class:`MissingFeatures`. Tests
+coordinate with a run through gates, never by sleeping.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterator, Optional, Sequence
+
+from cendat.contracts import ALL, Column, Feature, Query
+
+# --------------------------------------------------------------------------
+# Outcomes
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Auto:
+    """Answer from the universe."""
+
+
+@dataclass(frozen=True)
+class Rows:
+    """This exact table: a header and rows of text or ``None``."""
+
+    header: tuple
+    rows: tuple
+
+
+@dataclass(frozen=True)
+class Drop:
+    """Answer from the universe, without the rows whose code at the target
+    level is one of ``codes``: a reply that silently lacks some codes."""
+
+    codes: tuple
+
+
+@dataclass(frozen=True)
+class Empty:
+    """A confirmed empty answer (HTTP 204, or a header with no rows)."""
+
+    status: int = 204
+
+
+@dataclass(frozen=True)
+class Retryable:
+    """A failure that trying again may cure."""
+
+    kind: str = "server_error"
+    status: Optional[int] = 503
+    retry_after: Optional[float] = None
+
+
+@dataclass(frozen=True)
+class Fatal:
+    """A final failure."""
+
+    kind: str = "error_object"
+    status: Optional[int] = 400
+
+
+@dataclass(frozen=True)
+class TooLong:
+    """What an over-long URL produced: a batched request is subdivided."""
+
+    status: int = 414
+
+
+@dataclass(frozen=True)
+class InternalError:
+    """An error inside the engine itself while handling the reply."""
+
+    message: str = "an internal error injected by the scenario"
+
+
+@dataclass(frozen=True)
+class MissingFeatures:
+    """Answer a boundary request without the features of these rows."""
+
+    geoids: tuple
+
+
+class Gate:
+    """A point where a run waits until the test releases it or the run is
+    cancelled. :meth:`wait_entered` lets a test act at exactly that point."""
+
+    def __init__(self, name: str = "gate") -> None:
+        self.name = name
+        self._lock = threading.Lock()
+        self._entered = threading.Event()
+        self._released = threading.Event()
+        self._wakers: list = []
+        self.entries = 0
+
+    def __repr__(self) -> str:
+        return f"Gate({self.name!r}, entered={self.entered}, released={self.released})"
+
+    @property
+    def entered(self) -> bool:
+        return self._entered.is_set()
+
+    @property
+    def released(self) -> bool:
+        return self._released.is_set()
+
+    def wait_entered(self, timeout: float = 5.0) -> bool:
+        """Wait until a run is held at the gate."""
+        return self._entered.wait(timeout)
+
+    def release(self) -> None:
+        with self._lock:
+            self._released.set()
+            wakers = list(self._wakers)
+        for w in wakers:
+            w.set()
+
+    def enter(self, cancel: Any, timeout: float = 30.0) -> bool:
+        """Hold the calling run until released (True) or cancelled (False).
+        ``timeout`` is a safety net for a test that forgets to release."""
+        wake = threading.Event()
+        with self._lock:
+            self.entries += 1
+            self._wakers.append(wake)
+            if self._released.is_set():
+                wake.set()
+        remove = cancel.on_cancel(wake.set) if cancel is not None else (lambda: None)
+        self._entered.set()
+        try:
+            wake.wait(timeout)
+        finally:
+            remove()
+            with self._lock:
+                self._wakers.remove(wake)
+        return not (cancel is not None and cancel.cancelled) and self._released.is_set()
+
+
+@dataclass(frozen=True)
+class Stall:
+    """Wait at ``gate`` until released, then answer with ``then``; or end
+    the attempt cancelled when the run is cancelled first."""
+
+    gate: Gate
+    then: Any = Auto()
+
+
+OUTCOMES = (Auto, Rows, Drop, Empty, Retryable, Fatal, TooLong, InternalError, MissingFeatures, Stall)
+
+
+# --------------------------------------------------------------------------
+# Branches
+# --------------------------------------------------------------------------
+
+
+def _path(value: Any) -> tuple:
+    if isinstance(value, dict):
+        value = tuple(value.items())
+    return tuple((name, ALL if code in ("*", ALL) else code) for name, code in value)
+
+
+def _codes(value: Any) -> Any:
+    if value in ("*", ALL):
+        return ALL
+    if isinstance(value, str):
+        return (value,)
+    return tuple(sorted(set(value)))
+
+
+@dataclass(frozen=True)
+class Region:
+    """A partition exactly as the resolver would make it."""
+
+    target: int
+    path: tuple
+    codes: Any = ALL
+    asserted: tuple = ()
+    clauses: tuple = (0,)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+        object.__setattr__(self, "codes", _codes(self.codes))
+        object.__setattr__(self, "asserted", tuple(tuple(ALL if c == "*" else c for c in a) for a in self.asserted))
+
+
+@dataclass(frozen=True)
+class LookupBranch:
+    """A branch whose ``parent`` level is listed under ``path`` first. Each
+    code found becomes a partition ``path + (parent, code)`` with ``codes`` at
+    the target level. Nothing found: the branch is empty. A failed lookup:
+    one unresolved partition ``path`` with ``ALL``."""
+
+    target: int
+    path: tuple
+    parent: str
+    codes: Any = ALL
+    clauses: tuple = (0,)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+        object.__setattr__(self, "codes", _codes(self.codes))
+
+
+@dataclass(frozen=True)
+class Unlistable:
+    """A branch whose parent cannot be listed: unresolved from the start,
+    with ``scope.parent_not_listable``."""
+
+    target: int
+    path: tuple
+    clauses: tuple = (0,)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "path", _path(self.path))
+
+
+# --------------------------------------------------------------------------
+# Universes
+# --------------------------------------------------------------------------
+
+
+class TableUniverse:
+    """Rows held in memory: ``names`` are every column, geography included;
+    ``rows`` are tuples in the same order."""
+
+    def __init__(self, names: Sequence[str], rows: Sequence[Sequence]) -> None:
+        self.names = tuple(names)
+        self.rows = [tuple(r) for r in rows]
+        self._pos = {n: i for i, n in enumerate(self.names)}
+
+    def select(self, where: Sequence) -> Iterator[tuple]:
+        """Rows whose codes satisfy every ``(name, codes or ALL)`` in
+        ``where``, in the universe's order."""
+        keys = [(self._pos[n], c) for n, c in where if n in self._pos]
+        for row in self.rows:
+            if all(c is ALL or row[p] in c for p, c in keys):
+                yield row
+
+    def position(self, name: str) -> Optional[int]:
+        return self._pos.get(name)
+
+
+class SyntheticUniverse:
+    """A large universe generated on demand: ``levels`` are the geography
+    names, outermost first, ``fanout`` how many codes each has under its
+    parent; ``value(i, name)`` gives a measure cell for row ``i``."""
+
+    def __init__(self, levels: Sequence[str], fanout: Sequence[int], measures: Sequence[str], *,
+                 value: Optional[Callable[[int, str], Optional[str]]] = None, geoid_prefix: Optional[str] = None,
+                 names: bool = True, top: Optional[Sequence[str]] = None) -> None:
+        self.levels = tuple(levels)
+        self.top = tuple(top) if top is not None else None
+        self.fanout = tuple(fanout)
+        self.measures = tuple(measures)
+        self.geoid_prefix = geoid_prefix
+        self.with_names = names
+        extra = (("NAME",) if names else ()) + (("GEO_ID",) if geoid_prefix else ())
+        self.names = self.measures + extra + self.levels
+        self._pos = {n: i for i, n in enumerate(self.names)}
+        self.value = value or (lambda i, name: str((i * 7919 + len(name) * 104729) % 100_000))
+        self.widths = tuple(2 if k == 0 else 3 if k == 1 else 6 for k in range(len(levels)))
+
+    @property
+    def n_rows(self) -> int:
+        n = 1
+        for f in self.fanout:
+            n *= f
+        return n
+
+    def code(self, level: int, k: int) -> str:
+        if level == 0 and self.top is not None:
+            return self.top[k]
+        return f"{k + 1:0{self.widths[level]}d}"
+
+    def select(self, where: Sequence) -> Iterator[tuple]:
+        wanted = dict(where)
+        yield from self._walk(0, (), 0, wanted)
+
+    def _walk(self, depth: int, codes: tuple, base: int, wanted: dict) -> Iterator[tuple]:
+        if depth == len(self.levels):
+            i = base
+            row = [self.value(i, m) for m in self.measures]
+            if self.with_names:
+                row.append(f"Area {'/'.join(codes)}")
+            if self.geoid_prefix:
+                row.append(self.geoid_prefix + "".join(codes))
+            row.extend(codes)
+            yield tuple(row)
+            return
+        name = self.levels[depth]
+        allowed = wanted.get(name, ALL)
+        for k in range(self.fanout[depth]):
+            code = self.code(depth, k)
+            if allowed is not ALL and code not in allowed:
+                continue
+            yield from self._walk(depth + 1, codes + (code,), base * self.fanout[depth] + k, wanted)
+
+    def position(self, name: str) -> Optional[int]:
+        return self._pos.get(name)
+
+
+# --------------------------------------------------------------------------
+# Scripts
+# --------------------------------------------------------------------------
+
+
+@dataclass
+class Rule:
+    """Outcomes for the next attempts of requests that match: ``kind`` (one
+    of ``metadata``, ``lookup``, ``data``, ``confirm``, ``geometry``), the
+    target, a parent path that the request's path must contain, its codes at
+    the target level, and for column chunks the chunk number (1, 2 ...)."""
+
+    kind: str
+    target: Optional[int]
+    where: tuple
+    codes: Any
+    chunk: Optional[int]
+    outcomes: list = field(default_factory=list)
+
+    def matches(self, kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int]) -> bool:
+        if kind != self.kind or (self.target is not None and target != self.target):
+            return False
+        own = dict(path)
+        if any(own.get(name) != code for name, code in self.where):
+            return False
+        if self.codes is not None and codes != self.codes:
+            return False
+        if self.chunk is not None and chunk != self.chunk:
+            return False
+        return True
+
+
+RULE_KINDS = ("metadata", "lookup", "data", "confirm", "geometry")
+
+
+class Case:
+    """One query the engine can run, and everything needed to answer it."""
+
+    def __init__(
+        self,
+        query: Query,
+        *,
+        columns: Sequence[Sequence[Column]],
+        branches: Sequence[Any],
+        universes: Sequence[Any],
+        features: Optional[Sequence[Optional[dict]]] = None,
+        conflicting: Sequence[str] = (),
+        name: str = "case",
+    ) -> None:
+        self.query = query
+        self.name = name
+        self.columns = tuple(tuple(c) for c in columns)
+        self.branches = tuple(branches)
+        self.universes = tuple(universes)
+        self.features = tuple(features) if features is not None else (None,) * len(query.targets)
+        self.conflicting = frozenset(conflicting)
+        self.rules: list = []
+        self._lock = threading.Lock()
+        if not (len(self.columns) == len(self.universes) == len(self.features) == len(query.targets)):
+            raise ValueError("a case has columns, a universe and features for every target")
+
+    def __repr__(self) -> str:
+        return f"Case({self.name!r}, targets={len(self.query.targets)}, branches={len(self.branches)})"
+
+    def on(self, kind: str, *outcomes: Any, target: Optional[int] = 0, where: Any = (), codes: Any = None,
+           chunk: Optional[int] = None) -> "Case":
+        """Script the next attempts of matching requests. Returns the case."""
+        if kind not in RULE_KINDS:
+            raise ValueError(f"kind is one of {RULE_KINDS}")
+        for o in outcomes:
+            if not isinstance(o, OUTCOMES):
+                raise TypeError(f"not an outcome: {o!r}")
+        with self._lock:
+            self.rules.append(Rule(kind, target, _path(where), None if codes is None else _codes(codes), chunk, list(outcomes)))
+        return self
+
+    def next_outcome(self, kind: str, target: int, path: tuple = (), codes: Any = None, chunk: Optional[int] = None) -> Any:
+        """The scripted outcome of the next attempt of such a request, or
+        :class:`Auto`. Safe from several threads."""
+        with self._lock:
+            for rule in self.rules:
+                if rule.outcomes and rule.matches(kind, target, path, codes, chunk):
+                    return rule.outcomes.pop(0)
+        return Auto()
+
+    def feature(self, target: int, geoid: str) -> Optional[Feature]:
+        table = self.features[target]
+        return None if table is None else table.get(geoid)
+
+
+class Scenario:
+    """Catalog records and the cases an engine can run."""
+
+    def __init__(self, *cases: Case, products: Sequence = (), levels: Sequence = (), groups: Sequence = (),
+                 variables: Sequence = (), capability_version: int = 1, requires_key: bool = True) -> None:
+        self.cases = list(cases)
+        self.products = tuple(products)
+        self.levels = tuple(levels)
+        self.groups = tuple(groups)
+        self.variables = tuple(variables)
+        self.capability_version = capability_version
+        self.requires_key = requires_key
+
+    def add(self, case: Case) -> Case:
+        self.cases.append(case)
+        return case
+
+    def case_for(self, query: Query) -> Optional[Case]:
+        digest = query.digest()
+        for case in self.cases:
+            if case.query.digest() == digest:
+                return case
+        return None
