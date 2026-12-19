@@ -1,0 +1,423 @@
+"""Issues, the closed list of issue codes, and the exception hierarchy.
+
+An :class:`Issue` describes one problem: a code from the closed list below, a
+sentence that is safe to show, and where the problem is (``field`` and
+``path``). Every exception of the library derives from :class:`CendatError` and
+carries at least one issue, so a front end can show every problem at once,
+each beside the control it concerns.
+
+The list of codes is closed: an ``Issue`` whose code is not in
+:data:`ISSUE_CODES` cannot be constructed (``ValueError``), so no exception can
+carry an undocumented code. Adding a code means adding a constant here.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional
+
+# --------------------------------------------------------------------------
+# Issue codes
+# --------------------------------------------------------------------------
+
+# A value has the wrong shape.
+QUERY_BAD_CODE = "query.bad_code"
+QUERY_BAD_SCOPE = "query.bad_scope"
+QUERY_BAD_NAME = "query.bad_name"
+QUERY_BAD_PRODUCT = "query.bad_product"
+QUERY_BAD_LEVEL = "query.bad_level"
+QUERY_BAD_VALUE = "query.bad_value"
+QUERY_BAD_PATTERN = "query.bad_pattern"
+QUERY_BAD_FILTER = "query.bad_filter"
+QUERY_EMPTY_SCOPE = "query.empty_scope"
+QUERY_NO_TARGETS = "query.no_targets"
+QUERY_TOO_LARGE = "query.too_large"
+
+# A saved document cannot be accepted.
+FILE_MALFORMED = "file.malformed"
+FILE_UNKNOWN_FIELD = "file.unknown_field"
+FILE_MISSING_FIELD = "file.missing_field"
+FILE_NEWER_SCHEMA = "file.newer_schema"
+
+# The selection is incomplete or names something that does not exist.
+SELECTION_NO_PRODUCTS = "selection.no_products"
+SELECTION_NO_LEVELS = "selection.no_levels"
+SELECTION_NO_MEASURES = "selection.no_measures"
+SELECTION_NO_SCOPE = "selection.no_scope"
+SELECTION_NOT_EDITABLE = "selection.not_editable"
+SELECTION_EDIT_FAILED = "selection.edit_failed"
+SELECTION_PRODUCT_NOT_SELECTED = "selection.product_not_selected"
+SELECTION_EMPTY = "selection.empty"
+SELECTION_AMBIGUOUS_LEVEL = "selection.ambiguous_level"
+SELECTION_MISSING_IN_PRODUCT = "selection.missing_in_product"
+SELECTION_UNKNOWN_PRODUCT = "selection.unknown_product"
+SELECTION_UNKNOWN_LEVEL = "selection.unknown_level"
+SELECTION_UNKNOWN_VARIABLE = "selection.unknown_variable"
+SELECTION_UNKNOWN_GROUP = "selection.unknown_group"
+LISTING_REQUIRED = "listing.required"
+OPTIONS_UNSUPPORTED = "options.unsupported"
+
+# The scope does not fit the targets, or a part of it returned nothing.
+SCOPE_LEVEL_UNRESTRICTED = "scope.level_unrestricted"
+SCOPE_CLAUSE_APPLIES_TO_NOTHING = "scope.clause_applies_to_nothing"
+SCOPE_KEY_NOT_IN_HIERARCHY = "scope.key_not_in_hierarchy"
+SCOPE_CODE_RETURNED_NOTHING = "scope.code_returned_nothing"
+SCOPE_PARENT_NOT_LISTABLE = "scope.parent_not_listable"
+
+# Planning limits.
+PLAN_TOO_LARGE = "plan.too_large"
+PLAN_TOO_MANY_COLUMNS = "plan.too_many_columns"
+PLAN_REQUEST_TOO_LONG = "plan.request_too_long"
+
+# Geometry remarks a plan or a run can make.
+GEOMETRY_UNSUPPORTED = "geometry.unsupported"
+GEOMETRY_LIMIT_EXCEEDED = "geometry.limit_exceeded"
+
+# Everything else.
+METADATA_UNAVAILABLE = "metadata.unavailable"
+CREDENTIAL_MISSING = "credential.missing"
+CREDENTIAL_INVALID = "credential.invalid"
+RESULT_INCOMPLETE = "result.incomplete"
+CONVERT_MISSING_PACKAGE = "convert.missing_package"
+CONVERT_FAILED = "convert.failed"
+CONVERT_TYPE_MISMATCH = "convert.type_mismatch"
+TYPE_FALLBACK_TEXT = "type.fallback_text"
+RETRY_INCOMPATIBLE = "retry.incompatible"
+RUN_BAD_STATE = "run.bad_state"
+OPERATION_CANCELLED = "operation.cancelled"
+TRANSPORT_POLICY = "transport.policy"
+SETTINGS_OUT_OF_RANGE = "settings.out_of_range"
+
+#: Kinds of recorded failure: what a ``FailureRecord`` or a failed attempt
+#: names in ``kind``.
+FAILURE_KINDS = frozenset(
+    {
+        "connection_error",
+        "error_object",
+        "exception",
+        "geometry_unavailable",
+        "geometry_unsupported",
+        "http_error",
+        "incomplete_geometry",
+        "invalid_key",
+        "malformed_reply",
+        "redirect",
+        "schema_mismatch",
+        "server_error",
+        "unexpected_status",
+        "cancelled",
+        "chunk_join_failed",
+        "code_unconfirmed",
+        "credential_echo",
+        "level_mismatch",
+        "limit_exceeded",
+        "lookup_failed",
+        "not_attempted",
+        "parent_not_listable",
+        "reply_too_large",
+    }
+)
+
+
+def failure_code(kind: str) -> str:
+    """The issue code under which a failure of ``kind`` is reported.
+
+    A partition left unresolved by a failure carries an ``Issue`` whose code is
+    ``"failure." + kind``.
+    """
+    if kind not in FAILURE_KINDS:
+        raise ValueError(f"unknown failure kind {kind!r}")
+    return "failure." + kind
+
+
+def _declared_codes() -> frozenset:
+    names = {
+        value
+        for key, value in globals().items()
+        if key.isupper()
+        and isinstance(value, str)
+        and "." in value
+        and key.split("_", 1)[0]
+        in {
+            "QUERY",
+            "FILE",
+            "SELECTION",
+            "LISTING",
+            "OPTIONS",
+            "SCOPE",
+            "PLAN",
+            "GEOMETRY",
+            "METADATA",
+            "CREDENTIAL",
+            "RESULT",
+            "CONVERT",
+            "TYPE",
+            "RETRY",
+            "RUN",
+            "OPERATION",
+            "TRANSPORT",
+            "SETTINGS",
+        }
+    }
+    names.update("failure." + kind for kind in FAILURE_KINDS)
+    return frozenset(names)
+
+
+#: Every issue code the library can raise or record. Closed: see the module
+#: docstring.
+ISSUE_CODES: frozenset = _declared_codes()
+
+#: The values ``Issue.field`` may take: the control a problem belongs to.
+ISSUE_FIELDS = frozenset(
+    {
+        "years",
+        "products",
+        "levels",
+        "groups",
+        "variables",
+        "within",
+        "options",
+        "key",
+        "file",
+        "settings",
+        "where",
+        "targets",
+    }
+)
+
+#: The longest ``Issue.value``; longer values are shortened to this length.
+VALUE_LIMIT = 80
+
+
+# --------------------------------------------------------------------------
+# Issue
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Issue:
+    """One problem, with where it is and whether trying again can help.
+
+    ``value`` is shortened to :data:`VALUE_LIMIT` characters (the last one
+    becomes an ellipsis). ``path`` locates the problem inside ``field``, for
+    example ``("within", 1, "county", 3)``.
+    """
+
+    code: str
+    message: str
+    field: Optional[str] = None
+    path: tuple = ()
+    product: Any = None
+    level: Any = None
+    value: Optional[str] = None
+    retryable: bool = False
+    status: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        from .ids import LevelRef, ProductRef  # ids imports this module
+
+        if self.code not in ISSUE_CODES:
+            raise ValueError(f"unknown issue code {self.code!r}")
+        if not isinstance(self.message, str) or not self.message.strip():
+            raise ValueError("an issue needs a non-empty message")
+        if self.field is not None and self.field not in ISSUE_FIELDS:
+            raise ValueError(f"unknown issue field {self.field!r}")
+        path = self.path
+        if isinstance(path, list):
+            path = tuple(path)
+        if not isinstance(path, tuple) or not all(
+            isinstance(p, str) or (isinstance(p, int) and not isinstance(p, bool))
+            for p in path
+        ):
+            raise ValueError("an issue path is a tuple of strings and integers")
+        object.__setattr__(self, "path", path)
+        if self.product is not None and not isinstance(self.product, ProductRef):
+            raise ValueError("Issue.product must be a ProductRef or None")
+        if self.level is not None and not isinstance(self.level, LevelRef):
+            raise ValueError("Issue.level must be a LevelRef or None")
+        if self.value is not None:
+            if not isinstance(self.value, str):
+                raise ValueError("Issue.value must be text or None")
+            if len(self.value) > VALUE_LIMIT:
+                object.__setattr__(self, "value", self.value[: VALUE_LIMIT - 1] + "\u2026")
+        if not isinstance(self.retryable, bool):
+            raise ValueError("Issue.retryable must be a bool")
+        if self.status is not None and (
+            not isinstance(self.status, int) or isinstance(self.status, bool)
+        ):
+            raise ValueError("Issue.status must be an int or None")
+
+    def with_prefix(self, *prefix: Any) -> "Issue":
+        """The same issue with ``prefix`` put in front of its path."""
+        return dataclasses.replace(self, path=tuple(prefix) + self.path)
+
+    def to_json(self) -> dict:
+        return {
+            "code": self.code,
+            "message": self.message,
+            "field": self.field,
+            "path": list(self.path),
+            "product": None if self.product is None else self.product.to_json(),
+            "level": None if self.level is None else self.level.to_json(),
+            "value": self.value,
+            "retryable": self.retryable,
+            "status": self.status,
+        }
+
+
+def describe_value(value: Any) -> str:
+    """A short text form of an offending value, for ``Issue.value``."""
+    text = value if isinstance(value, str) else repr(value)
+    if len(text) > VALUE_LIMIT:
+        text = text[: VALUE_LIMIT - 1] + "\u2026"
+    return text
+
+
+# --------------------------------------------------------------------------
+# Exceptions
+# --------------------------------------------------------------------------
+
+
+class CendatError(Exception):
+    """Base of every exception the library raises.
+
+    ``issues`` holds at least one :class:`Issue`. ``str(error)`` is the first
+    issue's message, followed by ``(and N more)`` when there are others.
+    """
+
+    issues: tuple
+
+    def __init__(self, issues: Any) -> None:
+        if isinstance(issues, Issue):
+            issues = (issues,)
+        else:
+            issues = tuple(issues)
+        if not issues or not all(isinstance(i, Issue) for i in issues):
+            raise TypeError(f"{type(self).__name__} needs one or more Issue values")
+        self.issues = issues
+        super().__init__(issues)
+
+    def __str__(self) -> str:
+        first = self.issues[0].message
+        more = len(self.issues) - 1
+        return f"{first} (and {more} more)" if more else first
+
+    def __reduce__(self):
+        return (type(self), (self.issues,), dict(self.__dict__))
+
+    @property
+    def codes(self) -> tuple:
+        """The issue codes, in order."""
+        return tuple(i.code for i in self.issues)
+
+
+class QueryError(CendatError):
+    """A value has the wrong shape."""
+
+
+class QueryFileError(QueryError):
+    """A saved document cannot be accepted: unknown fields, a newer schema,
+    over the limits, or not well-formed JSON."""
+
+
+class SelectionError(CendatError):
+    """The selection is incomplete, or metadata says a name does not exist or is
+    ambiguous, or an earlier edit failed."""
+
+
+class ScopeError(CendatError):
+    """The scope does not fit the targets."""
+
+
+class MetadataUnavailableError(CendatError):
+    """Metadata could not be read. ``partial`` holds what was read, if any."""
+
+    def __init__(self, issues: Any, partial: Any = None) -> None:
+        super().__init__(issues)
+        self.partial = partial
+
+    @property
+    def retryable(self) -> bool:
+        """Whether trying again can help."""
+        return any(i.retryable for i in self.issues)
+
+
+class CredentialError(CendatError):
+    """A request needs a key and none is loaded, or a key is malformed."""
+
+
+class PlanLimitError(CendatError):
+    """The plan would exceed a limit."""
+
+
+class IncompleteResultError(CendatError):
+    """Something requested is missing. ``result`` holds the result so far."""
+
+    def __init__(self, issues: Any, result: Any = None) -> None:
+        super().__init__(issues)
+        self.result = result
+
+
+class ConversionError(CendatError):
+    """An optional package is missing, or a conversion cannot be done as asked."""
+
+
+class OperationCancelled(CendatError):
+    """A blocking call outside a run was cancelled through its token."""
+
+
+class RunStateError(CendatError):
+    """A run handle was asked for something its state cannot give."""
+
+
+class TransportPolicyError(CendatError):
+    """A programming error: a request outside the approved endpoints."""
+
+
+# --------------------------------------------------------------------------
+# Collecting problems
+# --------------------------------------------------------------------------
+
+
+class Problems:
+    """Collects issues while a value is checked, then raises them all at once.
+
+    Not a contract value: a short-lived helper used inside constructors.
+    """
+
+    __slots__ = ("_issues", "field")
+
+    def __init__(self, field: Optional[str] = None) -> None:
+        self._issues: list = []
+        self.field = field
+
+    def add(self, code: str, message: str, *, path: tuple = (), value: Any = None, **kw: Any) -> None:
+        kw.setdefault("field", self.field)
+        self._issues.append(
+            Issue(
+                code=code,
+                message=message,
+                path=tuple(path),
+                value=None if value is None else describe_value(value),
+                **kw,
+            )
+        )
+
+    def extend(self, issues: Iterable[Issue], prefix: tuple = ()) -> None:
+        for issue in issues:
+            self._issues.append(issue.with_prefix(*prefix) if prefix else issue)
+
+    @property
+    def issues(self) -> tuple:
+        return tuple(self._issues)
+
+    def __bool__(self) -> bool:
+        return bool(self._issues)
+
+    def __len__(self) -> int:
+        return len(self._issues)
+
+    def raise_if_any(self, error: type = QueryError) -> None:
+        if self._issues:
+            raise error(tuple(self._issues))

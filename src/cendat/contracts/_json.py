@@ -1,0 +1,335 @@
+"""JSON helpers: canonical form, digests, strict loading, and a checked reader.
+
+Documents read back with ``from_json`` are untrusted. :func:`load_document`
+accepts JSON text, bytes or an already-parsed mapping and rejects duplicate
+object keys, non-finite numbers, non-UTF-8 bytes, nesting too deep for the
+parser and anything over a size limit. :class:`Reader` then walks the parsed
+value, collecting every structural problem as an :class:`~.errors.Issue`
+before :class:`~.errors.QueryFileError` is raised once.
+"""
+
+from __future__ import annotations
+
+import bisect
+import hashlib
+import json
+import math
+from collections.abc import Mapping
+from typing import Any, Callable, Optional
+
+from . import errors as E
+from .ids import ALL
+
+#: Marks a value the reader could not decode. Never escapes this package.
+BAD: Any = type("_Bad", (), {"__repr__": lambda self: "BAD", "__slots__": ()})()
+
+
+def canonical_json(value: Any) -> str:
+    """Keys sorted, no insignificant whitespace, non-ASCII kept as is."""
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+
+
+def digest_of(value: Any) -> str:
+    """``"sha256:"`` and the hexadecimal SHA-256 of the canonical JSON, UTF-8."""
+    return "sha256:" + hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def code_to_json(value: Any) -> Any:
+    return "*" if value is ALL else value
+
+
+def codes_to_json(value: Any) -> Any:
+    """A tuple of codes as a list; ``ALL`` as ``"*"``."""
+    return "*" if value is ALL else list(value)
+
+
+# --------------------------------------------------------------------------
+# Loading
+# --------------------------------------------------------------------------
+
+
+def _file_error(message: str, code: str = E.FILE_MALFORMED, path: tuple = (), value: Any = None) -> E.QueryFileError:
+    return E.QueryFileError(
+        E.Issue(
+            code=code,
+            message=message,
+            field="file",
+            path=path,
+            value=None if value is None else E.describe_value(value),
+        )
+    )
+
+
+def _no_duplicates(pairs: list) -> dict:
+    seen: dict = {}
+    for key, value in pairs:
+        if key in seen:
+            raise _file_error("A JSON object names the same field twice.", value=key)
+        seen[key] = value
+    return seen
+
+
+def _no_constant(name: str) -> Any:
+    raise _file_error("JSON numbers must be finite.", value=name)
+
+
+def _finite_float(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise _file_error("JSON numbers must be finite.", value=text)
+    return number
+
+
+def load_document(data: Any, *, limit_bytes: int, what: str) -> dict:
+    """Parse untrusted JSON (text, bytes, or a mapping) into a ``dict``.
+
+    Raises :class:`~.errors.QueryFileError` for anything that is not a single
+    well-formed JSON object within ``limit_bytes``.
+    """
+    if isinstance(data, Mapping):
+        try:
+            data = json.dumps(data, allow_nan=False, ensure_ascii=False)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise _file_error(
+                f"The {what} holds a value that is not plain, finite JSON.",
+                value=type(exc).__name__,
+            ) from None
+    if isinstance(data, (bytes, bytearray)):
+        if len(data) > limit_bytes:
+            raise _file_error(
+                f"The {what} is larger than {limit_bytes:,} bytes.", code=E.QUERY_TOO_LARGE
+            )
+        try:
+            data = bytes(data).decode("utf-8")
+        except UnicodeDecodeError:
+            raise _file_error(f"The {what} is not UTF-8 text.") from None
+    if not isinstance(data, str):
+        raise _file_error(f"A {what} is JSON text, bytes or a mapping.", value=type(data).__name__)
+    if len(data) > limit_bytes or len(data.encode("utf-8", "surrogatepass")) > limit_bytes:
+        raise _file_error(
+            f"The {what} is larger than {limit_bytes:,} bytes.", code=E.QUERY_TOO_LARGE
+        )
+    try:
+        value = json.loads(
+            data,
+            object_pairs_hook=_no_duplicates,
+            parse_constant=_no_constant,
+            parse_float=_finite_float,
+        )
+    except E.QueryFileError:
+        raise
+    except RecursionError:
+        raise _file_error(f"The {what} is nested too deeply.") from None
+    except ValueError as exc:
+        raise _file_error(f"The {what} is not well-formed JSON.", value=str(exc)) from None
+    if not isinstance(value, dict):
+        raise _file_error(f"A {what} is a JSON object.")
+    return value
+
+
+def check_schema(
+    document: dict,
+    *,
+    current: int,
+    migrations: Mapping,
+    what: str,
+) -> dict:
+    """Check ``document["schema"]`` and migrate an older one, step by step,
+    with the function registered for each version."""
+    schema = document.get("schema", BAD)
+    if schema is BAD:
+        raise _file_error(f"The {what} has no schema number.", code=E.FILE_MISSING_FIELD, path=("schema",))
+    if not isinstance(schema, int) or isinstance(schema, bool) or schema < 1:
+        raise _file_error(f"The {what}'s schema is a positive whole number.", path=("schema",), value=schema)
+    if schema > current:
+        raise _file_error(
+            f"The {what} was written by a newer version of cendat (schema {schema}; "
+            f"this version reads up to {current}).",
+            code=E.FILE_NEWER_SCHEMA,
+            path=("schema",),
+            value=schema,
+        )
+    while schema < current:
+        step: Optional[Callable] = migrations.get(schema)
+        if step is None:
+            raise _file_error(f"No migration from {what} schema {schema}.", path=("schema",), value=schema)
+        document = step(document)
+        schema = document["schema"]
+    return document
+
+
+# --------------------------------------------------------------------------
+# Reader
+# --------------------------------------------------------------------------
+
+
+class Reader:
+    """Walks an untrusted, parsed JSON value and collects every problem.
+
+    Each ``read`` method returns the decoded value, or :data:`BAD` after
+    recording an issue. :meth:`build` calls a constructor unless one of its
+    arguments is ``BAD``, and turns the constructor's own errors into issues
+    whose paths are prefixed with where the value was found.
+    """
+
+    def __init__(self) -> None:
+        self.problems = E.Problems("file")
+
+    def fail(self, path: tuple, message: str, code: str = E.FILE_MALFORMED, value: Any = None) -> Any:
+        self.problems.add(code, message, path=path, value=value)
+        return BAD
+
+    def obj(self, value: Any, path: tuple, required: tuple, optional: tuple = ()) -> Any:
+        if not isinstance(value, dict):
+            return self.fail(path, "Expected a JSON object.", value=type(value).__name__)
+        ok = True
+        for key in value:
+            if key not in required and key not in optional:
+                self.fail(path + (key,), f"Unknown field {key!r}.", E.FILE_UNKNOWN_FIELD, key)
+                ok = False
+        for key in required:
+            if key not in value:
+                self.fail(path + (key,), f"Missing field {key!r}.", E.FILE_MISSING_FIELD, key)
+                ok = False
+        return value if ok else BAD
+
+    def text(self, value: Any, path: tuple, nullable: bool = False) -> Any:
+        if value is None and nullable:
+            return None
+        if not isinstance(value, str):
+            return self.fail(path, "Expected text.", value=value)
+        return value
+
+    def integer(self, value: Any, path: tuple, nullable: bool = False) -> Any:
+        if value is None and nullable:
+            return None
+        if not isinstance(value, int) or isinstance(value, bool):
+            return self.fail(path, "Expected a whole number.", value=value)
+        return value
+
+    def number(self, value: Any, path: tuple, nullable: bool = False) -> Any:
+        if value is None and nullable:
+            return None
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return self.fail(path, "Expected a number.", value=value)
+        return float(value)
+
+    def boolean(self, value: Any, path: tuple) -> Any:
+        if not isinstance(value, bool):
+            return self.fail(path, "Expected true or false.", value=value)
+        return value
+
+    def array(self, value: Any, path: tuple, item: Callable[[Any, tuple], Any], nullable: bool = False) -> Any:
+        if value is None and nullable:
+            return None
+        if not isinstance(value, list):
+            return self.fail(path, "Expected a JSON array.", value=type(value).__name__)
+        out = [item(v, path + (i,)) for i, v in enumerate(value)]
+        return BAD if any(v is BAD for v in out) else tuple(out)
+
+    def code_or_all(self, value: Any, path: tuple) -> Any:
+        if value == "*":
+            return ALL
+        return self.text(value, path)
+
+    def codes_or_all(self, value: Any, path: tuple) -> Any:
+        if value == "*":
+            return ALL
+        return self.array(value, path, self.text)
+
+    def build(self, where: tuple, ctor: Callable, /, **kwargs: Any) -> Any:
+        if any(v is BAD for v in kwargs.values()):
+            return BAD
+        try:
+            return ctor(**kwargs)
+        except E.CendatError as exc:
+            self.problems.extend(exc.issues, prefix=where)
+        except (TypeError, ValueError) as exc:
+            self.fail(where, f"Invalid value: {exc}")
+        return BAD
+
+    def finish(self, value: Any) -> Any:
+        if self.problems or value is BAD:
+            if not self.problems:  # pragma: no cover - defensive
+                self.fail((), "The document could not be read.")
+            raise E.QueryFileError(self.problems.issues)
+        return value
+
+
+# --------------------------------------------------------------------------
+# Frozen JSON
+# --------------------------------------------------------------------------
+
+
+class FrozenMap(Mapping):
+    """An immutable, hashable mapping with string keys, stored as pairs sorted
+    by key. Lookups use binary search."""
+
+    __slots__ = ("_keys", "_values")
+
+    def __init__(self, pairs: Any = ()) -> None:
+        if isinstance(pairs, Mapping):
+            pairs = pairs.items()
+        items = sorted(pairs, key=lambda kv: kv[0])
+        keys = tuple(k for k, _ in items)
+        if len(set(keys)) != len(keys):
+            raise ValueError("FrozenMap: duplicate keys")
+        object.__setattr__(self, "_keys", keys)
+        object.__setattr__(self, "_values", tuple(v for _, v in items))
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("FrozenMap is immutable")
+
+    def __getitem__(self, key: Any) -> Any:
+        i = bisect.bisect_left(self._keys, key) if isinstance(key, str) else len(self._keys)
+        if i < len(self._keys) and self._keys[i] == key:
+            return self._values[i]
+        raise KeyError(key)
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+    def __hash__(self) -> int:
+        return hash((self._keys, self._values))
+
+    def __repr__(self) -> str:
+        inner = ", ".join(f"{k!r}: {v!r}" for k, v in zip(self._keys, self._values))
+        return "FrozenMap({" + inner + "})"
+
+    @property
+    def pairs(self) -> tuple:
+        return tuple(zip(self._keys, self._values))
+
+
+def freeze_json(value: Any, _depth: int = 0) -> Any:
+    """A parsed JSON value with every object made a :class:`FrozenMap` and
+    every array a tuple. Rejects anything that is not plain, finite JSON."""
+    if _depth > 200:
+        raise ValueError("JSON nested too deeply")
+    if value is None or isinstance(value, (str, bool, int)):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError("JSON numbers must be finite")
+        return value
+    if isinstance(value, (list, tuple)):
+        return tuple(freeze_json(v, _depth + 1) for v in value)
+    if isinstance(value, Mapping):
+        if not all(isinstance(k, str) for k in value):
+            raise ValueError("JSON object keys are text")
+        return FrozenMap((k, freeze_json(v, _depth + 1)) for k, v in value.items())
+    raise ValueError(f"not a JSON value: {type(value).__name__}")
+
+
+def thaw_json(value: Any) -> Any:
+    """The plain ``dict`` / ``list`` form of a frozen JSON value."""
+    if isinstance(value, FrozenMap):
+        return {k: thaw_json(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return [thaw_json(v) for v in value]
+    return value

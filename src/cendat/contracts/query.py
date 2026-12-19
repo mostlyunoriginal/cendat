@@ -1,0 +1,761 @@
+"""The query: complete, executable, saved, planned and run.
+
+A :class:`Query` names its targets (a product, a level and what to ask for)
+and its scope (one or more :class:`Clause` values). Construction checks the
+shape of everything and reports every problem at once as a
+:class:`~.errors.QueryError`. Whether a product, level or name exists is not
+checked here; that needs metadata.
+
+Also here: converting what a ``within`` argument accepts into clauses, and
+deciding which clauses apply to which targets.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any, Optional, Sequence, Union
+
+from . import errors as E
+from ._json import (
+    BAD,
+    Reader,
+    canonical_json,
+    check_schema,
+    codes_to_json,
+    digest_of,
+    load_document,
+)
+from .ids import (
+    ALL,
+    LevelRef,
+    ProductRef,
+    is_code,
+    is_level_name,
+    is_name,
+    mapping_view,
+)
+
+#: The schema number written by this version.
+QUERY_SCHEMA = 1
+
+MAX_TARGETS = 500
+MAX_CLAUSES = 1_000
+MAX_CODES_PER_CLAUSE = 10_000
+MAX_NAMES = 50_000
+MAX_JSON_BYTES = 5_000_000
+
+#: Migrations of older query documents: ``{version: function(document) -> document}``.
+QUERY_MIGRATIONS: dict = {}
+
+
+# --------------------------------------------------------------------------
+# Measures and targets
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Variables:
+    """One or more variable names, unique, in the order given (duplicates
+    collapse to their first occurrence)."""
+
+    names: tuple
+
+    def __post_init__(self) -> None:
+        problems = E.Problems("variables")
+        names = self.names
+        if isinstance(names, str) or not isinstance(names, (tuple, list)):
+            problems.add(E.QUERY_BAD_VALUE, "Variables takes a sequence of names.", path=("names",), value=names)
+            problems.raise_if_any()
+        if not names:
+            problems.add(E.QUERY_BAD_VALUE, "Variables needs at least one name.", path=("names",))
+        for i, name in enumerate(names):
+            if not is_name(name):
+                problems.add(
+                    E.QUERY_BAD_NAME,
+                    "A variable name is 1 to 64 letters, digits and underscores.",
+                    path=("names", i),
+                    value=name,
+                )
+        problems.raise_if_any()
+        object.__setattr__(self, "names", tuple(dict.fromkeys(names)))
+
+    def to_json(self) -> dict:
+        return {"kind": "variables", "names": list(self.names)}
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Group:
+    """A whole group, requested as ``group(NAME)``."""
+
+    name: str
+
+    def __post_init__(self) -> None:
+        if not is_name(self.name):
+            raise E.QueryError(
+                E.Issue(
+                    code=E.QUERY_BAD_NAME,
+                    message="A group name is 1 to 64 letters, digits and underscores.",
+                    field="groups",
+                    path=("name",),
+                    value=E.describe_value(self.name),
+                )
+            )
+
+    def to_json(self) -> dict:
+        return {"kind": "group", "name": self.name}
+
+
+Measures = Union[Variables, Group]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Target:
+    """One product, one level, and what to ask for. Each target becomes one
+    result set."""
+
+    product: ProductRef
+    level: LevelRef
+    measures: Any
+
+    def __post_init__(self) -> None:
+        problems = E.Problems()
+        if not isinstance(self.product, ProductRef):
+            problems.add(E.QUERY_BAD_VALUE, "A target's product is a ProductRef.", path=("product",), field="products", value=self.product)
+        if not isinstance(self.level, LevelRef):
+            problems.add(E.QUERY_BAD_VALUE, "A target's level is a LevelRef.", path=("level",), field="levels", value=self.level)
+        if not isinstance(self.measures, (Variables, Group)):
+            problems.add(
+                E.QUERY_BAD_VALUE,
+                "A target's measures are Variables(...) or Group(...).",
+                path=("measures",),
+                field="variables",
+                value=self.measures,
+            )
+        problems.raise_if_any()
+
+    def to_json(self) -> dict:
+        return {
+            "product": self.product.to_json(),
+            "level": self.level.to_json(),
+            "measures": self.measures.to_json(),
+        }
+
+
+# --------------------------------------------------------------------------
+# Clauses
+# --------------------------------------------------------------------------
+
+
+def _normalize_codes(value: Any, problems: E.Problems, path: tuple) -> Any:
+    """One clause value: ``"*"``/``ALL``, one code, or an iterable of codes."""
+    if value is ALL or value == "*":
+        return ALL
+    if isinstance(value, str):
+        if is_code(value):
+            return (value,)
+        problems.add(
+            E.QUERY_BAD_CODE,
+            "A code is 1 to 20 letters, digits, '-', '_', '.' or spaces, starting with a letter or digit.",
+            path=path,
+            value=value,
+        )
+        return BAD
+    if isinstance(value, Mapping):
+        problems.add(E.QUERY_BAD_SCOPE, "A clause value cannot be a mapping.", path=path, value=value)
+        return BAD
+    if isinstance(value, (bytes, bytearray)) or not isinstance(value, Iterable):
+        problems.add(
+            E.QUERY_BAD_CODE,
+            "A code is text, never a number: write '001', not 1.",
+            path=path,
+            value=value,
+        )
+        return BAD
+    items = list(value)
+    if not items:
+        problems.add(E.QUERY_BAD_SCOPE, "A clause value cannot be an empty list.", path=path)
+        return BAD
+    bad = False
+    has_all = any(v is ALL or v == "*" for v in items)
+    if has_all:
+        if len(items) == 1:
+            return ALL
+        problems.add(E.QUERY_BAD_SCOPE, "A list cannot mix '*' with codes.", path=path, value=items)
+        return BAD
+    for j, item in enumerate(items):
+        if isinstance(item, (list, tuple, set, frozenset, Mapping)):
+            problems.add(E.QUERY_BAD_SCOPE, "A clause value cannot be a nested list.", path=path + (j,), value=item)
+            bad = True
+        elif not isinstance(item, str):
+            problems.add(
+                E.QUERY_BAD_CODE,
+                "A code is text, never a number: write '001', not 1.",
+                path=path + (j,),
+                value=item,
+            )
+            bad = True
+        elif not is_code(item):
+            problems.add(
+                E.QUERY_BAD_CODE,
+                "A code is 1 to 20 letters, digits, '-', '_', '.' or spaces, starting with a letter or digit.",
+                path=path + (j,),
+                value=item,
+            )
+            bad = True
+    if bad:
+        return BAD
+    return tuple(sorted(set(items)))
+
+
+def _normalize_where(raw: Any, problems: E.Problems, path: tuple) -> Any:
+    """A mapping or pairs of level name -> codes, as sorted pairs."""
+    if isinstance(raw, Mapping):
+        if not raw:
+            problems.add(
+                E.QUERY_BAD_SCOPE,
+                "A clause that is an empty mapping names nothing; use 'us' for the whole nation.",
+                path=path,
+            )
+            return BAD
+        items = list(raw.items())
+    elif isinstance(raw, (tuple, list)):
+        items = []
+        for i, pair in enumerate(raw):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                problems.add(E.QUERY_BAD_SCOPE, "A clause is level name -> codes pairs.", path=path + (i,), value=pair)
+                return BAD
+            items.append((pair[0], pair[1]))
+    else:
+        problems.add(E.QUERY_BAD_SCOPE, "A clause is a mapping from level names to codes.", path=path, value=raw)
+        return BAD
+    seen = set()
+    out = []
+    bad = False
+    for key, value in items:
+        if not is_level_name(key):
+            problems.add(E.QUERY_BAD_SCOPE, "A clause key is a level name.", path=path + (str(key),), value=key)
+            bad = True
+            continue
+        if key in seen:
+            problems.add(E.QUERY_BAD_SCOPE, "A clause names each level once.", path=path + (key,), value=key)
+            bad = True
+            continue
+        seen.add(key)
+        codes = _normalize_codes(value, problems, path + (key,))
+        if codes is BAD:
+            bad = True
+        else:
+            out.append((key, codes))
+    if bad:
+        return BAD
+    return tuple(sorted(out, key=lambda kv: kv[0]))
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Clause:
+    """Part of a scope: level name -> codes (or ``ALL``), optionally limited to
+    some levels.
+
+    ``where`` may be given as a mapping or as pairs; it is stored as pairs
+    sorted by level name, each value ``ALL`` or a tuple of codes sorted in
+    text order with duplicates removed, so the order codes were given in
+    changes neither equality nor the query's digest. A clause
+    with no keys (``where=()``) means "everything". ``levels=None`` lets the
+    clause apply to every target it fits; a tuple of :class:`LevelRef` limits
+    it to those levels; they are stored sorted, duplicates removed.
+    """
+
+    where: tuple = ()
+    levels: Optional[tuple] = None
+
+    def __post_init__(self) -> None:
+        problems = E.Problems("within")
+        where = _normalize_where(self.where, problems, ())
+        levels = self.levels
+        if levels is not None:
+            if isinstance(levels, LevelRef):
+                levels = (levels,)
+            if not isinstance(levels, (tuple, list)):
+                problems.add(E.QUERY_BAD_SCOPE, "A clause's levels are a sequence of LevelRef.", path=("levels",), value=levels)
+                levels = BAD
+            elif not levels:
+                problems.add(
+                    E.QUERY_BAD_SCOPE,
+                    "levels=() would restrict the clause to no level; use None for every level.",
+                    path=("levels",),
+                )
+                levels = BAD
+            else:
+                for i, level in enumerate(levels):
+                    if not isinstance(level, LevelRef):
+                        problems.add(E.QUERY_BAD_SCOPE, "A clause's levels are LevelRef values.", path=("levels", i), value=level)
+                levels = tuple(sorted(set(levels), key=LevelRef.sort_key)) if not problems else BAD
+        problems.raise_if_any()
+        object.__setattr__(self, "where", where)
+        object.__setattr__(self, "levels", levels)
+
+    @property
+    def where_map(self):
+        """A read-only mapping view of ``where``."""
+        return mapping_view(self.where)
+
+    @property
+    def keys(self) -> tuple:
+        """The level names the clause mentions, sorted."""
+        return tuple(k for k, _ in self.where)
+
+    @property
+    def n_codes(self) -> int:
+        return sum(0 if v is ALL else len(v) for _, v in self.where)
+
+    def to_json(self) -> dict:
+        return {
+            "where": {k: codes_to_json(v) for k, v in self.where},
+            "levels": None if self.levels is None else [lv.to_json() for lv in self.levels],
+        }
+
+    def describe(self) -> str:
+        """The clause written as ``within`` would accept it."""
+        parts = []
+        for key, codes in self.where:
+            parts.append(f"{key!r}: " + ("'*'" if codes is ALL else repr(list(codes)) if len(codes) != 1 else repr(codes[0])))
+        text = "{" + ", ".join(parts) + "}"
+        if self.levels is not None:
+            text += " for " + ", ".join(lv.name for lv in self.levels)
+        return text
+
+
+#: The whole nation: one clause with no keys.
+NATION = (Clause(where=()),)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Options:
+    """Extra columns and geometry. ``geometry=True`` implies ``geoids=True``,
+    and is stored that way."""
+
+    names: bool = False
+    geoids: bool = False
+    attributes: bool = False
+    geometry: bool = False
+
+    def __post_init__(self) -> None:
+        problems = E.Problems("options")
+        for name in ("names", "geoids", "attributes", "geometry"):
+            if not isinstance(getattr(self, name), bool):
+                problems.add(E.QUERY_BAD_VALUE, f"Option {name!r} is True or False.", path=(name,), value=getattr(self, name))
+        problems.raise_if_any()
+        if self.geometry and not self.geoids:
+            object.__setattr__(self, "geoids", True)
+
+    def to_json(self) -> dict:
+        return {"names": self.names, "geoids": self.geoids, "attributes": self.attributes, "geometry": self.geometry}
+
+
+# --------------------------------------------------------------------------
+# Query
+# --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Query:
+    """A complete, executable request: targets (result order), a scope that is
+    never empty, and options.
+
+    The same target given twice is collapsed to its first occurrence.
+    """
+
+    schema: int = QUERY_SCHEMA
+    targets: tuple
+    scope: tuple
+    options: Options = Options()
+
+    def __post_init__(self) -> None:
+        problems = E.Problems()
+        if self.schema != QUERY_SCHEMA or isinstance(self.schema, bool):
+            problems.add(E.QUERY_BAD_VALUE, f"This version writes query schema {QUERY_SCHEMA}.", path=("schema",), value=self.schema)
+        targets = self.targets
+        if isinstance(targets, Target):
+            targets = (targets,)
+        if not isinstance(targets, (tuple, list)):
+            problems.add(E.QUERY_BAD_VALUE, "A query's targets are a sequence of Target.", path=("targets",), field="targets", value=targets)
+            targets = ()
+        for i, target in enumerate(targets):
+            if not isinstance(target, Target):
+                problems.add(E.QUERY_BAD_VALUE, "A query's targets are Target values.", path=("targets", i), field="targets", value=target)
+        if not targets:
+            problems.add(E.QUERY_NO_TARGETS, "A query needs at least one target.", path=("targets",), field="targets")
+        targets = tuple(dict.fromkeys(targets)) if not problems else tuple(targets)
+        if len(targets) > MAX_TARGETS:
+            problems.add(E.QUERY_TOO_LARGE, f"A query has at most {MAX_TARGETS} targets.", path=("targets",), field="targets", value=len(targets))
+
+        scope = self.scope
+        if isinstance(scope, Clause):
+            scope = (scope,)
+        if not isinstance(scope, (tuple, list)):
+            problems.add(E.QUERY_BAD_SCOPE, "A query's scope is a sequence of Clause.", path=("within",), field="within", value=scope)
+            scope = (Clause(),)
+        if not scope:
+            problems.add(
+                E.QUERY_EMPTY_SCOPE,
+                "The scope is never empty: use NATION ('us') for the whole nation.",
+                path=("within",),
+                field="within",
+            )
+        for i, clause in enumerate(scope):
+            if not isinstance(clause, Clause):
+                problems.add(E.QUERY_BAD_SCOPE, "A query's scope holds Clause values.", path=("within", i), field="within", value=clause)
+            elif clause.n_codes > MAX_CODES_PER_CLAUSE:
+                problems.add(
+                    E.QUERY_TOO_LARGE,
+                    f"A clause holds at most {MAX_CODES_PER_CLAUSE:,} codes.",
+                    path=("within", i),
+                    field="within",
+                    value=clause.n_codes,
+                )
+        if len(scope) > MAX_CLAUSES:
+            problems.add(E.QUERY_TOO_LARGE, f"A scope has at most {MAX_CLAUSES:,} clauses.", path=("within",), field="within", value=len(scope))
+
+        if not isinstance(self.options, Options):
+            problems.add(E.QUERY_BAD_VALUE, "A query's options are an Options value.", path=("options",), field="options", value=self.options)
+
+        n_names = sum(
+            len(t.measures.names) if isinstance(t.measures, Variables) else 1
+            for t in targets
+            if isinstance(t, Target)
+        )
+        if n_names > MAX_NAMES:
+            problems.add(E.QUERY_TOO_LARGE, f"A query names at most {MAX_NAMES:,} variables and groups in all.", path=("targets",), field="targets", value=n_names)
+        problems.raise_if_any()
+        object.__setattr__(self, "targets", targets)
+        object.__setattr__(self, "scope", tuple(scope))
+        size = len(canonical_json(self.to_json()).encode("utf-8"))
+        if size > MAX_JSON_BYTES:
+            raise E.QueryError(
+                E.Issue(
+                    code=E.QUERY_TOO_LARGE,
+                    message=f"A query's JSON is at most {MAX_JSON_BYTES:,} bytes.",
+                    value=str(size),
+                )
+            )
+
+    # JSON ---------------------------------------------------------------
+
+    def to_json(self) -> dict:
+        """The query as plain JSON types."""
+        return {
+            "schema": self.schema,
+            "targets": [t.to_json() for t in self.targets],
+            "scope": [c.to_json() for c in self.scope],
+            "options": self.options.to_json(),
+        }
+
+    @classmethod
+    def from_json(cls, data: Any) -> "Query":
+        """Read an untrusted query document: JSON text, bytes or a mapping."""
+        document = load_document(data, limit_bytes=MAX_JSON_BYTES, what="query")
+        document = check_schema(document, current=QUERY_SCHEMA, migrations=QUERY_MIGRATIONS, what="query")
+        reader = Reader()
+        return reader.finish(read_query(reader, document, ()))
+
+    def digest(self) -> str:
+        """``"sha256:"`` and the hash of the canonical JSON."""
+        return digest_of(self.to_json())
+
+    @property
+    def levels(self) -> tuple:
+        """Each target's level, in target order."""
+        return tuple(t.level for t in self.targets)
+
+
+# --------------------------------------------------------------------------
+# within -> clauses
+# --------------------------------------------------------------------------
+
+
+def scope_from_within(within: Any) -> tuple:
+    """Convert what a ``within`` argument accepts into a tuple of clauses.
+
+    Accepted: ``"us"`` in any case (the nation); a mapping from a level name to
+    one code, an iterable of codes, or ``"*"``; a :class:`Clause`; or a
+    non-empty list or tuple of those. Every problem is reported at once as
+    :class:`~.errors.QueryError`.
+    """
+    problems = E.Problems("within")
+    if isinstance(within, (list, tuple)):
+        if not within:
+            raise E.QueryError(
+                E.Issue(
+                    code=E.QUERY_EMPTY_SCOPE,
+                    message="An empty list is not a scope: use 'us' for the whole nation.",
+                    field="within",
+                    path=("within",),
+                )
+            )
+        out = []
+        for i, item in enumerate(within):
+            clauses = _one_within(item, problems, ("within", i))
+            if clauses is not BAD:
+                out.extend(clauses)
+        problems.raise_if_any()
+        return tuple(out)
+    clauses = _one_within(within, problems, ("within",))
+    problems.raise_if_any()
+    return tuple(clauses)
+
+
+def _one_within(item: Any, problems: E.Problems, path: tuple) -> Any:
+    if isinstance(item, str):
+        if item.lower() == "us":
+            return NATION
+        problems.add(
+            E.QUERY_BAD_SCOPE,
+            "The only text 'within' accepts is 'us'; give other scopes as a mapping such as {'state': '10'}.",
+            path=path,
+            value=item,
+        )
+        return BAD
+    if isinstance(item, Clause):
+        return (item,)
+    if isinstance(item, Mapping):
+        before = len(problems)
+        where = _normalize_where(item, problems, path)
+        if where is BAD or len(problems) != before:
+            return BAD
+        return (Clause(where=where),)
+    if isinstance(item, (list, tuple)):
+        problems.add(E.QUERY_BAD_SCOPE, "A scope list cannot hold another list.", path=path, value=item)
+        return BAD
+    problems.add(
+        E.QUERY_BAD_SCOPE,
+        "A scope is 'us', a mapping from level names to codes, a Clause, or a list of those.",
+        path=path,
+        value=item,
+    )
+    return BAD
+
+
+# --------------------------------------------------------------------------
+# Which clauses apply to which targets
+# --------------------------------------------------------------------------
+
+
+def clause_applies(clause: Clause, level: LevelRef) -> bool:
+    """Whether ``clause`` applies to a target at ``level``.
+
+    It does when its ``levels`` is ``None`` or contains ``level`` (as a full
+    reference), and every key it names is the level's name or one of its
+    parents.
+    """
+    if clause.levels is not None and level not in clause.levels:
+        return False
+    hierarchy = level.hierarchy
+    return all(key in hierarchy for key in clause.keys)
+
+
+def applicable_clauses(scope: Sequence[Clause], levels: Sequence[LevelRef]) -> tuple:
+    """For each target level, the indices of the clauses that apply to it.
+
+    Raises :class:`~.errors.ScopeError` with every misfit:
+    ``scope.key_not_in_hierarchy`` for a level named in a clause's ``levels``
+    whose hierarchy lacks one of the clause's keys;
+    ``scope.clause_applies_to_nothing`` for any other clause that applies to
+    no target; ``scope.level_unrestricted`` for a target no clause applies to.
+    """
+    scope = tuple(scope)
+    levels = tuple(levels)
+    problems = E.Problems("within")
+    applies: list = [[] for _ in levels]
+    for ci, clause in enumerate(scope):
+        misfit = False
+        if clause.levels is not None:
+            for li, named in enumerate(clause.levels):
+                missing = [k for k in clause.keys if k not in named.hierarchy]
+                if missing:
+                    misfit = True
+                    problems.add(
+                        E.SCOPE_KEY_NOT_IN_HIERARCHY,
+                        f"Clause {ci} {clause.describe()} is limited to level {named.name!r}, "
+                        f"whose hierarchy ({' > '.join(named.hierarchy)}) has no "
+                        f"{', '.join(repr(m) for m in missing)}.",
+                        path=("within", ci, "levels", li),
+                        level=named,
+                        value=", ".join(missing),
+                    )
+        hits = [ti for ti, level in enumerate(levels) if clause_applies(clause, level)]
+        for ti in hits:
+            applies[ti].append(ci)
+        if not hits and not misfit:
+            problems.add(
+                E.SCOPE_CLAUSE_APPLIES_TO_NOTHING,
+                f"Clause {ci} {clause.describe()} applies to none of the selected levels: "
+                "a clause applies to a level only when every key it names is that level or one of its parents.",
+                path=("within", ci),
+                value=clause.describe(),
+            )
+    for ti, level in enumerate(levels):
+        if applies[ti]:
+            continue
+        hint = _suggest_clause(scope, level)
+        problems.add(
+            E.SCOPE_LEVEL_UNRESTRICTED,
+            f"No clause of the scope applies to level {level.name!r} (target {ti}); "
+            f"its hierarchy is {' > '.join(level.hierarchy)}.{hint}",
+            path=("within",),
+            level=level,
+            value=level.name,
+        )
+    problems.raise_if_any(E.ScopeError)
+    return tuple(tuple(a) for a in applies)
+
+
+def _suggest_clause(scope: tuple, level: LevelRef) -> str:
+    for clause in scope:
+        if clause.levels is not None:
+            continue
+        kept = tuple((k, v) for k, v in clause.where if k in level.hierarchy)
+        if kept and len(kept) < len(clause.where):
+            fitted = Clause(where=kept, levels=(level,))
+            return f" Write a separate clause for it, for example {fitted.describe()}."
+    return " Add a clause for it, for example Clause(where=(), levels=(that level,))."
+
+
+# --------------------------------------------------------------------------
+# Reading JSON
+# --------------------------------------------------------------------------
+
+
+def read_product(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("dataset", "vintage"))
+    if o is BAD:
+        return BAD
+    return r.build(
+        path,
+        ProductRef,
+        dataset=r.text(o["dataset"], path + ("dataset",)),
+        vintage=r.integer(o["vintage"], path + ("vintage",)),
+    )
+
+
+def read_level(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("name",), ("sumlev", "requires"))
+    if o is BAD:
+        return BAD
+    return r.build(
+        path,
+        LevelRef,
+        name=r.text(o["name"], path + ("name",)),
+        sumlev=r.text(o.get("sumlev"), path + ("sumlev",), nullable=True),
+        requires=r.array(o.get("requires", []), path + ("requires",), r.text),
+    )
+
+
+def read_issue(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("code", "message"), ("field", "path", "product", "level", "value", "retryable", "status"))
+    if o is BAD:
+        return BAD
+
+    def path_item(v: Any, p: tuple) -> Any:
+        if isinstance(v, str) or (isinstance(v, int) and not isinstance(v, bool)):
+            return v
+        return r.fail(p, "An issue path holds text and whole numbers.", value=v)
+
+    product = o.get("product")
+    level = o.get("level")
+    return r.build(
+        path,
+        E.Issue,
+        code=r.text(o["code"], path + ("code",)),
+        message=r.text(o["message"], path + ("message",)),
+        field=r.text(o.get("field"), path + ("field",), nullable=True),
+        path=r.array(o.get("path", []), path + ("path",), path_item),
+        product=None if product is None else read_product(r, product, path + ("product",)),
+        level=None if level is None else read_level(r, level, path + ("level",)),
+        value=r.text(o.get("value"), path + ("value",), nullable=True),
+        retryable=r.boolean(o.get("retryable", False), path + ("retryable",)),
+        status=r.integer(o.get("status"), path + ("status",), nullable=True),
+    )
+
+
+def read_measures(r: Reader, value: Any, path: tuple) -> Any:
+    if not isinstance(value, dict) or "kind" not in value:
+        return r.fail(path, "Measures are an object with 'kind': 'variables' or 'group'.")
+    kind = value["kind"]
+    if kind == "variables":
+        o = r.obj(value, path, ("kind", "names"))
+        if o is BAD:
+            return BAD
+        return r.build(path, Variables, names=r.array(o["names"], path + ("names",), r.text))
+    if kind == "group":
+        o = r.obj(value, path, ("kind", "name"))
+        if o is BAD:
+            return BAD
+        return r.build(path, Group, name=r.text(o["name"], path + ("name",)))
+    return r.fail(path + ("kind",), "Measures 'kind' is 'variables' or 'group'.", value=kind)
+
+
+def read_target(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("product", "level", "measures"))
+    if o is BAD:
+        return BAD
+    return r.build(
+        path,
+        Target,
+        product=read_product(r, o["product"], path + ("product",)),
+        level=read_level(r, o["level"], path + ("level",)),
+        measures=read_measures(r, o["measures"], path + ("measures",)),
+    )
+
+
+def read_clause(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("where",), ("levels",))
+    if o is BAD:
+        return BAD
+    where = o["where"]
+    if not isinstance(where, dict):
+        return r.fail(path + ("where",), "A clause's 'where' is a JSON object.")
+    pairs = []
+    for key, codes in where.items():
+        decoded = r.codes_or_all(codes, path + ("where", key))
+        if decoded is BAD:
+            return BAD
+        pairs.append((key, decoded))
+    if not pairs:
+        pairs = ()  # an empty object is the nation, as written by to_json
+    levels = o.get("levels")
+    return r.build(
+        path,
+        Clause,
+        where=tuple(pairs),
+        levels=None if levels is None else r.array(levels, path + ("levels",), lambda v, p: read_level(r, v, p)),
+    )
+
+
+def read_options(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, (), ("names", "geoids", "attributes", "geometry"))
+    if o is BAD:
+        return BAD
+    return r.build(
+        path,
+        Options,
+        **{k: r.boolean(o.get(k, False), path + (k,)) for k in ("names", "geoids", "attributes", "geometry")},
+    )
+
+
+def read_query(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("schema", "targets", "scope"), ("options",))
+    if o is BAD:
+        return BAD
+    schema = r.integer(o["schema"], path + ("schema",))
+    if schema is not BAD and schema != QUERY_SCHEMA:
+        return r.fail(path + ("schema",), f"Expected query schema {QUERY_SCHEMA}.", E.FILE_NEWER_SCHEMA if schema > QUERY_SCHEMA else E.FILE_MALFORMED, schema)
+    return r.build(
+        path,
+        Query,
+        schema=schema,
+        targets=r.array(o["targets"], path + ("targets",), lambda v, p: read_target(r, v, p)),
+        scope=r.array(o["scope"], path + ("scope",), lambda v, p: read_clause(r, v, p)),
+        options=read_options(r, o.get("options", {}), path + ("options",)),
+    )
+

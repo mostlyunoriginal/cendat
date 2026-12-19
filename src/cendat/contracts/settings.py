@@ -1,0 +1,141 @@
+"""Execution settings: not part of a query.
+
+Values out of range raise :class:`~.errors.QueryError` with
+``settings.out_of_range``, every problem at once.
+
+The :class:`Budgets` defaults are provisional, to be replaced by measured
+values.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Optional
+
+from . import errors as E
+from .ids import PARTITION_ID_RE
+from .plan import PlanPolicy
+
+RETRY_WHAT = ("all", "data", "geometry")
+
+
+def _int_in(problems: E.Problems, owner: Any, name: str, low: int, high: int) -> None:
+    value = getattr(owner, name)
+    if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+        problems.add(
+            E.SETTINGS_OUT_OF_RANGE,
+            f"{name} is a whole number from {low:,} to {high:,}.",
+            path=(name,),
+            value=value,
+        )
+
+
+def _seconds_in(problems: E.Problems, owner: Any, name: str, high: float) -> None:
+    value = getattr(owner, name)
+    if (
+        not isinstance(value, (int, float))
+        or isinstance(value, bool)
+        or not math.isfinite(value)
+        or not 0 < value <= high
+    ):
+        problems.add(
+            E.SETTINGS_OUT_OF_RANGE,
+            f"{name} is a number of seconds above 0 and at most {high:g}.",
+            path=(name,),
+            value=value,
+        )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class EngineSettings:
+    """Settings shared by every run of one engine."""
+
+    max_in_flight: int = 32
+    connect_timeout: float = 10.0
+
+    def __post_init__(self) -> None:
+        problems = E.Problems("settings")
+        _int_in(problems, self, "max_in_flight", 1, 256)
+        _seconds_in(problems, self, "connect_timeout", 300.0)
+        problems.raise_if_any()
+
+
+_BUDGET_HIGH = 10**15
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Budgets:
+    """Limits enforced while replies are received, so a run stops before
+    memory does. Work stopped by a budget ends ``limit_exceeded``."""
+
+    partitions: int = 100_000
+    work: int = 200_000
+    rows: int = 50_000_000
+    reply_bytes: int = 256 * 1024 * 1024
+    bytes_in_flight: int = 1024 * 1024 * 1024
+    retained_bytes: int = 4 * 1024 * 1024 * 1024
+    features: int = 1_000_000
+
+    def __post_init__(self) -> None:
+        problems = E.Problems("settings")
+        for name in ("partitions", "work", "rows", "reply_bytes", "bytes_in_flight", "retained_bytes", "features"):
+            _int_in(problems, self, name, 1, _BUDGET_HIGH)
+        problems.raise_if_any()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunSettings:
+    """Settings of one run."""
+
+    max_workers: int = 25
+    retries: int = 3
+    timeout: float = 30.0
+    deadline: float = 300.0
+    budgets: Budgets = Budgets()
+    plan: PlanPolicy = PlanPolicy()
+
+    def __post_init__(self) -> None:
+        problems = E.Problems("settings")
+        _int_in(problems, self, "max_workers", 1, 256)
+        _int_in(problems, self, "retries", 0, 10)
+        _seconds_in(problems, self, "timeout", 600.0)
+        _seconds_in(problems, self, "deadline", 3600.0)
+        if not problems and self.deadline < self.timeout:
+            problems.add(
+                E.SETTINGS_OUT_OF_RANGE,
+                "deadline, the hard limit on one send, cannot be shorter than timeout.",
+                path=("deadline",),
+                value=self.deadline,
+            )
+        if not isinstance(self.budgets, Budgets):
+            problems.add(E.SETTINGS_OUT_OF_RANGE, "budgets is a Budgets value.", path=("budgets",), value=self.budgets)
+        if not isinstance(self.plan, PlanPolicy):
+            problems.add(E.SETTINGS_OUT_OF_RANGE, "plan is a PlanPolicy value.", path=("plan",), value=self.plan)
+        problems.raise_if_any()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RetrySelector:
+    """What a retry asks for again: ``"all"``, ``"data"`` or ``"geometry"``,
+    and which partitions (``None``: every unresolved one)."""
+
+    what: str = "all"
+    partitions: Optional[tuple] = None
+
+    def __post_init__(self) -> None:
+        problems = E.Problems("settings")
+        if self.what not in RETRY_WHAT:
+            problems.add(E.SETTINGS_OUT_OF_RANGE, f"what is one of {', '.join(RETRY_WHAT)}.", path=("what",), value=self.what)
+        partitions = self.partitions
+        if partitions is not None:
+            if isinstance(partitions, str) or not isinstance(partitions, (tuple, list)):
+                problems.add(E.SETTINGS_OUT_OF_RANGE, "partitions is None or a sequence of partition ids.", path=("partitions",), value=partitions)
+                partitions = None
+            else:
+                partitions = tuple(dict.fromkeys(partitions))
+                for i, pid in enumerate(partitions):
+                    if not isinstance(pid, str) or not PARTITION_ID_RE.fullmatch(pid):
+                        problems.add(E.SETTINGS_OUT_OF_RANGE, "A partition id looks like 'p000001'.", path=("partitions", i), value=pid)
+        problems.raise_if_any()
+        object.__setattr__(self, "partitions", partitions)
