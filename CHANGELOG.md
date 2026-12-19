@@ -26,8 +26,9 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   so a partly encoded copy is removed as well as a plain or fully encoded one.
   Every field of every failure record is cleaned, at any depth,
   for example inside a `within` dict in `params`, including inside a set.
-  A failure record holds only text, `None`, and exact `bool`, `int` and `float` values:
-  anything else in it, a subclass of a number such as an `IntEnum` included, is stored as text.
+  A failure record is a dict whose values, and the values of any dict or list inside it,
+  are text, `None`, or exact `bool`, `int` and `float` values: any other value,
+  a subclass of a number such as an `IntEnum` included, is stored as text.
   See "Known limitations" for what is not cleaned.
 - The API key is sent only to `https://api.census.gov`.
   Requests to other hosts, such as TIGERweb, never carry it.
@@ -82,8 +83,9 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   could be used as data or as an empty result. It is now reported, and none of its rows are used.
   See "Changed" for what makes a data reply usable.
 - A missing or invalid API key used to produce an empty result with no error.
-  When the API redirects to its missing-key or invalid-key page, or marks its reply with its
-  key-error header, this is now reported as a missing or invalid key, with advice on how to load one.
+  When the API answers with a redirect to its missing-key or invalid-key page, or with a
+  redirect that carries its key-error header, this is now reported as a missing or invalid key,
+  with advice on how to load one.
   It is not retried.
 - A failed lookup of parent geographies meant some data calls were never made, without notice.
   It is now reported.
@@ -110,10 +112,11 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   products (only those of the selected groups, if any).
   A later argument-less call then set all of it instead of what you had listed.
   Setters now leave your listings as they were.
-- A `within` string other than `"us"` ran as a nationwide query for aggregate data
-  (for microdata, a scope that was not a dict was refused).
-  A `within` key that no selected level uses was ignored, so the query ran without that
-  restriction and with the others. Both are now rejected.
+- A `within` string other than `"us"` (in any letter case) ran as a nationwide query for
+  aggregate data (for microdata, a scope that was not a dict was refused).
+  A `within` key that no selected level uses was ignored for aggregate data, so the query ran
+  without that restriction and with the others; for microdata it was sent in `in`,
+  such as `in=unused:09`. Both are now rejected.
 - An empty or missing code in `within`, such as `{"county": ""}` or `{"county": None}`,
   and an empty `within` list could run as a wildcard or a nationwide query.
   They are now rejected.
@@ -123,24 +126,24 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
 - Repeated codes in `within`, such as `{"state": ["08", "08"]}`, returned duplicate rows.
   Each distinct `within` clause is now planned once, and when planning produces the same
   data request twice for one parameter set (a product, a summary level, and its variables
-  or group), it is sent once.
+  or group), it is planned once.
   Parameter sets themselves are not compared: no two are alike, because a selection
   holds each product, level, group and variable once (see the next entry).
-- A product, geography level, group or variable given twice to a setter, or listed twice,
-  was selected twice. For example, `set_products([title, title])` selected the product twice,
-  a later `list_geos()` listed each of its levels twice, and an argument-less `set_geos()`
-  then built two identical parameter sets: every row was fetched and returned twice,
-  and the result looked complete.
-  A selection now holds each product once (by URL), and each level, group and variable
-  once per product, keeping the first occurrence and the order given.
-  A listing likewise holds each item once. A name given twice is not an error.
+- A product title given twice, as in `set_products([title, title])`, selected the product twice.
+  The listings made under that selection held each of its geography levels, groups and
+  variables twice, and the other setters then selected each of them twice:
+  every row was fetched and returned twice, and the result looked complete.
+  A selection now holds each product once, and each level, group and variable once
+  per product. A listing likewise holds each item once. A name given twice is not an error.
   Two geography levels of one product that share a summary-level code but differ in name
   or in the levels they require, as some products' metadata has, are different levels:
   both are listed and set, as in 0.8.1.
 - With `include_geometry=True` and states selected, a nationwide query repeated the
   calls for every other selected geography level once per state. It no longer does.
 - With `include_geometry=True` and more than one `within` scope, each scope after the first
-  lost one more wildcard level, so later scopes could be planned deeper than the first.
+  that was planned through wildcards or the lookup of parent geographies lost one more wildcard
+  level, so it could be planned deeper than the first. A scope naming the level's own codes
+  was not affected.
   For example, with block groups selected and `within={"state": "44", "county": ["001", "007"]}`,
   county 001 took one data request and county 007 took 145, one per tract,
   with a TIGERweb request for each. Every scope is now planned as the first one is.
@@ -203,10 +206,11 @@ Read "Changed" before you upgrade a script that worked on 0.8.1.
   When `get_data` stops before fetching (it refused to run, nothing could be planned,
   `preview_only=True`, or a needed package is missing), or when fetching fails as a whole,
   it returns an empty response carrying the failures, with or without `in_place=True`.
-- When a run is incomplete, `get_data` prints one line per distinct stage and reason,
-  with a count and a few examples (at most eight; the rest are counted on one line),
-  then one line for each result set whose geometry is incomplete, and ends with a line
-  saying that the result is incomplete and giving the number of failure records.
+- When a run is incomplete, `get_data` prints, for each distinct stage and reason,
+  a line with a count and a line with up to three examples (at most eight reasons;
+  the rest are counted on one line), then one line for each result set whose geometry
+  is incomplete, and ends with a line saying that the result is incomplete,
+  with the number of failure records.
 - `set_geos`, `set_groups` and `set_variables` now name the values they did not recognize,
   as `set_products` already did.
   For example, `set_variables(["B01001_001E", "TYPO"])` sets the known variable
@@ -243,8 +247,8 @@ if not response.complete:
   so a long tuple makes many more requests.
 - `get_data` refuses to run after a failed `set_products`, `set_geos`, `set_groups`
   or `set_variables` call, including one that raised an exception.
-  It prints why and returns an empty, incomplete response, whose failures name only the
-  failed setter.
+  It prints why and returns an empty, incomplete response, with one `failed_selection`
+  failure for each setter whose last call failed, and no other failures.
   - A failed setter also clears its own selection and the selections that depend on it.
     A failed `set_products` clears the products, geographies, groups and variables.
     A failed `set_groups` clears the groups and variables.
@@ -263,11 +267,11 @@ if not response.complete:
     argument-less call to set. In 0.8.1 it left everything available (see "Fixed").
   - A listing of geographies or groups applies while the same products are selected,
     in any order.
-    A listing of variables applies under the same condition and, while groups are selected,
-    only if the group of each of its variables has the name of a selected group,
-    for any of the selected products. This is how `list_variables` itself filters by
-    the selected groups, so a listing just made under the selected groups applies.
-    With no group selected, any listing of variables for the selected products applies.
+    A listing of variables applies under the same condition. A listing made under the
+    groups selected now is always usable, even one made with `groups=` for other groups.
+    After you change the selected groups, it applies only if no group is selected, or if
+    the group of each of its variables has the name of a selected group,
+    for any of the selected products.
   - An argument-less setter refuses a listing that does not apply, and says so, such as
     ``❌ Error: The last `list_variables` result was made under a different product or group selection. Run `list_variables` again.``
     With no listing at all, it says ``❌ Error: No variables to set. Run `list_variables` first.``
@@ -285,13 +289,15 @@ if not response.complete:
   If no name given to a setter matches, the setter fails, and `get_data` refuses to run
   (see above).
   A name that the variable metadata lists only as an attribute of another variable,
-  such as a margin of error `B01001_001M`, counts as not found, although
-  `include_attributes=True` requests that column.
+  such as a margin of error `B01001_001M`, counts as not found.
+  `include_attributes=True` requests it only when the variable it belongs to is selected.
 - Names given to a setter are text. An item that is not, such as a number or a dict
-  returned by a `list_...` method, is treated as a name that was not found: it is skipped,
-  with a warning that names are text, and recorded as `unknown_name`.
+  returned by a `list_...` method, is treated as a name that was not found, with a warning
+  that names are text: when other names in the call match, it is skipped and recorded as
+  `unknown_name`; otherwise the setter fails.
   For a dict, the warning says how to list names as text, such as
-  `list_variables(to_dicts=False)`. 0.8.1 also skipped such items, without saying why.
+  `list_variables(to_dicts=False)`. 0.8.1 skipped such items in a list, and only
+  `set_products` warned; a number given on its own raised `TypeError`.
 - Completeness follows the selection: every selected product must contribute to the query.
   - A selected product that contributes nothing is recorded as `product_not_covered`,
     with the reason, and the result is marked incomplete.
@@ -310,8 +316,8 @@ if not response.complete:
     `set_variables()` with no argument.
   - Metadata that cannot be fetched while you only browse with `list_...`
     does not by itself mark a later result incomplete.
-- A `within` string other than `"us"` is rejected, where 0.8.1 ran it as a nationwide query
-  for aggregate data.
+- A `within` string other than `"us"`, in any letter case, is rejected, where 0.8.1 ran it
+  as a nationwide query for aggregate data.
   `"us"` is now accepted in any case, such as `"US"`.
 - A `within` key that does not apply to any selected geography level is rejected,
   where 0.8.1 ignored it and ran a broader query.
@@ -338,6 +344,8 @@ if not response.complete:
   as the requests are planned: a key restricts the level it names and the levels that require it.
   When two selected levels share a name, the note names each with its summary level,
   such as `county (summary level 050)`. One note is printed per key.
+  The note names only levels for which the clause is planned: a level the clause is refused
+  for gets its `invalid_scope` failure instead.
 - `within=[]` is rejected, because it names no scope. Use `"us"` for the whole country.
 - Repeated codes no longer repeat rows. If your script removed duplicates itself,
   or relied on the row count, check it.
@@ -358,8 +366,8 @@ if not response.complete:
   and layers get no batch passes (see "Known limitations").
   The number of threads is still halved only when more than 10% of a batch failed,
   and a retry pass never uses a larger thread pool than `max_workers`.
-- Retry messages say how many times a request was really sent,
-  and so does the reason of a request that was sent more than once and then failed.
+- Retry messages count correctly, and the reason of a request that was sent more than once
+  and then failed says how many times it was sent.
   A connection error is reported as `(retry 1/3)` instead of `(attempt 1/3)`,
   and `Connection failed after 4 attempts` instead of `after 3 retries`.
   Batch retries are reported as `Batch retry 1/3` and `Maximum batch retries (3) exceeded`.
@@ -398,7 +406,8 @@ if not response.complete:
   A count that is not a non-negative integer, or fewer distinct features than counted,
   is reported. The geometry received is still returned.
   No geometry problem discards the data. As in 0.8.1, `include_geometry=True` without
-  GeoPandas and pandas installed stops before anything is fetched.
+  GeoPandas and pandas installed stops before any data or geometry is fetched
+  (metadata requests made while planning may already have been sent).
 - A geometry feature with no `GEOID`, or with no geometry, is not stored.
   Geometry counts as complete only when every data row has a feature.
   For each result set whose geometry was planned and fetched, if any data row has none,
@@ -517,8 +526,8 @@ These defects are known and are not fixed in 0.9.0.
 - `tabulate()` on the pandas backend leaves rows with a missing group value out of the table
   but keeps them in the totals, so percentages may not add up to 100.
   The Polars backend keeps those rows as their own group.
-- `destring=True` converts the selected variables, their attributes and a group's columns
-  (not geography columns such as `state`) by Python's literal rules,
+- `destring=True` converts the columns of the selected variables, of their attributes,
+  and of columns whose name contains a selected group's name, by Python's literal rules,
   so zero-padded codes come out inconsistently:
   `"10"` becomes the number `10`, `"000"` becomes `0`, but `"01"` stays text.
   Pass `schema_overrides` (Polars) or `dtypes` (pandas) to fix the type of code columns.
@@ -548,7 +557,8 @@ These defects are known and are not fixed in 0.9.0.
 - Connection errors and timeouts are retried up to 3 times inside each request,
   in addition to the batch retries. A request can therefore be sent more times than
   `max_retries` suggests: up to 4 times in each batch pass.
-  For data and geometry requests, the messages and failure reasons state the real number.
+  For data and geometry requests, the messages and failure reasons state the real number,
+  except for a reply that arrived but failed the checks on its contents.
 - `load_key(None)` and `load_key("")` print a warning but do not clear a key loaded earlier.
   That key is still sent. To stop using it, create a new `CenDatHelper`.
 - `get_data` waits for another `get_data` on the same helper, but `list_...` and `set_...`
@@ -560,11 +570,18 @@ These defects are known and are not fixed in 0.9.0.
   counts as a call from an ordinary thread. On the running helper, it waits for the run
   that is waiting for it, so both wait forever.
   Only calls from a run's own thread and from its worker threads never wait.
+- A geography selection assigned to a helper directly, not through `set_geos`, is covered
+  by the refusal for levels that share a name only if the product's geography metadata
+  can be read at that moment.
+- After a `get_data` call with a group set, the helper's `variables` attribute lists that
+  group's variables for every selected product that has a group of that name, including
+  products the group was not selected for, as in 0.8.1. Only the products the group was
+  selected for are queried.
 - A geography level that exists in only some of the selected products, such as a level
   in the 2022 geography metadata and not in 2023, is fetched only where it exists.
   No failure is recorded as long as each product contributes something to the query.
 - A helper pickled with 0.8.1 cannot be used after it is restored with 0.9.0:
-  apart from `list_products` and `load_key`, its methods raise `AttributeError`.
+  most of its methods raise `AttributeError`.
   Create a new `CenDatHelper`.
 - `tabulate()` with a `where` condition naming a column that one of the result sets lacks
   raises `KeyError`. This can happen when different products are selected.

@@ -582,11 +582,12 @@ def _realign_order(header: List[str], schema: List[str]) -> Optional[List[int]]:
 #
 # A listing of products can always be used. A listing of geographies, groups
 # or variables remembers the set of products it was made under and is used
-# only while the same set (by product URL, in any order) is selected; a
-# variables listing is used while groups are selected only if the group of
-# each of its variables has the name of a selected group (as list_variables
-# filters). Otherwise an
-# argument-less setter refuses, so a listing can never be used stale.
+# only while the same set (by product URL, in any order) is selected. A
+# variables listing made under the groups selected now is always used; once
+# the selected groups change, it is used only if no group is selected or the
+# group of each of its variables has the name of a selected group (as
+# list_variables filters). Otherwise an argument-less setter refuses, so a
+# listing can never be used stale.
 #
 # A setter that fails clears its own selection and the selections downstream
 # of it, so nothing earlier can be used in its place. It leaves its listing:
@@ -686,6 +687,42 @@ def _active_runs() -> frozenset:
     it started, or, in a worker thread, the runs of the thread that submitted
     its task (see _carry_run)."""
     return getattr(_outcome, "runs", frozenset())
+
+
+class _RunHold:
+    """Hold a helper's retrieval lock for one get_data() call and mark the
+    calling thread as part of that run (see _active_runs), as one step.
+
+    With `wait`, the lock is waited for; without, it is taken only if free.
+    `__enter__` returns whether it was taken. On exit, for whatever reason,
+    the thread's marker is restored and the lock released. Both happen here,
+    in one place, so no line of get_data() lies between taking the lock and
+    being certain to give it back.
+    """
+
+    def __init__(self, lock, saved: frozenset, wait: bool):
+        self.lock = lock
+        self.saved = saved
+        self.wait = wait
+        self.held = False
+
+    def __enter__(self) -> bool:
+        try:
+            self.held = self.lock.acquire(self.wait)
+            if self.held:
+                _outcome.runs = self.saved | {self.lock}
+            return self.held
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+
+    def __exit__(self, *exc_info) -> None:
+        if self.held:
+            self.held = False
+            try:
+                _outcome.runs = self.saved
+            finally:
+                self.lock.release()
 
 
 def _carry_run(fn):
@@ -894,16 +931,22 @@ class CenDatHelper:
 
     def _selection_key(self, cache: str):
         """The selection a listing in `cache` depends on: the set of selected
-        products (by URL, in any order) for geographies, groups and
-        variables; nothing for products. Whether a variables listing fits
-        the selected groups is decided from its variables (see
-        _current_listing)."""
+        products (by URL, in any order) for geographies and groups; for
+        variables, that set and the set of selected groups, as (product URL,
+        name); nothing for products (see _current_listing)."""
         if cache in (
             "_filtered_geos_cache", "_filtered_groups_cache", "_filtered_variables_cache"
         ):
-            return frozenset(
+            products = frozenset(
                 p.get("url") if isinstance(p, dict) else repr(p) for p in self.products
             )
+            if cache != "_filtered_variables_cache":
+                return products
+            groups = frozenset(
+                (g.get("url"), g.get("name")) if isinstance(g, dict) else repr(g)
+                for g in self.groups
+            )
+            return (products, groups)
         return None
 
     def _store_listing(self, cache: str, listing: List[Dict]) -> None:
@@ -919,8 +962,11 @@ class CenDatHelper:
 
         A products listing always applies. Any other listing applies if it
         was made under the set of products selected now. A variables listing
-        must also, while groups are selected, hold only variables whose group
-        name is the name of a selected group.
+        made under the groups selected now always applies, whatever it holds
+        (a listing just made is never refused). Once the selected groups have
+        changed, it applies if no group is selected, or if the group of each
+        of its variables has the name of a selected group (as list_variables
+        filters by the selected groups).
         """
         listing = getattr(self, cache, None)
         if not listing:
@@ -928,11 +974,14 @@ class CenDatHelper:
         if cache == "_filtered_products_cache":
             return listing
         under = getattr(self, "_listing_under", {}) or {}
-        if cache not in under or under[cache] != self._selection_key(cache):
+        if cache not in under:
             return []
-        if cache == "_filtered_variables_cache" and self.groups:
-            # By group name, exactly as list_variables filters by the
-            # selected groups.
+        made, now = under[cache], self._selection_key(cache)
+        if cache != "_filtered_variables_cache":
+            return listing if made == now else []
+        if not (isinstance(made, tuple) and len(made) == 2 and made[0] == now[0]):
+            return []
+        if made[1] != now[1] and self.groups:
             selected = {g.get("name") for g in self.groups if isinstance(g, dict)}
             if not all(isinstance(v, dict) and v.get("group") in selected for v in listing):
                 return []
@@ -1151,13 +1200,27 @@ class CenDatHelper:
 
         An item that is not text is a name that was not found: it is skipped
         with a warning, which for a dict (an entry of a listing) says how to
-        list names as text. Nothing here raises for the type of an item.
+        list names as text. Nothing here raises for the type of the argument
+        or of an item: a string subclass is text (kept as a plain string, so
+        it is never hashed itself), and an argument that claims to be
+        iterable but cannot be iterated is one item. Such an item that holds
+        a single value (a zero-dimensional array, through its `item()`)
+        counts as that value.
         """
         if isinstance(values, (str, dict)) or not hasattr(values, "__iter__"):
             items = [values]
         else:
-            items = list(values)
-        names = list(dict.fromkeys(v for v in items if isinstance(v, str)))
+            try:
+                items = list(values)
+            except TypeError:
+                items = [values]
+                unwrap = getattr(values, "item", None)
+                if callable(unwrap):
+                    try:
+                        items = [unwrap()]
+                    except Exception:
+                        pass
+        names = list(dict.fromkeys(str.__str__(v) for v in items if isinstance(v, str)))
         others = [v for v in items if not isinstance(v, str)]
         if not others:
             return names, []
@@ -3853,6 +3916,21 @@ class CenDatHelper:
         on `CenDatResponse.failures` (with `CenDatResponse.complete`) and, for
         the last run, on `CenDatHelper.failures`.
         """
+        arguments = dict(
+            within=within,
+            max_workers=max_workers,
+            timeout=timeout,
+            preview_only=preview_only,
+            include_names=include_names,
+            include_geoids=include_geoids,
+            include_attributes=include_attributes,
+            include_geometry=include_geometry,
+            in_place=in_place,
+            verbose=verbose,
+            auto_retry=auto_retry,
+            max_retries=max_retries,
+            min_workers=min_workers,
+        )
         lock = _retrieval_lock(self)
         saved = _active_runs()
         if lock in saved:
@@ -3862,38 +3940,24 @@ class CenDatHelper:
         # of its workers) takes a free lock or is refused at once, so a
         # thread that holds a lock never waits for another: no cycle of
         # helpers waiting for each other can form.
-        if saved:
-            if not lock.acquire(blocking=False):
-                return self._refuse_reentry(
-                    "get_data() was called on this helper from inside a running "
-                    "get_data() of another helper, while this helper was running a "
-                    "get_data() of its own; a call made from inside a running "
-                    "get_data() does not wait, so it was refused"
-                )
-        else:
-            lock.acquire()
-        try:
-            _outcome.runs = saved | {lock}
-            try:
-                return self._get_data(
-                    within=within,
-                    max_workers=max_workers,
-                    timeout=timeout,
-                    preview_only=preview_only,
-                    include_names=include_names,
-                    include_geoids=include_geoids,
-                    include_attributes=include_attributes,
-                    include_geometry=include_geometry,
-                    in_place=in_place,
-                    verbose=verbose,
-                    auto_retry=auto_retry,
-                    max_retries=max_retries,
-                    min_workers=min_workers,
-                )
-            finally:
-                _outcome.runs = saved
-        finally:
-            lock.release()
+        # _RunHold takes and gives back the lock and this thread's run
+        # marker. The statement is kept on one line on purpose: Python
+        # reports no new line between taking them and giving them back, so
+        # an interruption (such as KeyboardInterrupt) cannot fall between.
+        with _RunHold(lock, saved, wait=not saved) as held: return self._run_held(held, arguments)  # noqa: E501, E701
+
+    def _run_held(self, held: bool, arguments: Dict) -> "CenDatResponse":
+        """The body of get_data() once _RunHold has tried the lock: run, or,
+        if the lock was busy (only a call made from inside a running
+        get_data() does not wait for it), refuse at once."""
+        if not held:
+            return self._refuse_reentry(
+                "get_data() was called on this helper from inside a running "
+                "get_data() of another helper, while this helper was running a "
+                "get_data() of its own; a call made from inside a running "
+                "get_data() does not wait, so it was refused"
+            )
+        return self._get_data(**arguments)
 
     def _refuse_reentry(self, reason: Optional[str] = None) -> "CenDatResponse":
         """The answer to get_data() called from inside a running get_data()
@@ -4248,18 +4312,50 @@ class CenDatHelper:
             )
         raw_within_clauses = checked_clauses
 
+        # Products whose shared level names this run looked up (see
+        # _shared_names_of): each is looked up at most once.
+        shared_lookups = set()
+
+        def shared_name_missing(param, product_info, clause, own_wildcard):
+            """The required parents a clause leaves out when it names, as an
+            explicit target, a level that shares its name with another level
+            of the product and those parents cannot be wildcarded: the clause
+            is then refused for that level (the API would answer for the
+            other level). Otherwise []."""
+            target = param.get("desc")
+            if (
+                not isinstance(clause, builtins.dict)
+                or not product_info
+                or product_info.get("is_microdata")
+                or not product_info.get("is_aggregate")
+                or not clause.get(target)
+            ):
+                return []
+            missing = [
+                g for g in (param.get("requires") or [])
+                if g not in clause and g not in own_wildcard
+            ]
+            if missing and target in self._shared_names_of(product_info, shared_lookups):
+                return missing
+            return []
+
+        def product_of(param):
+            return next((p for p in self.products if p["title"] == param["product"]), None)
+
         # A key that applies to some selected levels but not to others does
         # not restrict those others: say so once per key (a note, not a
         # failure). What applies is decided per parameter set (product and
         # summary level), as the planner decides it: the level itself and the
         # parents it requires. A level whose name another selected level
-        # shares is named with its summary level.
+        # shares is named with its summary level. A parameter set the clause
+        # is refused for (see shared_name_missing) is not planned for it, so
+        # it gets no note.
         names_by_level = defaultdict(set)
         for param in self.params:
             if isinstance(param.get("desc"), str):
                 names_by_level[param["desc"]].add(param.get("sumlev"))
         level_labels = []
-        applies_to = defaultdict(list)
+        level_sets = []  # (label, keys that apply, parameter set)
         for param in self.params:
             level = param.get("desc")
             if not isinstance(level, str):
@@ -4273,19 +4369,26 @@ class CenDatHelper:
                 level_labels.append(label)
             requires = param.get("requires")
             requires = requires if isinstance(requires, list) else [requires]
-            applies_to[label].append(
-                {level} | {v for v in requires if isinstance(v, str)}
+            level_sets.append(
+                (label, {level} | {v for v in requires if isinstance(v, str)}, param)
             )
         noted = []
         for clause in raw_within_clauses:
             if not isinstance(clause, builtins.dict):
                 continue
+            planned = [
+                (label, keys) for label, keys, param in level_sets
+                if not shared_name_missing(
+                    param, product_of(param), clause,
+                    param.get("wildcard") if isinstance(param.get("wildcard"), list) else [],
+                )
+            ]
             for key in clause:
                 if key in noted:
                     continue
                 unrestricted = [
                     lv for lv in level_labels
-                    if any(key not in keys for keys in applies_to[lv])
+                    if any(label == lv and key not in keys for label, keys in planned)
                 ]
                 if unrestricted:
                     noted.append(key)
@@ -4336,9 +4439,6 @@ class CenDatHelper:
             unique_clauses.setdefault(_sort_text(clause), clause)
         expanded_within_clauses = list(unique_clauses.values())
 
-        # Products whose shared level names this run looked up (see
-        # _shared_names_of): each is looked up at most once.
-        shared_lookups = set()
         # Iterate through each parameter set (a unique product/vintage/geo combination)
         # and each `within` clause to build the full list of API calls.
         for i, param in enumerate(self.params):
@@ -4505,9 +4605,6 @@ class CenDatHelper:
             context = {"param_index": i}
             # The level's own wildcard metadata, before geometry narrows it.
             own_wildcard = param.get("wildcard") if isinstance(param.get("wildcard"), list) else []
-            # Whether more than one level of this product uses this name
-            # (decided when a clause names the level; see _shared_names_of).
-            shared_name = None
             # With geometry, the first wildcard level is dropped (so the
             # parents above the level being fetched are discovered) once per
             # parameter set, the first time a clause needs it: every clause
@@ -4590,14 +4687,9 @@ class CenDatHelper:
                         # nor wildcardable, the API would answer for the
                         # other level. Refuse the clause rather than return
                         # those rows under this level.
-                        if shared_name is None:
-                            shared_name = target_geo in self._shared_names_of(
-                                product_info, shared_lookups
-                            )
-                        missing = [
-                            g for g in required_geos
-                            if g not in within_clause and g not in own_wildcard
-                        ] if shared_name else []
+                        missing = shared_name_missing(
+                            param, product_info, within_clause, own_wildcard
+                        )
                         if missing:
                             names = ", ".join(f"'{g}'" for g in missing)
                             why = (
