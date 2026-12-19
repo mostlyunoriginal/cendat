@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling>=1.19.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cendat-gui"
+version = "0.0.1"
+description = "Desktop app for cendat (distribution proof of concept)."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [
+  { name="G. Lance Couzens", email="lance.couzens@gmail.com" },
+]
+dependencies = [
+    "PySide6>=6.12,<6.13",
+    "keyring>=25.0",
+    "requests>=2.32",
+]
+
+[project.scripts]
+cendat-gui = "cendat_gui.app:main"
+
+[dependency-groups]
+test = [
+    "pytest>=8.0.0",
+]
+package = [
+    "pyinstaller>=6.22",
+]
+dev = [
+    {include-group = "test"},
+    {include-group = "package"},
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cendat_gui"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers"

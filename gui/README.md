@@ -1,0 +1,121 @@
+# cendat-gui (developer notes)
+
+`cendat-gui` is the desktop app for [cendat](https://github.com/mostlyunoriginal/cendat),
+built with PySide6 (Qt for Python) and shipped as a separate distribution. What is here
+today is a **distribution proof of concept**: a minimal window and the build that turns
+it into a Windows folder (zip) and a macOS `.app` (dmg). It has no Census logic yet.
+
+The window has:
+
+- **Fetch catalog**: downloads `https://api.census.gov/data.json` (public, no key) on a
+  worker thread with a progress bar and a Cancel button, and shows how many datasets the
+  catalog lists. TLS verification is always on; the window shows which certificate bundle
+  was used (certifi's, which PyInstaller copies into the build).
+- **API key**: stores, reads back (shown only as dots and a length) and deletes a secret
+  in the system keychain through `keyring` (service `cendat-gui`). If no keychain is
+  usable, the window says so and the buttons are disabled.
+- **Export sample CSV**: writes a small CSV to a path chosen in a save dialog, atomically
+  (a temporary file in the same folder, then a rename).
+- A line with the app, Python, Qt and platform versions.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/cendat_gui/fetch.py` | Cancellable catalog download (`requests`, no Qt) |
+| `src/cendat_gui/keychain.py` | Keychain wrapper over `keyring` (no Qt) |
+| `src/cendat_gui/export.py` | Atomic CSV writer (no Qt) |
+| `src/cendat_gui/info.py` | Versions, certificate bundle, packaged-or-not |
+| `src/cendat_gui/smoke.py` | Non-interactive smoke run and its JSON report |
+| `src/cendat_gui/window.py` | The window; only wires the modules above to widgets |
+| `src/cendat_gui/app.py` | Entry point and command line |
+| `packaging/cendat-gui.spec` | PyInstaller spec (one-folder; `.app` bundle on macOS) |
+| `packaging/build.py` | Build, sign, package, notarize stages |
+| `packaging/run_smoke.py` | Unpacks a built zip / dmg and smoke-tests it |
+| `tests/` | Unit tests (offline) and an offscreen window test |
+
+## Develop
+
+The app has its own lock file, separate from the `cendat` package at the repository
+root. From this folder:
+
+```bash
+uv sync --locked --group dev          # app + pytest + PyInstaller, from gui/uv.lock
+uv run --locked python -m cendat_gui  # open the window
+QT_QPA_PLATFORM=offscreen uv run --locked python -m pytest -q
+```
+
+On Linux, opening a real window needs the usual X11 / Wayland libraries for Qt
+(for example `libxcb-cursor0`); the tests and smoke mode use Qt's offscreen platform and
+do not.
+
+## Smoke mode
+
+```bash
+cendat-gui --smoke report.json                 # installed entry point
+python -m cendat_gui --smoke report.json       # from source
+cendat.app/Contents/MacOS/cendat --smoke r.json  # packaged, macOS
+cendat\cendat.exe --smoke r.json               # packaged, Windows
+```
+
+Smoke mode shows no window (it forces `QT_QPA_PLATFORM=offscreen`). It constructs the
+main window without showing it, fetches the catalog (30-second limit), stores, reads back
+and deletes a random throwaway value in the keychain under a random account name, and
+exports a CSV to a temporary folder. It then writes a JSON report: each step's result
+(`ok`, or the error class and message), the versions, the certificate bundle path, and
+whether the app ran from a packaged build (`frozen`). The exit status is 0 only if the
+window, fetch and export steps succeeded. An unavailable keychain is reported
+(`"status": "unavailable"`) but does not fail the run. The report never contains the
+throwaway value.
+
+Use it to check a downloaded build on a real machine: run the packaged executable with
+`--smoke` and read the report.
+
+## Build
+
+```bash
+uv run --locked python packaging/build.py --out .build   # all stages
+uv run --locked python packaging/run_smoke.py .build/cendat-<version>-<platform>.<ext> --report smoke.json
+```
+
+Stages (`build`, `sign`, `package`, `notarize`) can be run one at a time; see the
+docstring of `packaging/build.py`. Output:
+
+- **Windows**: a one-folder build (`cendat\cendat.exe` and `cendat\_internal\`), zipped
+  as `cendat-<version>-windows-x64.zip`. Unsigned unless the Windows signing variables
+  are set; SmartScreen will warn on first run.
+- **macOS**: `cendat.app`, ad-hoc signed with `codesign --force --deep -s -`, in
+  `cendat-<version>-macos-arm64.dmg`. Without a Developer ID signature and notarization,
+  Gatekeeper blocks the first open of a downloaded copy: Control-click the app, choose
+  Open, then Open again (on macOS 15 and later, allow it under System Settings > Privacy
+  & Security), or remove the quarantine flag with
+  `xattr -dr com.apple.quarantine /Applications/cendat.app`.
+- **Linux**: a `.tar.gz` of the one-folder build, used only as a local stand-in for the
+  two real targets.
+
+Signing with a real identity and notarization run only when their variables are set
+(listed in `packaging/build.py`); otherwise those stages log that they were skipped and
+succeed. CI (`.github/workflows/gui-build.yml`) builds both platforms on every push to
+`update/**` or `spike/**` that touches `gui/`, smoke-tests the unpacked zip / dmg, and
+keeps them as workflow artifacts for 7 days.
+
+PyInstaller choices: one-folder rather than one-file (faster start, nothing unpacked to a
+temporary folder at each launch, fewer antivirus false positives), windowed (no console
+on Windows; smoke mode writes its report to a file), UPX off (it damages Qt libraries),
+no `argv_emulation` (arguments reach the app unchanged). `keyring`'s backends and
+certifi's CA bundle are collected by the hooks that ship with PyInstaller and
+pyinstaller-hooks-contrib.
+
+## Supported operating systems
+
+The app pins PySide6 6.12, which wraps Qt 6.12:
+
+- **macOS**: PySide6 6.12 wheels are tagged `macosx_14_0` (universal2), so macOS 14 is
+  the lowest that installs them; Qt 6.12 lists **macOS 14.4 or later** as supported
+  ([Qt 6.12 supported platforms](https://doc.qt.io/qt-6/supported-platforms.html)). The
+  bundle's `LSMinimumSystemVersion` is 14.0. The build targets Apple silicon (the runner
+  is arm64); the wheels are universal2 but an Intel build has not been made or tested.
+- **Windows**: Qt 6.12 supports **Windows 10 (1809 or later) and Windows 11**, x64 (same
+  page). Qt 6.12 is the last Qt release that supports Windows 10. The app targets
+  Windows 11 x64.
+- **Python**: 3.11 or later for development; the builds use Python 3.13.

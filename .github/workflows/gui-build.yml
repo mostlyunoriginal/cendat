@@ -1,0 +1,131 @@
+name: GUI build
+
+# Builds the desktop app in gui/ (the separate distribution cendat-gui) with
+# PyInstaller on Windows x64 and Apple-silicon macOS, runs the packaged app in
+# smoke mode from the unpacked zip / dmg, and keeps the zip / dmg and the smoke
+# report as workflow artifacts for 7 days.
+#
+# The apps are unsigned (Windows) or ad-hoc signed (macOS). No secret is used.
+# The real-signing and notarization steps run only when the repository
+# variable CENDAT_GUI_SIGNING is set to "enabled" (and the secrets they read
+# exist); otherwise a notice says they were skipped. Variables and secrets:
+#   macOS:   MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_SIGN_IDENTITY
+#   notary:  APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD
+#   Windows: WINDOWS_CERT_PFX_BASE64, WINDOWS_CERT_PASSWORD
+
+on:
+  push:
+    branches:
+      - "update/**"
+      - "spike/**"
+    paths:
+      - "gui/**"
+      - ".github/workflows/gui-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same uv pin as tests.yml; bump together.
+  UV_VERSION: "0.14.0"
+  PYTHON_VERSION: "3.13"
+
+jobs:
+  build:
+    name: build and smoke-test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: macos-14
+            name: macos-arm64
+    defaults:
+      run:
+        shell: bash
+        working-directory: gui
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install the app, tests and PyInstaller from gui/uv.lock
+        run: uv sync --locked --group dev
+
+      - name: Show the build machine
+        run: uv run --locked --no-sync python -c "import platform, sys; print(platform.platform(), platform.machine(), sys.version)"
+
+      - name: Unit tests (offscreen Qt)
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run --locked --no-sync python -m pytest -q -rs
+
+      - name: Build with PyInstaller (macOS bundle is ad-hoc signed)
+        run: uv run --locked --no-sync python packaging/build.py build --out "$RUNNER_TEMP/gui-build"
+
+      - name: Sign with a real identity
+        if: vars.CENDAT_GUI_SIGNING == 'enabled'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: uv run --locked --no-sync python packaging/build.py sign --out "$RUNNER_TEMP/gui-build"
+
+      - name: Real signing and notarization not configured
+        if: vars.CENDAT_GUI_SIGNING != 'enabled'
+        run: echo "::notice title=Unsigned build::Real signing and notarization skipped (repository variable CENDAT_GUI_SIGNING is not 'enabled'); this build is unsigned on Windows and ad-hoc signed on macOS."
+
+      - name: Package (dmg on macOS, zip on Windows)
+        id: package
+        run: uv run --locked --no-sync python packaging/build.py package --out "$RUNNER_TEMP/gui-build"
+
+      - name: Notarize and staple the dmg
+        if: runner.os == 'macOS' && vars.CENDAT_GUI_SIGNING == 'enabled'
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: uv run --locked --no-sync python packaging/build.py notarize --out "$RUNNER_TEMP/gui-build"
+
+      # Unpacks the zip / mounts the dmg into a fresh folder, runs the app with
+      # --smoke, prints the report, and fails unless the window, fetch and
+      # export steps succeeded. The keychain step is informational.
+      - name: Smoke-test the packaged app
+        env:
+          ARTIFACT: ${{ steps.package.outputs.artifact }}
+        run: >-
+          uv run --locked --no-sync python packaging/run_smoke.py "$ARTIFACT"
+          --report "$RUNNER_TEMP/smoke-report.json" --workdir "$RUNNER_TEMP/smoke"
+
+      - name: Upload the package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cendat-gui-${{ matrix.name }}
+          path: ${{ steps.package.outputs.artifact }}
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload the smoke report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cendat-gui-smoke-report-${{ matrix.name }}
+          path: ${{ runner.temp }}/smoke-report.json
+          if-no-files-found: warn
+          retention-days: 7

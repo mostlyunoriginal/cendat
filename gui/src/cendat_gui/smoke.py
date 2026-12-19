@@ -1,0 +1,162 @@
+"""Non-interactive smoke run for CI and for checking a build on a real machine.
+
+``run_smoke`` does each step, records ``ok`` or the error, writes a JSON
+report and returns the exit status: 0 only if the window step, the fetch and
+the export succeeded. The keychain step is recorded but never fails the run,
+because CI runners differ in what keychain they offer.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import secrets
+import tempfile
+import time
+import traceback
+from collections.abc import Callable
+from pathlib import Path
+
+from . import info
+from .export import SAMPLE_ROWS, write_sample
+from .fetch import FetchJob
+from .keychain import Keychain, KeychainUnavailable
+
+FETCH_TIME_LIMIT = 30.0
+REQUIRED_STEPS = ("window", "fetch", "export")
+
+
+def _error(exc: BaseException, secret: str | None = None) -> dict[str, object]:
+    message = str(exc)
+    if secret:
+        message = message.replace(secret, "***")
+    return {"ok": False, "error": type(exc).__name__, "message": message}
+
+
+def step_window() -> dict[str, object]:
+    """Construct the main window without showing it (offscreen platform)."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    from PySide6.QtWidgets import QApplication
+
+    from .window import MainWindow, apply_dark_theme
+
+    app = QApplication.instance() or QApplication([info.APP_NAME])
+    apply_dark_theme(app)
+    window = MainWindow()
+    buttons = sorted(b.objectName() for b in window.buttons())
+    platform_name = app.platformName()
+    window.close()
+    window.deleteLater()
+    app.processEvents()
+    return {"ok": True, "qt_platform": platform_name, "buttons": buttons}
+
+
+def step_fetch(make_job: Callable[[], FetchJob]) -> dict[str, object]:
+    job = make_job()
+    result = job.run()
+    return {
+        "ok": True,
+        "dataset_count": result.dataset_count,
+        "bytes": result.bytes_received,
+        "seconds": result.seconds,
+        "url": job.url,
+        "tls_verify": True,
+        "ca_bundle": result.ca_bundle,
+    }
+
+
+def step_keychain(keychain: Keychain) -> dict[str, object]:
+    status = keychain.status()
+    base: dict[str, object] = {"backend": status.name}
+    if not status.usable:
+        return {**base, "ok": False, "status": "unavailable", "message": status.reason}
+    account = f"smoke-test-{secrets.token_hex(4)}"
+    value = secrets.token_urlsafe(24)
+    stored = False
+    try:
+        keychain.store(value, account)
+        stored = True
+        read_back = keychain.read(account)
+        matched = read_back == value
+        deleted = keychain.delete(account)
+        stored = False
+        gone = keychain.read(account) is None
+    except KeychainUnavailable as exc:
+        return {**base, **_error(exc, value), "status": "unavailable"}
+    except Exception as exc:  # noqa: BLE001
+        return {**base, **_error(exc, value), "status": "error"}
+    finally:
+        if stored:
+            try:
+                keychain.delete(account)
+            except Exception:  # noqa: BLE001
+                pass
+    ok = matched and deleted and gone
+    return {
+        **base,
+        "ok": ok,
+        "status": "ok" if ok else "error",
+        "read_back_matched": matched,
+        "deleted": deleted,
+        "absent_after_delete": gone,
+    }
+
+
+def step_export() -> dict[str, object]:
+    with tempfile.TemporaryDirectory(prefix="cendat-gui-smoke-") as folder:
+        target = Path(folder) / "export.csv"
+        write_sample(target)
+        text = target.read_text(encoding="utf-8")
+        lines = text.splitlines()
+        leftovers = [p.name for p in Path(folder).iterdir() if p.name != "export.csv"]
+    ok = len(lines) == len(SAMPLE_ROWS) + 1 and not leftovers
+    result: dict[str, object] = {"ok": ok, "bytes": len(text.encode("utf-8")), "rows": len(lines) - 1}
+    if leftovers:
+        result["leftover_files"] = leftovers
+    return result
+
+
+def run_smoke(
+    report_path: str | os.PathLike[str],
+    *,
+    make_job: Callable[[], FetchJob] | None = None,
+    keychain: Keychain | None = None,
+    window_step: Callable[[], dict[str, object]] | None = None,
+) -> int:
+    started = time.monotonic()
+    report: dict[str, object] = {"smoke": True}
+    try:
+        report.update(info.environment())
+    except Exception as exc:  # noqa: BLE001
+        report["environment_error"] = _error(exc)
+
+    steps: dict[str, dict[str, object]] = {}
+    plan: list[tuple[str, Callable[[], dict[str, object]]]] = [
+        ("window", window_step or step_window),
+        ("fetch", lambda: step_fetch(make_job or (lambda: FetchJob(time_limit=FETCH_TIME_LIMIT)))),
+        ("keychain", lambda: step_keychain(keychain or Keychain())),
+        ("export", step_export),
+    ]
+    for name, func in plan:
+        try:
+            steps[name] = func()
+        except Exception as exc:  # noqa: BLE001
+            steps[name] = {**_error(exc), "where": _where(exc)}
+    report["steps"] = steps
+    passed = all(steps.get(name, {}).get("ok") is True for name in REQUIRED_STEPS)
+    report["required_steps"] = list(REQUIRED_STEPS)
+    report["passed"] = passed
+    report["seconds"] = round(time.monotonic() - started, 3)
+
+    path = Path(report_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    return 0 if passed else 1
+
+
+def _where(exc: BaseException) -> str:
+    frames = traceback.extract_tb(exc.__traceback__)
+    if not frames:
+        return ""
+    last = frames[-1]
+    return f"{Path(last.filename).name}:{last.lineno}"

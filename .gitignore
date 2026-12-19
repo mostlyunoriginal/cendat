@@ -43,3 +43,8 @@ htmlcov/
 .ipynb_checkpoints/
 venv/
 benchmarks/results/
+
+# --- Desktop app (gui/) ------------------------------------------------------
+# Developer README for the app; PyInstaller output from packaging/build.py.
+!gui/README.md
+gui/.build/
