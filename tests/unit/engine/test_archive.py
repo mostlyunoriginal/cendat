@@ -85,9 +85,9 @@ def test_fragments_survive_saving(engine, tmp_path):
 def test_the_layout_on_disk(engine, tmp_path):
     result = run(engine, engine.cases[0])
     result.save(tmp_path / "a")
-    names = sorted(str(p.relative_to(tmp_path / "a")) for p in (tmp_path / "a").rglob("*") if p.is_file())
+    names = sorted(p.relative_to(tmp_path / "a").as_posix() for p in (tmp_path / "a").rglob("*") if p.is_file())
     assert names == ["geometry/0000.jsonl", "manifest.json", "sets/0000.bin"]
-    manifest = json.loads((tmp_path / "a" / "manifest.json").read_text())
+    manifest = json.loads((tmp_path / "a" / "manifest.json").read_text(encoding="utf-8"))
     for key in ("schema", "query", "run_id", "parent_run_id", "started_at", "finished_at", "policy_version",
                 "capability_version", "coverage", "failures", "notices", "sets", "n_rows", "n_features", "files"):
         assert key in manifest
@@ -208,12 +208,12 @@ def test_retrying_a_loaded_result_recompiles_from_the_query_and_the_ledger(engin
     result = run(engine, case)
     result.save(tmp_path / "a")
     manifest_path = tmp_path / "a" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text())
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     # Tamper with a stored request: it is history and is never sent again.
     for w in manifest["coverage"]["work"]:
         if w["work"]["request"] and w["work"]["request"]["endpoint"] == "data":
             w["work"]["request"]["get"] = ["TAMPERED"]
-    manifest_path.write_text(json.dumps(manifest))
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     with load_result(tmp_path / "a") as loaded:
         before = len(engine.sent)
         child = engine.retry(loaded).result(timeout=10)
@@ -243,9 +243,9 @@ def codes_of(folder):
 
 def rewrite(folder, change):
     path = folder / "manifest.json"
-    manifest = json.loads(path.read_text())
+    manifest = json.loads(path.read_text(encoding="utf-8"))
     change(manifest)
-    path.write_text(json.dumps(manifest))
+    path.write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def test_a_missing_archive_manifest_or_file_is_missing(tmp_path, saved):
@@ -408,8 +408,23 @@ def test_a_bad_signature_is_damage(saved):
     assert codes_of(saved) == ("file.damaged",)
 
 
-@pytest.mark.skipif(not hasattr(os, "symlink"), reason="no symbolic links")
+def _can_symlink(tmp_path):
+    """Windows may refuse to create links without a privilege."""
+    target = tmp_path / "probe-target"
+    target.write_bytes(b"")
+    try:
+        os.symlink(target, tmp_path / "probe-link")
+    except (OSError, NotImplementedError, AttributeError):
+        return False
+    finally:
+        target.unlink()
+    (tmp_path / "probe-link").unlink()
+    return True
+
+
 def test_symbolic_links_are_refused(saved, tmp_path):
+    if not _can_symlink(tmp_path):
+        pytest.skip("this system does not let the tests create symbolic links")
     outside = tmp_path / "outside.bin"
     shutil.copy(saved / "sets" / "0000.bin", outside)
     os.remove(saved / "sets" / "0000.bin")
@@ -418,11 +433,11 @@ def test_symbolic_links_are_refused(saved, tmp_path):
     os.remove(saved / "sets" / "0000.bin")
     shutil.copy(outside, saved / "sets" / "0000.bin")
     shutil.move(str(saved / "sets"), str(tmp_path / "real_sets"))
-    os.symlink(tmp_path / "real_sets", saved / "sets")
+    os.symlink(tmp_path / "real_sets", saved / "sets", target_is_directory=True)
     assert codes_of(saved) == ("file.damaged",)
-    os.symlink(saved, tmp_path / "link")
+    os.symlink(saved, tmp_path / "link", target_is_directory=True)
     assert codes_of(tmp_path / "link") == ("file.not_found",)
-    os.remove(saved / "sets")
+    os.rmdir(saved / "sets") if os.name == "nt" else os.remove(saved / "sets")
     shutil.move(str(tmp_path / "real_sets"), str(saved / "sets"))
     manifest = saved / "manifest.json"
     shutil.move(str(manifest), str(tmp_path / "m.json"))
@@ -490,3 +505,16 @@ def test_a_fragment_without_a_good_id_is_refused(engine, tmp_path):
     result.save(tmp_path / "w")
     rewrite(tmp_path / "w", lambda m: m["sets"][0]["fragments"][0].update(id="w000002"))
     assert codes_of(tmp_path / "w") == ("file.malformed",)
+
+
+def test_the_inventory_uses_forward_slashes_whatever_the_platform(saved):
+    manifest = json.loads((saved / "manifest.json").read_text(encoding="utf-8"))
+    paths = [f["path"] for f in manifest["files"]] + [s["file"] for s in manifest["sets"] if s["file"]]
+    paths += [s["geometry"]["file"] for s in manifest["sets"] if s["geometry"]]
+    assert paths and all("/" in p and "\\" not in p for p in paths)
+
+
+@pytest.mark.parametrize("path", ["sets\\0000.bin", "geometry\\0000.jsonl", "sets/../sets/0000.bin", "/sets/0000.bin", "C:/sets/0000.bin"])
+def test_an_inventory_path_that_is_not_plain_forward_slashes_is_refused(saved, path):
+    rewrite(saved, lambda m: m["files"][0].update(path=path))
+    assert codes_of(saved) == ("file.malformed",)

@@ -158,7 +158,7 @@ def test_a_large_coverage_is_checked_in_linear_time():
     )
     start = time.perf_counter()
     Coverage(intents=(Intent(id="i0001", target=0, clauses=(0,)),), partitions=parts)
-    assert time.perf_counter() - start < 2.0
+    assert time.perf_counter() - start < 6.0  # linear takes well under a second; quadratic took about 40
     dup = parts[:2] + parts[:1]
     with pytest.raises(ValueError, match="appears more than once"):
         Coverage(intents=(), partitions=dup)

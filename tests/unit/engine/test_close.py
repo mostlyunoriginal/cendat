@@ -62,7 +62,7 @@ def test_close_gives_up_on_a_callback_blocked_past_the_timeout_and_says_so(key, 
     assert blocked.wait(5) and gate.wait_entered(5)
     start = time.monotonic()
     left = e.close(timeout=0.3)
-    assert 0.25 <= time.monotonic() - start < 3
+    assert 0.2 <= time.monotonic() - start < 5  # coarse timers on some systems
     assert run.state == RunState.CANCELLED
     assert len(left) == 1 and left[0].startswith("cendat-events-")
     assert any("gave up" in r.getMessage() for r in caplog.records)

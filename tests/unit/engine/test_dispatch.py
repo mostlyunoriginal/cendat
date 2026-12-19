@@ -101,7 +101,7 @@ def test_a_producer_never_blocks_on_a_slow_callback_and_drops_are_counted():
         d.emit(attempt(n))
     d.emit(ev(PhaseChanged, phase="executing"))
     d.emit(finished())
-    assert time.monotonic() - start < 2.0  # far less in practice; the callback is still blocked
+    assert time.monotonic() - start < 5.0  # far less in practice; the callback is still blocked throughout
     cb.release.set()
     assert d.join(5)
     kinds = [type(e).__name__ for e in cb.events]

@@ -10,10 +10,16 @@ import pytest
 import cendat.engine as engine
 import cendat.testing as testing
 
-ROOT = Path(engine.__file__).parents[3]
+# The checkout's root, found from this file (tests/unit/engine/...), not from
+# the installed package. Files outside src/ and tests/ (the benchmark,
+# .coveragerc) are in the repository but not in the source distribution:
+# they are checked when present and left out when absent.
+ROOT = Path(__file__).resolve().parents[3]
+BENCHMARK = ROOT / "benchmarks" / "storage_layouts.py"
+COVERAGERC = ROOT / ".coveragerc"
 ENGINE = sorted(Path(engine.__file__).parent.glob("*.py"))
 TESTING = sorted(Path(testing.__file__).parent.glob("*.py"))
-NEW_MODULES = ENGINE + TESTING + sorted(Path(__file__).parent.glob("*.py")) + [ROOT / "benchmarks" / "storage_layouts.py"]
+NEW_MODULES = ENGINE + TESTING + sorted(Path(__file__).parent.glob("*.py")) + ([BENCHMARK] if BENCHMARK.is_file() else [])
 
 
 def _imports(path):
@@ -88,8 +94,9 @@ def test_importing_the_engine_does_not_load_the_testing_package():
     assert out.stdout.strip() == "[]"
 
 
+@pytest.mark.skipif(not COVERAGERC.is_file(), reason="not in the source distribution")
 def test_coverage_measures_the_new_packages_separately():
-    text = (ROOT / ".coveragerc").read_text(encoding="utf-8")
+    text = COVERAGERC.read_text(encoding="utf-8")
     omit = next(line for line in text.splitlines() if line.startswith("omit"))
     for package in ("contracts", "engine", "testing"):
         assert f"*/cendat/{package}/*" in omit
