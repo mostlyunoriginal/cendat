@@ -47,7 +47,7 @@ from cendat.contracts import (
     scope_from_within,
 )
 from cendat.contracts import errors as E
-from cendat.contracts.convert import record_key, spreadsheet_cell
+from cendat.contracts.convert import column_keys, spreadsheet_cell
 from cendat.contracts.events import (
     AttemptFinished,
     Notice,
@@ -383,7 +383,7 @@ def test_scope_errors_and_catalog_errors_are_located():
 
 
 def test_record_keys_and_spreadsheet_cells():
-    assert record_key("NAME") == "NAME" and record_key("NAME", 2) == "NAME__2"
+    assert column_keys([("NAME", 1), ("NAME", 2)]) == ("NAME", "NAME__2")
     cases = {
         "=HYPERLINK(1)": "'=HYPERLINK(1)", "+1+1": "'+1+1", "+1": "+1", "-5": "-5", "-x": "'-x", "@SUM(A1)": "'@SUM(A1)", "\tx": "'\tx",
         "001": '="001"', "0": "0", "10": "10", "1234567890123456": '="1234567890123456"', "County 001": "County 001",
@@ -430,7 +430,7 @@ def test_a_query_is_saved_atomically_and_read_back_as_untrusted_input(tmp_path):
     with pytest.raises(QueryFileError) as info:
         save_query(q, tmp_path / "missing" / "q.json")
     assert info.value.codes == ("file.not_found",)
-    with pytest.raises(TypeError):
+    with pytest.raises(QueryError):
         save_query(q.to_json(), path)
 
 
@@ -475,7 +475,7 @@ def test_generating_python_is_declared():
     assert info.value.codes == ("convert.not_available",)
     from cendat.contracts import query_to_python
 
-    with pytest.raises(TypeError):
+    with pytest.raises(QueryError):
         query_to_python("q")
 
 

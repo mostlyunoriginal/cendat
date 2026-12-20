@@ -31,10 +31,17 @@ with ``query.bad_filter``; it never raises anything else.
 **Limits.** At most :data:`MAX_CONDITIONS` conditions in a filter,
 :data:`MAX_LIST_ITEMS` values in a list, :data:`MAX_CONDITION_LENGTH`
 characters in one condition and :data:`MAX_WHERE_LENGTH` in all. Membership in
-a list is tested through a set.
+a list is tested through a set. The lengths are those of the text form
+(``str()``), and they hold however a condition is made: parsed from text,
+read from JSON or built directly; so the text and JSON forms accept exactly
+the same conditions. (Text longer than the limit is refused before it is
+parsed; text within it whose written form would be longer, such as
+``1e5`` written as ``100000.0``, is refused once parsed.)
 
 Evaluation rules: a null never satisfies a condition (``!=`` and ``not in``
-included); a ratio whose denominator is zero or null is false; comparing text
+included); a ratio whose denominator is zero or null is false; a ratio is
+computed exactly when it does not fit a float (a whole number too large for
+one); comparing text
 with a number raises :class:`~.errors.ConversionError`. ``in`` is membership
 when its right side is a list, and "is contained in the text" when its right
 side is a text column. Every column a filter names is looked up before any
@@ -48,6 +55,7 @@ from __future__ import annotations
 import math
 import operator
 import re
+from fractions import Fraction
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional, Union
@@ -75,8 +83,10 @@ _ESCAPES = {"\\": "\\", "'": "'", '"': '"', "n": "\n", "t": "\t", "r": "\r"}
 _NOT_IN = re.compile(r"\s+in(?![A-Za-z0-9_])")
 #: Words that cannot be a bare column name.
 KEYWORDS = ("in", "not")
-MAX_CONDITION_LENGTH = 10_000
-#: All the conditions of one ``where``, together.
+#: The longest condition, written as text: as long as a whole ``where``,
+#: so that a list of :data:`MAX_LIST_ITEMS` short values can be written.
+MAX_CONDITION_LENGTH = 100_000
+#: All the conditions of one ``where``, together, written as text.
 MAX_WHERE_LENGTH = 100_000
 MAX_CONDITIONS = 1_000
 MAX_LIST_ITEMS = 10_000
@@ -103,6 +113,12 @@ def _bad(message: str, text: Any = None, path: tuple = ()) -> E.QueryError:
             value=None if text is None else E.describe_value(text),
         )
     )
+
+
+def _q(text: str) -> str:
+    """``text`` quoted for a message, shortened as an error shortens a
+    rejected text (:func:`~.errors.shown_text`)."""
+    return repr(text) if len(text) <= E.TEXT_SHOWN else E.shown_text(text)
 
 
 def _is_number(value: Any) -> bool:
@@ -272,6 +288,9 @@ class Condition:
                 "A condition is 'column op literal', 'literal op column' or 'column / column op literal'.",
                 str(self),
             )
+        length = len(str(self))
+        if length > MAX_CONDITION_LENGTH:
+            raise _bad(f"A condition is at most {MAX_CONDITION_LENGTH:,} characters written as text.", length)
 
     def __str__(self) -> str:
         """The condition as text that :func:`parse_condition` reads back to an
@@ -303,17 +322,17 @@ class Condition:
             text_column = kind == "string"
             if isinstance(self.left, Ratio):
                 if text_column:
-                    raise _mismatch(f"column {name!r} is text and cannot be divided", self)
+                    raise _mismatch(f"column {_q(name)} is text and cannot be divided", self)
                 continue
             constant = self.right if isinstance(self.right, Constant) else self.left
             if isinstance(self.right, ColumnRef) and self.op in ("in", "not in"):
                 if not text_column:
-                    raise _mismatch(f"column {name!r} is a number, not text to search in", self)
+                    raise _mismatch(f"column {_q(name)} is a number, not text to search in", self)
                 continue
             values = constant.value if constant.is_list else (constant.value,)
             if any(isinstance(v, str) != text_column for v in values):
                 raise _mismatch(
-                    f"column {name!r} is {'text' if text_column else 'a number'} and is compared with "
+                    f"column {_q(name)} is {'text' if text_column else 'a number'} and is compared with "
                     f"{'a number' if text_column else 'text'}",
                     self,
                 )
@@ -329,7 +348,7 @@ class Condition:
                 raise _mismatch("a ratio divides numbers, not text", self)
             if d == 0:
                 return False
-            return _apply(self.op, n / d, self.right.value, self)
+            return _apply(self.op, _ratio(n, d), self.right.value, self)
         if isinstance(self.left, ColumnRef):
             value = _cell(row, self.left.name, self)
             if value is None:
@@ -347,12 +366,30 @@ class Condition:
         return _apply(self.op, literal, value, self)
 
 
+def _ratio(n: Any, d: Any) -> Any:
+    """``n / d`` (``d`` not zero): a float, or, when the quotient or an
+    operand does not fit a float, the exact quotient (a ``Fraction``,
+    which compares and hashes like the number it equals); an infinite or
+    NaN float operand keeps float rules."""
+    try:
+        return n / d
+    except OverflowError:
+        pass
+    n_finite = not isinstance(n, float) or math.isfinite(n)
+    d_finite = not isinstance(d, float) or math.isfinite(d)
+    if n_finite and d_finite:
+        return Fraction(n) / Fraction(d)
+    if not d_finite:  # a finite or infinite numerator over an infinite or NaN denominator
+        return math.nan if (not n_finite or math.isnan(d)) else 0.0
+    return n if d > 0 else -n  # an infinite or NaN numerator over a whole number too large for a float
+
+
 def _mismatch(reason: str, condition: Condition) -> E.ConversionError:
     return E.ConversionError(
         E.Issue(
             code=E.CONVERT_TYPE_MISMATCH,
             field="where",
-            message=f"Cannot evaluate {condition}: {reason}.",
+            message=f"Cannot evaluate {_q(str(condition))}: {reason}.",
             value=E.describe_value(str(condition)),
         )
     )
@@ -363,11 +400,11 @@ def _cell(row: Mapping, name: str, condition: Condition) -> Any:
         value = row[name]
     except KeyError:
         raise E.ConversionError(
-            E.Issue(code=E.CONVERT_FAILED, field="where", message=f"Cannot evaluate {condition}: the row has no column {name!r}.", value=name)
+            E.Issue(code=E.CONVERT_FAILED, field="where", message=f"Cannot evaluate {_q(str(condition))}: the row has no column {_q(name)}.", value=E.describe_value(name))
         ) from None
     if not (value is None or isinstance(value, str) or _is_number(value)):
         raise E.ConversionError(
-            E.Issue(code=E.CONVERT_FAILED, field="where", message=f"Cannot evaluate {condition}: column {name!r} holds a {type(value).__name__}.", value=name)
+            E.Issue(code=E.CONVERT_FAILED, field="where", message=f"Cannot evaluate {_q(str(condition))}: column {_q(name)} holds a {type(value).__name__}.", value=E.describe_value(name))
         )
     return value
 
@@ -403,6 +440,9 @@ class Filter:
             raise _bad("A filter holds Condition values.")
         if len(conditions) > MAX_CONDITIONS:
             raise _bad(f"A filter holds at most {MAX_CONDITIONS:,} conditions.", len(conditions))
+        total = sum(len(str(c)) for c in conditions)
+        if total > MAX_WHERE_LENGTH:
+            raise _bad(f"The conditions of a filter are at most {MAX_WHERE_LENGTH:,} characters in all, written as text.", total)
         object.__setattr__(self, "conditions", tuple(conditions))
         object.__setattr__(self, "logic", _logic(self.logic))
 
@@ -447,7 +487,7 @@ class Filter:
         for i, c in enumerate(self.conditions):
             missing = [n for n in c.columns() if n not in types]
             for name in missing:
-                problems.add(E.CONVERT_FAILED, f"Cannot evaluate {c}: the table has no column {name!r}.", path=("where", i), value=name)
+                problems.add(E.CONVERT_FAILED, f"Cannot evaluate {_q(str(c))}: the table has no column {_q(name)}.", path=("where", i), value=name)
             if missing:
                 continue
             try:
@@ -516,8 +556,8 @@ class BoundFilter:
                     E.Issue(
                         code=E.CONVERT_TYPE_MISMATCH,
                         field="where",
-                        message=f"Column {name!r} was bound as {kind}, but a row holds {type(value).__name__}.",
-                        value=name,
+                        message=f"Column {_q(name)} was bound as {kind}, but a row holds {type(value).__name__}.",
+                        value=E.describe_value(name),
                     )
                 )
             row[name] = value
@@ -782,7 +822,7 @@ def parse_condition(text: str) -> Condition:
     left = _operand(tokens, text)
     op = tokens.take()
     if op is None or op[0] != "op":
-        raise _bad(f"Expected one of {', '.join(OPERATORS)} after {left}.", text)
+        raise _bad(f"Expected one of {', '.join(OPERATORS)} after {_q(str(left))}.", text)
     right = _operand(tokens, text)
     if not tokens.done():
         raise _bad("Unexpected text after the end of a condition.", text)

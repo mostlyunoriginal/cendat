@@ -316,7 +316,7 @@ def fragment_id(work: str) -> str:
     """The identifier of the fragment kept from the reply to work ``work``
     (``w000123`` gives ``f000123``)."""
     if not isinstance(work, str) or not WORK_ID_RE.fullmatch(work):
-        raise ValueError(f"not a work id: {work!r}")
+        raise ValueError(f"not a work id: {E.describe_value(work)}")
     return "f" + work[1:]
 
 
@@ -324,11 +324,11 @@ def child_partition_id(parent: str, k: int) -> str:
     """The identifier of the ``k``-th child of a split partition
     (``p000004.2``)."""
     if not isinstance(parent, str) or not PARTITION_ID_RE.fullmatch(parent):
-        raise ValueError(f"not a partition id: {parent!r}")
+        raise ValueError(f"not a partition id: {E.describe_value(parent)}")
     return f"{parent}.{_check_n(k)}"
 
 
 def _check_n(n: Any) -> int:
     if not isinstance(n, int) or isinstance(n, bool) or n < 0:
-        raise ValueError(f"an identifier number is a non-negative int, not {n!r}")
+        raise ValueError(f"an identifier number is a non-negative int, not {E.describe_value(n)}")
     return n

@@ -92,11 +92,27 @@ _SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
 _SURROGATE = re.compile("[\ud800-\udfff]")
 
 
+_CONTROL = re.compile("[\x00-\x1f]")
+_SHORT_ESCAPES = frozenset("\b\f\n\r\t")
+
+
+def _text_bytes(value: str) -> int:
+    """The UTF-8 bytes of ``value`` (text that can be written as UTF-8)
+    written as a JSON string as :func:`canonical_json` writes it, quotes
+    and escapes included, without writing it."""
+    size = (len(value) if value.isascii() else len(value.encode("utf-8"))) + 2
+    size += value.count('"') + value.count("\\")
+    for ch in _CONTROL.findall(value):
+        size += 1 if ch in _SHORT_ESCAPES else 5  # \n, or \u0001
+    return size
+
+
 def _copy_mapping(data: Mapping, limit_bytes: int, what: str) -> dict:
     """A plain copy of a mapping of plain JSON values, measured as it is
-    walked: the size counted is at least the compact JSON text's, and the
-    walk stops as soon as it passes ``limit_bytes``, so a large mapping is
-    refused without being serialised first."""
+    walked: the size counted is exactly the UTF-8 bytes of its compact JSON
+    text (:func:`canonical_json`), and the walk stops as soon as it passes
+    ``limit_bytes``, so a large mapping is refused without being
+    serialised first."""
     size = 0
 
     def grow(n: int) -> None:
@@ -106,9 +122,10 @@ def _copy_mapping(data: Mapping, limit_bytes: int, what: str) -> dict:
             raise _file_error(f"The {what} is larger than {limit_bytes:,} bytes.", code=E.QUERY_TOO_LARGE)
 
     def text(value: str) -> str:
-        grow(len(value) + 2)  # a lower bound; exact for plain ASCII
+        grow(len(value) + 2)  # a lower bound, counted before the exact size
         if not E.is_utf8_text(value):
             raise _file_error(f"The {what} holds text that is not valid Unicode.")
+        grow(_text_bytes(value) - len(value) - 2)
         return value
 
     def plain(value: Any) -> str:
@@ -116,20 +133,22 @@ def _copy_mapping(data: Mapping, limit_bytes: int, what: str) -> dict:
 
     def scalar(value: Any) -> Any:
         if value is None or isinstance(value, bool):
-            grow(5)
+            grow(5 if value is False else 4)
             return value
         if isinstance(value, str):
             return text(value)
         if isinstance(value, int):
             if value.bit_length() > MAX_INT_BITS:  # JSON text this long is refused too
                 raise _file_error(f"The {what} holds a whole number too long to read.")
+            value = int(value)
             grow(len(str(value)))
-            return int(value)
+            return value
         if isinstance(value, float):
             if not math.isfinite(value):
                 raise _file_error("JSON numbers must be finite.", value=repr(value))
+            value = float(value)
             grow(len(repr(value)))
-            return float(value)
+            return value
         raise _file_error(plain(value), value=type(value).__name__)
 
     root: dict = {}
@@ -140,16 +159,18 @@ def _copy_mapping(data: Mapping, limit_bytes: int, what: str) -> dict:
         if depth > MAX_DEPTH:
             raise _file_error(f"The {what} is nested too deeply.")
         if isinstance(out, dict):
-            grow(2)
-            for key, value in source.items():
+            grow(2)  # the braces
+            for n, (key, value) in enumerate(source.items()):
                 if not isinstance(key, str):
                     raise _file_error(plain(key), value=type(key).__name__)
                 text(key)
-                grow(2)
+                grow(2 if n else 1)  # the colon, and the comma before every pair but the first
                 out[key] = _place(value, stack, depth, scalar)
         else:
-            grow(2)
-            for value in source:
+            grow(2)  # the brackets
+            for n, value in enumerate(source):
+                if n:
+                    grow(1)  # the comma
                 out.append(_place(value, stack, depth, scalar))
     return root
 
@@ -192,10 +213,13 @@ def load_document(data: Any, *, limit_bytes: int, what: str) -> dict:
     if isinstance(data, Mapping):
         return _copy_mapping(data, limit_bytes, what)
     if isinstance(data, (bytes, bytearray, memoryview)):
-        if len(data) > limit_bytes:
+        size = data.nbytes if isinstance(data, memoryview) else len(data)
+        if size > limit_bytes:
             raise _file_error(
                 f"The {what} is larger than {limit_bytes:,} bytes.", code=E.QUERY_TOO_LARGE
             )
+        if isinstance(data, memoryview):
+            data = data.tobytes()  # any layout: non-contiguous and multi-dimensional views too
         try:
             data = str(data, "utf-8")
         except UnicodeDecodeError:
@@ -286,7 +310,8 @@ class Reader:
         ok = True
         for key in value:
             if key not in required and key not in optional:
-                self.fail(path + (key,), f"Unknown field {key!r}.", E.FILE_UNKNOWN_FIELD, key)
+                shown = repr(key) if len(key) <= E.TEXT_SHOWN else E.shown_text(key)
+                self.fail(path + (key,), f"Unknown field {shown}.", E.FILE_UNKNOWN_FIELD, key)
                 ok = False
         for key in required:
             if key not in value:

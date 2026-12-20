@@ -29,6 +29,8 @@ QUERY_BAD_PRODUCT = "query.bad_product"
 QUERY_BAD_LEVEL = "query.bad_level"
 QUERY_BAD_VALUE = "query.bad_value"
 QUERY_BAD_PATTERN = "query.bad_pattern"
+#: A search used up its time budget before every record was matched.
+QUERY_PATTERN_TOO_SLOW = "query.pattern_too_slow"
 QUERY_BAD_FILTER = "query.bad_filter"
 QUERY_EMPTY_SCOPE = "query.empty_scope"
 QUERY_NO_TARGETS = "query.no_targets"
@@ -225,6 +227,10 @@ ISSUE_FIELDS = frozenset(
 
 #: The longest ``Issue.value``; longer values are shortened to this length.
 VALUE_LIMIT = 80
+#: The most characters of a rejected text value an error repeats
+#: (:func:`shown_text`): an error, a log line or a bug report never holds
+#: a longer text the caller typed or a file supplied.
+TEXT_SHOWN = 24
 #: The longest ``Issue.message``: an issue always fits in the 1 MB an issue
 #: document may take.
 MESSAGE_LIMIT = 10_000
@@ -266,6 +272,16 @@ MAX_ISSUES = 100
 class Issue:
     """One problem, with where it is and whether trying again can help.
 
+    **An issue never holds a rejected text in full.** ``value`` is the
+    offending value as :func:`describe_value` shows it; a text ``value``
+    given in any other form, and every text part of ``path``, is shortened
+    here the same way (:func:`shown_text`: at most the first
+    :data:`TEXT_SHOWN` characters, an ellipsis and the length), so the rule
+    holds whatever code builds the issue. Texts read back from a saved
+    issue are kept as they were written. A ``message`` never quotes a
+    rejected text in full: it names the problem, and ``value`` shows the
+    text.
+
     ``value`` is shortened to :data:`VALUE_LIMIT` characters (the last one
     becomes an ellipsis), ``message`` to :data:`MESSAGE_LIMIT`, each text
     part of ``path`` to :data:`PATH_PART_LIMIT` and ``path`` to
@@ -303,7 +319,7 @@ class Issue:
             for p in path
         ):
             raise ValueError("an issue path is a tuple of strings and integers")
-        path = tuple(_shorten(safe_text(p), PATH_PART_LIMIT) if isinstance(p, str) else p for p in path)
+        path = tuple(_held(p, PATH_PART_LIMIT) if isinstance(p, str) else p for p in path)
         if len(path) > PATH_LIMIT:
             path = path[: PATH_LIMIT - 1] + ("\u2026",)
         object.__setattr__(self, "path", path)
@@ -314,7 +330,7 @@ class Issue:
         if self.value is not None:
             if not isinstance(self.value, str):
                 raise ValueError("Issue.value must be text or None")
-            object.__setattr__(self, "value", _shorten(safe_text(self.value), VALUE_LIMIT))
+            object.__setattr__(self, "value", _held(self.value, VALUE_LIMIT))
         if not isinstance(self.retryable, bool):
             raise ValueError("Issue.retryable must be a bool")
         if self.status is not None and (
@@ -365,17 +381,91 @@ def issue_location_problems(issue: "Issue", roots: Any = None) -> list:
     return out
 
 
+class _Described(str):
+    """Text already in the form an issue holds (made by
+    :func:`describe_value`, by an issue, or read back from a saved issue):
+    :class:`Issue` keeps it as it is instead of shortening it again. A
+    plain ``str``; the mark is never written out."""
+
+    __slots__ = ()
+
+    def __reduce__(self):
+        return (_Described, (str(self),))
+
+
+def described(text: str) -> str:
+    """``text`` marked as already described, so an :class:`Issue` keeps
+    it as it is. For readers of saved issues, whose texts were shortened
+    when they were made."""
+    return text if isinstance(text, _Described) else _Described(text)
+
+
+def _held(text: str, limit: int) -> str:
+    """A text of an issue (its value, or a part of its path) as the issue
+    holds it: text not yet described is shortened by :func:`shown_text`;
+    then any lone surrogate is escaped and the text is cut to ``limit``."""
+    if not isinstance(text, _Described):
+        text = shown_text(text)
+    return _Described(_shorten(safe_text(text), limit))
+
+
+def shown_text(text: str) -> str:
+    """How a rejected text value is shown in an error: as it is when it has
+    at most :data:`TEXT_SHOWN` characters, else its first
+    :data:`TEXT_SHOWN` characters in quotes, an ellipsis and its full
+    length, for example ``'B01001_001EB01001_002EB0…' (40 characters)``."""
+    if len(text) <= TEXT_SHOWN:
+        return text
+    return f"'{text[:TEXT_SHOWN]}\u2026' ({len(text):,} characters)"
+
+
+def _brief(value: Any, depth: int = 0) -> str:
+    """``repr(value)`` with every text and bytes inside a list, tuple, set or
+    mapping shortened as :func:`shown_text` shortens text."""
+    if isinstance(value, str):
+        return repr(value) if len(value) <= TEXT_SHOWN else shown_text(value)
+    if isinstance(value, (bytes, bytearray)):
+        if len(value) <= TEXT_SHOWN:
+            return repr(value)
+        return f"{repr(bytes(value[:TEXT_SHOWN]))[:-1]}\u2026' ({len(value):,} bytes)"
+    if depth < 3 and type(value) in (list, tuple, set, frozenset, dict):
+        if isinstance(value, dict):
+            items = [f"{_brief(k, depth + 1)}: {_brief(v, depth + 1)}" for k, v in list(value.items())[:8]]
+        else:
+            items = [_brief(v, depth + 1) for v in list(value)[:8]]
+        if len(value) > 8:
+            items.append("\u2026")
+        inner = ", ".join(items)
+        if isinstance(value, list):
+            return f"[{inner}]"
+        if isinstance(value, tuple):
+            return f"({inner}{',' if len(value) == 1 else ''})"
+        if isinstance(value, dict):
+            return "{" + inner + "}"
+        return f"{type(value).__name__}({{{inner}}})" if value else f"{type(value).__name__}()"
+    if depth and type(value) not in (int, float, bool, type(None)):
+        return f"<{type(value).__name__}>"
+    return repr(value)
+
+
 def describe_value(value: Any) -> str:
-    """A short text form of an offending value, for ``Issue.value``. Text that
-    cannot be written as UTF-8 (a lone surrogate) is shown escaped, so an
-    issue can always be saved."""
+    """A short text form of an offending value, for ``Issue.value``.
+
+    **A rejected text value is never repeated in full.** Text longer than
+    :data:`TEXT_SHOWN` characters is shown by :func:`shown_text` (its first
+    characters, an ellipsis and its length); so is text or bytes inside a
+    list, tuple, set or mapping, whose other members are shown by type.
+    Other values (numbers, None, objects) are their ``repr``. The result
+    has at most :data:`VALUE_LIMIT` characters. Text that cannot be written
+    as UTF-8 (a lone surrogate) is shown escaped, so an issue can always be
+    saved."""
     try:
-        text = value if isinstance(value, str) else repr(value)
+        text = shown_text(value) if isinstance(value, str) else _brief(value)
     except Exception:  # a value whose repr fails is still described
         text = f"<{type(value).__name__}>"
     if len(text) > VALUE_LIMIT:
         text = text[: VALUE_LIMIT - 1] + "\u2026"
-    return safe_text(text)
+    return _Described(safe_text(text))
 
 
 def _shorten(text: str, limit: int) -> str:

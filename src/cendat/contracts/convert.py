@@ -22,8 +22,13 @@ arrive with their own work package; until then they raise
   column takes ``_ctx``, with more underscores until the name is free.
 * Columns are the union of the chosen sets' columns in first-seen order; a
   set that lacks a column gives ``None`` there.
-* **Keys.** A column's key is its name; the second and later occurrence of
-  a repeated name in one set is ``NAME__2``, ``NAME__3`` (:func:`record_key`).
+* **Keys.** Every export (records, CSV headings, data frames) keys the
+  columns with :func:`column_keys`, which makes them unique: the first
+  occurrence of a name keeps the name; the second and later occurrence of
+  a repeated name is ``NAME__2``, ``NAME__3``, with an underscore added as
+  often as needed while that key is a real column's name or another key.
+  So columns ``X``, ``X`` (again) and ``X__2`` are keyed ``X``, ``X__2_``
+  and ``X__2``: a real name always wins, and no value is lost.
 * **Incomplete results.** A result with unresolved data in a chosen set
   (a set whose state is ``partial`` or ``unresolved``) is exported only
   when the caller passes ``allow_incomplete=True``; otherwise the export
@@ -32,6 +37,11 @@ arrive with their own work package; until then they raise
   export incomplete.
 * Reading follows the result's rules: a result closed before or during the
   export raises ``RunStateError``; the export never changes the result.
+  An iterator of records whose result is closed part-way raises
+  ``RunStateError`` (``run.bad_state``) at the next record it has not
+  yet handed out, even one already read from storage; the records it
+  handed out stay valid. A CSV export closed part-way stops the same
+  way and leaves ``path`` as it was.
 
 **CSV** (:meth:`ResultExports.to_csv`): UTF-8 without a byte-order mark, a
 header row of keys, ``\\r\\n`` line ends, fields quoted only when they must
@@ -69,10 +79,40 @@ _DIGITS = re.compile(r"[0-9]+")
 _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 
 
-def record_key(name: str, occurrence: int = 1) -> str:
-    """The key of a column in records, CSV and frames: its name, or
-    ``NAME__2`` for the second occurrence of a repeated name."""
-    return name if occurrence == 1 else f"{name}__{occurrence}"
+def column_keys(columns: Sequence) -> tuple:
+    """The keys of ``columns`` in records, CSV headings and data frames,
+    in order and all different (see the module docstring). Each column is
+    a ``(name, occurrence)`` pair, anything with ``name`` and
+    ``occurrence`` attributes, or a bare name (its occurrence counted in
+    the list).
+
+    Every first occurrence keeps its real name; then, in order, each
+    repeated occurrence ``k`` of ``NAME`` gets ``NAME__k``, with an
+    underscore appended until the key is unused."""
+    pairs = []
+    seen: dict = {}
+    for c in columns:
+        if isinstance(c, str):
+            seen[c] = seen.get(c, 0) + 1
+            pairs.append((c, seen[c]))
+        elif isinstance(c, tuple):
+            pairs.append((c[0], c[1]))
+        else:
+            pairs.append((c.name, c.occurrence))
+    keys: list = [None] * len(pairs)
+    used: set = set()
+    for i, (name, occurrence) in enumerate(pairs):
+        if occurrence == 1 and name not in used:
+            keys[i] = name
+            used.add(name)
+    for i, (name, occurrence) in enumerate(pairs):
+        if keys[i] is None:
+            key = f"{name}__{occurrence}"
+            while key in used:
+                key += "_"
+            keys[i] = key
+            used.add(key)
+    return tuple(keys)
 
 
 def spreadsheet_cell(value: Any) -> Any:
@@ -186,7 +226,7 @@ class ResultExports(Protocol):
 
     def to_records(self, *, typed: bool = True, context: bool = True, sets: Optional[Sequence[int]] = None,
                    allow_incomplete: bool = False) -> Iterator[dict]:
-        """One dictionary per row, keyed by :func:`record_key`."""
+        """One dictionary per row, keyed by :func:`column_keys`."""
         ...
 
     def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, sets: Optional[Sequence[int]] = None,

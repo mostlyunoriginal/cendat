@@ -825,13 +825,21 @@ def read_level(r: Reader, value: Any, path: tuple) -> Any:
     )
 
 
+def _described_or(value: Any) -> Any:
+    """A saved issue's value, kept as it was written (it was shortened
+    when the issue was made)."""
+    return E.described(value) if isinstance(value, str) else value
+
+
 def read_issue(r: Reader, value: Any, path: tuple) -> Any:
     o = r.obj(value, path, ("code", "message", "field", "path", "product", "level", "value", "retryable", "status"))
     if o is BAD:
         return BAD
 
     def path_item(v: Any, p: tuple) -> Any:
-        if isinstance(v, str) or (isinstance(v, int) and not isinstance(v, bool)):
+        if isinstance(v, str):
+            return E.described(v)  # kept as it was written
+        if isinstance(v, int) and not isinstance(v, bool):
             return v
         return r.fail(p, "An issue path holds text and whole numbers.", value=v)
 
@@ -846,7 +854,7 @@ def read_issue(r: Reader, value: Any, path: tuple) -> Any:
         path=r.array(o["path"], path + ("path",), path_item),
         product=None if product is None else read_product(r, product, path + ("product",)),
         level=None if level is None else read_level(r, level, path + ("level",)),
-        value=r.text(o["value"], path + ("value",), nullable=True),
+        value=_described_or(r.text(o["value"], path + ("value",), nullable=True)),
         retryable=r.boolean(o["retryable"], path + ("retryable",)),
         status=r.integer(o["status"], path + ("status",), nullable=True),
     )

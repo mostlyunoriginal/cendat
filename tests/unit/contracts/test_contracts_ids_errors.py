@@ -264,7 +264,8 @@ def test_failure_code():
 
 def test_issue_validation_and_value_shortening():
     issue = Issue(code="query.bad_code", message="m", value="x" * 200, path=["within", 1])
-    assert len(issue.value) == 80 and issue.value.endswith("\u2026")
+    assert issue.value == "'" + "x" * 24 + "\u2026' (200 characters)"
+    assert len(Issue(code="query.bad_code", message="m", value=E.describe_value([10**30] * 5)).value) == 80
     assert issue.path == ("within", 1)
     assert issue.with_prefix("a", 0).path == ("a", 0, "within", 1)
     for bad in (

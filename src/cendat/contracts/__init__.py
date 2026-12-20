@@ -13,9 +13,9 @@ read-only view; no value holds a list, a dict or a set. ``Selection``,
 from __future__ import annotations
 
 from ._json import FrozenMap, canonical_json, digest_of, load_document
-from .catalog import Catalog
+from .catalog import Catalog, pattern_problem
 from .conformance import signature_problems
-from .convert import ExportInfo, ResultExports, Tabulation, ViewExports
+from .convert import ExportInfo, ResultExports, Tabulation, ViewExports, column_keys
 from .coverage import (
     Attempt,
     Coverage,
@@ -172,6 +172,7 @@ __all__ = [
     "Budgets",
     "canonical_json",
     "Catalog",
+    "pattern_problem",
     "CendatError",
     "check_conservation",
     "check_planning_inputs",
@@ -198,6 +199,7 @@ __all__ = [
     "Expansion",
     "Expectation",
     "ExportInfo",
+    "column_keys",
     "extent_contains",
     "extent_is_empty",
     "extent_overlap",
