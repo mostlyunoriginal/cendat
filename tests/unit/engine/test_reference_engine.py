@@ -1,12 +1,14 @@
 """The reference engine: each behavior a scenario can script, checked with
 the ledger conserved after every run."""
 
+import dataclasses
 import threading
 from pathlib import Path
 
 import pytest
 
 from cendat.contracts import (
+    Clause,
     ALL,
     AttemptFinished,
     CredentialError,
@@ -40,17 +42,14 @@ from cendat.testing import (
     Fatal,
     Gate,
     InternalError,
-    LookupBranch,
     MissingFeatures,
     ReferenceEngine,
-    Region,
     Retryable,
     Rows,
     Scenario,
     Stall,
     TableUniverse,
     TooLong,
-    Unlistable,
     county_case,
     large_case,
     recorded_cases,
@@ -83,9 +82,14 @@ def make(key):
 
 
 def conserved(result, roots=None):
-    roots = roots if roots is not None else result
-    assert_conserved(ledger.intended_regions(pc.partition for pc in roots.coverage.partitions), result.coverage.partitions,
-                     work=result.coverage.work)
+    """The result's ledger is what its query owes, computed from the query
+    and the resolver's evidence (``roots``, the result it continues, must
+    owe the same), and its rows agree with it."""
+    from cendat.contracts import obligation_problems, obligations
+
+    for r in (result, roots if roots is not None else result):
+        owed = obligations(r.query, r.resolution)
+        assert obligation_problems(owed, result.coverage.partitions, result.coverage.work) == ()
     return result
 
 
@@ -362,8 +366,8 @@ def test_an_empty_batch_settles_every_code_without_confirmations(make):
 
 
 def test_an_asserted_code_missing_from_a_wildcard_reply_is_carved_out(make):
-    case = county_case(DE_RI)
-    case.branches = (Region(0, (("state", "10"),), "*", asserted=(("10", "003"),)), Region(0, (("state", "44"),), "*"))
+    # County 003 named under state 10 beside every county of 10 and 44: an assertion of the wildcard.
+    case = county_case(DE_RI, scope=(Clause(where={"state": ["10", "44"]}), Clause(where={"state": "10", "county": "003"})))
     case.on("data", Drop(("003",)), where={"state": "10"})
     case.on("confirm", Empty())
     e = make(case)
@@ -426,7 +430,7 @@ def test_a_wide_target_is_fetched_in_chunks_and_joined(make):
     assert rows_of(r)[0][0] == "100010" and rows_of(r)[0][59] == "100069"
 
 
-def test_a_missing_chunk_keeps_fragments_and_a_retry_fetches_only_that_chunk(make):
+def test_a_missing_chunk_keeps_fragments_for_inspection_and_a_retry_fetches_the_whole_leaf(make):
     case = wide_case(60, {"10": ["001", "003", "005"]})
     case.on("data", Fatal(kind="server_error", status=500), chunk=2)
     e = make(case)
@@ -439,13 +443,13 @@ def test_a_missing_chunk_keeps_fragments_and_a_retry_fetches_only_that_chunk(mak
     assert frag.n_rows == 3 and "GEO_ID" in [c.name for c in frag.columns] and frag.id == "f" + frag.work_id[1:]
     before = len(e.sent)
     rerun = run.retry()
-    assert [w.fragments for w in rerun.plan(timeout=5).work if w.kind == "join"] == [(frag.id,)]
+    assert [w.fragments for w in rerun.plan(timeout=5).work if w.kind == "join"] == [()]
     again = conserved(rerun.result(timeout=5), r)
     join = [w for w in again.coverage.work if w.work.kind == "join"][-1]
-    assert join.work.fragments == (frag.id,) and join.state == "answered"
+    assert join.work.fragments == () and join.state == "answered"
     assert again.complete and again[0].n_rows == 3 and again[0].fragments == ()
     sent = e.sent[before:]
-    assert len(sent) == 1 and sent[0].get[0] == "GEO_ID" and "B00059_001E" in sent[0].get
+    assert len(sent) == 2 and "B00059_001E" in sent[1].get and "B00000_001E" in sent[0].get
     assert rows_of(again) == rows_of(finish(make(wide_case(60, {"10": ["001", "003", "005"]})), case.query)[1])
 
 
@@ -484,7 +488,7 @@ def test_chunks_that_are_all_empty_settle_the_partition_empty(make):
 
 def test_a_code_missing_from_joined_chunks_is_asked_for_again_in_chunks(make):
     case = wide_case(60, {"10": ["001", "003", "005"]})
-    case.branches = (Region(0, (("state", "10"),), ("001", "003", "005")),)
+    case.query = dataclasses.replace(case.query, scope=(Clause(where={"state": "10", "county": ["001", "003", "005"]}),))
     case.on("data", Drop(("005",)), Drop(("005",)))
     _, r = finish(make(case), case.query)
     assert r.complete and r[0].n_rows == 3
@@ -646,20 +650,6 @@ def test_a_lookup_can_be_scripted_with_rows_or_drops(make):
     assert r2[0].n_rows == 1
 
 
-def test_an_unlistable_branch_is_unresolved_from_the_start_and_left_by_a_retry(make):
-    case = county_case(DE_RI)
-    case.branches = (Region(0, (("state", "10"),), "*"), Unlistable(0, (("state", "44"),)))
-    e = make(case)
-    run, r = finish(e, case.query)
-    by = {pc.id: pc for pc in r.coverage.partitions}
-    assert by["p000002"].reason == "scope.parent_not_listable"
-    assert [(f["stage"], f["kind"]) for f in r.failures] == [("discovery", "parent_not_listable")]
-    plan = run.plan()
-    assert plan.summary().unplanned_partitions == 1
-    again = conserved(run.retry().result(timeout=5), r)
-    assert any(n.code == "retry.not_retryable" for n in again.notices) and not again.complete
-
-
 def test_a_retry_lists_a_failed_branch_from_its_own_ledger_entry_not_from_the_scenario(make):
     case = tract_case("44", {"001": 2})
     case.on("lookup", *[Retryable()] * 4)
@@ -667,7 +657,6 @@ def test_a_retry_lists_a_failed_branch_from_its_own_ledger_entry_not_from_the_sc
     run, r = finish(e, case.query)
     (pc,) = r.coverage.partitions
     assert pc.partition.path == (("state", "44"), ("county", ALL)) and pc.reason == "lookup_failed"
-    case.branches = (LookupBranch(0, (("state", "99"),), "county"),)  # what the scenario says no longer matters
     again = conserved(run.retry().result(timeout=5), r)
     assert again.complete and again[0].n_rows == 2
     lookup = [w for w in again.coverage.work if w.work.kind == "lookup"][-1]
@@ -894,9 +883,8 @@ def test_cancel_during_lookups_keeps_the_lookups_sent(make):
     assert lookup.work.kind == "lookup" and lookup.state == "cancelled" and lookup.attempts[0].outcome == "cancelled"
 
 
-def test_cancel_between_branches_before_the_plan(make):
+def test_cancel_while_metadata_is_read_before_the_plan(make):
     case = tract_case("44", {"001": 2})
-    case.branches = (Region(0, (("state", "44"), ("county", "001")), "*"), LookupBranch(0, (("state", "45"),), "county"))
     gate = Gate()
     case.on("metadata", Stall(gate))
     e = make(case)
@@ -1000,7 +988,7 @@ def test_builders_and_scenario_validation():
     with pytest.raises(TypeError):
         case.on("data", "fail please")
     with pytest.raises(ValueError):
-        Case(case.query, columns=(), branches=(), universes=())
+        Case(case.query, columns=(), universes=())
     assert "Case(" in repr(case)
     assert set_columns(COUNTY, ("A",), names=True, geoids=True)[-1].name == "county"
     universe = TableUniverse(("a", "state"), [("1", "10"), ("2", "44")])
@@ -1008,21 +996,6 @@ def test_builders_and_scenario_validation():
     s = Scenario()
     assert s.add(case) is case and s.case_for(case.query) is case
     assert Scenario().case_for(case.query) is None
-
-
-def test_a_rejoin_naming_a_fragment_the_parent_does_not_hold_is_refused_when_planned():
-    from cendat.contracts import intents_for
-    from cendat.testing import planner as P
-
-    case = wide_case(60, {"10": ["001"]})
-    p = ledger.number_partitions([Partition(id="p000001", target=0, clauses=(0,), path=(("state", "10"),), codes=ALL)])
-    kw = dict(query=case.query, intents=intents_for(case.query), columns=(tuple(c.name for c in case.columns[0]),),
-              partitions=p, policy=PlanPolicy(), capability_version=1, catalog_generation=1, first_work=5, data=["p000001"])
-    plan = P.make_plan(**kw, rejoin={"p000001": (("B00055_001E",), ("f000002",))}, held_fragments={"f000002"})
-    assert [w.fragments for w in plan.work if w.kind == "join"] == [("f000002",)]
-    assert [w.kind for w in plan.work] == ["data", "join"]
-    with pytest.raises(ValueError, match="f000003"):
-        P.make_plan(**kw, rejoin={"p000001": (("B00055_001E",), ("f000003",))}, held_fragments={"f000002"})
 
 
 def test_a_retry_reads_the_versions_from_the_result_interface(make):
@@ -1062,16 +1035,3 @@ def test_a_refined_branch_whose_child_fails_is_finished_by_a_further_retry(make)
     assert third.complete and third[0].n_rows == 6
     assert {s.partitions for s in e.sent[before:]} == {("p000001.2",)}
     assert not [s for s in e.sent[before:] if s.kind == "lookup"]
-
-
-def test_a_case_given_as_resolved_branches_still_resolves_and_conserves(make):
-    case = tract_case("44", {"001": 2, "003": 1})
-    case.branches = (LookupBranch(0, (("state", "44"),), "county"), LookupBranch(0, (("state", "45"),), "county"),
-                     LookupBranch(0, (("state", "46"),), "county", codes=("000100",)))
-    case.on("lookup", *[Retryable()] * 4, where={"state": "46"})
-    run, r = finish(make(case), case.query)
-    by = {pc.partition.path: pc for pc in r.coverage.partitions}
-    assert by[(("state", "44"), ("county", "001"))].data == "answered" and r[0].n_rows == 3
-    assert by[(("state", "45"), ("county", ALL))].data == "empty"
-    failed = by[(("state", "46"), ("county", ALL))]
-    assert failed.data == "unresolved" and failed.reason == "lookup_failed" and failed.partition.codes == ("000100",)

@@ -26,10 +26,13 @@ from .ledger_rules import (
     DATA_WORK_KINDS,
     asks_for_problems,
     assert_conserved,
+    bounded,
     check_conservation,
+    decide_leaves,
     deciding_work,
-    listing_leaves_nothing,
+    join_problems,
     run_order,
+    show_ids,
     split_graph,
     split_problems,
     target_names,
@@ -226,6 +229,7 @@ class PartitionCoverage:
         _require(self.geometry in GEOMETRY_OUTCOMES, f"PartitionCoverage.geometry is one of {GEOMETRY_OUTCOMES}")
         _require((self.data == "split") == (self.geometry == "split"), "data and geometry are split together")
         _require(self.data != "empty" or self.geometry in ("not_owed", "empty"), "no geometry is owed to empty data")
+        _require(self.data != "empty" or self.rows == 0, "empty data has no rows")
         columns = _tuple(self.columns_unresolved, "PartitionCoverage.columns_unresolved")
         _require(all(isinstance(c, str) and c for c in columns), "PartitionCoverage.columns_unresolved holds names")
         _require(not columns or self.data == "unresolved", "only unresolved data has unresolved columns")
@@ -372,7 +376,7 @@ class Coverage:
         problems = _coverage_inconsistencies(partitions, work)
         problems.extend(p for p in _structure_problems(intents, partitions, work) if p not in problems)
         if problems:
-            raise ValueError("Coverage is inconsistent:\n  " + "\n  ".join(problems))
+            raise ValueError("Coverage is inconsistent:\n  " + "\n  ".join(bounded(problems, 100)))
         object.__setattr__(self, "intents", intents)
         object.__setattr__(self, "partitions", partitions)
         object.__setattr__(self, "work", work)
@@ -508,65 +512,51 @@ def _structure_problems(intents: tuple, partitions: tuple, work: tuple) -> list:
             problems.extend(asks_for_problems(r, entries[pid]))
             serving.setdefault(pid, []).append(r)
     looked = {pid for r in work if r.work.kind == "lookup" for pid in r.work.partitions}
-    deciders: dict = {}
     for pid, own in serving.items():
         decider, found = deciding_work(own, order)
-        deciders[pid] = decider
         problems.extend(f"partition {pid}: {m}" for m in found)
         if decider is not None and decider.state == "expanded" and pid in children:
             idle = [k for k in children[pid] if k not in serving and k not in looked]
             if len(idle) > 1:
                 problems.append(
                     f"partition {pid}: the reply of {decider.work.id} can settle only one of its children without work of "
-                    f"their own, not {', '.join(sorted(idle))}"
+                    f"their own, not {show_ids(idle)}"
                 )
-    problems.extend(_outcome_problems(by_target_intent, partitions, work, children, serving, looked, deciders, names_of))
+    problems.extend(_outcome_problems(by_target_intent, partitions, work))
     return problems
 
 
-#: Work states that settle a leaf's data, by outcome.
-_SETTLES = {"answered": ("answered", "expanded"), "empty": ("empty",)}
-
-
-def _outcome_problems(intents: Mapping, partitions: tuple, work: tuple, children: Mapping,
-                      serving: Mapping, looked: set, deciders: Mapping, names_of: Optional[Mapping] = None) -> list:
-    """Each leaf's outcome against the work that decides it, and its
-    geometry against its intent. One pass over the leaves."""
+def _outcome_problems(intents: Mapping, partitions: tuple, work: tuple) -> list:
+    """Each leaf's data outcome against the one derivation of it
+    (:func:`~.ledger_rules.decide_leaves`), every join that claims an
+    answer against its chunks (:func:`~.ledger_rules.join_problems`), and
+    each leaf's geometry against its intent. A leaf set aside because its
+    stored rows failed the check against the ledger is unresolved with
+    reason ``exception`` whatever its work decided."""
     out: list = []
-    lookups: dict = {}
+    records = {r.work.id: r for r in work}
     for r in work:
-        if r.work.kind == "lookup":
-            for pid in r.work.partitions:
-                lookups[pid] = r  # the latest, in record order
-    decider = deciders.get
-
+        if r.work.kind == "join" and r.state in ("answered", "expanded", "empty"):
+            out.extend(f"partition {', '.join(r.work.partitions)}: {m}" for m in join_problems(r, records))
+    decisions = decide_leaves([pc.partition for pc in partitions], work)
+    looked = {pid for r in work if r.work.kind == "lookup" and r.state in ("answered", "empty") for pid in r.work.partitions}
     for pc in partitions:
         if not pc.is_leaf:
             continue
         p = pc.partition
-        d = decider(p.id)
-        if pc.data in _SETTLES:
-            settled = d is not None and d.state in _SETTLES[pc.data]
-            if d is None and not settled:
-                lk = lookups.get(p.id)
-                names = (names_of or {}).get(p.target)
-                if pc.data == "empty" and lk is not None and lk.state in ("empty", "answered") and (
-                    p.state != "resolved"
-                    or (isinstance(names, tuple) and listing_leaves_nothing(p, lk, names=names))
-                ):
-                    # A branch waiting for a lookup is settled by it; a branch
-                    # that could be asked for is, when its listing left
-                    # nothing of it (see listing_leaves_nothing).
-                    settled = True
-                elif pc.data == "answered" and p.split_from is not None:
-                    pdec = decider(p.split_from)
-                    idle = [k for k in children.get(p.split_from, ()) if k not in serving and k not in looked]
-                    settled = pdec is not None and pdec.state == "expanded" and idle == [p.id]
-            if not settled:
+        d = decisions.get(p.id)
+        if pc.data == "empty" and d is not None and d.data == "empty" and d.work is None and p.id not in looked:
+            # Empty as the resolver made it: a listing must have found it so
+            # (whether it is the right listing is checked against the
+            # query's obligations, which know the listings).
+            out.append(f"partition {p.id} is empty, but no work on record found it empty")
+            continue
+        if d is not None and pc.data != d.data and not (pc.data == "unresolved" and pc.reason == "exception"):
+            if pc.data in ("answered", "empty"):
                 what = "answered it" if pc.data == "answered" else "found it empty"
-                out.append(f"partition {p.id} is {pc.data}, but no work on record {what}")
-        elif pc.data == "unresolved" and d is not None and d.state in ("answered", "expanded", "empty") and pc.reason != "exception":
-            out.append(f"partition {p.id} is unresolved, but its deciding work {d.work.id} ended {d.state}")
+                out.append(f"partition {p.id} is {pc.data}, but no work on record {what} (the work on record decides it {d.data})")
+            else:
+                out.append(f"partition {p.id} is {pc.data}, but its deciding work {d.work or '(none)'} decides it {d.data}")
         intent = intents.get(p.target)
         if intent is None:
             continue
@@ -687,8 +677,9 @@ def read_coverage(r: Reader, value: Any, path: tuple) -> Any:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ResolvedQuery:
-    """A query checked against metadata, with its ledger and the lookups that
-    were sent to build it."""
+    """A query checked against metadata, with its ledger, the lookups that
+    were sent to build it, and the evidence of what was resolved
+    (``resolution``)."""
 
     query: Query
     catalog_generation: int
@@ -698,9 +689,16 @@ class ResolvedQuery:
     partitions: tuple
     lookups: tuple = ()
     notices: tuple = ()
+    #: What the resolver resolved (:class:`~.obligations.Resolution`), which
+    #: a result keeps and an archive saves so what the query owes can be
+    #: computed again; None only for a resolution made without it.
+    resolution: Any = None
 
     def __post_init__(self) -> None:
+        from .obligations import Resolution
+
         _require(isinstance(self.query, Query), "ResolvedQuery.query is a Query")
+        _require(self.resolution is None or isinstance(self.resolution, Resolution), "ResolvedQuery.resolution is a Resolution")
         _require(_is_int(self.catalog_generation) and self.catalog_generation >= 0, "catalog_generation is a non-negative int")
         _require(_is_int(self.capability_version) and self.capability_version >= 0, "capability_version is a non-negative int")
         intents = _tuple(self.intents, "ResolvedQuery.intents")

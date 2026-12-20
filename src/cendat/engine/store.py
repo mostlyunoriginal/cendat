@@ -45,6 +45,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 from cendat.contracts import (
     Column,
+    ConversionError,
     Feature,
     IncompleteResultError,
     Issue,
@@ -364,7 +365,12 @@ def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list
     if kind == "int" and isinstance(column, IntColumn):
         return column.ints(a, b)
     cells = column.cells(a, b)
-    return convert(cells, kind) if kind in ("int", "float") else cells
+    if kind not in ("int", "float"):
+        return cells
+    try:
+        return convert(cells, kind)
+    except (ValueError, OverflowError):
+        raise ConversionError(Issue(code="convert.failed", message=f"A cell of column {j} is not a {kind}, which the column's type says it is.")) from None
 
 
 class _Rows:
@@ -590,6 +596,17 @@ class StoredGeometry:
 # --------------------------------------------------------------------------
 
 
+def set_state(coverage: Any, target: int, n_rows: int) -> str:
+    """A result set's state, from its target's leaves in ``coverage`` and the
+    rows it holds: ``partial`` (rows held, some data unresolved),
+    ``unresolved`` (no rows, some data unresolved), ``data`` or ``empty``.
+    Exports decide whether anything is missing from it."""
+    unresolved = any(pc.is_leaf and pc.data == "unresolved" for pc in coverage.partitions if pc.partition.target == target)
+    if unresolved:
+        return "partial" if n_rows else "unresolved"
+    return "data" if n_rows else "empty"
+
+
 class StoredSet:
     """The rows answering one target. Implements
     :class:`~cendat.contracts.ResultSet`."""
@@ -608,7 +625,9 @@ class StoredSet:
         self.columns = columns
         self._rows = _Rows(segments)
         self.fragments = tuple(fragments)
-        self.state = state
+        #: The state given when the set was built; once a result holds the
+        #: set, :attr:`state` is computed from that result's coverage.
+        self._given_state = state
         self._owner: Any = None  # the result that holds this set, once one does
         self._geoid_column = None
         if columns is not None:
@@ -619,6 +638,17 @@ class StoredSet:
     @property
     def n_rows(self) -> int:
         return self._rows.n_rows
+
+    @property
+    def state(self) -> str:
+        """``data``, ``empty``, ``partial`` or ``unresolved``: computed from
+        the coverage of the result that holds the set (:func:`set_state`),
+        never stored."""
+        owner = self._owner
+        if owner is None:
+            return self._given_state
+        target = next((i for i, x in enumerate(owner.sets) if x is self), None)
+        return self._given_state if target is None else set_state(owner.coverage, target, self.n_rows)
 
     @property
     def segments(self) -> tuple:
@@ -1107,6 +1137,7 @@ class StoredResult(Leasable):
         capability_version: int = 0,
         holders: tuple = (),
         policy: Any = None,
+        resolution: Any = None,
     ) -> None:
         self.run_id = run_id
         self.parent_run_id = parent_run_id
@@ -1126,6 +1157,10 @@ class StoredResult(Leasable):
         self.policy = policy if policy is not None else PlanPolicy(version=policy_version)
         if self.policy.version != policy_version:
             raise ValueError("a result's policy has the result's policy version")
+        #: What the resolver saw (:class:`~cendat.contracts.Resolution`), so
+        #: what the query owes can be computed again; None for a result
+        #: built without it.
+        self.resolution = resolution
         self._lock = threading.Lock()
         self._closed = False  # closed for its callers
         self._released = False  # its storage has been released
@@ -1137,6 +1172,8 @@ class StoredResult(Leasable):
         self._holders = list(holders)
         for h in self._holders:
             h.acquire()
+        #: The segments of each leaf partition, built on first use.
+        self._segment_index: Optional[dict] = None
 
     # -- state ---------------------------------------------------------------
 
@@ -1270,11 +1307,14 @@ class StoredResult(Leasable):
         return self._segments_of(partition)
 
     def _segments_of(self, partition: str) -> tuple:
-        for s in self.sets:
-            found = tuple(seg for seg in s.segments if seg.partition == partition)
-            if found:
-                return found
-        return ()
+        index = self._segment_index
+        if index is None:
+            index = {}
+            for s in self.sets:
+                for seg in s.segments:
+                    index.setdefault(seg.partition, []).append(seg)
+            index = self._segment_index = {k: tuple(v) for k, v in index.items()}
+        return index.get(partition, ())
 
     def fragments_of(self, partition: str) -> tuple:
         return tuple(f for s in self.sets for f in s.fragments if f.partition == partition)

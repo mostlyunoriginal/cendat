@@ -81,10 +81,11 @@ def test_the_incomplete_archive_reads_back_and_is_retried_to_completion():
             assert again.complete and again.parent_run_id == result.run_id and again.sets[0].fragments == ()
             case = G.cases(fault=False)["incomplete"]
             assert sorted(again.sets[0].page(0, again.sets[0].n_rows).rows) == _expected_rows(case)
-            # only the chunk still missing was asked for again
+            # the whole partition was asked for again, every chunk: a kept
+            # fragment is for inspection, never joined again
             sent = [s for s in engine.sent if s.kind == "data"]
-            assert len(sent) == 1 and dict(sent[0].path) == {"state": "44"}
-            assert set(sent[0].get) & set(unresolved.columns_unresolved)
+            assert len(sent) == 2 and all(dict(s.path) == {"state": "44"} for s in sent)
+            assert set(sent[1].get) & set(unresolved.columns_unresolved)
         finally:
             again.close()
     finally:

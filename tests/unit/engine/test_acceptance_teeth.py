@@ -21,6 +21,7 @@ import pytest
 
 from cendat import engine as engine_package
 from cendat.contracts import FailureRecord, Issue, Progress, RunFinished, RunSettings
+from cendat.engine import archive as archive_module
 from cendat.engine import checks as checks_module
 from cendat.engine import credential as credential_module
 from cendat.engine import ledger as ledger_module
@@ -77,8 +78,8 @@ def requests_settled_partitions_again(mp):
     needs_of = ledger_module.retry_needs
     carry = ledger_module.carry_settled
 
-    def needs(coverage, selector=ledger_module.RetrySelector(), *, key_replaced=True):
-        out = needs_of(coverage, selector, key_replaced=key_replaced)
+    def needs(coverage, selector=ledger_module.RetrySelector(), **kw):
+        out = needs_of(coverage, selector, **kw)
         return dataclasses.replace(out, data=out.data + _answered_leaves(coverage))
 
     def carried(coverage):
@@ -93,8 +94,8 @@ def requests_settled_partitions_again(mp):
 def skips_an_outstanding_partition(mp):
     needs_of = ledger_module.retry_needs
 
-    def needs(coverage, selector=ledger_module.RetrySelector(), *, key_replaced=True):
-        out = needs_of(coverage, selector, key_replaced=key_replaced)
+    def needs(coverage, selector=ledger_module.RetrySelector(), **kw):
+        out = needs_of(coverage, selector, **kw)
         return dataclasses.replace(out, data=out.data[1:])
 
     mp.setattr(ledger_module, "retry_needs", needs)
@@ -249,9 +250,87 @@ def redacts_only_the_message(mp):
     mp.setattr(credential_module, "redact_record", wrong)
 
 
+def _without_self_checks(mp):
+    """The engine's own checks before publication switched off: the
+    exercise must catch the wrong answer itself."""
+    mp.setattr(ledger_module, "ledger_problems", lambda result: ())
+    mp.setattr(ledger_module, "rows_problems", lambda result: ())
+    mp.setattr(ledger_module, "result_problems", lambda result: ())
+    mp.setattr(ledger_module, "derive_coverage", lambda owed, partitions, work, **kw:
+               ledger_module.build_coverage(owed.intents, partitions, work, **kw))
+
+
+def drops_an_asserted_code_when_a_listing_fails(mp):
+    """The merge as it was: a branch whose listing failed, inside a broader
+    resolved partition, is absorbed by it and its code is no longer owed."""
+    merge = reference.merge_scope
+
+    def wrong(level, clauses, lookup, **kw):
+        out = merge(level, clauses, lookup, **kw)
+        parts = {p.id: p for p in out.partitions}
+        moved = {}
+        for p in out.partitions:
+            if p.state != "unresolved":
+                continue
+            bases = set(p.bases())
+            for r in out.partitions:
+                if r.state == "resolved" and bases & set(parts[r.id].excluding):
+                    parts[r.id] = dataclasses.replace(parts[r.id], excluding=tuple(e for e in parts[r.id].excluding if e not in bases))
+                    moved[p.id] = r.id
+                    break
+        kept = tuple(parts[p.id] for p in out.partitions if p.id not in moved)
+        lookups = tuple(dataclasses.replace(c, partitions=tuple(dict.fromkeys(moved.get(x, x) for x in c.partitions)))
+                        for c in out.lookups)
+        return dataclasses.replace(out, partitions=kept, lookups=lookups)
+
+    mp.setattr(reference, "merge_scope", wrong)
+    _without_self_checks(mp)
+
+
+def accepts_a_join_after_a_failed_chunk(mp):
+    """Chunks are joined though one failed: its columns are left null."""
+    join = reference._Execution._join
+
+    def wrong(self, ws):
+        deps = [self.states[d] for d in ws.work.depends_on]
+        failed = [d for d in deps if d.state not in ("answered", "empty")]
+        arrived = [d for d in deps if d.work.id in self.chunks]
+        if failed and arrived:
+            header, rows = self.chunks[arrived[0].work.id]
+            geo = list(self.query.targets[ws.target].level.hierarchy)
+            at = [list(header).index(g) for g in geo]
+            for d in failed:
+                get = [n for n in d.work.expects.columns if n not in geo]
+                # Identifiers copied from a chunk that arrived; the failed chunk's measures left null.
+                cells = [list(header).index(n) if n in ("GEO_ID", "NAME") and n in header else None for n in get]
+                self.chunks[d.work.id] = (get + geo, [tuple(None if q is None else r[q] for q in cells) + tuple(r[q] for q in at)
+                                                      for r in rows])
+                d.state, d.failure = "answered", None
+        return join(self, ws)
+
+    mp.setattr(reference._Execution, "_join", wrong)
+    _without_self_checks(mp)
+
+
+def trusts_a_saved_results_intents_on_retry(mp):
+    """A retry plans with the intents a saved result says it had, and the
+    loader believes the file."""
+    mp.setattr(reference._Driver, "_retry_intents", lambda self, parent: tuple(parent.coverage.intents))
+    mp.setattr(archive_module, "_derived_problems", lambda result, plans: None)
+    _without_self_checks(mp)
+
+
+def reads_a_sets_state_from_the_manifest(mp):
+    """A set's state is what the file records, and the loader believes it."""
+    mp.setattr(store_module.StoredSet, "state", property(lambda self: self._given_state))
+    mp.setattr(archive_module, "_derived_problems", lambda result, plans: None)
+
+
 WRONG_ENGINES = [
     (drops_a_returned_row, A.exercise_complete_cases, "rows"),
-    (duplicates_a_row, A.exercise_complete_cases, "rows"),
+    # The engine's own check before publication (one row per place for
+    # aggregate data) sets the leaf aside, so the result is not complete.
+    (duplicates_a_row, A.exercise_complete_cases, "complete"),
     (reports_complete_with_a_partition_unanswered, A.exercise_wrong_columns, "rows"),
     (requests_settled_partitions_again, A.exercise_budget_reached, "retry-sends"),
     (skips_an_outstanding_partition, A.exercise_budget_reached, "retry-sends"),
@@ -269,6 +348,10 @@ WRONG_ENGINES = [
     (settles_a_header_only_table_unchecked, A.exercise_header_only_replies, "rows"),
     (checks_only_the_runs_own_key, A.exercise_key_echoed_from_another_live_run, "key"),
     (redacts_only_the_message, A.exercise_key_set_during_a_run, "key"),
+    (drops_an_asserted_code_when_a_listing_fails, A.exercise_listing_fails_under_a_broader_clause, "rows"),
+    (accepts_a_join_after_a_failed_chunk, A.exercise_chunk_fails_then_retry, "rows"),
+    (trusts_a_saved_results_intents_on_retry, A.exercise_saved_intents_are_not_authority, "retry-sends"),
+    (reads_a_sets_state_from_the_manifest, A.exercise_saved_state_is_not_authority, "export"),
 ]
 
 

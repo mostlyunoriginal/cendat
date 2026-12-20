@@ -195,7 +195,8 @@ def retry_scope_problems(query: Query, partitions: Iterable[Partition], columns:
     (computed from the query and the level alone) and, for each target in
     ``columns`` (target -> the column names the retry would request), the
     names are exactly the names in ``allowed`` (target -> the names
-    :func:`query_columns` gives)."""
+    :func:`query_columns` gives; given as a sequence, such as the names of
+    :func:`~.query.planned_columns`, the order must match too)."""
     try:
         applies = tuple(i.clauses for i in intents_for(query))
     except E.CendatError:
@@ -209,6 +210,9 @@ def retry_scope_problems(query: Query, partitions: Iterable[Partition], columns:
         wanted = (allowed or {}).get(t)
         if wanted is None:
             out.append(f"the columns of target {t} cannot be checked against the query")
+            continue
+        if isinstance(wanted, (tuple, list)) and list(names) != list(wanted) and set(names) == set(wanted):
+            out.append(f"target {t}: the result's columns are the query's, but not in the query's order")
             continue
         got = set(names)
         if got != set(wanted):

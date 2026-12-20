@@ -56,9 +56,14 @@ def make(key):
 
 
 def conserved(result, roots=None):
-    roots = roots if roots is not None else result
-    assert_conserved(ledger.intended_regions(pc.partition for pc in roots.coverage.partitions), result.coverage.partitions,
-                     work=result.coverage.work)
+    """The result's ledger is what its query owes, computed from the query
+    and the resolver's evidence (``roots``, the result it continues, must
+    owe the same), and its rows agree with it."""
+    from cendat.contracts import obligation_problems, obligations
+
+    for r in (result, roots if roots is not None else result):
+        owed = obligations(r.query, r.resolution)
+        assert obligation_problems(owed, result.coverage.partitions, result.coverage.work) == ()
     return result
 
 
@@ -315,7 +320,8 @@ def test_a_retry_keeps_its_parents_request_shaping_by_default(make):
     again = conserved(e.retry(first, settings=RunSettings(retries=0)).result(timeout=10), first)
     assert again.complete and again.policy.max_columns == 2
     newer = [w.work.kind for w in again.coverage.work if w.run == again.run_id]
-    assert newer == ["data", "join"]  # only the missing chunk, then the join
+    # Every chunk again, under the parent's two-column shaping (kept fragments are never joined), then the join.
+    assert newer == ["data", "data", "data", "join"]
 
 
 def test_a_retry_under_a_wider_policy_given_explicitly_ends_complete(make):
@@ -348,7 +354,7 @@ def test_a_retry_refuses_an_explicit_policy_of_another_version(make):
 # --------------------------------------------------------------------------
 
 
-def test_cancelling_keeps_the_chunks_that_arrived_and_a_retry_fetches_only_the_rest(make):
+def test_cancelling_keeps_the_chunks_that_arrived_for_inspection_and_a_retry_fetches_the_whole_leaf(make):
     case = wide_case(60, {"10": ["001", "003", "005"]})
     gate = Gate()
     case.on("data", Stall(gate), chunk=2)
@@ -364,8 +370,8 @@ def test_cancelling_keeps_the_chunks_that_arrived_and_a_retry_fetches_only_the_r
     assert set(pc.columns_unresolved).isdisjoint(c.name for c in f.columns)
     again = conserved(e.retry(r).result(timeout=10), r)
     sent = sent_by(e, again.run_id)
-    assert again.complete and again[0].n_rows == 3 and len(sent) == 1
-    assert set(pc.columns_unresolved) <= set(sent[0].get)
+    assert again.complete and again[0].n_rows == 3 and len(sent) == 2 and again[0].fragments == ()
+    assert set(pc.columns_unresolved) <= set(sent[1].get) and set(c.name for c in f.columns) - {"GEO_ID", "state", "county"} <= set(sent[0].get)
 
 
 def test_cancelling_while_listing_again_loses_nothing(make):
@@ -445,18 +451,18 @@ def test_budgets_apply_to_a_retry_as_to_a_first_run(make):
 
 
 def test_eligibility_answers_for_each_partition_and_the_result(make):
-    from cendat.testing import LookupBranch, Unlistable
-
-    case = tract_case("44", {"001": 2})
-    case.branches = (LookupBranch(0, (("state", "44"),), "county"), Unlistable(0, (("state", "45"),)))
-    case.on("data", *[Retryable()] * 4)
+    # Boundaries the capability map does not have: trying again cannot help
+    # ("no"); a request that failed: it can ("yes").
+    case = county_case({"10": ["001"], "44": ["001"]}, geometry=True)
+    case.capabilities = (None,)
+    case.on("data", *[Retryable()] * 4, where={"state": "10"})
     e = make(case)
     r = e.start(case.query).result(timeout=10)
     answer = r.retry_eligibility()
     by = {p.partition: p for p in answer.partitions}
     assert answer.answer == "yes" and answer.outstanding
     no = [p for p in by.values() if p.answer == "no"]
-    assert len(no) == 1 and no[0].reason == "scope.parent_not_listable" and no[0].data
+    assert len(no) == 1 and no[0].reason == "geometry_unsupported" and not no[0].data
     assert answer.ids("no") == (no[0].partition,)
     assert answer.for_partition("p999999") is None
     again = e.retry(r).result(timeout=10)
@@ -647,7 +653,7 @@ def test_a_parent_without_its_fragments_is_fetched_again_in_full(make):
     bare = StoredResult(run_id=r.run_id, parent_run_id=None, query=r.query, plan_digest=r.plan_digest,
                         catalog_generation=r.catalog_generation, started_at=r.started_at, finished_at=r.finished_at, sets=sets,
                         coverage=r.coverage, failures=r.failures, notices=r.notices, policy=r.policy,
-                        policy_version=r.policy_version, capability_version=r.capability_version)
+                        policy_version=r.policy_version, capability_version=r.capability_version, resolution=r.resolution)
     assert not ledger.rows_problems(bare)
     child = conserved(e.retry(bare).result(timeout=10), r)
     assert child.complete and child[0].n_rows == 3
@@ -677,17 +683,17 @@ def test_a_manifest_that_moves_a_failed_partition_and_renames_a_column_sends_not
                 if c["name"] == "B01001_002E":
                     c["name"] = "EXTRA"
 
+    # A ledger that is not what the query owes, or columns other than the
+    # query's: the saved result is refused when it is loaded, so nothing of
+    # it can be retried.
     for codes, column in ((True, True), (True, False), (False, True)):
         folder = tmp_path / f"t{codes}{column}"
         r.save(folder)
         _edit(folder, lambda m: retarget(m, codes, column))
         before = len(e.sent)
-        with load_result(folder) as loaded:
-            run = e.retry(loaded)  # returns at once: the check runs on the run's thread
-            with pytest.raises(RunStateError) as info:
-                run.result(timeout=10)
-            assert info.value.codes == ("retry.incompatible",) and run.state == RunState.FAILED
-            assert loaded[0].n_rows == 1 and loaded._leases == 0  # still readable, and the run's lease is released
+        with pytest.raises(QueryFileError) as info:
+            load_result(folder)
+        assert info.value.codes == ("file.damaged",)
         assert len(e.sent) == before
 
 

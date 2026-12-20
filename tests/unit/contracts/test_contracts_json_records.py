@@ -207,7 +207,9 @@ def _lookup(wid="w000007", found=("001", "003", "005"), pid="p000001", path=(("s
                 request=Request(endpoint="data", product=ACS5, get=("NAME",), for_=(level, ALL), in_=tuple((n, (c,)) for n, c in path)),
                 expects=Expectation(path=path))
     failure = FailureRecord(stage="discovery", kind="lookup_failed", reason="r", work_id=wid) if state == "failed" else None
-    return WorkRecord(work=work, state=state, found=found if state == "answered" else (), failure=failure)
+    outcome = {"answered": "ok", "empty": "empty"}.get(state, "fatal")
+    attempts = (Attempt(n=1, at=0.0, seconds=0.0, outcome=outcome, kind=None if outcome in ("ok", "empty") else "server_error"),)
+    return WorkRecord(work=work, state=state, attempts=attempts, found=found if state == "answered" else (), failure=failure)
 
 
 LOOKUP = [_lookup()]

@@ -9,10 +9,13 @@ An archive is a folder::
     manifest.json        what the result is: the query, run identifiers and
                          times, the planner-policy and capability-map
                          versions (and the planner policy itself when it
-                         is not its version's default), the coverage (ledger, work records and
-                         attempts), failures, notices, each set's columns,
-                         segments and fragments, counts, and an inventory of
-                         the data files with their lengths and SHA-256 sums
+                         is not its version's default), the resolution
+                         evidence (what the resolver saw of each target and
+                         the listings it made), the coverage (ledger, work
+                         records and attempts), failures, notices, each
+                         set's columns, segments and fragments, counts, and
+                         an inventory of the data files with their lengths
+                         and SHA-256 sums
     sets/0000.bin        one file per result set that holds rows or
                          fragments: the column buffers of its segments, as
                          the store holds them, each aligned to 8 bytes,
@@ -44,10 +47,12 @@ so an unintended change of format shows up as a difference.
 **Writing** goes to a temporary sibling folder that is renamed into place
 when complete. A result the loader would refuse (over one of the limits
 below) is refused before anything is published. ``overwrite=True`` replaces
-an existing folder only if it is recognisably an archive (see
-:func:`is_archive_folder`): it is renamed aside, the new archive is renamed
-into place, and the old one's own files are deleted one by one; anything
-else found in it leaves it in place as a leftover. A temporary or set-aside
+an existing folder only if it is an archive beyond doubt (see
+:func:`is_archive_folder`: its manifest parses in full and its inventory is
+exactly the files present); otherwise it refuses and leaves everything in
+place. The old archive is renamed aside, the new one renamed into place,
+and the old one's own files are deleted one by one; anything else found in
+it leaves it in place as a leftover. A temporary or set-aside
 sibling left by an interrupted save is ignored by :func:`load_result` and
 reported by :func:`archive_info`, and by the "not found" error when the
 archive itself is missing.
@@ -63,11 +68,31 @@ offered for reading. Nothing is executed. Every failure is a
 :class:`~cendat.contracts.QueryFileError`, told apart by issue code:
 ``file.not_found`` (missing), ``file.damaged`` (a length, checksum,
 signature, buffer or count that does not match, an unreadable file, a link
-or something that is not a plain file), ``file.newer_schema``,
+or something that is not a plain file; and a result whose ledger is not
+what its query owes or whose stored outcomes, rows, fragments, columns or
+counts are not the ones its evidence gives), ``file.newer_schema``,
 ``query.too_large`` (over the limits), and ``file.malformed``,
 ``file.unknown_field`` or ``file.missing_field`` for a manifest that cannot
 be read. An existing folder that :func:`save_result` will not replace is
 ``file.exists``.
+
+**A saved result is evidence, not authority.** Loading computes what the
+saved query owes from the query and the saved resolution evidence
+(:func:`cendat.contracts.obligations`) and refuses, as ``file.damaged``, a
+ledger that is not that computation, a split without its evidence, an
+outcome that is not the one its work and rows give, intents that are not
+the query's, a set's state, failures or counts other than those derived,
+columns other than the query's, a fragment that is not a chunk on record,
+and rows that do not fit their leaves (:func:`cendat.engine.ledger.result_problems`).
+What is derived is not trusted: a set's state and the result's
+completeness are computed from the coverage; ``n_rows``, ``n_features``,
+``complete`` and each set's ``state`` are kept for :func:`archive_info` and
+checked equal. A retry of a loaded result re-makes its plan from the query
+(see the engine's retry). **Authenticity is not promised**: a careful,
+self-consistent edit of values (a dictionary of identifiers reversed, say)
+cannot be detected, and the loader does not try; it promises safety
+(bounded work, nothing outside the folder, nothing executed, typed errors)
+and internal consistency.
 """
 
 from __future__ import annotations
@@ -97,14 +122,15 @@ from cendat.contracts import (
     RunStateError,
     load_document,
 )
-from cendat.contracts.coverage import read_coverage
+from cendat.contracts.coverage import failure_records, read_coverage
 from cendat.contracts.errors import describe_value
 from cendat.contracts.ids import FRAGMENT_ID_RE, PARTITION_ID_RE, RUN_ID_RE, WORK_ID_RE
+from cendat.contracts.obligations import Resolution, read_resolution
 from cendat.contracts.plan import read_policy
 from cendat.contracts.query import MAX_TARGETS, read_issue, read_part, read_query_part
 from cendat.contracts.result import MAX_GEOJSON_CHARS, read_column, read_failure
 
-from .ledger import rows_problems
+from .ledger import result_problems
 from .store import (
     DICT_MAX,
     INT32_NULL,
@@ -163,7 +189,7 @@ _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _ITEMSIZE = {"B": 1, "H": 2, "I": 4, "Q": 8, "i": 4, "q": 8}
 _TOP = (
     "schema", "kind", "created_at", "query", "run_id", "parent_run_id", "started_at", "finished_at",
-    "plan_digest", "catalog_generation", "policy_version", "capability_version", "coverage",
+    "plan_digest", "catalog_generation", "policy_version", "capability_version", "resolution", "coverage",
     "failures", "notices", "sets", "n_rows", "n_features", "complete", "files",
 )  # fmt: skip
 #: Written only when set: the planner policy, when it is not the default
@@ -326,7 +352,7 @@ def _feature_lines(rows_set: StoredSet) -> list:
     ]
 
 
-def _manifest(result: StoredResult, sets: list, files: list, created_at: datetime) -> dict:
+def _manifest(result: StoredResult, sets: list, files: list, created_at: datetime, *, estimate: bool = False) -> dict:
     return {
         "schema": ARCHIVE_SCHEMA,
         "kind": ARCHIVE_KIND,
@@ -341,6 +367,8 @@ def _manifest(result: StoredResult, sets: list, files: list, created_at: datetim
         "policy_version": result.policy_version,
         "capability_version": result.capability_version,
         **({"policy": result.policy.to_json()} if result.policy != PlanPolicy(version=result.policy_version) else {}),
+        "resolution": (_resolution_of(result) if not estimate or isinstance(getattr(result, "resolution", None), Resolution)
+                       else Resolution()).to_json(),
         "coverage": result.coverage.to_json(),
         "failures": [f.to_json() for f in result.failures],
         "notices": [n.to_json() for n in result.notices],
@@ -350,6 +378,14 @@ def _manifest(result: StoredResult, sets: list, files: list, created_at: datetim
         "complete": result.complete,
         "files": files,
     }
+
+
+def _resolution_of(result: StoredResult) -> Resolution:
+    resolution = getattr(result, "resolution", None)
+    if not isinstance(resolution, Resolution):
+        raise QueryFileError(_issue("file.malformed", "This result keeps no resolution evidence, so it cannot be saved: "
+                                    "what its query owes could not be computed when it is loaded."))
+    return resolution
 
 
 def _set_entry(i: int, rows_set: StoredSet, payload: Optional[dict], data_file: Optional[str], geometry_file: Optional[str]) -> dict:
@@ -394,7 +430,7 @@ def _estimate(result: StoredResult) -> int:
             total += size
             files.append({"path": geometry_file, "bytes": size, "sha256": "0" * 64})
         sets.append(_set_entry(i, s, payload, data_file, geometry_file))
-    manifest = _manifest(result, sets, files, datetime.now(timezone.utc))
+    manifest = _manifest(result, sets, files, datetime.now(timezone.utc), estimate=True)
     return total + len(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
@@ -537,12 +573,14 @@ def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
     ``overwrite=True`` applies before replacing a folder.
 
     It is when it is a folder (not a link) holding a ``manifest.json`` (a
-    plain file within the manifest limit) whose ``kind`` is
-    ``"cendat-result"`` and whose ``schema`` is a positive whole number, and
-    nothing that the archive format does not itself create: besides the
-    manifest, only the folders ``sets`` and ``geometry`` (not links), holding
-    only plain files named ``NNNN.bin`` and ``NNNN.jsonl``. The checksums are
-    not verified: a damaged archive can still be replaced.
+    plain file within the manifest limit) of this format's kind and schema
+    that parses in full, as the loader reads it, and nothing that the
+    archive format does not itself create: besides the manifest, only the
+    folders ``sets`` and ``geometry`` (not links), holding only plain files
+    named ``NNNN.bin`` and ``NNNN.jsonl``, exactly the files its inventory
+    lists. The checksums are not verified: an archive whose data files were
+    damaged can still be replaced; one whose manifest cannot be read, or
+    lists other files than those present, cannot.
 
     With ``entries=True`` the answer is the list of the archive's own paths
     (files first, then its two folders), or None when it is not one.
@@ -571,10 +609,15 @@ def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
         with open(root / MANIFEST, "rb") as f:
             data = f.read(MAX_MANIFEST_BYTES + 1)
         document = load_document(data, limit_bytes=MAX_MANIFEST_BYTES, what="archive manifest")
-    except (OSError, QueryError):
+        schema = document.get("schema")
+        if document.get("kind") != ARCHIVE_KIND or not isinstance(schema, int) or isinstance(schema, bool) or schema != ARCHIVE_SCHEMA:
+            return None if entries else False
+        # The whole manifest must read, and its inventory be exactly the
+        # files present: nothing it does not list is ever removed.
+        manifest = _parse_manifest(_fields(document, (), _TOP, _TOP_OPTIONAL))
+    except (OSError, QueryError, ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError):
         return None if entries else False
-    schema = document.get("schema")
-    if document.get("kind") != ARCHIVE_KIND or not isinstance(schema, int) or isinstance(schema, bool) or schema < 1:
+    if set(manifest.known) != {name for name in found if name != MANIFEST}:
         return None if entries else False
     return found + folders if entries else True
 
@@ -1228,28 +1271,73 @@ def _ids(document: dict) -> tuple:
     return run_id, parent, digest
 
 
-def _load(folder: _Folder, mapped: bool) -> StoredResult:
-    document, _size = _read_manifest(folder)
-    query = _query(document)
-    coverage = read_part(read_coverage, document["coverage"], ("coverage",))
+class _Manifest:
+    """A manifest read in full: every part of it parsed and checked for
+    shape, before any data file is read."""
+
+    __slots__ = ("query", "coverage", "resolution", "run_id", "parent_run_id", "plan_digest", "started_at", "finished_at",
+                 "catalog_generation", "policy_version", "capability_version", "policy", "failures", "notices", "known",
+                 "plans")
+
+
+def _parse_manifest(document: dict) -> _Manifest:
+    """Every part of a manifest read (see :class:`_Manifest`); the one
+    reading the loader and the test of an archive folder share."""
+    m = _Manifest()
+    m.query = _query(document)
+    m.resolution = read_part(read_resolution, document["resolution"], ("resolution",))
+    try:
+        m.coverage = read_part(read_coverage, document["coverage"], ("coverage",))
+    except QueryFileError as exc:
+        # Well formed, but not what its own work gives: a ledger that does
+        # not agree with the shared derivation is a damaged archive.
+        inconsistent = [i for i in exc.issues if "Coverage is inconsistent" in i.message]
+        if inconsistent:
+            raise _damaged(inconsistent[0].message.removeprefix("Invalid value: ")) from None
+        raise
     _parse_time(document["created_at"], "created_at")
-    run_id, parent_run_id, plan_digest = _ids(document)
-    started_at = _parse_time(document["started_at"], "started_at")
-    finished_at = _parse_time(document["finished_at"], "finished_at")
-    catalog_generation = _count(document["catalog_generation"], "catalog_generation")
-    policy_version = _count(document["policy_version"], "policy_version")
-    capability_version = _count(document["capability_version"], "capability_version")
-    policy = PlanPolicy(version=policy_version) if "policy" not in document else read_part(read_policy, document["policy"], ("policy",))
-    if policy.version != policy_version:
+    m.run_id, m.parent_run_id, m.plan_digest = _ids(document)
+    m.started_at = _parse_time(document["started_at"], "started_at")
+    m.finished_at = _parse_time(document["finished_at"], "finished_at")
+    m.catalog_generation = _count(document["catalog_generation"], "catalog_generation")
+    m.policy_version = _count(document["policy_version"], "policy_version")
+    m.capability_version = _count(document["capability_version"], "capability_version")
+    m.policy = PlanPolicy(version=m.policy_version) if "policy" not in document else read_part(read_policy, document["policy"], ("policy",))
+    if m.policy.version != m.policy_version:
         raise _damaged("The archive's planner policy does not have its policy version.")
     if not isinstance(document["complete"], bool):
         raise _malformed("complete is true or false.", ("complete",), document["complete"])
-    if document["complete"] != coverage.complete:
+    if document["complete"] != m.coverage.complete:
         raise _damaged("The archive's completeness does not match its coverage.")
-    failures = tuple(read_part(read_failure, f, ("failures", k)) for k, f in enumerate(_list(document["failures"], ("failures",))))
-    notices = tuple(read_part(read_issue, n, ("notices", k)) for k, n in enumerate(_list(document["notices"], ("notices",))))
-    known = _inventory(document)
-    plans = _plan_sets(document, len(query.targets), known)
+    m.failures = tuple(read_part(read_failure, f, ("failures", k)) for k, f in enumerate(_list(document["failures"], ("failures",))))
+    m.notices = tuple(read_part(read_issue, n, ("notices", k)) for k, n in enumerate(_list(document["notices"], ("notices",))))
+    m.known = _inventory(document)
+    m.plans = _plan_sets(document, len(m.query.targets), m.known)
+    return m
+
+
+def _failure_key(record: Any) -> tuple:
+    return (record.kind, record.work_id)
+
+
+def _derived_problems(result: StoredResult, plans: list) -> Optional[str]:
+    """What a loaded result says of itself that its evidence does not give:
+    a set's state, its failures; then everything
+    :func:`~cendat.engine.ledger.result_problems` checks."""
+    for i, (s, p) in enumerate(zip(result.sets, plans)):
+        if s.state != p.state:
+            return f"set {i} is recorded as {p.state!r}, but its coverage makes it {s.state!r}"
+    derived = sorted(map(_failure_key, failure_records(result.coverage, result.query)), key=repr)
+    if sorted(map(_failure_key, result.failures), key=repr) != derived:
+        return "its failures are not those its coverage gives"
+    problems = result_problems(result)
+    return problems[0][1] if problems else None
+
+
+def _load(folder: _Folder, mapped: bool) -> StoredResult:
+    document, _size = _read_manifest(folder)
+    m = _parse_manifest(document)
+    query, coverage, known, plans = m.query, m.coverage, m.known, m.plans
 
     leaves = {pc.id for pc in coverage.partitions if pc.is_leaf}
     files = ArchiveFiles()
@@ -1296,31 +1384,32 @@ def _load(folder: _Folder, mapped: bool) -> StoredResult:
                     columns=p.columns,
                     segments=segments,
                     fragments=tuple(fragments),
-                    state=p.state,
+                    state=p.state,  # as recorded; the set's state is computed from the coverage
                     features=features,
                 )
             )
         result = StoredResult(
-            run_id=run_id,
-            parent_run_id=parent_run_id,
+            run_id=m.run_id,
+            parent_run_id=m.parent_run_id,
             query=query,
-            plan_digest=plan_digest,
-            catalog_generation=catalog_generation,
-            started_at=started_at,
-            finished_at=finished_at,
+            plan_digest=m.plan_digest,
+            catalog_generation=m.catalog_generation,
+            started_at=m.started_at,
+            finished_at=m.finished_at,
             sets=tuple(sets),
             coverage=coverage,
-            failures=failures,
-            notices=notices,
-            policy_version=policy_version,
-            capability_version=capability_version,
-            policy=policy,
+            failures=m.failures,
+            notices=m.notices,
+            policy_version=m.policy_version,
+            capability_version=m.capability_version,
+            policy=m.policy,
             holders=(files,),
+            resolution=m.resolution,
         )
-        problems = rows_problems(result)
-        if problems:
+        problem = _derived_problems(result, plans)
+        if problem is not None:
             result.close()
-            raise _damaged(f"The archive's rows disagree with its ledger: {problems[0][1]}.")
+            raise _damaged(f"The archive is not what its query and evidence give: {problem}.")
     except BaseException:
         files.close()
         raise

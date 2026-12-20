@@ -132,7 +132,9 @@ class ReferenceHarness:
         self.world = world or World()
         self.clock = VirtualClock()
         self.wire = Wire()
-        products = tuple(ProductRecord.make(ref=p, title=f"Test product {p.dataset}") for p in PRODUCTS)
+        # The microdata-like product says so: its rows are not one per place.
+        products = tuple(ProductRecord.make(ref=p, title=f"Test product {p.dataset}", kind="microdata" if p == MICRO else "aggregate")
+                         for p in PRODUCTS)
         levels = tuple(
             LevelRecord(product=p, level=LEVELS[name], wildcard=self.world.wildcard[name])
             for p in PRODUCTS for name in self.world.levels_of(p)

@@ -47,10 +47,12 @@ from __future__ import annotations
 
 import collections
 import dataclasses
+import json
 import threading
 
 from cendat.contracts import (
     ALL,
+    Clause,
     AttemptFinished,
     CendatError,
     EventsDropped,
@@ -878,7 +880,8 @@ def exercise_cancel_after_first_batch_twice(h, tmp_path) -> None:
 
 def exercise_cancel_after_first_chunk(h, tmp_path) -> None:
     """Cancel after a chunk of columns arrived and before the last: the chunk
-    is kept as a fragment; a retry fetches only the missing chunks."""
+    is kept as a fragment, for inspection; a retry fetches the whole
+    partition again (every chunk), never joining a kept fragment."""
     s = Session(h)
     name = "wide"
     ex = h.expected(name)
@@ -894,8 +897,8 @@ def exercise_cancel_after_first_chunk(h, tmp_path) -> None:
     expect(fragments and kept and measures[-1] not in kept, "kept", f"no chunk kept as a fragment ({kept})")
     after, retry = recover(s, first, ex, tmp_path / "chunk", lift=[stall])
     asked = {c for x in retry.sends if x.kind == "data" for c in x.columns}
-    expect(not asked & kept, "retry-sends", f"a retry fetched kept columns again: {sorted(asked & kept)[:3]}")
-    expect(measures[-1] in asked, "retry-sends", "a retry did not fetch the missing chunk")
+    expect(set(measures) <= asked, "retry-sends", f"a retry did not fetch every chunk again: {sorted(set(measures) - asked)[:3]}")
+    expect(not after[0].fragments, "kept", "a retry's complete result still holds fragments")
 
 
 def exercise_cancel_before_confirmation(h, tmp_path) -> None:
@@ -1264,6 +1267,125 @@ def exercise_join_fails_then_retry(h, tmp_path) -> None:
     first, _ = run_case(s, name, settings=settings, withheld={0: te.places})
     expect([f["kind"] for f in first.failures] == ["chunk_join_failed"], "missing", "the failure of a join")
     recover(s, first, ex, tmp_path / "join")
+
+
+def exercise_listing_fails_under_a_broader_clause(h, tmp_path) -> None:
+    """Every county, and county 003 under every state: the listing of states
+    that county 003 needs fails. County 003 stays owed, apart from the
+    wildcard (whose reply also lacks it), until a retry lists the states and
+    confirms it."""
+    s = Session(h)
+    base = h.query("counties")
+    name = "counties_and_003"
+    query = dataclasses.replace(base, scope=(Clause(where=()), Clause(where={"county": "003"})))
+    h.add_case(name, query)
+    ex = h.expected(name)
+    te = ex.targets[0]
+    fail = h.inject(Fault("lookup", "fail"))
+    h.inject(Fault("data", "withhold", codes="*", withhold=("003",), times=1))
+    first, _ = run_case(s, name, settings=RunSettings(retries=0), withheld={0: {p for p in te.places if p[-1] == "003"}})
+    expect({f["kind"] for f in first.failures} == {"lookup_failed"}, "missing", "the failure of the listing county 003 needed")
+    recover(s, first, ex, tmp_path / "owed", lift=[fail])
+
+
+def exercise_chunk_fails_then_retry(h, tmp_path) -> None:
+    """A chunk of columns fails for good: the partition's chunks are not
+    joined (no rows, none padded), the chunk that arrived is kept, and a
+    retry fetches the missing chunk."""
+    s = Session(h)
+    name = "wide"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    measures = [c for c in te.columns if c not in te.hierarchy and c not in ("NAME", "GEO_ID")]
+    settings = RunSettings(plan=PlanPolicy(max_columns=3), retries=0)
+    fail = h.inject(Fault("data", "fail", columns=(measures[-1],)))
+    first, _ = run_case(s, name, settings=settings, withheld={0: te.places})
+    kinds = [f["kind"] for f in first.failures]
+    expect(first.plan_digest is not None and "server_error" in kinds and "exception" not in kinds, "missing",
+           f"the failure of a chunk: {kinds}")
+    recover(s, first, ex, tmp_path / "chunk", lift=[fail])
+
+
+def _edit_manifest(folder, edit) -> None:
+    path = folder / "manifest.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    edit(document)
+    path.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
+
+
+def _refused(folder) -> bool:
+    try:
+        load_result(folder).close()
+    except CendatError as error:
+        expect("file.damaged" in error.codes, "archive", f"an edited archive refused with {error.codes}, not file.damaged")
+        return True
+    return False
+
+
+def exercise_saved_intents_are_not_authority(h, tmp_path) -> None:
+    """A saved result whose stored intents say boundaries are owed, though
+    its query does not ask for them: the file is refused when it is loaded;
+    an engine that loads it anyway must not send a boundary request."""
+    s = Session(h)
+    name = "counties"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    fail = h.inject(Fault("data", "fail", path={"state": "44"}))
+    first, _ = run_case(s, name, settings=RunSettings(retries=0), withheld={0: places(te, state="44")})
+    folder = tmp_path / "intents"
+    first.save(folder)
+    fail.lift()
+
+    def owe_boundaries(m):
+        # Edited so the coverage is consistent with itself: only the query
+        # says boundaries are not owed.
+        for intent in m["coverage"]["intents"]:
+            intent["geometry"] = True
+        for pc in m["coverage"]["partitions"]:
+            if pc["data"] == "answered":
+                pc.update(geometry="unresolved", reason="not_attempted", rows_without_geometry=pc["rows"])
+            elif pc["data"] == "unresolved":
+                pc.update(geometry="unresolved")
+
+    _edit_manifest(folder, owe_boundaries)
+    if _refused(folder):
+        return
+    loaded = load_result(folder)
+    try:
+        tracked = s.retry(loaded)
+        s.finish(tracked)
+        expect(not any(x.kind == "geometry" for x in tracked.sends), "retry-sends",
+               "a retry asked for boundaries its query does not ask for")
+    finally:
+        loaded.close()
+    raise AcceptanceFailure("archive", "a saved result whose intents are not its query's was loaded")
+
+
+def exercise_saved_state_is_not_authority(h, tmp_path) -> None:
+    """A saved incomplete result whose set's recorded state says ``data``:
+    the file is refused when it is loaded; an engine that loads it anyway
+    must still refuse to export it unacknowledged."""
+    s = Session(h)
+    name = "counties"
+    te = h.expected(name).targets[0]
+    h.inject(Fault("data", "fail", path={"state": "44"}))
+    first, _ = run_case(s, name, settings=RunSettings(retries=0), withheld={0: places(te, state="44")})
+    folder = tmp_path / "state"
+    first.save(folder)
+    _edit_manifest(folder, lambda m: m["sets"][0].update(state="data"))
+    if _refused(folder):
+        return
+    loaded = load_result(folder)
+    try:
+        try:
+            list(loaded.to_records())
+        except IncompleteResultError:
+            pass
+        else:
+            raise AcceptanceFailure("export", "an incomplete result was exported unacknowledged")
+    finally:
+        loaded.close()
+    raise AcceptanceFailure("archive", "a saved result whose set state is not its coverage's was loaded")
 
 
 def exercise_budget_reached(h, tmp_path) -> None:

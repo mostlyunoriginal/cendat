@@ -33,6 +33,7 @@ ENGINE_ONLY = {
     "segments_of": "the storage of one partition's rows, read by engines and the archive writer",
     "fragments_of": "the kept fragments of one partition, read by engines and the archive writer",
     "holders": "the shared storage the result keeps alive, for engines",
+    "resolution": "the evidence of what was resolved, from which engines and the loader compute what the query owes",
 }
 
 #: Public members of the stored view that are not part of the interface.

@@ -719,8 +719,9 @@ class Work:
     request: Optional[Request] = None
     expects: Expectation = Expectation()
     may_expand: tuple = ()
-    #: For a join: the ids of fragments kept from an earlier result that it
-    #: combines with the chunks it depends on.
+    #: Kept for reading older documents: fragments are for inspection only,
+    #: and a join that names any is not evidence of its leaf's data
+    #: (:func:`~.ledger_rules.join_problems`). Engines leave it empty.
     fragments: tuple = ()
 
     def __post_init__(self) -> None:

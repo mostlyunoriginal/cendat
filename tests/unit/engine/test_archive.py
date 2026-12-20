@@ -69,8 +69,10 @@ def test_save_and_load_are_lossless(engine, tmp_path):
     loaded = load_result(tmp_path / "a")
     try:
         same(result, loaded)
-        assert_conserved(ledger.intended_regions(pc.partition for pc in result.coverage.partitions), loaded.coverage.partitions,
-                         work=loaded.coverage.work)
+        from cendat.contracts import obligation_problems, obligations
+
+        owed = obligations(result.query, result.resolution)
+        assert obligation_problems(owed, loaded.coverage.partitions, loaded.coverage.work) == ()
     finally:
         loaded.close()
 
@@ -386,7 +388,7 @@ def test_buffers_outside_their_file_or_out_of_range_are_damage(saved, change):
 
 
 def test_text_and_integer_buffers_are_checked(engine, tmp_path):
-    case = county_case({"10": ["001", "003", "005"]}, variables=("B01001_001E",), name="text")
+    case = county_case({"10": ["001", "003", "005"]}, variables=("B01001_001E",), geoids=False, name="text")
     rows = engine.start(engine.cases[0].query)  # keep the engine busy with something real
     rows.result(timeout=10)
     from cendat.contracts import ALL, Attempt, Column, Expectation, Partition, WorkRecord, Work, intents_for
@@ -409,7 +411,10 @@ def test_text_and_integer_buffers_are_checked(engine, tmp_path):
                                   expects=Expectation(path=leaf.path, codes=ALL)),
                         state="answered", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="ok", rows=300),), rows=300)
     coverage = ledger.build_coverage(intents_for(q), [leaf], [record], rows={"p000001": 300})
-    synthetic = StoredResult(run_id=base.run_id, parent_run_id=None, query=q, plan_digest=base.plan_digest,
+    from cendat.contracts import Resolution
+
+    resolution = Resolution(wildcards=(("state",),), unique_rows=(True,), geometry=(True,))
+    synthetic = StoredResult(resolution=resolution, run_id=base.run_id, parent_run_id=None, query=q, plan_digest=base.plan_digest,
                              catalog_generation=1, started_at=base.started_at, finished_at=base.finished_at,
                              sets=(StoredSet(target=q.targets[0], columns=cols, segments=[seg]),),
                              coverage=coverage)

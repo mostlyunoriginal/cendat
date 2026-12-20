@@ -180,12 +180,11 @@ def chunk_columns(target: Target, columns: Sequence[str], max_columns: int, key:
 
 
 def data_work(next_id: int, partition: Partition, target: Target, columns: Sequence[str], max_columns: int, *,
-              only: Optional[Sequence[str]] = None, parent: Optional[str] = None, kind: str = "data",
-              fragments: Sequence[str] = (), key: Optional[Sequence[str]] = None) -> list:
-    """The work for one partition's data: one request, or chunks and a join.
-    ``only`` limits chunks to those holding these columns, and ``fragments``
-    names the kept fragments the join combines with them (a re-join);
-    ``key`` is the join key."""
+              parent: Optional[str] = None, kind: str = "data", key: Optional[Sequence[str]] = None) -> list:
+    """The work for one partition's data: one request, or every chunk and a
+    join (``key`` is the join key). A join combines only the chunks of its
+    own run: chunks kept from an earlier result are for inspection and are
+    never joined again."""
     geo = geography_names(target)
     chunks = chunk_columns(target, columns, max_columns, key)
     expects_all = Expectation(columns=tuple(columns), level=target.level, path=partition.path, codes=partition.codes,
@@ -203,9 +202,6 @@ def data_work(next_id: int, partition: Partition, target: Target, columns: Seque
                 may_expand=expansions(partition) if kind == "data" else (),
             )
         ]
-    if only is not None:
-        wanted = set(only)
-        chunks = [c for c in chunks if wanted & set(c) - {"GEO_ID"}] or chunks
     out = []
     for get in chunks:
         out.append(
@@ -225,7 +221,6 @@ def data_work(next_id: int, partition: Partition, target: Target, columns: Seque
             partitions=(partition.id,),
             parent=parent,
             depends_on=tuple(w.id for w in out),
-            fragments=tuple(fragments),
             expects=expects_all,
             may_expand=expansions(partition),
         )
@@ -281,8 +276,6 @@ def make_plan(
     first_work: int,
     data: Sequence[str],
     geometry: Sequence[str] = (),
-    rejoin: Optional[dict] = None,
-    held_fragments: Any = (),
     lookups_sent: int = 0,
     warnings: tuple = (),
     geometry_codes: Optional[dict] = None,
@@ -293,9 +286,7 @@ def make_plan(
     capability entry (a target without one gets a ``geometry.unsupported``
     warning and no boundary work). ``inputs`` are the planning inputs
     (made by :func:`default_inputs` from ``policy`` when None); they are
-    checked first. ``rejoin`` maps a partition to ``(columns still missing,
-    ids of its kept fragments)``; a join naming a fragment not in
-    ``held_fragments`` is a ``ValueError``. ``geometry_codes`` maps a
+    checked first. ``geometry_codes`` maps a
     partition to the codes its boundary request is narrowed to."""
     from cendat.engine import ledger as L
 
@@ -307,8 +298,6 @@ def make_plan(
     policy = inputs.policy
     capability_version = inputs.capability_version if capability_version is None else capability_version
     check_planning_inputs(inputs, query, columns)
-    rejoin = rejoin or {}
-    held = set(held_fragments)
     by_id = {p.id: p for p in partitions}
     added: list = []
     leaves_of: dict = {}
@@ -318,19 +307,15 @@ def make_plan(
         p = by_id[pid]
         target = query.targets[p.target]
         entry = inputs[p.target]
-        only, kept = rejoin.get(pid, (None, ()))
-        unknown = [f for f in kept if f not in held]
-        if unknown:
-            raise ValueError(f"a join of {pid} names fragments the earlier result does not hold: {', '.join(unknown)}")
         chunks = chunk_columns(target, columns[p.target], policy.max_columns, entry.join_key)
         widest = max(chunks, key=lambda c: url_length(data_request(target, p.path, ALL, c), inputs.key_length))
         cut = batches(target, p, widest, policy.url_budget, key_length=inputs.key_length, batch_codes=entry.batches_codes)
-        leaves = (p,) if kept else L.split_for_batches(p, cut)
+        leaves = L.split_for_batches(p, cut)
         if leaves != (p,):
             added.extend(leaves)
         leaves_of[pid] = leaves
         for leaf in leaves:
-            items = data_work(n, leaf, target, columns[p.target], policy.max_columns, only=only, fragments=kept, key=entry.join_key)
+            items = data_work(n, leaf, target, columns[p.target], policy.max_columns, key=entry.join_key)
             work.extend(items)
             n += len(items)
     narrowed = geometry_codes or {}

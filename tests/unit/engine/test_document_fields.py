@@ -96,14 +96,21 @@ def test_every_written_field_is_required_and_only_the_listed_ones_are_optional(d
                 doc = _dropped(document, path, key)
                 if key in OPTIONAL and not (cls is Plan and path == ()):
                     seen_optional.add(key)
-                    cls.from_json(doc)  # accepted without it
+                    # Never missing; but where it was evidence (a re-join's
+                    # fragments, a lookup's codes found), the document
+                    # without it may no longer be consistent.
+                    try:
+                        cls.from_json(doc)
+                    except QueryFileError as error:
+                        assert "file.missing_field" not in error.codes, (cls.__name__, path, key)
                     continue
                 with pytest.raises(QueryFileError) as info:
                     cls.from_json(doc)
                 assert "file.missing_field" in info.value.codes, (cls.__name__, path, key)
                 checked += 1
     assert checked > 150
-    assert seen_optional >= {"found", "run", "fragments", "conflicts", "cause", "target_index", "partition_ids"}
+    # A join never names kept fragments now, so "fragments" is not written.
+    assert seen_optional >= {"found", "run", "conflicts", "cause", "target_index", "partition_ids"}
 
 
 def test_optional_fields_are_written_only_when_set(documents):

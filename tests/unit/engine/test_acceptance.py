@@ -42,6 +42,11 @@ SCENARIOS = [
     A.exercise_key_set_during_a_run,
     A.exercise_header_only_replies,
     A.exercise_join_fails_then_retry,
+    A.exercise_chunk_fails_then_retry,
+    A.exercise_listing_fails_under_a_broader_clause,
+    # A saved result is evidence, not authority.
+    A.exercise_saved_intents_are_not_authority,
+    A.exercise_saved_state_is_not_authority,
     A.exercise_budget_reached,
     # Concurrency, callbacks, closing.
     A.exercise_two_runs_share_the_limit,

@@ -14,7 +14,7 @@ from array import array
 
 import pytest
 
-from cendat.contracts import ALL, Attempt, Column, Expectation, Partition, QueryFileError, Work, WorkRecord, intents_for
+from cendat.contracts import ALL, Attempt, Column, Expectation, Partition, QueryFileError, Resolution, Work, WorkRecord, intents_for
 from cendat.contracts.query import MAX_TARGETS
 from cendat.contracts.result import MAX_GEOJSON_CHARS
 from cendat.engine import archive_info, ledger, load_result
@@ -81,7 +81,7 @@ def synthetic(tmp_path, name="s", texts=None):
     """An archive of 300 rows whose columns are, in order, an integer
     column, a text column with non-ASCII text and nulls, and a dictionary
     column per geography."""
-    case = county_case({"10": ["001", "003", "005"]}, variables=("B01001_001E",), name="text")
+    case = county_case({"10": ["001", "003", "005"]}, variables=("B01001_001E",), geoids=False, name="text")
     texts = texts or [None if i % 50 == 7 else f"Cañón {i} – “x”" for i in range(300)]
     big = [str(10**6 + i * 7) for i in range(300)]
     seg = Segment.from_rows(list(zip(big, texts, ["10"] * 300, [("001", "003", "005")[i % 3] for i in range(300)])), range(4),
@@ -99,9 +99,12 @@ def synthetic(tmp_path, name="s", texts=None):
     from datetime import datetime, timezone
 
     now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+    # Its 300 rows repeat three places, as microdata rows may.
+    resolution = Resolution(wildcards=(("state",),), unique_rows=(False,), geometry=(True,))
     result = StoredResult(run_id="r-00000000000000ab", parent_run_id=None, query=q, plan_digest=None,
                           catalog_generation=1, started_at=now, finished_at=now,
-                          sets=(StoredSet(target=q.targets[0], columns=cols, segments=[seg]),), coverage=coverage)
+                          sets=(StoredSet(target=q.targets[0], columns=cols, segments=[seg]),), coverage=coverage,
+                          resolution=resolution)
     result.save(tmp_path / name)
     return tmp_path / name, result
 
@@ -584,12 +587,25 @@ def test_overwrite_refuses_an_ordinary_folder_and_a_link(engine, tmp_path):
 
 
 def test_overwrite_replaces_an_archive_of_this_kind(saved, engine):
-    rewrite(saved, lambda m: m.update(schema=7))  # a newer archive is still an archive
     assert A.is_archive_folder(saved)
     result = engine.start(engine.cases[1].query).result(timeout=10)
     result.save(saved, overwrite=True)
     assert archive_info(saved).query == result.query
     assert sorted(os.listdir(saved.parent)) == ["a"]
+
+
+def test_overwrite_refuses_an_archive_it_cannot_read_in_full(saved, engine):
+    """Only a folder whose manifest this version reads in full, and whose
+    inventory is exactly the files present, is removed: a newer archive
+    (or a damaged manifest) is refused and left in place."""
+    rewrite(saved, lambda m: m.update(schema=7))
+    assert not A.is_archive_folder(saved)
+    before = sorted(p.relative_to(saved).as_posix() for p in saved.rglob("*"))
+    result = engine.start(engine.cases[1].query).result(timeout=10)
+    with pytest.raises(QueryFileError) as info:
+        result.save(saved, overwrite=True)
+    assert {i.code for i in info.value.issues} == {"file.exists"}
+    assert sorted(p.relative_to(saved).as_posix() for p in saved.rglob("*")) == before
 
 
 def test_removing_an_old_archive_deletes_only_its_own_files(saved):

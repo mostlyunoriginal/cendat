@@ -229,7 +229,8 @@ def test_split_rule_messages():
     wrong_clause = Partition(id="p000001.3", target=0, clauses=(1,), path=(("state", "10"),), codes=("003",), split_from="p000001")
     found = split_problems(p, [kid, other, wrong_clause], names=NAMES)
     text = "\n".join(found)
-    assert "drops the assertion state=10 <target>=001" in text
+    # An assertion that is one of a child's own codes is that code itself.
+    assert "drops the assertion" not in text
     assert "not part of an explicit split" in text
     assert "names clauses [1]" in text
     excl = P("p000004", (("state", "10"),), excluding=(("10", "009"),))
@@ -271,7 +272,7 @@ def test_refinement_evidence_is_checked_field_by_field():
 
     assert split_problems(p, kids, names=NAMES, lookups={"w000002": record()}) == []
     for bad, words in [
-        (record(kind="data"), "not an answered lookup"),
+        (record(kind="data"), "not a lookup"),
         (record(state="failed"), "not an answered lookup"),
         (record(partitions=("p000009",)), "not made for it"),
         (record(level="county"), "did not list state under the whole nation"),

@@ -4,13 +4,15 @@ requests are answered.
 A :class:`Scenario` holds catalog records and one :class:`Case` per query
 the engine can run. A case says:
 
-* how the query resolves: from its own clauses, by the shared scope merge
-  (each target's ``levels`` entry names the parents the API lets stay a
-  wildcard; every other parent is listed by a lookup answered from the
-  universe); or, for a case that cannot be written as clauses, by
-  **branches** given already resolved (:class:`Region`, a partition as is;
-  :class:`LookupBranch`, a parent level listed first, one partition per
-  code found; :class:`Unlistable`, a branch that cannot be listed);
+* how the query resolves: always from its own clauses, by the shared
+  scope merge (each target's ``levels`` entry names the parents the API
+  lets stay a wildcard; every other parent is listed by a lookup answered
+  from the universe), so that what the query owes can be computed again
+  from the query; a listing the metadata says cannot be made is named by
+  :class:`Unlistable` (:meth:`Case.cannot_list`), and its branch stays
+  owed with ``scope.parent_not_listable``. (Partitions given already
+  resolved are not offered: a ledger the query does not give could not be
+  checked against it.)
 * each target's **columns** and its **universe**: the rows that exist, from
   which every data request, lookup and confirmation is answered;
 * each target's **features** (boundaries), keyed by ``GEO_ID``, and its
@@ -197,7 +199,7 @@ OUTCOMES = (Auto, Rows, Drop, Empty, EmptyTable, Retryable, Fatal, TooLong, Inte
 
 
 # --------------------------------------------------------------------------
-# Branches
+# Paths, codes, and listings that cannot be made
 # --------------------------------------------------------------------------
 
 
@@ -216,47 +218,16 @@ def _codes(value: Any) -> Any:
 
 
 @dataclass(frozen=True)
-class Region:
-    """A partition exactly as the resolver would make it."""
-
-    target: int
-    path: tuple
-    codes: Any = ALL
-    asserted: tuple = ()
-    clauses: tuple = (0,)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "path", _path(self.path))
-        object.__setattr__(self, "codes", _codes(self.codes))
-        object.__setattr__(self, "asserted", tuple(tuple(ALL if c == "*" else c for c in a) for a in self.asserted))
-
-
-@dataclass(frozen=True)
-class LookupBranch:
-    """A branch whose ``parent`` level is listed under ``path`` first. Each
-    code found becomes a partition ``path + (parent, code)`` with ``codes`` at
-    the target level. Nothing found: the branch is empty. A failed lookup:
-    one unresolved partition ``path`` with ``ALL``."""
-
-    target: int
-    path: tuple
-    parent: str
-    codes: Any = ALL
-    clauses: tuple = (0,)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "path", _path(self.path))
-        object.__setattr__(self, "codes", _codes(self.codes))
-
-
-@dataclass(frozen=True)
 class Unlistable:
-    """A branch whose parent cannot be listed: unresolved from the start,
-    with ``scope.parent_not_listable``."""
+    """A listing the metadata says cannot be made: the codes of ``level``
+    under ``path`` (explicit ``(name, code)`` pairs, outermost first) for
+    target ``target``. A clause query that needs it leaves that branch
+    unresolved with ``scope.parent_not_listable``, decided from the
+    metadata: nothing is sent, and trying again cannot change it."""
 
-    target: int
-    path: tuple
-    clauses: tuple = (0,)
+    level: str
+    path: tuple = ()
+    target: int = 0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "path", _path(self.path))
@@ -391,7 +362,7 @@ class Case:
         *,
         columns: Sequence[Sequence[Column]],
         universes: Sequence[Any],
-        branches: Sequence[Any] = (),
+        unlistable: Sequence[Unlistable] = (),
         levels: Optional[Sequence[Sequence[str]]] = None,
         features: Optional[Sequence[Optional[dict]]] = None,
         conflicting: Sequence[str] = (),
@@ -403,7 +374,8 @@ class Case:
         self.query = query
         self.name = name
         self.columns = tuple(tuple(c) for c in columns)
-        self.branches = tuple(branches)
+        #: Listings the metadata says cannot be made (:meth:`cannot_list`).
+        self.unlistable = {(u.target, u.level, u.path) for u in unlistable}
         self.levels = tuple(tuple(w) for w in levels) if levels is not None else ((),) * len(query.targets)
         self.universes = tuple(universes)
         self.features = tuple(features) if features is not None else (None,) * len(query.targets)
@@ -434,7 +406,7 @@ class Case:
             raise ValueError("a case's capabilities and chunking have one entry per target")
 
     def __repr__(self) -> str:
-        return f"Case({self.name!r}, targets={len(self.query.targets)}, branches={len(self.branches)})"
+        return f"Case({self.name!r}, targets={len(self.query.targets)})"
 
     def on(self, kind: str, *outcomes: Any, target: Optional[int] = 0, where: Any = (), codes: Any = None,
            chunk: Optional[int] = None) -> "Case":
@@ -464,6 +436,17 @@ class Case:
                 if rule.outcomes and rule.matches(kind, target, path, codes, chunk):
                     return rule.outcomes.pop(0)
         return Auto()
+
+    def cannot_list(self, level: str, path: Any = (), *, target: int = 0) -> "Case":
+        """Say that the codes of ``level`` under ``path`` cannot be listed
+        (see :class:`Unlistable`). Returns the case."""
+        with self._lock:
+            self.unlistable.add((target, level, _path(path)))
+        return self
+
+    def is_unlistable(self, target: int, level: str, path: tuple) -> bool:
+        """Whether the metadata says this listing cannot be made."""
+        return (target, level, tuple(path)) in self.unlistable
 
     def level_record(self, target: int) -> LevelRecord:
         """The target's level, with the parents the API lets stay a

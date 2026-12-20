@@ -14,11 +14,16 @@ invariant, which :func:`cendat.contracts.check_conservation` tests.
   :func:`split_for_batches` makes one leaf per request batch.
 * :func:`decide_leaves`, :func:`derive_partitions`, :func:`build_coverage`:
   each partition's data and geometry outcome, from the work records and
-  what was stored.
+  what was stored; :func:`derive_coverage`, the one way a publishable
+  coverage is built, from what the query owes.
 * :func:`carry_settled`, :func:`retry_needs`: the starting ledger of a retry,
   and what the retry must still do.
-* :func:`rows_problems`: whether a result's stored rows agree with its
-  ledger.
+* :func:`ledger_problems`: whether a result's ledger is what its query
+  owes (:func:`cendat.contracts.obligations`); :func:`rows_problems`:
+  whether its stored rows, fragments and boundaries agree with its
+  ledger and every outcome is the one the shared derivation gives;
+  :func:`result_problems`: both, as an engine checks a result before it
+  is published and the loader checks a saved one.
 
 Outcomes are derived, never stored by hand. A leaf's data outcome comes from
 its own current work, the latest run's (see :func:`decide_leaves`).
@@ -32,20 +37,44 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from cendat.contracts import (
     ALL,
+    CendatError,
     Coverage,
     Intent,
     Issue,
+    ObligationError,
+    Obligations,
     Partition,
     PartitionCoverage,
     QueryError,
+    Resolution,
     RetrySelector,
     WorkRecord,
     child_partition_id,
+    column_problems,
+    fragment_id,
+    obligation_problems,
+    obligations,
     partition_id,
 )
 from cendat.contracts.coverage import MISSING_GEOIDS_CAP
 from cendat.contracts.ids import code_sort_key
-from cendat.contracts.ledger_rules import deciding_work, listing_leaves_nothing, outermost, pad, run_order, target_names
+from cendat.contracts.ledger_rules import (
+    MAX_PROBLEMS,
+    LeafDecision,
+    bounded,
+    decide_leaves,
+    first_wildcard,
+    inherited,
+    ledger_order,
+    listing_found,
+    listing_leaves_nothing,
+    listing_problem,
+    outermost,
+    pad,
+    parents_of,
+    refinement,
+    remainder_of,
+)
 from cendat.contracts.retry import NOT_RETRYABLE as _NOT_RETRYABLE
 from cendat.contracts.retry import retry_eligibility
 from cendat.contracts.patterns import (
@@ -74,35 +103,6 @@ def _child_key(pid: str) -> tuple:
     return tuple(int(x) for x in pid[1:].split("."))
 
 
-def ledger_order(partitions: Iterable[Partition]) -> tuple:
-    """The partitions with every split child placed after its parent, in
-    child order, and the roots in the order given."""
-    items = list(partitions)
-    children: dict = {}
-    roots = []
-    known = {p.id for p in items}
-    for p in items:
-        if p.split_from is not None and p.split_from in known:
-            children.setdefault(p.split_from, []).append(p)
-        else:
-            roots.append(p)
-    out: list = []
-
-    def visit(p: Partition) -> None:
-        out.append(p)
-        for c in sorted(children.get(p.id, ()), key=lambda x: _child_key(x.id)):
-            visit(c)
-
-    for root in roots:
-        visit(root)
-    return tuple(out)
-
-
-def parents_of(partitions: Iterable[Partition]) -> frozenset:
-    """The ids of partitions that have been split."""
-    return frozenset(p.split_from for p in partitions if p.split_from is not None)
-
-
 def leaves(partitions: Iterable[Partition]) -> tuple:
     """The partitions that carry their own outcome, in ledger order."""
     ordered = ledger_order(partitions)
@@ -127,37 +127,15 @@ def _codes_key(codes: Any) -> tuple:
     return (1, ()) if codes is ALL else (0, tuple(codes))
 
 
-def intended_regions(partitions: Iterable[Partition]) -> dict:
-    """The regions the ledger's root partitions cover, by target, in the form
-    :func:`~cendat.contracts.check_conservation` takes. Splitting, retrying,
-    saving and loading must keep a ledger conserved against these."""
-    out: dict = {}
-    for p in partitions:
-        if p.split_from is None:
-            out.setdefault(p.target, []).append((p.path, p.codes))
-    return out
-
-
 # --------------------------------------------------------------------------
 # Splitting
 # --------------------------------------------------------------------------
 
 
 def _inherit(partition: Partition, bases: Sequence, width: int) -> tuple:
-    """(excluding, asserted) of a child whose bases are ``bases``: the
-    parent's exclusions that fall inside them (as the part inside), and the
-    parent's assertions that lie inside them without being one of them."""
-    excl = PatternIndex((pad(e, width), None) for e in partition.excluding)
-    out_e = set()
-    for b in bases:
-        for e, _ in excl.intersecting(b):
-            out_e.add(pattern_intersection(e, b))
-    out_a = set()
-    for a in partition.asserted:
-        a = pad(a, width)
-        if any(pattern_contains(b, a) and a != b for b in bases):
-            out_a.add(a)
-    return tuple(out_e), tuple(out_a)
+    """(excluding, asserted) of a child whose bases are ``bases``, by the
+    rule the checker applies (:func:`~cendat.contracts.ledger_rules.inherited`)."""
+    return inherited(tuple(pad(e, width) for e in partition.excluding), tuple(pad(a, width) for a in partition.asserted), bases)
 
 
 def split_explicit(partition: Partition, groups: Sequence[Sequence[str]]) -> tuple:
@@ -176,8 +154,10 @@ def split_explicit(partition: Partition, groups: Sequence[Sequence[str]]) -> tup
     if set(flat) != set(partition.codes):
         raise ValueError(f"the groups of a split add up to the codes of {partition.id}")
     children = []
+    values = tuple(c for _, c in partition.path)
+    width = len(values) + 1
     for k, codes in enumerate(groups, start=1):
-        mine = set(codes)
+        excl, asserted = _inherit(partition, tuple(values + (c,) for c in codes), width)
         children.append(
             Partition(
                 id=child_partition_id(partition.id, k),
@@ -185,8 +165,8 @@ def split_explicit(partition: Partition, groups: Sequence[Sequence[str]]) -> tup
                 clauses=partition.clauses,
                 path=partition.path,
                 codes=codes,
-                asserted=tuple(a for a in partition.asserted if a[-1] in mine),
-                excluding=tuple(e for e in partition.excluding if e[-1] in mine),
+                asserted=asserted,
+                excluding=excl,
                 split_from=partition.id,
                 state=partition.state,
                 reason=partition.reason,
@@ -249,14 +229,15 @@ def split_wildcard(partition: Partition, carve: Sequence[Any]) -> tuple:
             raise ValueError(f"{item!r} is carved twice or overlaps another carved pattern")
         seen.add(q, None)
         patterns.append(q)
+    r_excl, r_asserted = remainder_of(partition.excluding, partition.asserted, patterns)
     remainder = Partition(
         id=child_partition_id(partition.id, 1),
         target=partition.target,
         clauses=partition.clauses,
         path=partition.path,
         codes=ALL,
-        asserted=tuple(a for a in partition.asserted if not seen.any_superset(a)),
-        excluding=tuple(partition.excluding) + tuple(patterns),
+        asserted=r_asserted,
+        excluding=r_excl,
         split_from=partition.id,
         state="resolved",
     )
@@ -285,63 +266,47 @@ _NOT_LISTED = Issue(code="failure.not_attempted", message="This branch must be l
 def split_refined(partition: Partition, lookup: WorkRecord) -> tuple:
     """Refine a partition on the authority of a recorded lookup.
 
-    ``lookup`` must be an answered lookup made for this partition, listing
-    the level at its first wildcard parent position under its explicit path
-    above it; its ``found`` codes are the only codes used. One child per
-    code found (less the codes excluded there entirely), each with the
-    partition's target codes, deeper wildcards and deeper codes, and the
-    exclusions and assertions inside it (a target code excluded there
-    entirely is left out of it); then one carved child per assertion whose
-    code there was not found, owed a confirmation. Children
-    whose shape still cannot be requested are ``unresolved`` until listed
-    further. A lookup that leaves nothing returns no children: the branch is
-    empty on its authority.
+    ``lookup`` must be exactly the listing the partition needs
+    (:func:`~cendat.contracts.ledger_rules.listing_found`: a lookup made for
+    it, listing the level at its first wildcard parent position under its
+    explicit path above it) and must have answered with the codes it found,
+    the only codes used. The children are those of
+    :func:`~cendat.contracts.ledger_rules.refinement`, the rule the checker
+    applies: one per code found (less the codes excluded there entirely),
+    with the partition's target codes, deeper wildcards and deeper codes,
+    the exclusions inside it and the assertions spread over it; an
+    assertion piece with an explicit code below a wildcard carved into a
+    child of its own; one carved child per assertion whose code there was
+    not found, owed a confirmation. Children whose shape still cannot be
+    requested are ``unresolved`` until listed further. A lookup that found
+    nothing gives only the carved children of the codes the partition
+    asserts there (each owed a confirmation); one that leaves nothing at
+    all returns no children: the branch is empty on its authority.
     """
     if not isinstance(lookup, WorkRecord):
         raise TypeError("a refinement is made from the lookup's work record")
     w = lookup.work
-    if w.kind != "lookup" or lookup.state != "answered" or not lookup.found:
-        raise ValueError(f"{w.id} is not an answered lookup with the codes it found")
-    if partition.id not in w.partitions:
-        raise ValueError(f"{w.id} was not made for {partition.id}")
-    values = tuple(c for _, c in partition.path)
-    k = next((i for i, v in enumerate(values) if v is ALL), len(values))
+    if w.kind != "lookup" or lookup.state not in ("answered", "empty"):
+        raise ValueError(f"{w.id} is not a lookup that answered")
     if w.request is None or w.request.for_ is None or w.request.for_[1] is not ALL:
         raise ValueError(f"{w.id} does not list a level")
+    values = tuple(c for _, c in partition.path)
+    k = next((i for i, v in enumerate(values) if v is ALL), len(values))
     level = w.request.for_[0]
-    if k < len(values) and partition.path[k][0] != level:
-        raise ValueError(f"{w.id} lists {level!r}, not the first wildcard position of {partition.id}")
-    if any(name == level for name, _ in partition.path[:k]):
-        raise ValueError(f"{level!r} is already explicit in {partition.id}")
-    if tuple(w.expects.path) != tuple(partition.path[:k]):
-        raise ValueError(f"{w.id} was not made under the path of {partition.id}")
     if k == len(values) and partition.codes is not ALL:
         raise ValueError(f"{partition.id} names explicit codes under an explicit path; it has nothing to list")
     names = partition.names if k < len(values) else partition.names + (level,)
+    found = listing_found(partition, lookup, names=names)
+    if found is None:
+        raise ValueError(f"{w.id} {listing_problem(partition, lookup, names=names)} of {partition.id}")
     width = len(names) + 1
     bases = tuple(pad(b, width) for b in partition.bases())
-    excluded = PatternIndex((pad(e, width), None) for e in partition.excluding)
-    found = set(lookup.found)
-    drafts: list = []
-    for code in sorted(found):
-        kids = tuple(b[:k] + (code,) + b[k + 1:] for b in bases if not excluded.any_superset(b[:k] + (code,) + b[k + 1:]))
-        if not kids:
-            continue  # excluded there entirely: it is covered elsewhere
-        drafts.append((kids, partition.codes if partition.codes is ALL else tuple(b[-1] for b in kids)))
-    asserted = [pad(a, width) for a in partition.asserted]
-    unfound = [a for a in asserted if a[k] is not ALL and a[k] not in found and not excluded.any_superset(a)]
-    for a in outermost(sorted(unfound, key=lambda x: tuple(code_sort_key(c) for c in x))):
-        drafts.append(((a,), ALL if a[-1] is ALL else (a[-1],)))
-    widened = Partition(
-        id=partition.id, target=partition.target, clauses=partition.clauses,
-        path=tuple(zip(names, bases[0][:-1])), codes=partition.codes,
-        asserted=tuple(asserted), excluding=tuple(pad(e, width) for e in partition.excluding),
-        state="unresolved", reason=_NOT_LISTED,
-    )
+    drafts = refinement(bases, tuple(pad(e, width) for e in partition.excluding),
+                        tuple(pad(a, width) for a in partition.asserted), k, found)
     children = []
-    for n, (kids, codes) in enumerate(drafts, start=1):
-        excl, kept = _inherit(widened, kids, width)
+    for n, (kids, excl, kept, _why) in enumerate(drafts, start=1):
         path = tuple(zip(names, kids[0][:-1]))
+        codes = ALL if kids[0][-1] is ALL else tuple(b[-1] for b in kids)
         shape_ok = all(is_prefix_pattern(b) for b in kids)
         children.append(
             Partition(
@@ -383,139 +348,6 @@ class GeometryFacts:
     rows_without: Optional[int] = None
     missing_geoids: tuple = ()
     kind: Optional[str] = None
-
-
-def _unresolved_kind(record: WorkRecord) -> str:
-    if record.failure is not None:
-        return record.failure.kind
-    return record.state
-
-
-def _decide(decider: WorkRecord, records: Mapping) -> tuple:
-    """(data outcome, reason, unresolved columns) from the work that decides
-    a leaf."""
-    if decider.work.kind == "join":
-        if decider.state in ("answered", "expanded"):
-            return "answered", None, ()
-        if decider.state == "empty":
-            return "empty", None, ()
-        chunks = [records[d] for d in decider.work.depends_on if d in records]
-        failed = [c for c in chunks if c.state not in ("answered", "empty", "expanded")]
-        if decider.state in ("not_attempted", "cancelled") and failed:
-            arrived = {n for c in chunks if c not in failed for n in c.work.expects.columns}
-            columns = tuple(dict.fromkeys(n for c in failed for n in c.work.expects.columns if n not in arrived))
-            return "unresolved", _unresolved_kind(failed[0]), columns
-        return "unresolved", _unresolved_kind(decider), ()
-    if decider.state in ("answered", "expanded"):
-        return "answered", None, ()
-    if decider.state == "empty":
-        return "empty", None, ()
-    return "unresolved", _unresolved_kind(decider), ()
-
-
-def _lists_first_wildcard(record: WorkRecord, p: Partition) -> bool:
-    values = tuple(c for _, c in p.path)
-    k = next((i for i, v in enumerate(values) if v is ALL), len(values))
-    request = record.work.request
-    if request is None or request.for_ is None:
-        return False
-    return tuple(record.work.expects.path) == tuple(p.path[:k]) and (k == len(values) or p.path[k][0] == request.for_[0])
-
-
-def _reason_of(partition: Partition) -> str:
-    code = partition.reason.code if partition.reason is not None else "not_attempted"
-    return code[len("failure."):] if code.startswith("failure.") else code
-
-
-@dataclass(frozen=True)
-class LeafDecision:
-    """How a leaf's data outcome was decided: the outcome, its reason, the
-    columns still missing, and the work whose reply holds its rows."""
-
-    data: str
-    reason: Optional[str] = None
-    columns: tuple = ()
-    settled_by: Optional[str] = None
-
-
-def decide_leaves(partitions: Iterable[Partition], work: Iterable[WorkRecord]) -> dict:
-    """Each leaf's :class:`LeafDecision`, by id.
-
-    A leaf is decided by its own current work: the latest run's data or
-    confirmation item, or that run's join when its data came in chunks.
-    Without data work of its own, a branch that waits for a lookup (not
-    ``resolved``) is decided by its latest lookup when that did not answer
-    (or answered and left it nothing); a leaf whose shape could be asked for
-    but which the engine listed anyway is empty when that listing left
-    nothing of it (:func:`~cendat.contracts.ledger_rules.listing_leaves_nothing`).
-    A leaf made when its parent's
-    reply arrived without some codes is the one child left without work of
-    its own: that reply settled it. A sibling's work, or an older run's,
-    never decides a leaf. Otherwise the state the resolver gave it.
-    """
-    ordered = ledger_order(partitions)
-    by_id = {p.id: p for p in ordered}
-    split = parents_of(ordered)
-    work = tuple(work)
-    records = {r.work.id: r for r in work}
-    order = run_order(work)
-    data: dict = {}
-    looked: dict = {}
-    for r in work:
-        if r.work.kind in DATA_KINDS and len(r.work.partitions) == 1:
-            data.setdefault(r.work.partitions[0], []).append(r)
-        elif r.work.kind == "lookup":
-            for pid in r.work.partitions:
-                looked.setdefault(pid, []).append(r)
-    children: dict = {}
-    for p in ordered:
-        if p.split_from is not None:
-            children.setdefault(p.split_from, []).append(p.id)
-    out: dict = {}
-    names_of: dict = {}
-    for p in ordered:
-        if p.id in split:
-            continue
-        own = data.get(p.id)
-        decider = deciding_work(own, order)[0] if own else None
-        if decider is not None:
-            d, reason, columns = _decide(decider, records)
-            out[p.id] = LeafDecision(d, reason, columns, decider.work.id if d == "answered" else None)
-            continue
-        lookups = looked.get(p.id)
-        if lookups and p.state == "resolved":
-            # A requestable leaf is decided by data work, unless the engine
-            # had to list it (the API would not take its wildcard) and the
-            # listing left nothing of it.
-            names = names_of.setdefault(p.target, target_names([q for q in ordered if q.target == p.target]))
-            if isinstance(names, tuple) and listing_leaves_nothing(p, lookups[-1], names=names):
-                out[p.id] = LeafDecision("empty")
-                continue
-            lookups = None
-        if lookups:
-            latest = lookups[-1]
-            if latest.state != "answered":
-                d, reason, columns = _decide(latest, records)
-                out[p.id] = LeafDecision(d, reason, ())
-                continue
-            if _lists_first_wildcard(latest, p):
-                out[p.id] = LeafDecision("empty")  # listed, and nothing of it was left
-                continue
-        parent = p.split_from
-        if parent is not None and parent in by_id:
-            pdec = deciding_work(data.get(parent, ()), order)[0] if data.get(parent) else None
-            if pdec is not None and pdec.state == "expanded":
-                idle = [k for k in children.get(parent, ()) if k not in data and k not in looked]
-                if idle == [p.id]:
-                    out[p.id] = LeafDecision("answered", None, (), pdec.work.id)
-                    continue
-        if p.state == "empty":
-            out[p.id] = LeafDecision("empty")
-        elif p.state == "unresolved":
-            out[p.id] = LeafDecision("unresolved", _reason_of(p))
-        else:
-            out[p.id] = LeafDecision("unresolved", "not_attempted")
-    return out
 
 
 def derive_partitions(
@@ -615,6 +447,37 @@ def build_coverage(
     )
 
 
+def derive_coverage(owed: Obligations, partitions: Iterable[Partition], work: Iterable[WorkRecord], *,
+                    rows: Optional[Mapping[str, int]] = None, geometry: Optional[Mapping[str, GeometryFacts]] = None,
+                    broken: Optional[Mapping[str, str]] = None) -> Coverage:
+    """The one way a publishable coverage is built: what the query owes
+    (``owed``, :func:`~cendat.contracts.obligations`), the ledger of
+    validated splits and the work records, and the facts of the data held
+    (rows per leaf, boundary facts, leaves set aside). Raises
+    ``ValueError`` when the ledger is not what the query owes
+    (:func:`~cendat.contracts.obligation_problems`). An engine builds the
+    coverage it publishes this way; the loader rebuilds a saved one this
+    way and compares."""
+    partitions = tuple(partitions)
+    work = tuple(work)
+    problems = obligation_problems(owed, partitions, work)
+    if problems:
+        raise ValueError("the ledger is not what the query owes: " + "; ".join(problems[:3]))
+    return build_coverage(owed.intents, partitions, work, rows=rows, geometry=geometry, broken=broken)
+
+
+def owed_by(result: Any) -> Optional[Obligations]:
+    """What a result's query owes, computed from its resolution evidence, or
+    None when it has none or the evidence cannot give it."""
+    resolution = getattr(result, "resolution", None)
+    if not isinstance(resolution, Resolution):
+        return None
+    try:
+        return obligations(result.query, resolution)
+    except (ObligationError, CendatError):
+        return None
+
+
 # --------------------------------------------------------------------------
 # Retry
 # --------------------------------------------------------------------------
@@ -660,8 +523,6 @@ class RetryNeeds:
       cannot be requested as it is, so their branch is listed again first
       and refined (:func:`split_refined`) into the children the retry then
       fetches;
-    * ``rejoin``: those of ``data`` whose chunks partly arrived; only the
-      missing chunks are requested, then joined with the kept fragments;
     * ``geometry``: leaves whose data is answered and whose boundaries are
       requested again;
     * ``left``: ``(id, reason)`` of unresolved leaves that trying again
@@ -672,7 +533,6 @@ class RetryNeeds:
 
     data: tuple = ()
     relookup: tuple = ()
-    rejoin: tuple = ()
     geometry: tuple = ()
     left: tuple = ()
     excluded: tuple = ()
@@ -720,11 +580,64 @@ def _selector_leaves(coverage: Coverage, selector: RetrySelector) -> Optional[se
     return chosen
 
 
+def _column_key(c: Any) -> tuple:
+    return (c.name, c.occurrence, c.role, c.declared_type, c.attribute_of, c.added_for)
+
+
+def unaccepted_claims(coverage: Coverage, query: Any, held: Sequence, live: Sequence) -> dict:
+    """The settled leaves of ``coverage`` whose claims a retry does not
+    accept, by id, with the reason: a retry re-makes its plan from the
+    query with the live catalog's columns (``live``, per target) and
+    accepts a leaf answered or confirmed empty only where the claim
+    matches that plan exactly: the set's columns (``held``, per target) are
+    the live ones, and the work that decided the leaf asked for the
+    columns the live catalog gives, in order (a join: its chunks asked for
+    none other). A leaf empty on a listing's authority, or as the resolver
+    made it, is owed by the query's computed obligations and is accepted.
+    A retry with any claim not accepted is refused: it would be another
+    retrieval, not a retry."""
+    partitions = [pc.partition for pc in coverage.partitions]
+    decisions = decide_leaves(partitions, coverage.work)
+    records = {r.work.id: r for r in coverage.work}
+    out: dict = {}
+    for pc in coverage.partitions:
+        if not pc.is_leaf or pc.data not in ("answered", "empty"):
+            continue
+        t = pc.partition.target
+        columns = live[t] if t < len(live) else None
+        if columns is None:
+            out[pc.id] = "the query's columns are not known now"
+            continue
+        names = tuple(c.name for c in columns)
+        mine = held[t] if t < len(held) else None
+        if mine is not None and [_column_key(c) for c in mine] != [_column_key(c) for c in columns]:
+            out[pc.id] = "the catalog gives the target other columns now"
+            continue
+        d = decisions.get(pc.id)
+        if d is None or d.data != pc.data:
+            out[pc.id] = "its work does not decide it so"
+            continue
+        if d.work is None or records[d.work].work.kind == "lookup":
+            continue
+        w = records[d.work].work
+        if tuple(w.expects.columns) != names:
+            out[pc.id] = f"{w.id} asked for other columns than the query asks for now"
+            continue
+        if w.kind == "join":
+            get = set(names)
+            chunks = [records.get(x) for x in w.depends_on]
+            if any(c is None or not set(c.work.expects.columns) <= get for c in chunks):
+                out[pc.id] = f"a chunk joined by {w.id} asked for other columns than the query asks for now"
+    return out
+
+
 def retry_needs(coverage: Coverage, selector: RetrySelector = RetrySelector(), *, key_replaced: bool = True) -> RetryNeeds:
     """What a retry of a result with this coverage must do for ``selector``.
 
     Partitions already answered or confirmed empty are never requested
-    again. Unresolved leaves that trying again cannot help, by
+    again (an engine refuses the retry when the plan re-made from the query
+    does not accept their claims, :func:`unaccepted_claims`). Unresolved
+    leaves that trying again cannot help, by
     :func:`~cendat.contracts.retry.retry_eligibility` (``no``, and
     ``after_new_key`` unless the key has been replaced since), are
     ``left``, with the reason. ``selector.what`` narrows the kind of
@@ -736,7 +649,7 @@ def retry_needs(coverage: Coverage, selector: RetrySelector = RetrySelector(), *
         raise TypeError("retry_needs takes a RetrySelector")
     chosen = _selector_leaves(coverage, selector)
     answers = {p.partition: p for p in retry_eligibility(coverage).partitions}
-    data, relookup, rejoin, geometry, left, excluded, carried = [], [], [], [], [], [], []
+    data, relookup, geometry, left, excluded, carried = [], [], [], [], [], []
     for pc in coverage.partitions:
         if not pc.is_leaf:
             continue
@@ -756,8 +669,6 @@ def retry_needs(coverage: Coverage, selector: RetrySelector = RetrySelector(), *
                 data.append(pc.id)
                 if pc.reason == "lookup_failed" or not pc.partition.requestable:
                     relookup.append(pc.id)
-                elif pc.columns_unresolved:
-                    rejoin.append(pc.id)
             else:
                 excluded.append(pc.id)
         elif selector.what in ("all", "geometry"):
@@ -767,7 +678,6 @@ def retry_needs(coverage: Coverage, selector: RetrySelector = RetrySelector(), *
     return RetryNeeds(
         data=tuple(data),
         relookup=tuple(relookup),
-        rejoin=tuple(rejoin),
         geometry=tuple(geometry),
         left=tuple(left),
         excluded=tuple(excluded),
@@ -787,40 +697,165 @@ def _column(columns: Sequence, name: str, role: Optional[str] = None) -> Optiona
     return None
 
 
+def geometry_facts(intents: Sequence[Intent], partitions: Iterable[Partition], records: Sequence[WorkRecord],
+                   segments: Mapping[str, Sequence], features: Mapping[int, Any], geoid_columns: Mapping[int, Optional[int]],
+                   available: Any = None) -> dict:
+    """What reconciling each leaf's stored rows with the boundaries held
+    found (:class:`GeometryFacts`), by leaf id, for the leaves of targets
+    that owe boundaries and hold rows: the one rule an engine uses to build
+    its coverage and a check uses to repeat it.
+
+    ``segments`` gives each leaf's stored segments, ``features`` each
+    target's features by identifier (anything with ``in``), and
+    ``geoid_columns`` the index of each target's identifier column (None:
+    no row can be matched). ``available(target)`` says whether boundaries
+    are available for the target at all (else every row lacks one, kind
+    ``geometry_unsupported``). A row lacks a boundary when its identifier
+    is null or no feature has it, whatever fetched the feature; the latest
+    boundary work for the leaf or the partition it was split from gives the
+    reason when the work did not answer (``not_attempted`` when there is
+    none)."""
+    available = available or (lambda t: True)
+    owed = {i.target for i in intents if i.geometry}
+    ordered = ledger_order(partitions)
+    by_id = {p.id: p for p in ordered}
+    latest: dict = {}
+    for r in records:
+        if r.work.kind.startswith("geometry"):
+            for pid in r.work.partitions:
+                if pid not in latest or int(r.work.id[1:]) > int(latest[pid].work.id[1:]):
+                    latest[pid] = r
+    facts = {}
+    for leaf in leaves(ordered):
+        mine = segments.get(leaf.id, ())
+        if leaf.target not in owed or not sum(s.n_rows for s in mine):
+            continue
+        if not available(leaf.target):
+            facts[leaf.id] = GeometryFacts(kind="geometry_unsupported")
+            continue
+        g = None
+        node: Optional[str] = leaf.id
+        while node is not None and node in by_id:
+            if node in latest:
+                g = latest[node]
+                break
+            node = by_id[node].split_from
+        kind = None
+        if g is None:
+            kind = "not_attempted"
+        elif g.state not in ("answered", "empty"):
+            kind = g.failure.kind if g.failure else g.state
+        held = features.get(leaf.target) or {}
+        gcol = geoid_columns.get(leaf.target)
+        missing = []
+        for seg in mine:
+            ids = seg.columns[gcol].cells(0, seg.n_rows) if gcol is not None else [None] * seg.n_rows
+            missing.extend(x for x in ids if x is None or x not in held)
+        facts[leaf.id] = GeometryFacts(rows_without=len(missing), missing_geoids=tuple(x for x in missing if x is not None), kind=kind)
+    return facts
+
+
+def ledger_problems(result: Any) -> tuple:
+    """Whether a result's ledger is what its query owes: the intents are the
+    query's (:func:`~cendat.contracts.intents_for`), and the ledger and its
+    work agree with :func:`~cendat.contracts.obligations` computed from the
+    query and the result's resolution evidence
+    (:func:`~cendat.contracts.obligation_problems`). One message per
+    problem, empty when they agree; a result without resolution evidence
+    cannot be checked, and says so."""
+    resolution = getattr(result, "resolution", None)
+    if not isinstance(resolution, Resolution):
+        return ("the result keeps no resolution evidence, so what its query owes cannot be computed",)
+    coverage = result.coverage
+    try:
+        owed = obligations(result.query, resolution)
+    except (ObligationError, CendatError) as exc:
+        return (f"what the query owes cannot be computed from the result's evidence: {exc}",)
+    out = []
+    if tuple(coverage.intents) != tuple(owed.intents):
+        out.append(f"the result's intents {[i.to_json() for i in coverage.intents][:3]} are not its query's "
+                   f"{[i.to_json() for i in owed.intents][:3]}")
+    out.extend(obligation_problems(owed, coverage.partitions, coverage.work))
+    return tuple(bounded(out, MAX_PROBLEMS))
+
+
+def result_problems(result: Any) -> tuple:
+    """Everything that makes a result other than what its query owes and its
+    evidence shows: :func:`ledger_problems` (as ``(None, message)``) and
+    :func:`rows_problems`."""
+    return tuple((None, m) for m in ledger_problems(result)) + rows_problems(result)
+
+
 def rows_problems(result: Any) -> tuple:
     """Whether a result's stored rows, fragments and boundaries agree with
     its coverage: ``(partition id or None, problem)`` for each disagreement,
-    empty when they agree.
+    empty when they agree. The whole check reads the result's storage under
+    its read guard, so closing the result meanwhile cannot release it.
 
-    An answered leaf has rows, all from the reply that settled it; with
-    explicit codes its rows hold exactly those codes under its path, and a
-    wildcard leaf's rows lie inside its extent and include every code
-    asserted of it; an empty or unresolved leaf, and a split partition, has
-    no rows; each leaf's row count is the ledger's; a set's rows are its
-    leaves' rows; fragments belong to unresolved leaves and to work that
-    served them; boundaries are held exactly where they are owed, and every
-    row of a leaf whose geometry is answered has its feature.
+    * every outcome in the coverage is the one the shared derivation gives
+      (:func:`derive_partitions`) from the ledger, the work, the rows held
+      and the boundaries held (:func:`geometry_facts`): data outcome,
+      reason, row and boundary counts, the identifiers lacking one;
+    * every leaf holds the rows its ledger says, an empty or unresolved
+      leaf none; an answered leaf's rows all come from the reply that
+      settled it, and that reply's row count is theirs;
+    * with explicit codes a leaf's rows hold exactly those codes under its
+      path; a wildcard leaf's rows lie inside its extent and include every
+      code asserted of it; an answered leaf asserts nothing its reply could
+      not show; where the target's rows are one per place, no place is held
+      twice in one leaf;
+    * a set's rows are its leaves' rows, in ledger order; its columns are
+      those its query asks for (:func:`~cendat.contracts.column_problems`)
+      and every cell of a column read as a number is one;
+    * a fragment belongs to an unresolved leaf, comes from a chunk on
+      record that succeeded for that leaf, has exactly that chunk's columns
+      in order with the roles their names imply, and its rows lie inside
+      the leaf;
+    * boundaries are held exactly where they are owed.
     """
+    guard = getattr(result, "_reading", None)
+    if guard is None:
+        return _rows_problems(result)
+    with guard():
+        return _rows_problems(result)
+
+
+def _rows_problems(result: Any) -> tuple:
     coverage = result.coverage
     out: list = []
+    resolution = getattr(result, "resolution", None)
+    unique = resolution.unique if isinstance(resolution, Resolution) else (lambda t: False)
+    available = resolution.boundaries if isinstance(resolution, Resolution) else (lambda t: True)
     by_id = {pc.id: pc for pc in coverage.partitions}
     partitions = [pc.partition for pc in coverage.partitions]
-    decisions = decide_leaves(partitions, coverage.work)
-    served: dict = {}
-    for r in coverage.work:
-        for pid in r.work.partitions:
-            served.setdefault(pid, set()).add(r.work.id)
-    owed = {i.target: i.geometry for i in coverage.intents}
+    work = tuple(coverage.work)
+    records = {r.work.id: r for r in work}
+    decisions = decide_leaves(partitions, work)
+    owed = owed_by(result)
+    owes_geometry = {i.target: i.geometry for i in coverage.intents}
     names_of: dict = {}
-    for pc in coverage.partitions:
-        names_of.setdefault(pc.partition.target, []).append(pc.partition)
+    for p in partitions:
+        names_of.setdefault(p.target, []).append(p)
     names_of = {t: max((p.names for p in ps), key=len) for t, ps in names_of.items()}
+    order = {p.id: k for k, p in enumerate(leaves(partitions))}
+    stored_segments: dict = {}
+    features: dict = {}
+    geoid_columns: dict = {}
     for i, s in enumerate(result.sets):
+        if i >= len(result.query.targets):
+            out.append((None, f"set {i} answers no target of the query"))
+            continue
         target = result.query.targets[i]
-        leaves = [pc for pc in coverage.partitions if pc.partition.target == i and pc.is_leaf]
+        own_leaves = [pc for pc in coverage.partitions if pc.partition.target == i and pc.is_leaf]
         segs: dict = {}
+        last = -1
         for seg in s.segments:
             segs.setdefault(seg.partition, []).append(seg)
+            k = order.get(seg.partition, -1)
+            if k < last:
+                out.append((None, f"set {i}: the rows of {seg.partition} come after rows of a partition later in the ledger"))
+            last = max(last, k)
+        stored_segments.update(segs)
         for pid in segs:
             pc = by_id.get(pid)
             if pc is None or pc.partition.target != i:
@@ -829,86 +864,187 @@ def rows_problems(result: Any) -> tuple:
                 out.append((pid, f"partition {pid} is split but holds rows of its own"))
         total = 0
         columns = s.columns or ()
-        hierarchy = target.level.hierarchy
-        geo = [_column(columns, n, "geography") for n in hierarchy]
+        geo = [_column(columns, n, "geography") for n in target.level.hierarchy]
         geoid = _column(columns, "GEO_ID", "geoid")
-        features = s.geometry
+        geoid_columns[i] = geoid
+        held = s.geometry
+        if held is not None:
+            features[i] = _FeatureIds(held)
         if s.columns is None and segs:
             out.append((None, f"set {i} holds rows but its columns were never learned"))
             continue
-        if owed.get(i, False) and s.columns is not None and features is None:
+        owed_columns = owed.columns[i] if owed is not None and i < len(owed.columns) else None
+        for m in column_problems(result.query, i, s.columns, owed_columns):
+            out.append((None, m))
+        out.extend((None, m) for m in _type_problems(i, s.columns, s.segments))
+        if owes_geometry.get(i, False) and s.columns is not None and held is None:
             out.append((None, f"set {i} owes boundaries but holds none"))
-        if not owed.get(i, False) and features is not None:
+        if not owes_geometry.get(i, False) and held is not None:
             out.append((None, f"set {i} holds boundaries the query did not ask for"))
         width = len(names_of.get(i, ())) + 1
-        for pc in leaves:
+        for pc in own_leaves:
             p = pc.partition
             mine = segs.get(p.id, [])
             n = sum(seg.n_rows for seg in mine)
             total += n
-            decision = decisions.get(p.id)
+            if n != pc.rows:
+                out.append((p.id, f"partition {p.id} holds {n} row(s), but the ledger says {pc.rows}"))
             if pc.data in ("empty", "unresolved"):
                 if mine:
                     out.append((p.id, f"partition {p.id} is {pc.data} but holds {n} row(s)"))
                 continue
-            if n != pc.rows:
-                out.append((p.id, f"partition {p.id} holds {n} row(s), but the ledger says {pc.rows}"))
             if n == 0:
                 out.append((p.id, f"partition {p.id} is answered but holds no rows"))
                 continue
+            decision = decisions.get(p.id)
             settled_by = decision.settled_by if decision is not None else None
-            for seg in mine:
-                if seg.work != settled_by:
-                    out.append((p.id, f"partition {p.id} holds rows from {seg.work}, not from {settled_by}, the reply that settled it"))
-                    break
+            if any(seg.work != settled_by for seg in mine):
+                stray = next(seg.work for seg in mine if seg.work != settled_by)
+                out.append((p.id, f"partition {p.id} holds rows from {stray}, not from {settled_by}, the reply that settled it"))
+            elif settled_by in records and records[settled_by].rows is not None and records[settled_by].rows != n:
+                out.append((p.id, f"partition {p.id} holds {n} row(s), but {settled_by}, the reply that settled it, counted {records[settled_by].rows}"))
+            if any(not is_prefix_pattern(pad(a, width)) for a in p.asserted):
+                out.append((p.id, f"partition {p.id} is answered but asserts a code below a wildcard, which its reply cannot show"))
             if any(j is None for j in geo):
                 out.append((p.id, f"set {i} lacks the geography columns to place the rows of {p.id}"))
                 continue
-            problem = _rows_in_extent(p, mine, geo, width)
+            problem = _rows_in_extent(p, mine, geo, width, unique=unique(i))
             if problem is not None:
                 out.append((p.id, problem))
-            if pc.geometry == "answered" and features is not None and geoid is not None:
-                for seg in mine:
-                    ids = seg.columns[geoid].cells(0, seg.n_rows)
-                    lacking = sum(1 for g in ids if g is None or features.feature(g) is None)
-                    if lacking:
-                        out.append((p.id, f"partition {p.id} has answered geometry, but {lacking} of its rows have no boundary"))
-                        break
+            if pc.geometry == "answered" and held is not None and geoid is not None:
+                ids = [g for seg in mine for g in seg.columns[geoid].cells(0, seg.n_rows)]
+                lacking = sum(1 for g in ids if g is None or held.feature(g) is None)
+                if lacking:
+                    out.append((p.id, f"partition {p.id} has answered geometry, but {lacking} of its rows have no boundary"))
         if total != s.n_rows:
             out.append((None, f"set {i} holds {s.n_rows} row(s), but its leaves hold {total}"))
         for f in s.fragments:
-            pc = by_id.get(f.partition)
-            if pc is None or not pc.is_leaf or pc.partition.target != i or pc.data != "unresolved":
-                out.append((f.partition if pc is not None else None, f"fragment {f.id} belongs to {f.partition}, which is not an unresolved leaf of set {i}"))
-            elif f.work_id not in served.get(f.partition, ()):
-                out.append((f.partition, f"fragment {f.id} comes from {f.work_id}, which did not serve {f.partition}"))
+            out.extend(_fragment_problems(f, i, target, by_id, records, decisions, names_of, unique(i)))
     for pc in coverage.partitions:
         if pc.partition.target >= len(result.sets):
             out.append((pc.id, f"partition {pc.id} belongs to target {pc.partition.target}, which has no set"))
-    return tuple(out)
+    # Every outcome is the one the shared derivation gives.
+    rows = {pid: sum(seg.n_rows for seg in segs) for pid, segs in stored_segments.items()}
+    facts = geometry_facts(coverage.intents, partitions, work, stored_segments, features, geoid_columns, available)
+    broken = {pc.id: "exception" for pc in coverage.partitions
+              if pc.is_leaf and pc.data == "unresolved" and pc.reason == "exception" and decisions.get(pc.id) is not None
+              and decisions[pc.id].data != "unresolved"}
+    try:
+        if owed is not None:
+            derived = derive_coverage(owed, partitions, work, rows=rows, geometry=facts, broken=broken).partitions
+        else:
+            derived = derive_partitions(coverage.intents, partitions, work, rows=rows, geometry=facts, broken=broken)
+    except ValueError as exc:
+        out.append((None, f"the coverage's outcomes cannot be derived: {exc}"))
+        derived = ()
+    if derived and tuple(pc.partition.id for pc in derived) != tuple(pc.id for pc in coverage.partitions):
+        out.append((None, "the coverage's partitions are not in ledger order"))
+    else:
+        by_derived = {pc.id: pc for pc in derived}
+        differ = [pc.id for pc in coverage.partitions if pc.id in by_derived and by_derived[pc.id] != pc]
+        for pid in differ[:5]:
+            a, b = by_id[pid], by_derived[pid]
+            out.append((pid, f"partition {pid}'s outcome is not the one its work and rows give: data {a.data}/{b.data}, "
+                             f"geometry {a.geometry}/{b.geometry}, reason {a.reason}/{b.reason}, rows {a.rows}/{b.rows}, "
+                             f"without boundaries {a.rows_without_geometry}/{b.rows_without_geometry}"))
+        if len(differ) > 5:
+            out.append((None, f"and {len(differ) - 5} more partitions whose outcome is not the one their work and rows give"))
+    return tuple(out[:MAX_PROBLEMS])
 
 
-def _rows_in_extent(p: Partition, segments: Sequence, geo: Sequence, width: int) -> Optional[str]:
-    bases = [pad(b, width) for b in p.bases()]
+class _FeatureIds:
+    """The identifiers a set holds boundaries for, as ``in`` asks."""
+
+    __slots__ = ("geometry",)
+
+    def __init__(self, geometry: Any) -> None:
+        self.geometry = geometry
+
+    def __contains__(self, geoid: Any) -> bool:
+        return isinstance(geoid, str) and self.geometry.feature(geoid) is not None
+
+
+_IMPLIED = {"GEO_ID": "geoid", "NAME": "name"}
+
+
+def _type_problems(i: int, columns: Optional[Sequence], segments: Sequence) -> list:
+    """A column read as a number whose cells are not all numbers."""
+    out = []
+    for c in columns or ():
+        if c.effective_type == "string":
+            continue
+        if c.role != "measure" or c.effective_type != c.declared_type:
+            out.append(f"set {i}: column {c.name} is read as {c.effective_type}, which only a measure declared so may be")
+            continue
+        bad = sum(seg.type_errors(c.index, c.effective_type) for seg in segments)
+        if bad:
+            out.append(f"set {i}: column {c.name} is read as {c.effective_type}, but {bad} of its cells are not")
+    return out
+
+
+def _fragment_problems(f: Any, i: int, target: Any, by_id: Mapping, records: Mapping, decisions: Mapping, names_of: Mapping,
+                       unique: bool) -> list:
+    pc = by_id.get(f.partition)
+    if pc is None or not pc.is_leaf or pc.partition.target != i or pc.data != "unresolved":
+        return [(f.partition if pc is not None else None, f"fragment {f.id} belongs to {f.partition}, which is not an unresolved leaf of set {i}")]
+    chunk = records.get(f.work_id)
+    if f.id != fragment_id(f.work_id):
+        return [(f.partition, f"fragment {f.id} is not named for {f.work_id}, the reply it says it holds")]
+    if (chunk is None or chunk.work.kind != "data" or tuple(chunk.work.partitions) != (f.partition,)
+            or chunk.state not in ("answered", "empty")):
+        return [(f.partition, f"fragment {f.id} comes from {f.work_id}, which is not a chunk on record that succeeded for {f.partition}")]
+    names = tuple(c.name for c in f.columns)
+    if names != tuple(chunk.work.expects.columns):
+        return [(f.partition, f"fragment {f.id} has columns {list(names)[:6]}, not {list(chunk.work.expects.columns)[:6]}, "
+                              f"those of {f.work_id} in order")]
+    geography = set(target.level.hierarchy)
+    for c in f.columns:
+        role = "geography" if c.name in geography else _IMPLIED.get(c.name, "measure")
+        if c.role != role or c.index != names.index(c.name):
+            return [(f.partition, f"fragment {f.id}: column {c.name} is numbered or marked other than its place and name say")]
+    if chunk.rows is not None and chunk.rows != f.n_rows:
+        return [(f.partition, f"fragment {f.id} holds {f.n_rows} row(s), but {f.work_id} counted {chunk.rows}")]
+    geo = [names.index(n) if n in names else None for n in target.level.hierarchy]
+    if any(j is None for j in geo):
+        return [(f.partition, f"fragment {f.id} lacks the geography columns to place its rows")]
+    width = len(names_of.get(i, ())) + 1
+    problem = _rows_in_extent(pc.partition, [f.segment], geo, width, unique=unique, complete=False)
+    return [] if problem is None else [(f.partition, f"fragment {f.id}: {problem}")]
+
+
+def _rows_in_extent(p: Partition, segments: Sequence, geo: Sequence, width: int, *, unique: bool = False,
+                    complete: bool = True) -> Optional[str]:
+    """Why the rows of ``segments`` do not fit partition ``p``: a row
+    outside its extent, a place held twice where rows are ``unique``, and
+    (when ``complete``) a code it asks for or asserts that no row holds.
+    Each row costs a few index lookups, whatever the number of codes."""
+    bases = PatternIndex((pad(b, width), None) for b in p.bases())
     excluded = PatternIndex((pad(e, width), None) for e in p.excluding)
     asserted = {pad(a, width) for a in p.asserted}
     asserted_index = PatternIndex((a, None) for a in asserted)
     explicit = p.codes is not ALL
     codes_seen: set = set()
     hit: set = set()
+    places: set = set()
     for seg in segments:
         cells = [seg.columns[j].cells(0, seg.n_rows) for j in geo]
         for point in zip(*cells):
             if any(c is None for c in point):
                 return f"partition {p.id} holds a row without a complete geography"
-            if not any(pattern_contains(b, point) for b in bases) or excluded.any_superset(point):
+            if not bases.any_superset(point) or excluded.any_superset(point):
                 return f"partition {p.id} holds a row outside its extent ({' '.join(point)})"
+            if unique:
+                if point in places:
+                    return f"partition {p.id} holds the place {' '.join(point)} twice, where rows are one per place"
+                places.add(point)
             codes_seen.add(point[-1])
             if asserted and len(hit) < len(asserted):
                 hit.update(a for a, _ in asserted_index.supersets(point))
+    if not complete:
+        return None
     if explicit and codes_seen != set(p.codes):
         lacking = sorted(set(p.codes) - codes_seen)
-        return f"partition {p.id} asks for codes {', '.join(lacking)} but holds no row for them"
+        return f"partition {p.id} asks for codes {', '.join(lacking[:5])} but holds no row for them"
     lacking = sorted(asserted - hit, key=lambda a: tuple(code_sort_key(c) for c in a))
     if lacking:
         return f"partition {p.id} holds no row for its assertion {'/'.join('*' if c is ALL else c for c in lacking[0])}"

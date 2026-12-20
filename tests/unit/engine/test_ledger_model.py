@@ -10,9 +10,29 @@ parents, codes that do not exist), random lookup failures and empty lookups,
 the scope merge builds the roots; then random sequences of splits (missing
 codes, carve-outs, batches, refinements after a retried lookup) and
 outcomes (answers, failures, cancellations, retries in later runs) change
-the ledger. After every step the leaves' extents, enumerated against the
-geography, must equal the brute-force answer to the query with each place
-exactly once, and the conservation checker must agree.
+the ledger. After every step:
+
+* the leaves' extents, enumerated against the geography, equal the
+  brute-force answer to the query with each place exactly once;
+* the stored ledger equals the computation from the query: what
+  :func:`~cendat.contracts.obligations` computes from the query and the
+  listings the resolver recorded, checked by
+  :func:`~cendat.contracts.obligation_problems` (roots, the patterns the
+  clauses name, splits on matched evidence, conservation), before and
+  after the coverage and the evidence are saved as JSON and read back;
+* a result is complete only when a brute-force count of the world says
+  nothing is missing: every place the query asks for that exists is in a
+  leaf answered (whose reply holds the world's places in its extent), and
+  no leaf settled empty holds a place that exists.
+
+Replies are the world's, but a reply may omit a place whose code a clause
+names (omitting any other place of a wildcard is not detectable, and B4
+does not claim it): a leaf is answered
+only when its reply shows every code it asks for and every place pattern
+it asserts (an assertion with a code below a wildcard cannot be shown by
+any reply), and empty only when the reply holds nothing and nothing of its
+extent exists. So a lost obligation shows as a "complete" result without
+a place the world has.
 
 Run with other seeds by setting ``CENDAT_LEDGER_SEED`` (an integer, the
 first seed of the batch); ``CENDAT_LEDGER_CASES`` sets how many.
@@ -22,6 +42,7 @@ from __future__ import annotations
 
 import dataclasses
 import itertools
+import json
 import os
 import random
 
@@ -31,19 +52,32 @@ from cendat.contracts import (
     ALL,
     Attempt,
     Clause,
+    Coverage,
     Expectation,
     FailureRecord,
     Intent,
     LevelRecord,
+    Options,
     PlanLimitError,
+    Query,
     Request,
+    Resolution,
+    ResolutionListing,
+    Target,
+    Variables,
     Work,
     WorkRecord,
     check_conservation,
+    intents_for,
     merge_scope,
+    obligation_problems,
+    obligations,
     work_id,
 )
+from cendat.contracts._json import Reader
+from cendat.contracts.obligations import read_resolution
 from cendat.contracts.ledger_rules import pad
+from cendat.contracts.patterns import is_prefix_pattern
 from cendat.engine import ledger as L
 
 from .helpers import ACS5, COUNTY, TRACT
@@ -159,10 +193,21 @@ class Model:
         self.work = []
         self.records = []  # every record, in the order the runs made them
         self.clauses = self.random_clauses()
+        self.query = Query(targets=(Target(product=ACS5, level=self.record.level, measures=Variables(names=("A",))),),
+                           scope=tuple(c for _, c in self.clauses), options=Options())
         self.points = universe(self.clauses, level)
         self.expected = brute_force(self.clauses, level, self.points)
+        self.world = geography_points(level)
+        names = LEVELS[level].level.hierarchy
+        self.named_places = {p for p in self.world for _, c in self.clauses
+                             if c.where_map.get(names[-1], ALL) is not ALL
+                             and all(c.where_map.get(n, ALL) is ALL or p[i] in c.where_map[n] for i, n in enumerate(names))}
         self.fail_rate = rng.choice([0.0, 0.3, 0.6])
+        self.listings: list = []
+        self.returned: dict = {}  # leaf id -> the places its latest answered reply held
         self.partitions = list(self.resolve())
+        self.resolution = Resolution(wildcards=(self.record.wildcard,), unique_rows=(True,), geometry=(False,),
+                                     listings=tuple(self.listings))
 
     # -- clauses and lookups -------------------------------------------------
 
@@ -230,6 +275,8 @@ class Model:
             state = "failed" if answer is None else "answered" if answer else "empty"
             self.lookups.append(self.lookup_record(level, path, call.partitions or ("p000001",), state, answer or ()))
             self.records.append(self.lookups[-1])
+            self.listings.append(ResolutionListing(target=0, level=call.level, path=call.path, outcome=call.outcome,
+                                                   found=call.found, work=self.lookups[-1].work.id))
         return merged.partitions
 
     # -- the ledger ------------------------------------------------------------
@@ -246,6 +293,34 @@ class Model:
         assert set(seen) == self.expected, f"{where}: leaves cover {sorted(set(seen) ^ self.expected)[:5]} wrongly"
         problems = check_conservation(intended(self.clauses, self.level), self.partitions, work=self.records)
         assert problems == (), f"{where}: {problems}"
+        # The stored ledger is the computation from the query, before and
+        # after it is saved and read back.
+        owed = obligations(self.query, self.resolution)
+        assert owed.intents == intents_for(self.query)
+        problems = obligation_problems(owed, self.partitions, self.records)
+        assert problems == (), f"{where}: {problems}"
+        cov = self.coverage()
+        loaded = Coverage.from_json(json.loads(json.dumps(cov.to_json())))
+        r = Reader()
+        resolution = r.finish(read_resolution(r, json.loads(json.dumps(self.resolution.to_json())), ()))
+        assert loaded == cov and resolution == self.resolution
+        assert obligation_problems(obligations(self.query, resolution), loaded.partitions, loaded.work) == (), where
+        self.check_complete(cov, where)
+
+    def check_complete(self, cov, where):
+        """Complete only when the world says nothing is missing."""
+        if not cov.complete:
+            return
+        held = set()
+        for pc in cov.partitions:
+            if not pc.is_leaf:
+                continue
+            places = extent_points(pc.partition, self.width, self.world)
+            if pc.data == "empty":
+                assert not places, f"{where}: {pc.id} is settled empty but holds {sorted(places)[:3]}"
+            held |= self.returned.get(pc.id, set()) if pc.data == "answered" else set()
+        lacking = (self.expected & self.world) - held
+        assert not lacking, f"{where}: complete, but {sorted(lacking)[:3]} are missing"
 
     def requestable(self, p):
         if not p.requestable:
@@ -355,7 +430,10 @@ class Model:
             self.run = min(self.run + 1, len(RUNS) - 1)
         if any(r.run == RUNS[self.run] and r.work.partitions == (leaf.id,) for r in self.work):
             return
-        state = self.rng.choice(["answered", "empty", "failed", "cancelled"])
+        state = self.rng.choice(["reply", "reply", "failed", "cancelled"])
+        returned = None
+        if state == "reply":
+            state, returned = self.reply(leaf)
         wid = self.new_work_id()
         request = Request(endpoint="data", product=ACS5, get=("B01001_001E",), for_=(self.record.level.name, leaf.codes),
                           in_=tuple((n, ALL if c is ALL else (c,)) for n, c in leaf.path))
@@ -368,11 +446,38 @@ class Model:
                                                                 "cancelled": "cancelled"}[state],
                             kind=None if state in ("answered", "empty") else "server_error"),)
         self.work.append(WorkRecord(work=work, state=state, attempts=attempts, failure=failure, run=RUNS[self.run]))
+        if state == "answered":
+            self.returned[leaf.id] = returned
         self.records.append(self.work[-1])
 
+    def reply(self, leaf):
+        """``(state, places returned)``: the world's places in the leaf's
+        extent, one of them sometimes omitted. Answered when the reply
+        shows every code the leaf asks for and every pattern it asserts
+        (one with a code below a wildcard cannot be shown); empty when it
+        holds nothing and nothing exists there; otherwise not settled (it
+        fails, to be split or retried)."""
+        places = extent_points(leaf, self.width, self.world)
+        returned = set(places)
+        # Only a place whose code a clause names can be shown missing: a
+        # wildcard reply has no independent list beyond what is named.
+        omissible = sorted(p for p in returned if p in self.named_places)
+        if omissible and self.rng.random() < 0.5:
+            returned.discard(self.rng.choice(omissible))
+        if not places:
+            return "empty", returned
+        if not returned:
+            return "failed", returned
+        if any(not is_prefix_pattern(pad(a, self.width)) for a in leaf.asserted):
+            return "failed", returned
+        owed = [pad(b, self.width) for b in leaf.bases()] if leaf.codes is not ALL else []
+        owed += [pad(a, self.width) for a in leaf.asserted]
+        if all(any(all(v is ALL or v == x for v, x in zip(o, p)) for p in returned) for o in owed):
+            return "answered", returned
+        return "failed", returned
+
     def coverage(self):
-        intents = (Intent(id="i0001", target=0, clauses=tuple(i for i, _ in self.clauses)),)
-        return L.build_coverage(intents, self.partitions, self.records)
+        return L.build_coverage(intents_for(self.query), self.partitions, self.records)
 
 
 def pad_path(p, names):
@@ -453,8 +558,9 @@ def test_mutations_of_conserved_ledgers_are_all_reported():
         leaves = model.leaves()
         # A code carved out of a remainder a second time.
         for r in leaves:
-            if r.excluding and r.codes is ALL and r.requestable:
-                e = r.excluding[0]
+            prefix = [e for e in r.excluding if is_prefix_pattern(e)]
+            if prefix and r.codes is ALL and r.requestable:
+                e = prefix[0]
                 dup = dataclasses.replace(r, id=r.id + ".9", split_from=r.id, path=tuple(zip(r.names, e[:-1])),
                                           codes=ALL if e[-1] is ALL else (e[-1],), excluding=(), asserted=())
                 rest = dataclasses.replace(r, id=r.id + ".1", split_from=r.id, asserted=())

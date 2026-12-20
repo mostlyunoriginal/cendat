@@ -92,8 +92,10 @@ def engine(key):
 
 
 def conserved(result, origin=None):
-    roots = L.intended_regions(pc.partition for pc in (origin or result).coverage.partitions)
-    assert_conserved(roots, result.coverage.partitions, work=result.coverage.work)
+    from cendat.contracts import obligation_problems, obligations
+
+    owed = obligations((origin or result).query, (origin or result).resolution)
+    assert obligation_problems(owed, result.coverage.partitions, result.coverage.work) == ()
     assert L.rows_problems(result) == ()
     return result
 
@@ -469,7 +471,7 @@ def test_an_archive_whose_rows_disagree_with_its_ledger_is_refused(engine, tmp_p
     path.write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(QueryFileError) as info:
         load_result(tmp_path / "a")
-    assert info.value.codes == ("file.damaged",) and "disagree with its ledger" in str(info.value)
+    assert info.value.codes == ("file.damaged",) and "not what its query and evidence give" in str(info.value)
 
 
 def test_coverage_reports_every_structural_problem_at_once():
@@ -565,12 +567,21 @@ def test_geometry_agrees_with_the_intent():
     _cover([PartitionCoverage(partition=p, data="empty")], [data("w000001", p, "empty")], intents=owed)
 
 
-def test_a_requestable_partition_that_absorbed_an_empty_branch_is_not_settled_by_that_lookup():
+def test_a_partition_is_settled_only_by_the_listing_it_needs():
+    """A lookup naming a partition settles it only when it is exactly the
+    listing the partition needs: then, when it found nothing, nothing is
+    there, whatever branch the lookup was first made for (the same request
+    has the same answer). A listing of another place, or of another level,
+    settles nothing."""
     p = part("p000001", path=(("state", ALL),))
     looked = lookup("w000001", "p000001", "state", (), ("10",))
     looked = dataclasses.replace(looked, state="empty", found=(), attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="empty"),))
     cov = L.build_coverage(INTENT, [p], [looked])
-    assert cov.partitions[0].data == "unresolved" and cov.partitions[0].reason == "not_attempted"
+    assert cov.partitions[0].data == "empty"
+    for wrong in (lookup("w000001", "p000001", "county", (("state", "10"),), ("10",)),
+                  lookup("w000001", "p000099", "state", (), ("10",))):
+        wrong = dataclasses.replace(wrong, state="empty", found=(), attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="empty"),))
+        assert L.decide_leaves([p], [wrong])["p000001"].data == "unresolved"
 
 
 # --------------------------------------------------------------------------

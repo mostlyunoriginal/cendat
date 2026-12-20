@@ -12,8 +12,15 @@ a stall waits on a :class:`~cendat.testing.Gate`, never on a timer.
 
 Resolution merges each target's clauses with the shared scope merge
 (:func:`cendat.contracts.merge_scope`), its lookups answered from the
-scenario. Before a result is published its stored rows are checked against
-its ledger (:func:`cendat.engine.ledger.rows_problems`).
+scenario; the evidence of what was resolved is kept on the result. The
+coverage it publishes is built only by
+:func:`cendat.engine.ledger.derive_coverage`, from what the query owes
+(:func:`cendat.contracts.obligations`); before a result is published its
+ledger is checked against that computation and its stored rows against its
+ledger (:func:`cendat.engine.ledger.ledger_problems`,
+:func:`cendat.engine.ledger.rows_problems`). A listing the case says cannot
+be made (:meth:`cendat.testing.Case.cannot_list`) is answered so from the
+metadata, nothing sent.
 
 What it covers: missing codes in a batch (the partition is split; each
 missing code is confirmed on its own), an asserted code or pattern missing
@@ -67,11 +74,21 @@ caller's. It acts on the result's retry answer
 needs a new key that was not given, is left and reported in ``notices``.
 ``retry()`` returns at once, deciding in the caller's thread only what
 needs nothing but the result (a lease, the engine open, the policy and
-capability versions). On the run's own thread, while it resolves, every
-partition it would request must lie inside a clause of the query and every
-column be one the query asks for (the catalog gives a group's members);
-otherwise the run ends ``FAILED`` with ``retry.incompatible``, nothing
-sent. A refused key in the parent's latest run stops the whole retry until
+capability versions). On the run's own thread, while it resolves, the
+plan is re-made from the query: what the query owes is computed from the
+query and the parent's resolution evidence
+(:func:`cendat.contracts.obligations`), the intents are the query's (never
+the parent's own account), and the columns are the live catalog's. The
+parent's claims are reused only where they match exactly; a parent whose
+ledger is not that computation, or whose claims the live catalog no longer
+matches, is not narrowed into a different retrieval: the run ends
+``FAILED`` with ``retry.incompatible`` ("run its query again"), nothing
+sent. Every partition it would request must also lie inside a clause of
+the query and every column be one the query asks for, in order. A parent
+with no plan (cancelled before its plan was fixed, or a saved result
+without a plan digest) is run afresh: the whole query, nothing else.
+Chunks kept from the parent as fragments are for inspection only, never
+joined again: a partition whose join did not stand is fetched again whole. A refused key in the parent's latest run stops the whole retry until
 the key is replaced. Whether it was replaced is known only for a run this
 engine remembers: for a result read from disk in a new process, or one
 whose run the engine has forgotten, it cannot be known, so the retry is
@@ -157,6 +174,9 @@ from cendat.contracts import (
     PlanPolicy,
     Progress,
     QueryError,
+    Resolution,
+    ResolutionListing,
+    ResolvedQuery,
     RetryScheduled,
     RetrySelector,
     RunSettings,
@@ -167,14 +187,16 @@ from cendat.contracts import (
     WorkAdded,
     WorkFinished,
     WorkRecord,
+    column_problems,
     failure_code,
+    obligations,
     new_run_id,
     partition_id,
-    query_columns,
     retry_scope_problems,
     work_id,
 )
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES, failure_records
+from cendat.contracts.query import planned_columns
 from cendat.contracts.transport import request_params, request_path
 from cendat.contracts import is_name
 from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
@@ -210,15 +232,12 @@ from .scenario import (
     Fatal,
     Features,
     InternalError,
-    LookupBranch,
     MissingFeatures,
-    Region,
     Retryable,
     Rows,
     Scenario,
     Stall,
     TooLong,
-    Unlistable,
 )
 
 logger = logging.getLogger("cendat.testing")
@@ -343,15 +362,85 @@ class _Provenance:
 
 
 class _Resolution:
-    def __init__(self, case: Case, intents: tuple, columns: tuple, partitions: tuple, lookups: tuple,
-                 notices: tuple, next_work: int) -> None:
+    """A resolution as the engine keeps it while it runs: the contract's
+    :class:`~cendat.contracts.ResolvedQuery` (with the evidence of what was
+    resolved, which the result keeps), the columns as the case gives them,
+    the lookups' work states and the next work number."""
+
+    def __init__(self, case: Case, resolved: ResolvedQuery, columns: tuple, lookups: tuple, next_work: int) -> None:
         self.case = case
-        self.intents = intents
+        self.resolved = resolved
+        self.intents = resolved.intents
         self.columns = columns
-        self.partitions = partitions
+        self.partitions = resolved.partitions
         self.lookups = lookups
-        self.notices = notices
+        self.notices = resolved.notices
         self.next_work = next_work
+
+    @property
+    def evidence(self) -> Resolution:
+        """What the resolver resolved (:func:`cendat.contracts.obligations`
+        computes what the query owes from it)."""
+        return self.resolved.resolution
+
+
+def _listings_so_far(lookups: Sequence) -> tuple:
+    """The listings a resolution made before it stopped, as evidence of
+    what was established (never replayed)."""
+    out = []
+    for ws in lookups:
+        outcome = {"answered": "found", "empty": "empty"}.get(ws.state, "failed")
+        request = ws.work.request
+        key = (ws.target, request.for_[0], tuple(ws.work.expects.path))
+        if key in {(x.target, x.level, x.path) for x in out}:
+            continue
+        out.append(ResolutionListing(target=ws.target, level=request.for_[0], path=tuple(ws.work.expects.path), outcome=outcome,
+                                     found=ws.found if outcome == "found" else (), work=ws.work.id))
+    return tuple(out)
+
+
+def _not_listable() -> Issue:
+    return _issue("scope.parent_not_listable", "A parent of this branch cannot be listed; supply its codes in the scope.",
+                  field="within")
+
+
+def _unique_rows(products: Sequence, query: Any) -> tuple:
+    """Per target, whether its product's rows are one per place: what the
+    product's record says it is (aggregate data is; microdata is not). A
+    product the catalog holds no record of is taken as aggregate."""
+    kinds = {p.ref: p.kind for p in products}
+    return tuple(kinds.get(t.product, "aggregate") != "microdata" for t in query.targets)
+
+
+def _evidence(case: Case, listings: Sequence = (), *, finished: bool = True, products: Sequence = ()) -> Resolution:
+    """The resolution evidence of a case: each target's wildcard parents
+    (None when the resolution did not finish), whether its rows are one per
+    place (from the product records in ``products``, :func:`_unique_rows`),
+    whether boundaries are available, the members, attributes and
+    identifiers resolved, and the listings made."""
+    query = case.query
+    n = len(query.targets)
+    members, attributes, identifiers = [], [], []
+    for t, target in enumerate(query.targets):
+        cols = case.columns[t]
+        geography = set(target.level.hierarchy)
+        if isinstance(target.measures, Group):
+            members.append(tuple(c.name for c in cols if c.name not in geography
+                                 and not (c.name == "GEO_ID" and c.added_for is not None)))
+        else:
+            members.append(None)
+        attributes.append(tuple(c.name for c in cols if c.attribute_of is not None))
+        universe = case.universes[t]
+        identifiers.append(tuple(x for x in ("NAME", "GEO_ID") if universe.position(x) is not None))
+    return Resolution(
+        wildcards=tuple(tuple(case.levels[t]) for t in range(n)) if finished else None,
+        unique_rows=_unique_rows(products, query),
+        geometry=tuple(case.capability(t) is not None for t in range(n)),
+        listings=tuple(listings),
+        members=tuple(members),
+        attributes=tuple(attributes),
+        identifiers=tuple(identifiers),
+    )
 
 
 class _WorkState:
@@ -705,8 +794,13 @@ class ReferenceEngine(Engine):
         try:
             needs = None
             if result.plan_digest is not None:
+                # Worked out here so that a selector naming partitions the
+                # result does not hold is refused at once; the run works it
+                # out again, fetching too what the re-made plan does not
+                # accept of the result.
                 needs = L.retry_needs(result.coverage, which, key_replaced=key_replaced)
-            return self._launch(result.query, settings, on_event, credential, parent=result, needs=needs, lease=lease)
+            return self._launch(result.query, settings, on_event, credential, parent=result, needs=needs, lease=lease,
+                                which=which, key_replaced=key_replaced)
         except BaseException:
             lease.release()
             raise
@@ -734,8 +828,8 @@ class ReferenceEngine(Engine):
         for t in targets:
             if not 0 <= t < len(query.targets):
                 continue
-            stored = lease.columns(t)
-            columns[t] = [c.name for c in stored] if stored is not None else [c.name for c in self._scenario.case_for(query).columns[t]]
+            # The columns the retry plans with are the live catalog's.
+            columns[t] = [c.name for c in self._scenario.case_for(query).columns[t]]
             target = query.targets[t]
             try:
                 members = None
@@ -745,7 +839,7 @@ class ReferenceEngine(Engine):
                 if query.options.attributes and not isinstance(target.measures, Group):
                     records = {r.name: r for r in self._catalog.variables(target.product, cancel=cancel)}
                     attributes = [a for n in target.measures.names if n in records for a in records[n].attributes]
-                allowed[t] = query_columns(query, t, members=members, attributes=attributes)
+                allowed[t] = tuple(name for name, _ in planned_columns(query, t, members=members, attributes=tuple(attributes)))
             except OperationCancelled:
                 raise
             except CendatError:
@@ -762,7 +856,8 @@ class ReferenceEngine(Engine):
 
     def _launch(self, query: Any, settings: RunSettings, on_event: Any, credential: Optional[Credential], *,
                 plan: Optional[Plan] = None, resolution: Optional[_Resolution] = None, parent: Any = None,
-                needs: Any = None, lease: Optional[ResultLease] = None) -> Run:
+                needs: Any = None, lease: Optional[ResultLease] = None, which: RetrySelector = RetrySelector(),
+                key_replaced: bool = True) -> Run:
         control = RunControl(
             self._new_run_id(),
             query,
@@ -775,7 +870,7 @@ class ReferenceEngine(Engine):
             start_events=False,
         )
         driver = _Driver(self, control, query, settings, credential, plan=plan, resolution=resolution, parent=parent,
-                         needs=needs, lease=lease)
+                         needs=needs, lease=lease, which=which, key_replaced=key_replaced)
         thread = threading.Thread(target=driver.run, name=f"cendat-run-{control.run_id}", daemon=True)
         # Registration and the start of both threads are one step under the
         # engine lock: close() never sees a registered thread that has not
@@ -1099,8 +1194,8 @@ class _Context:
     def resolve(self, *, first_work: int = 1) -> _Resolution:
         """Metadata, then each target's scope: merged from the query's
         clauses by :func:`cendat.contracts.merge_scope`, its lookups answered
-        from the scenario; or, for a case that gives its branches already
-        resolved, those branches in order."""
+        from the scenario (a listing the case says cannot be made is answered
+        so from the metadata, nothing sent)."""
         case = self.case
         query = case.query
         try:
@@ -1114,9 +1209,7 @@ class _Context:
             )
         self.check_metadata(case.columns)
         intents = _intents(query)
-        if not case.branches:
-            return self._resolve_clauses(intents, first_work)
-        return self._resolve_branches(intents, first_work)
+        return self._resolve_clauses(intents, first_work)
 
     def _resolve_clauses(self, intents: tuple, first_work: int) -> _Resolution:
         case = self.case
@@ -1124,6 +1217,7 @@ class _Context:
         budget = self.settings.budgets.partitions
         lookups: list = []
         partitions: list = []
+        listings: list = []
         n = first_work
         for intent in intents:
             made: list = []
@@ -1134,6 +1228,11 @@ class _Context:
                     self.checkpoint()
                 except _Cancelled:
                     raise _CancelledBeforePlan(True, lookups) from None
+                if case.is_unlistable(target_index, level, path):
+                    # Decided from the metadata: no level of that name has
+                    # these parents. Nothing is sent.
+                    made.append(None)
+                    return _not_listable()
                 ws = self.lookup_at(n, target_index, path, level)
                 n += 1
                 lookups.append(ws)
@@ -1149,77 +1248,23 @@ class _Context:
             merged = merge_scope(case.level_record(intent.target), [(ci, query.scope[ci]) for ci in intent.clauses], answer,
                                  budget=budget, target=intent.target, first_id=len(partitions) + 1)
             for call, ws in zip(merged.lookups, made):
+                if ws is None:
+                    listings.append(ResolutionListing(target=intent.target, level=call.level, path=call.path, outcome="unlistable",
+                                                      reason=_not_listable().code))
+                    continue
                 if call.partitions:
                     ws.work = replace(ws.work, partitions=call.partitions)
+                listings.append(ResolutionListing(target=intent.target, level=call.level, path=call.path, outcome=call.outcome,
+                                                  found=call.found, work=ws.work.id))
             partitions.extend(merged.partitions)
         if len(partitions) > budget:
             raise PlanLimitError(_issue("plan.too_large", f"The query needs more than {budget:,} partitions."))
-        return _Resolution(case, intents, case.columns, tuple(partitions), tuple(lookups), (), n)
-
-    def _resolve_branches(self, intents: tuple, first_work: int) -> _Resolution:
-        """Branches given already resolved: each one as the resolver would
-        have made it, lookups included. Paths are written out in full."""
-        case = self.case
-        budgets = self.settings.budgets
-        if len(case.branches) > budgets.partitions:
-            raise PlanLimitError(_issue("plan.too_large", f"The query would need more than {budgets.partitions:,} partitions."))
-        drafts: list = []  # (partition, lookup index or None)
-        lookups: list = []
-        n = first_work
-        for branch in case.branches:
-            try:
-                self.checkpoint()
-            except _Cancelled:
-                raise _CancelledBeforePlan(True, lookups) from None
-            names = case.query.targets[branch.target].level.requires
-            if isinstance(branch, Region):
-                drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
-                                         path=branch.path, codes=branch.codes, asserted=branch.asserted), None))
-            elif isinstance(branch, Unlistable):
-                reason = _issue("scope.parent_not_listable",
-                                "A parent of this branch cannot be listed; supply its codes in the scope.", field="within")
-                drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
-                                         path=_full(branch.path, names), codes=ALL, state="unresolved", reason=reason), None))
-            elif isinstance(branch, LookupBranch):
-                ws = self.lookup(n, branch)
-                n += 1
-                lookups.append(ws)
-                k = len(lookups) - 1
-                if ws.state == "cancelled":
-                    raise _CancelledBeforePlan(True, lookups)
-                below = _full(branch.path + ((branch.parent, ALL),), names)
-                if ws.state == "answered":
-                    for code in ws.found:
-                        drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
-                                                 path=branch.path + ((branch.parent, code),), codes=branch.codes), k))
-                elif ws.state == "empty":
-                    drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
-                                             path=below, codes=branch.codes, state="empty"), k))
-                else:
-                    reason = _issue(failure_code("lookup_failed"), "The codes of a parent level could not be listed.", retryable=True)
-                    drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
-                                             path=below, codes=branch.codes, state="unresolved", reason=reason), k))
-            else:  # pragma: no cover - a scenario error
-                raise TypeError(f"unknown branch {branch!r}")
-        if len(drafts) > budgets.partitions:
-            raise PlanLimitError(_issue("plan.too_large", f"The query needs more than {budgets.partitions:,} partitions."))
-        drafts.sort(key=lambda d: (d[0].sort_key(), L._codes_key(d[0].codes)))
-        partitions = []
-        served: dict = {}
-        for i, (draft, k) in enumerate(drafts):
-            p = replace(draft, id=partition_id(i + 1))
-            partitions.append(p)
-            if k is not None:
-                served.setdefault(k, []).append(p.id)
-        records = []
-        for k, ws in enumerate(lookups):
-            ws.work = replace(ws.work, partitions=tuple(served.get(k, ())) or ws.work.partitions)
-            records.append(ws)
-        return _Resolution(case, intents, case.columns, tuple(partitions), tuple(records), (), n)
-
-    def lookup(self, n: int, branch: LookupBranch, partitions: Sequence[str] = ("p000000",)) -> _WorkState:
-        """List the codes of ``branch.parent`` under ``branch.path``."""
-        return self.lookup_at(n, branch.target, branch.path, branch.parent, partitions)
+        resolved = ResolvedQuery(
+            query=query, catalog_generation=self.engine.catalog.generation, capability_version=self.engine._scenario.capability_version,
+            intents=intents, columns=tuple(tuple(c.name for c in cols) for cols in case.columns), partitions=tuple(partitions),
+            lookups=tuple(ws.record() for ws in lookups), resolution=_evidence(case, listings, products=self.engine._scenario.products),
+        )
+        return _Resolution(case, resolved, case.columns, tuple(lookups), n)
 
     def lookup_at(self, n: int, target_index: int, path: tuple, level: str, partitions: Sequence[str] = ("p000000",)) -> _WorkState:
         """List the codes of ``level`` under ``path`` (explicit ``(name, code)``
@@ -1402,7 +1447,10 @@ class _Driver:
 
     def __init__(self, engine: ReferenceEngine, control: RunControl, query: Any, settings: RunSettings,
                  credential: Optional[Credential], *, plan: Optional[Plan], resolution: Optional[_Resolution],
-                 parent: Any, needs: Any, lease: Optional[ResultLease] = None) -> None:
+                 parent: Any, needs: Any, lease: Optional[ResultLease] = None, which: RetrySelector = RetrySelector(),
+                 key_replaced: bool = True) -> None:
+        self.which = which
+        self.key_replaced = key_replaced
         self.engine = engine
         self.control = control
         self.query = query
@@ -1510,6 +1558,7 @@ class _Driver:
             fragments={},
             features={},
             notices=list(resolution.notices),
+            resolution=resolution.evidence,
         )
         self._execute(execution)
 
@@ -1517,18 +1566,37 @@ class _Driver:
 
     def _run_retry(self, case: Case) -> None:
         control = self.control
-        parent, needs, lease = self.parent, self.needs, self.lease
+        parent, lease = self.parent, self.lease
+        query = self.query
+        # A saved result is evidence, not authority. What is owed comes from
+        # the query and the parent's resolution evidence, and the plan is
+        # re-made from the query with the live catalog: the intents are the
+        # query's, the columns the catalog's, and the parent's claims are
+        # reused only where they match exactly. A parent whose ledger is not
+        # that computation, or whose claims the live catalog no longer
+        # matches, is not narrowed into a different retrieval: the retry
+        # ends ``retry.incompatible``, nothing sent.
+        problems = L.ledger_problems(parent)
+        intents = self._retry_intents(parent)
+        n = len(query.targets)
+        columns = tuple(case.columns[i] for i in range(n))
+        if not problems:
+            unaccepted = L.unaccepted_claims(parent.coverage, query, tuple(lease.columns(i) for i in range(n)), columns)
+            problems = tuple(f"partition {pid}: {why}" for pid, why in sorted(unaccepted.items()))
+        if problems:
+            raise RunStateError(_issue("retry.incompatible", "This result cannot be retried: what its query owes, or the "
+                                       f"catalog, is not what made it ({problems[0][:200]}). It can still be read; "
+                                       "run its query again instead."))
+        needs = L.retry_needs(parent.coverage, self.which, key_replaced=self.key_replaced)
         carried = L.carry_settled(parent.coverage)
-        intents = tuple(parent.coverage.intents)
-        columns = tuple(lease.columns(i) if lease.columns(i) is not None else case.columns[i] for i in range(len(parent.sets)))
-        segments = {pid: list(lease.segments_of(pid)) for pid in carried.settled}
+        segments = {pid: list(lease.segments_of(pid)) for pid in needs.carried}
+        # Chunks kept from the parent are for inspection only: never joined
+        # again. A leaf whose join did not stand is fetched again whole.
         fragments: dict = {}
-        for f in lease.fragments():
-            fragments.setdefault(f.partition, []).append(f)
         features: dict = {}
-        for i in range(len(parent.sets)):
+        for i in range(n):
             held = lease.features(i)
-            if held is not None:
+            if held is not None and intents[i].geometry:
                 features[i] = held
         # The parent's notices that still apply are kept; those a retry works
         # out again (what it leaves, and columns read as text) are not.
@@ -1545,6 +1613,7 @@ class _Driver:
         prior = list(carried.work)
         next_work = carried.next_work
         by_id = {p.id: p for p in carried.partitions}
+        self.needs = needs
         data = list(needs.data)
         partitions = list(carried.partitions)
         budget = self.settings.budgets.partitions
@@ -1588,6 +1657,10 @@ class _Driver:
                     notices.append(_issue("retry.not_retryable", f"Partition {pid} cannot be listed again by this engine."))
                     continue
                 k, level = position
+                if case.is_unlistable(p.target, level, tuple(p.path[:k])):
+                    data.remove(pid)
+                    notices.append(_issue("retry.not_retryable", f"Partition {pid} is left as it is: its parent level cannot be listed."))
+                    continue
                 ws = self.ctx.lookup_at(next_work, p.target, tuple(p.path[:k]), level, (pid,))
                 next_work += 1
                 record = ws.record()
@@ -1595,33 +1668,21 @@ class _Driver:
                 if ws.state == "cancelled":
                     raise stopped()
                 at = data.index(pid)
-                if ws.state != "answered":
+                kids = L.split_refined(p, record) if ws.state in ("answered", "empty") else ()
+                if not kids:
+                    # Failed, or the listing left nothing of the branch (it is
+                    # then empty on the listing's authority).
                     del data[at]
                     continue
-                kids = L.split_refined(p, record)
                 partitions.extend(kids)
                 within_budget()
                 by_id.update((kid.id, kid) for kid in kids)
                 data[at:at + 1] = [kid.id for kid in kids]
                 queue.extend(kid.id for kid in kids if not self._requestable(case, kid))
-        # A partition is re-joined only when its kept chunks and the columns
-        # still missing make up every column; else it is fetched again in
-        # full, and starts afresh.
-        rejoin = []
-        for pid in needs.rejoin:
-            if pid not in data:
-                continue
-            pc = _coverage_of(parent, pid)
-            have = {c.name for f in fragments.get(pid, ()) for c in f.columns} | set(pc.columns_unresolved)
-            if {c.name for c in columns[by_id[pid].target]} <= have:
-                rejoin.append(pid)
-        for pid in set(data) - set(rejoin):
-            fragments.pop(pid, None)
         control.phase("planning")
         owed = {i.target for i in intents if i.geometry}
         wanted = set(needs.geometry) | {pid for pid in data if by_id[pid].target in owed}
         geometry = [p.id for p in L.leaves(partitions) if p.id in wanted]
-        held = {pid: [f.id for f in frags] for pid, frags in fragments.items()}
         # Boundaries still owed to rows already held are asked for only for
         # those rows, where the request can name their codes.
         narrowed = {}
@@ -1640,8 +1701,6 @@ class _Driver:
             first_work=next_work,
             data=data,
             geometry=geometry,
-            rejoin={pid: (_coverage_of(parent, pid).columns_unresolved, tuple(held.get(pid, ()))) for pid in rejoin},
-            held_fragments={f for ids in held.values() for f in ids},
             lookups_sent=sum(1 for _ in needs.relookup),
             geometry_codes=narrowed,
         )
@@ -1659,8 +1718,14 @@ class _Driver:
             features=features,
             notices=notices,
             holders=lease.holders,
+            resolution=parent.resolution,
         )
         self._execute(execution)
+
+    def _retry_intents(self, parent: Any) -> tuple:
+        """The intents a retry plans with: the query's, never the parent's
+        own account of them."""
+        return _intents(self.query)
 
     @staticmethod
     def _missing_boundaries(case: Case, p: Partition, lease: ResultLease, features: dict) -> Optional[tuple]:
@@ -1719,6 +1784,10 @@ class _Driver:
         except BaseException as exc:  # noqa: BLE001 - keep what arrived
             execution.interrupt(exc)
         result, state = self._assemble(execution)
+        try:
+            execution.final_progress(result)
+        except BaseException:  # noqa: BLE001 - an event that cannot be emitted does not stop publication
+            pass
         self._publish(state, result)
 
     def _assemble(self, execution: "_Execution") -> tuple:
@@ -1751,7 +1820,8 @@ class _Driver:
             partitions = list(partitions)
             plan_free = _Execution(self, plan=None, intents=intents, columns=columns, partitions=partitions,
                                    prior=prior, segments=segments, fragments=fragments, features=features,
-                                   notices=notices, holders=self.lease.holders, provenance=_Provenance.of_result(self.parent))
+                                   notices=notices, holders=self.lease.holders, provenance=_Provenance.of_result(self.parent),
+                                   resolution=self.parent.resolution)
             result, _ = plan_free.assemble(self.started_at, self.engine.clock.now(), digest=None)
             self._publish(RunState.CANCELLED, result)
             return
@@ -1773,7 +1843,9 @@ class _Driver:
             prior.append(ws.record())
         columns = tuple(case.columns[i] if stop.columns_known else None for i in range(len(query.targets)))
         execution = _Execution(self, plan=None, intents=intents, columns=columns, partitions=partitions, prior=prior,
-                               segments={}, fragments={}, features={}, notices=[])
+                               segments={}, fragments={}, features={}, notices=[],
+                               resolution=_evidence(case, _listings_so_far(stop.lookups), finished=False,
+                                                   products=self.engine._scenario.products))
         result, _ = execution.assemble(self.started_at, self.engine.clock.now(), digest=None, cancelled_lookups=True)
         self._publish(RunState.CANCELLED, result)
 
@@ -1811,8 +1883,11 @@ class _Execution:
 
     def __init__(self, driver: _Driver, *, plan: Optional[Plan], intents: tuple, columns: tuple, partitions: list,
                  prior: list, segments: dict, fragments: dict, features: dict, notices: list,
-                 holders: tuple = (), provenance: Optional[_Provenance] = None) -> None:
+                 holders: tuple = (), provenance: Optional[_Provenance] = None, resolution: Optional[Resolution] = None) -> None:
         self.driver = driver
+        #: The resolution evidence the result keeps.
+        self.resolution = resolution if resolution is not None else _evidence(driver.ctx.case, finished=False,
+                                                                                         products=driver.engine._scenario.products)
         self.ctx = driver.ctx
         self.control = driver.control
         self.lease = driver.lease
@@ -1851,6 +1926,8 @@ class _Execution:
         self.geometry_queue: deque = deque()
         self.cancelled = False
         self.rows_total = sum(s.n_rows for v in self.segments.values() for s in v)
+        #: Bytes of the segments held, kept as a running total.
+        self.retained = sum(s.nbytes for v in self.segments.values() for s in v)
         #: Reply bytes this run received, lookups made while resolving included.
         self.bytes_total = driver.ctx.lookup_bytes if driver.ctx is not None else 0
         self.failures = 0
@@ -2121,10 +2198,10 @@ class _Execution:
         if self.rows_total + len(rows) > budgets.rows:
             return False
         seg = Segment.from_rows(rows, self._positions(target, header), partition=pid, work=wid)
-        retained = sum(s.nbytes for v in self.segments.values() for s in v)
-        if retained + seg.nbytes > budgets.retained_bytes:
+        if self.retained + seg.nbytes > budgets.retained_bytes:
             return False
         self.segments.setdefault(pid, []).append(seg)
+        self.retained += seg.nbytes
         self.rows_total += len(rows)
         return True
 
@@ -2132,7 +2209,7 @@ class _Execution:
         """Store rows for ``p`` (a reply or a join), splitting it first when
         some codes it asked for did not come back."""
         w = ws.work
-        # The leaf's rows have arrived whole: chunks kept for a re-join are
+        # The leaf's rows have arrived whole: chunks kept for inspection are
         # spent, whatever request brought them.
         self.fragments.pop(p.id, None)
         target = self.query.targets[p.target]
@@ -2253,11 +2330,6 @@ class _Execution:
             if d.state in ("answered", "empty") and d.work.id in self.chunks:
                 replies.append((d.work.id,) + self.chunks[d.work.id])
         failed = [d for d in deps if d.state not in ("answered", "empty")]
-        kept = [f for f in self.fragments.get(p.id, []) if f.id in w.fragments]
-        for f in kept:
-            # Fragments a re-join names are the parent's: read under the lease.
-            names, rows = self.lease.fragment_rows(f) if self.lease is not None else f._contents()
-            replies.append((f.work_id, names, rows))
         if failed:
             self._keep_fragments(p, replies)
             self._end(ws, "cancelled" if any(d.state == "cancelled" for d in failed) else "not_attempted",
@@ -2287,9 +2359,8 @@ class _Execution:
 
     def _keep_arrived_chunks(self) -> None:
         """When the run stops before a join: the chunks that arrived for it
-        (and the parent's fragments it names) are kept as fragments, so the
-        partition names the columns still missing and a retry fetches only
-        those."""
+        are kept as fragments, for inspection only (the partition names the
+        columns still missing; a retry fetches the whole partition again)."""
         for ws in list(self.states.values()):
             w = ws.work
             if ws.finished or w.kind != "join":
@@ -2297,10 +2368,6 @@ class _Execution:
             p = self.by_id[w.partitions[0]]
             replies = [(d,) + self.chunks[d] for d in w.depends_on
                        if d in self.chunks and self.states[d].state in ("answered", "empty")]
-            for f in self.fragments.get(p.id, []):
-                if f.id in w.fragments:
-                    names, rows = self.lease.fragment_rows(f) if self.lease is not None else f._contents()
-                    replies.append((f.work_id, names, rows))
             if replies:
                 self._keep_fragments(p, replies)
 
@@ -2375,58 +2442,35 @@ class _Execution:
         return list(self.prior) + [self.states[wid].record() for wid in self.order]
 
     def _geometry_facts(self, records: list, rows: dict, segments: dict) -> dict:
-        owed = {i.target for i in self.intents if i.geometry}
-        latest: dict = {}
-        for r in records:
-            if r.work.kind.startswith("geometry"):
-                for pid in r.work.partitions:
-                    if pid not in latest or int(r.work.id[1:]) > int(latest[pid].work.id[1:]):
-                        latest[pid] = r
-        facts = {}
-        for leaf in L.leaves(self.partitions):
-            if leaf.target not in owed or not rows.get(leaf.id):
-                continue
-            g = None
-            node: Optional[str] = leaf.id
-            while node is not None:
-                if node in latest:
-                    g = latest[node]
-                    break
-                node = self.by_id[node].split_from
-            # Decided by the rows and every feature held, whatever fetched
-            # it (features carried from the parent count); the latest
-            # boundary work gives the reason when rows still lack one.
-            kind = None
-            if self.ctx.case.capability(leaf.target) is None:
-                facts[leaf.id] = L.GeometryFacts(kind="geometry_unsupported")
-                continue
-            if g is None:
-                kind = "not_attempted"
-            elif g.state not in ("answered", "empty"):
-                kind = g.failure.kind if g.failure else g.state
-            held = self.features.get(leaf.target, {})
-            missing = []
-            gcol = next((c.index for c in self.columns[leaf.target] or () if c.role == "geoid"), None)
-            for seg in segments.get(leaf.id, ()):
-                ids = seg.columns[gcol].cells(0, seg.n_rows) if gcol is not None else [None] * seg.n_rows
-                missing.extend(g2 for g2 in ids if g2 is None or g2 not in held)
-            facts[leaf.id] = L.GeometryFacts(rows_without=len(missing), missing_geoids=tuple(x for x in missing if x is not None),
-                                             kind=kind)
-        return facts
+        """Each leaf's boundary facts, by the shared rule
+        (:func:`cendat.engine.ledger.geometry_facts`) the checks repeat."""
+        geoid_columns = {i: next((c.index for c in cols or () if c.role == "geoid"), None) for i, cols in enumerate(self.columns)}
+        return L.geometry_facts(self.intents, self.partitions, records, segments, self.features, geoid_columns,
+                                self.resolution.boundaries)
 
     def assemble(self, started_at: Any, finished_at: Any, *, digest: Any = "plan", cancelled_lookups: bool = False,
                  safe: bool = False) -> tuple:
-        """The result, checked against its ledger before it is published
-        (:func:`cendat.engine.ledger.rows_problems`), and its state. A leaf
-        whose stored rows disagree with the ledger ends unresolved with an
-        ``exception`` failure naming the check, and its rows are not
-        published. ``safe``: every measure is read as text, without checking
+        """The result, checked before it is published, and its state.
+
+        The ledger must be what the query owes
+        (:func:`cendat.engine.ledger.ledger_problems`): a mismatch is an
+        internal error of this run (``_Internal`` is raised), never a wrong
+        "complete". The stored rows must agree with the ledger
+        (:func:`cendat.engine.ledger.rows_problems`): a leaf whose rows
+        disagree ends unresolved with an ``exception`` failure naming the
+        check and its rows are not published; the result so rebuilt is
+        checked again, whole, and a second disagreement is an internal
+        error. ``safe``: every measure is read as text, without checking
         its cells (for a second attempt after the first failed).
 
         A result with every obligation met is ``COMPLETED`` even if a cancel
         arrived: nothing was left to cancel."""
         result = self._build(started_at, finished_at, digest, {}, safe)
         try:
+            mismatch = L.ledger_problems(result)
+            if mismatch:
+                self._log_mismatch("a ledger that is not what its query owes", mismatch)
+                raise _Internal("the run's ledger is not what its query owes")
             problems = L.rows_problems(result)
             if problems:
                 leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
@@ -2435,10 +2479,13 @@ class _Execution:
                     for pc in leaves if pid is None else [pc for pc in leaves if pc.id == pid]:
                         if pc.data == "answered":
                             broken.setdefault(pc.id, message)
-                logger.error("cendat: run %s stored rows that disagree with its ledger: %s", self.control.run_id,
-                             self.ctx.redact("; ".join(m for _, m in problems[:5])))
+                self._log_mismatch("rows that disagree with its ledger", [m for _, m in problems])
                 result.close()
                 result = self._build(started_at, finished_at, digest, broken, safe)
+                again = L.result_problems(result)
+                if again:
+                    self._log_mismatch("a rebuilt result that still disagrees with its ledger", [m for _, m in again])
+                    raise _Internal("the run's rebuilt result still disagrees with its ledger")
         except BaseException:
             result.close()
             raise
@@ -2450,6 +2497,21 @@ class _Execution:
             state = RunState.CANCELLED if self.cancelled else RunState.INCOMPLETE
         return result, state
 
+    def _log_mismatch(self, what: str, problems: Sequence) -> None:
+        logger.error("cendat: run %s stored %s: %s", self.control.run_id, what, self.ctx.redact("; ".join(list(problems)[:5])))
+
+    def final_progress(self, result: Any) -> None:
+        """The last ``Progress`` describes the result as published: when the
+        rows check set rows aside (or the result was replaced), one more
+        with the published count."""
+        if self.plan is None:
+            return
+        rows = sum(s.n_rows for s in result.sets)
+        if rows != self.rows_total:
+            self.rows_total = rows
+            self._emit(Progress, done=self._total(), total=self._total(), estimated=False, rows=rows,
+                       bytes=self.bytes_total, failures=self.failures)
+
     def placeholder(self, started_at: Any, finished_at: Any) -> Any:
         """The last resort when no result can be assembled: one unresolved
         partition per target, with reason ``exception``, and nothing else."""
@@ -2458,9 +2520,13 @@ class _Execution:
                       reason=_issue(failure_code("exception"), "An internal error stopped the run; what it fetched could not be kept."))
             for i, intent in enumerate(self.intents)
         ]
-        empty = _Execution(self.driver, plan=None, intents=self.intents, columns=self.columns, partitions=partitions,
+        # No rows: a set keeps its columns only where they are the query's.
+        columns = tuple(cols if cols is not None and not column_problems(self.query, i, cols) else None
+                        for i, cols in enumerate(self.columns))
+        empty = _Execution(self.driver, plan=None, intents=self.intents, columns=columns, partitions=partitions,
                            prior=[], segments={}, fragments={}, features={}, notices=[],
-                           provenance=dataclasses.replace(self.provenance, plan_digest=None))
+                           provenance=dataclasses.replace(self.provenance, plan_digest=None),
+                           resolution=dataclasses.replace(self.resolution, wildcards=None, listings=()))
         result, _ = empty.assemble(started_at, finished_at, digest=None, safe=True)
         return result
 
@@ -2475,8 +2541,10 @@ class _Execution:
         segments = {pid: segs for pid, segs in self.segments.items() if pid not in broken}
         rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
         facts = self._geometry_facts(records, rows, segments)
-        coverage = L.build_coverage(self.intents, self.partitions, records, rows=rows, geometry=facts,
-                                    broken={pid: "exception" for pid in broken})
+        # The one way a publishable coverage is built: from what the query
+        # owes, the ledger, the work and the facts of the data held.
+        coverage = L.derive_coverage(obligations(self.query, self.resolution), self.partitions, records, rows=rows,
+                                     geometry=facts, broken={pid: "exception" for pid in broken})
         leaves = [pc for pc in coverage.partitions if pc.is_leaf]
         notices = list(self.notices)
         sets = []
@@ -2492,12 +2560,10 @@ class _Execution:
                 columns, fallbacks = effective_columns(tuple(columns), segs)
                 for name, bad in fallbacks:
                     notices.append(_issue("type.fallback_text", f"Column {name} is read as text: {bad} cell(s) are not numbers.", value=name))
-            n = sum(s.n_rows for s in segs)
-            unresolved = any(pc.data == "unresolved" for pc in own)
-            state = ("partial" if n else "unresolved") if unresolved else ("data" if n else "empty")
             frags = tuple(f for pc in own for f in self.fragments.get(pc.id, ()))
             owed = self.intents[i].geometry if i < len(self.intents) else False
-            sets.append(StoredSet(target=target, columns=columns, segments=segs, fragments=frags, state=state,
+            # The set's state is computed from the coverage by the result.
+            sets.append(StoredSet(target=target, columns=columns, segments=segs, fragments=frags,
                                   features=dict(self.features.get(i, {})) if owed and columns is not None else None))
         extra = {}
         for pid, message in broken.items():
@@ -2524,6 +2590,7 @@ class _Execution:
             capability_version=prov.capability_version,
             policy=prov.policy,
             holders=self.holders,
+            resolution=self.resolution,
         )
 
 
