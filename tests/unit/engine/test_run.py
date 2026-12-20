@@ -455,7 +455,7 @@ def test_abort_always_reaches_a_terminal_state_with_run_finished(current):
     drive_to(c, current)
     err = CendatError(Issue(code="engine.internal", message="stopped"))
     assert c.abort(err) is True
-    expected = S.INCOMPLETE if current == S.EXECUTING else S.FAILED
+    expected = S.FAILED
     assert c.state == expected and c.run.wait(0)
     with pytest.raises(CendatError) as info:
         c.run.result()
@@ -474,7 +474,7 @@ def test_abort_survives_a_dispatcher_that_cannot_queue():
 
     c.dispatcher.emit = broken
     assert c.abort(CendatError(Issue(code="engine.internal", message="x")))
-    assert c.state == S.INCOMPLETE and c.dispatcher.join(5) and c.dispatcher.stopped
+    assert c.state == S.FAILED and c.dispatcher.join(5) and c.dispatcher.stopped
 
 
 def test_events_can_start_later_and_a_never_started_dispatcher_does_not_block():

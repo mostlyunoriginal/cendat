@@ -565,6 +565,7 @@ def test_saving_and_estimating_are_reads_too():
     r = result_of([make_set()])
     assert r.estimate_archive_bytes() > 0 and r.retained_bytes > 0
     r.close()
-    for call in (lambda: r.retained_bytes, lambda: r.estimate_archive_bytes(), lambda: r.save("/nowhere")):
+    assert r.retained_bytes == 0  # what the memory holds is not a read of the rows: it never raises
+    for call in (lambda: r.estimate_archive_bytes(), lambda: r.save("/nowhere")):
         with pytest.raises(RunStateError):
             call()

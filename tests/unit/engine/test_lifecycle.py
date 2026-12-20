@@ -230,7 +230,8 @@ def test_a_run_that_cannot_build_even_an_empty_result_still_ends(make, monkeypat
     monkeypatch.setattr(reference.L, "build_coverage", broken)
     events = Events()
     run = ended(make(case).start(case.query, on_event=events), events)
-    assert run.state == RunState.INCOMPLETE and events.events[-1].complete is False
+    assert run.state == RunState.FAILED and events.events[-1].complete is False
+    assert [i.code for i in events.events[-1].issues] == ["engine.internal"]
     with pytest.raises(CendatError) as info:
         run.result()
     assert info.value.codes == ("engine.internal",)
@@ -245,7 +246,7 @@ def test_a_terminal_publication_that_fails_still_ends_the_run(make, monkeypatch)
     monkeypatch.setattr(RunControl, "finish", finish)
     events = Events()
     run = ended(make(case).start(case.query, on_event=events), events)
-    assert run.state == RunState.INCOMPLETE
+    assert run.state == RunState.FAILED
     with pytest.raises(CendatError):
         run.result()
 
@@ -382,7 +383,7 @@ def test_a_closed_result_or_one_without_a_lease_is_refused_for_retry(make):
     members = ("run_id", "parent_run_id", "query", "plan_digest", "catalog_generation", "started_at", "finished_at",
                "sets", "coverage", "policy_version", "capability_version", "complete", "data_complete", "failures",
                "notices", "column_names", "raise_for_incomplete", "retry_eligibility", "view", "save", "estimate_archive_bytes",
-               "close")
+               "close", "policy", "closed", "retained_bytes", "to_records", "to_csv", "to_polars", "to_pandas", "to_geopandas", "tabulate")
     for name in members:
         setattr(Imitation, name, property(lambda self, n=name: getattr(parent, n)))
 

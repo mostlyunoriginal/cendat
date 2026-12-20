@@ -31,14 +31,28 @@ call it:
   come before ``PlanReady`` only while ``resolving`` (the lookups);
   ``WorkAdded`` and ``Progress`` come only after ``PlanReady``;
 * ``Notice``, ``ThrottleChanged`` and ``EventsDropped`` may come anywhere
-  after ``RunStarted``;
+  after ``RunStarted``, never before it (see **Dropped events**);
 * a run (not a preview) ends with exactly one ``RunFinished``, and nothing
   is delivered after it; a preview delivers none;
+* **how a run ends:** a run with no result is ``FAILED``, and only a
+  ``FAILED`` run has no result. Its ``RunFinished`` carries the error's
+  issues (at least one) and ``complete`` false. ``COMPLETED``,
+  ``INCOMPLETE`` and ``CANCELLED`` always carry a result (possibly holding
+  nothing); their ``RunFinished`` carries no issues, and ``complete`` is
+  true exactly when the state is ``COMPLETED``;
 * the last ``Progress`` of a run that ended is exact: ``done == total`` and
   ``estimated`` is false.
 
 A run that is cancelled or refused may stop anywhere: its stream is a prefix
 of the above, followed by ``RunFinished``.
+
+**Dropped events.** ``RunStarted`` and ``RunFinished`` are never dropped or
+coalesced. The first event a callback receives for a run (or a preview) is
+``RunStarted``; events dropped or counted under pressure are reported by an
+``EventsDropped`` that comes after it, at the first delivery after any were
+dropped, and always before ``RunFinished`` when anything was dropped. The
+event dispatcher of :mod:`cendat.engine` delivers by this rule and
+:func:`event_problems` checks it.
 
 **Units of the counters.** In ``Progress``: ``done`` and ``total`` count
 this run's work items (planned and added at run time; lookups made while
@@ -316,10 +330,31 @@ class RunFinished(Event):
     def _check(self) -> None:
         _require(isinstance(self.state, RunState) and self.state.terminal, "state is a terminal RunState")
         _require(isinstance(self.complete, bool), "complete is a bool")
-        _require(not self.complete or self.state == RunState.COMPLETED, "only a completed run is complete")
         _require(self.summary is None or isinstance(self.summary, CoverageSummary), "summary is a CoverageSummary or None")
         _require(isinstance(self.issues, tuple) and all(isinstance(i, E.Issue) for i in self.issues), "issues is a tuple of Issue")
-        _require((self.state == RunState.FAILED) == bool(self.issues), "a failed run, and only a failed run, carries its error's issues")
+        problems = _how_a_run_ends(self.state, self.complete, self.issues)
+        _require(not problems, problems[0] if problems else "")
+
+
+def _how_a_run_ends(state: RunState, complete: bool, issues: tuple) -> list:
+    """What breaks the rule of how a run ends (the module docstring) in a
+    ``RunFinished`` of ``state``, ``complete`` and ``issues``; empty when
+    nothing does. A failed run carries its error's issues and is not
+    complete; any other state carries none, and ``complete`` says whether
+    the state is ``COMPLETED``. ``RunFinished`` refuses to be made against
+    it, and :func:`event_problems` checks every delivered one by it."""
+    out = []
+    if state == RunState.FAILED:
+        if not issues:
+            out.append("a FAILED run without its error's issues")
+        if complete:
+            out.append("a FAILED run that is complete")
+    else:
+        if issues:
+            out.append(f"a run {state.name} that carries a failure's issues")
+        if complete != (state == RunState.COMPLETED):
+            out.append(f"a run {state.name} with complete {complete}")
+    return out
 
 
 EVENT_TYPES = (
@@ -415,6 +450,7 @@ def event_problems(events: Any, operation: str, *, ended: bool = True) -> list:
         elif isinstance(e, RunFinished):
             if operation == "preview":
                 out.append(f"a preview delivered RunFinished (seq {e.seq})")
+            out.extend(f"RunFinished (seq {e.seq}): {p}" for p in _how_a_run_ends(e.state, e.complete, e.issues))
             finished_at = i
         elif not isinstance(e, (Notice, ThrottleChanged, EventsDropped)):
             out.append(f"{name} (seq {e.seq}) is not an event of this package")
@@ -430,3 +466,4 @@ def event_problems(events: Any, operation: str, *, ended: bool = True) -> list:
             if last.done != last.total or last.estimated:
                 out.append(f"the last Progress is {last.done} of {last.total}{' (estimated)' if last.estimated else ''}, not exact")
     return out
+

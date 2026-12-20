@@ -21,7 +21,9 @@ From              To                                             Why
 ================  =============================================  ======================
 
 Every other change raises :class:`~cendat.contracts.RunStateError` with
-``run.bad_state``: an engine that asks for one has a bug. A terminal state
+``run.bad_state``: an engine that asks for one has a bug. The one exception
+is :meth:`RunControl.abort`, which ends a run ``FAILED`` from any state that
+is not terminal, ``EXECUTING`` included (see **Outcome**). A terminal state
 is reached exactly once.
 
 The engine drives the state through a :class:`RunControl`; front ends hold
@@ -37,7 +39,10 @@ minimal one, and if even that cannot be queued the delivery is stopped
 (:attr:`EventDispatcher.stopped`), never the transition. No lock is held
 while a callback runs.
 
-**Outcome.** ``RunFinished.complete`` and its summary are read from the
+**Outcome.** Which terminal states carry a result is the rule stated in
+:class:`cendat.engine.Engine` (and, for the events, in
+:mod:`cendat.contracts.events`); :meth:`finish` and :meth:`abort` keep it.
+``RunFinished.complete`` and its summary are read from the
 result itself, in every terminal state. A run that ends with every
 obligation met is ``COMPLETED`` even when a cancel arrived meanwhile (there
 was nothing left to cancel); a result with something unresolved is never
@@ -95,6 +100,9 @@ def legal_transition(current: RunState, new: RunState) -> bool:
     if new in (RunState.COMPLETED, RunState.INCOMPLETE):
         return current in _SUCCEEDABLE
     return new in _FORWARD[current]
+
+
+_INTERNAL = Issue(code="engine.internal", message="An internal error stopped the run.")
 
 
 def _bad_state(message: str) -> RunStateError:
@@ -237,9 +245,9 @@ class Run:
         ``timeout`` passes first. Does not wait for the callback to receive
         ``RunFinished``.
 
-        A ``FAILED`` run raises the error that refused it, a fresh exception
-        for each call. So does an ``INCOMPLETE`` run whose engine could not
-        build even a partial result (an internal error, ``engine.internal``)."""
+        A ``FAILED`` run, and only a ``FAILED`` run, raises: the error that
+        ended it, a fresh exception for each call. Every other terminal state
+        returns its result."""
         core = self._core
         with core.cond:
             if not core.cond.wait_for(lambda: core.state.terminal, timeout):
@@ -446,28 +454,30 @@ class RunControl:
         return state
 
     def abort(self, error: CendatError) -> bool:
-        """The last resort of a run thread that cannot finish normally: reach
-        a terminal state now, whatever else fails. Before ``EXECUTING`` the
-        run ends ``FAILED`` with ``error``; from ``EXECUTING`` it ends
-        ``INCOMPLETE`` without a result, and ``result()`` raises ``error``.
-        Returns whether this call ended the run (False when it had already
-        ended)."""
+        """The last resort of a run thread that cannot finish normally (not
+        even with a result holding nothing): reach a terminal state now,
+        whatever else fails. From any state that is not terminal,
+        ``EXECUTING`` included, the run ends ``FAILED`` with ``error``, no
+        result, and a ``RunFinished`` carrying the error's issues;
+        ``result()`` raises ``error``. Returns whether this call ended the
+        run (False when it had already ended)."""
         core = self._core
         try:
             info = _ErrorInfo(error, self._redact)
+            if not info.issues:
+                raise ValueError("an error with no issues")
         except BaseException:  # noqa: BLE001
-            info = _ErrorInfo(CendatError(Issue(code="engine.internal", message="An internal error stopped the run.")), _identity)
+            info = _ErrorInfo(CendatError(_INTERNAL), _identity)
         with core.publish:
             with core.cond:
-                current = core.state
-                if current.terminal:
+                if core.state.terminal:
                     return False
-                state = RunState.FAILED if current in _FAILABLE else RunState.INCOMPLETE
+                state = RunState.FAILED
                 core.state = state
                 core.result = None
                 core.error = info
                 try:
-                    event = self._finished_event(state, False, None, info.issues if state == RunState.FAILED else ())
+                    event = self._finished_event(state, False, None, info.issues)
                     if event is not None:
                         self._queue(event)
                 except BaseException:  # noqa: BLE001

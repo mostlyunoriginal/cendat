@@ -47,8 +47,17 @@ class Engine(abc.ABC):
     * :meth:`close` cancels the engine's runs and releases what it holds.
 
     Every started run reaches exactly one terminal state, whatever goes
-    wrong inside the engine: ``FAILED`` before any data request was sent,
-    else a result with everything that arrived.
+    wrong inside the engine.
+
+    **A run with no result is ``FAILED``.** ``COMPLETED``, ``INCOMPLETE``
+    and ``CANCELLED`` always carry a result, possibly one holding nothing,
+    and :meth:`Run.result` returns it. ``FAILED`` never carries one: it is
+    the only terminal state from which :meth:`Run.result` raises (the error
+    that ended the run), and its ``RunFinished`` carries that error's
+    issues. A run fails when it is refused before any data request was
+    sent, or, once requests have been sent, only when the engine cannot
+    build even a result holding nothing; otherwise it ends with a result
+    holding everything that arrived.
     """
 
     @property

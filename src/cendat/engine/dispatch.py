@@ -29,8 +29,14 @@ coalesced class) + (the always-delivered events of the run, which an engine
 keeps few) events wait at once.
 
 **Order and time.** Events are delivered in the order they were queued,
-except as stated above for coalesced and paced events. Before the next event
-after any were dropped or counted, an ``EventsDropped`` event says how many.
+except as stated above for coalesced and paced events. Dropped and counted
+events are reported as :mod:`cendat.contracts.events` states under
+**Dropped events**: an ``EventsDropped`` event says how many, delivered
+just before the next event after any were dropped, but never before the
+first event of the run (``RunStarted``): a count that is pending then waits
+for the next delivery after it, and so always comes before ``RunFinished``.
+``RunStarted`` and ``RunFinished`` are delivered always, never dropped or
+coalesced.
 ``seq`` is assigned at delivery, so the callback sees 1, 2, 3 ... without
 gaps; ``at`` never decreases across delivered events (an event whose own
 ``at`` is earlier than one already delivered is delivered with the later
@@ -394,7 +400,8 @@ class EventDispatcher:
                 if event is None:
                     return self._stop_reason or ("switched_off" if self._failures >= self._failure_limit else "closed")
                 batch = []
-                if self._dropped:
+                # Never before the run's first event: a pending count waits.
+                if self._dropped and self._seq:
                     batch.append(
                         self._stamp(EventsDropped(run_id=self.run_id, seq=1, at=event.at, count=self._dropped))
                     )

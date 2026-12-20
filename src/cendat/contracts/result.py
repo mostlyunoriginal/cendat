@@ -19,11 +19,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Iterator, Optional, Protocol, Sequence, runtime_checkable
 
+from .convert import ResultExports, ViewExports
 from .errors import FAILURE_KINDS, QUERY_BAD_VALUE, Issue, QueryError, describe_value, is_utf8_text
 from .ids import PARTITION_ID_RE, WORK_ID_RE, LevelRef, ProductRef, mapping_view
 
 if TYPE_CHECKING:  # pragma: no cover
     from .coverage import Coverage
+    from .plan import PlanPolicy
     from .query import Query, Target
 
 #: ``context`` marks the columns a combined view adds before the data
@@ -738,11 +740,13 @@ class Fragment(Protocol):
 
 
 @runtime_checkable
-class TableView(Protocol):
+class TableView(ViewExports, Protocol):
     """Several result sets read as one table, without building a frame.
-    Every view also offers :class:`~.convert.ViewExports` (records and CSV
-    of its rows); that interface is checked by signature, not here, so this
-    protocol's runtime check is unchanged.
+
+    This is the whole interface a front end may use on a view, statically
+    and at run time: the members below and the records and CSV of its rows
+    (:class:`~.convert.ViewExports`), which it includes. An ``isinstance``
+    check against it asks for every one of them.
 
     Columns are the context columns ``product``, ``vintage``, ``sumlev`` and
     ``desc``, then the union of the sets' columns in first-seen order.
@@ -750,6 +754,14 @@ class TableView(Protocol):
 
     columns: tuple
     n_rows: int
+    #: The result sets the view stacks, by index in the result, in order.
+    set_indices: tuple
+    #: The state of each stacked set (``data``, ``empty``, ``partial`` or
+    #: ``unresolved``), in the order of :attr:`set_indices`.
+    set_states: tuple
+    #: The stacked sets whose schema was never learned: they contribute no
+    #: rows (a set with a schema and no rows is not listed).
+    unlearned_sets: tuple
 
     def page(self, start: int, stop: int, *, columns: Optional[Sequence] = None, typed: bool = False) -> Page: ...
 
@@ -767,7 +779,7 @@ class TableView(Protocol):
         column, so its cells there are absent, not null."""
         ...
 
-    def present(self, which: Any, start: int, stop: Optional[int] = None) -> tuple:
+    def present(self, which: Any, start: int = 0, stop: Optional[int] = None) -> tuple:
         """Per row, whether the row's set has the column: a ``None`` cell
         where this is False is an absent column, not a null value."""
         ...
@@ -798,11 +810,17 @@ class ResultSet(Protocol):
 
 
 @runtime_checkable
-class Result(Protocol):
+class Result(ResultExports, Protocol):
     """What a run returns: one set per query target, with its coverage.
-    Every result also offers :class:`~.convert.ResultExports` (records, CSV,
-    data frames, tabulation); that interface is checked by signature, not
-    here, so this protocol's runtime check is unchanged."""
+
+    This is the whole interface a front end may use on a result, statically
+    and at run time: the members below, the exports and conversions of
+    :class:`~.convert.ResultExports` (records, CSV, data frames,
+    tabulation), which it includes, the planner policy the result was made
+    under (:attr:`policy`, read-only), whether it has been closed
+    (:attr:`closed`) and the memory its rows hold (:attr:`retained_bytes`).
+    An ``isinstance`` check against it asks for every one of them. What
+    else an engine's result offers is the engine's own."""
 
     run_id: str
     parent_run_id: Optional[str]
@@ -822,6 +840,26 @@ class Result(Protocol):
     failures: tuple
     notices: tuple
     column_names: tuple
+
+    @property
+    def policy(self) -> "PlanPolicy":
+        """The planner policy the result's plan was made under; its version
+        is :attr:`policy_version`. A retry keeps it unless given another."""
+        ...
+
+    @property
+    def closed(self) -> bool:
+        """Whether :meth:`close` has been called: reading rows, exporting
+        and retrying then raise ``RunStateError``."""
+        ...
+
+    @property
+    def retained_bytes(self) -> int:
+        """The bytes of memory the result's rows hold now (rows shared with
+        another result included), for a front end that releases results it
+        does not show. Readable at any time, closed or not: it never raises,
+        and it is 0 once the storage has been released."""
+        ...
 
     def raise_for_incomplete(self, *, geometry: bool = True) -> "Result": ...
 

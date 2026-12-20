@@ -1287,7 +1287,14 @@ class StoredResult(Leasable):
 
     @property
     def retained_bytes(self) -> int:
-        with self._reading():
+        """The bytes of memory the rows hold now: also while a closed result
+        is kept by a lease, and 0 once the storage is released. Never
+        raises."""
+        with self._lock:
+            if self._released:
+                return 0
+            self._readers += 1
+        try:
             seen: set = set()
             total = 0
             for s in self.sets:
@@ -1296,6 +1303,8 @@ class StoredResult(Leasable):
                         seen.add(id(seg))
                         total += seg.nbytes
             return total
+        finally:
+            self._end_use("_readers")
 
     # -- conversions and exports -------------------------------------------
 
