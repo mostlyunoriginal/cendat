@@ -150,19 +150,28 @@ def test_all_is_still_one_value():
 
 
 def test_a_large_coverage_is_checked_in_linear_time():
-    import time
-
     from cendat.contracts import partition_id
 
-    n = 60_000
+    from .contracts_helpers import GROWTH_LIMIT, growth
+
+    def prepare(n):
+        parts = tuple(
+            PartitionCoverage(partition=Partition(id=partition_id(i + 1), target=0, clauses=(0,), path=(("state", f"{i:05d}"),), codes=ALL),
+                              data="empty")
+            for i in range(n)
+        )
+        work = supporting_work(parts)
+        return lambda: Coverage(intents=(Intent(id="i0001", target=0, clauses=(0,)),), partitions=parts, work=work)
+
+    # Linear: four times the partitions takes well under sixteen times as long
+    # (a quadratic check once took about 40 seconds at 60,000).
+    ratio, small, large = growth(prepare, sizes=(15_000, 60_000))
+    assert ratio < GROWTH_LIMIT, f"x{ratio:.1f} ({small:.2f} s, {large:.2f} s)"
     parts = tuple(
-        PartitionCoverage(partition=Partition(id=partition_id(i + 1), target=0, clauses=(0,), path=(("state", f"{i:05d}"),), codes=ALL), data="empty")
-        for i in range(n)
+        PartitionCoverage(partition=Partition(id=partition_id(i + 1), target=0, clauses=(0,), path=(("state", f"{i:05d}"),), codes=ALL),
+                          data="empty")
+        for i in range(3)
     )
-    work = supporting_work(parts)
-    start = time.perf_counter()
-    Coverage(intents=(Intent(id="i0001", target=0, clauses=(0,)),), partitions=parts, work=work)
-    assert time.perf_counter() - start < 6.0  # linear takes well under a second; quadratic took about 40
     dup = parts[:2] + parts[:1]
     with pytest.raises(ValueError, match="appears more than once"):
         Coverage(intents=(), partitions=dup)

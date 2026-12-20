@@ -3,7 +3,7 @@
 import dataclasses
 import itertools
 import random
-import time
+import re
 
 import pytest
 
@@ -34,9 +34,10 @@ from cendat.contracts import (
     split_kind,
     split_problems,
 )
+from cendat.contracts.ledger_rules import MAX_OVERLAP_CANDIDATES
 from cendat.contracts.patterns import show_pattern, uncovered
 
-from .contracts_helpers import ACS5, COUNTY, TRACT, supporting_work
+from .contracts_helpers import ACS5, COUNTY, GROWTH_LIMIT, TRACT, growth, supporting_work
 
 A = ALL
 
@@ -410,8 +411,10 @@ def test_partitions_are_numbered_from_the_first_id_given():
 # --------------------------------------------------------------------------
 
 
-def test_coverage_and_the_checker_stay_near_linear_at_one_hundred_thousand_partitions():
-    n = 100_000
+def _scale(n):
+    """A ledger of ``n`` partitions: half carved out of one wildcard (its
+    remainder excludes them all), half roots of their own; and the checker
+    and the coverage constructor run over it."""
     codes = [f"{i:06d}" for i in range(n)]
     root = P("p000001", (("state", "10"),))
     rest = P("p000001.1", (("state", "10"),), split_from="p000001", excluding=tuple(("10", c) for c in codes[: n // 2]))
@@ -423,13 +426,19 @@ def test_coverage_and_the_checker_stay_near_linear_at_one_hundred_thousand_parti
         PartitionCoverage(partition=p, data="answered") for p in ledger[1:]
     ]
     work = supporting_work(parts)
-    started = time.perf_counter()
-    assert check_conservation(intended, ledger) == ()
-    checked = time.perf_counter()
-    cov = Coverage(intents=(Intent(id="i0001", target=0, clauses=(0,)),), partitions=parts, work=work)
-    assert cov.complete
-    elapsed = time.perf_counter() - started
-    assert elapsed < 15, f"{elapsed:.1f} s (checker {checked - started:.1f} s)"
+    intents = (Intent(id="i0001", target=0, clauses=(0,)),)
+
+    def run():
+        assert check_conservation(intended, ledger) == ()
+        assert Coverage(intents=intents, partitions=parts, work=work).complete
+
+    return run
+
+
+def test_coverage_and_the_checker_grow_near_linearly_with_the_number_of_partitions():
+    # Four times the partitions takes well under sixteen times as long.
+    ratio, small, large = growth(_scale, sizes=(8_000, 32_000))
+    assert ratio < GROWTH_LIMIT, f"x{ratio:.1f} ({small:.2f} s at 8,000, {large:.2f} s at 32,000)"
 
 
 def test_an_explicit_code_cannot_be_excluded_entirely():
@@ -450,30 +459,60 @@ def _crossing(n):
     return across, down
 
 
-def test_the_overlap_pass_stops_after_a_fixed_amount_of_work_on_a_hostile_ledger():
-    across, down = _crossing(50_000)
-    started = time.perf_counter()
-    problems = check_conservation({0: [((("state", A),), A)]}, across + down)
-    elapsed = time.perf_counter() - started
-    assert elapsed < 10, f"{elapsed:.1f} s"
+def _examined(problems):
+    """The candidate pairs a stopped overlap pass says it examined."""
     stopped = [m for m in problems if "stopped after examining" in m]
-    assert len(stopped) == 1 and "overlap" in stopped[0]
-    assert sum("overlap:" in m for m in problems) >= 1
+    assert len(stopped) == 1, problems[:3]
+    return int(re.search(r"examining ([0-9,]+) candidate pairs", stopped[0]).group(1).replace(",", ""))
 
 
-def test_a_hostile_carve_out_stops_after_a_fixed_amount_of_work():
-    across, down = _crossing(50_000)
+def _hostile_check(n):
+    across, down = _crossing(n)
+    return lambda: check_conservation({0: [((("state", A),), A)]}, across + down)
+
+
+def _hostile_carve(n):
+    across, down = _crossing(n)
     parent = P("p000000", (("state", A),))
     kids = [dataclasses.replace(p, id=f"p000000.{k + 2}", split_from="p000000", state="resolved", reason=None) for k, p in enumerate(down)]
     kids += [dataclasses.replace(p, id=f"p000000.{len(kids) + k + 2}", split_from="p000000") for k, p in enumerate(across)]
     rest = P("p000000.1", (("state", A),), split_from="p000000")
-    started = time.perf_counter()
-    problems = split_problems(parent, [rest, *kids], names=NAMES)
-    assert time.perf_counter() - started < 10
-    assert sum("stopped after examining" in m for m in problems) == 1
+    return lambda: split_problems(parent, [rest, *kids], names=NAMES)
 
 
-def test_dividing_extents_stops_after_a_fixed_amount_of_work():
+def test_the_overlap_pass_stops_after_a_fixed_amount_of_work_on_a_hostile_ledger():
+    n = 50_000  # every one of 625 million pairs across the halves shares a place
+    problems = _hostile_check(n)()
+    # The work done is bounded: the limit, plus at most one lookup's candidates.
+    assert MAX_OVERLAP_CANDIDATES < _examined(problems) <= MAX_OVERLAP_CANDIDATES + n
+    assert sum("overlap:" in m for m in problems) >= 1
+    ratio, small, large = growth(_hostile_check, repeat=2)
+    assert ratio < GROWTH_LIMIT, f"x{ratio:.1f} ({small:.2f} s, {large:.2f} s)"
+
+
+def test_a_hostile_carve_out_stops_after_a_fixed_amount_of_work():
+    n = 50_000
+    problems = _hostile_carve(n)()
+    assert MAX_OVERLAP_CANDIDATES < _examined(problems) <= MAX_OVERLAP_CANDIDATES + n
+    ratio, small, large = growth(_hostile_carve, repeat=2)
+    assert ratio < GROWTH_LIMIT, f"x{ratio:.1f} ({small:.2f} s, {large:.2f} s)"
+
+
+def test_dividing_extents_stops_after_a_fixed_amount_of_work(monkeypatch):
+    from cendat.contracts import patterns
+
     kids = [([(A, f"{k:05d}")], []) for k in range(3000)] + [([(f"S{k:05d}", A)], []) for k in range(3000)]
+    seen = []
+    real = patterns.PatternIndex.intersecting
+
+    def counted(self, pattern):
+        found = real(self, pattern)
+        seen.append(len(found))
+        return found
+
+    monkeypatch.setattr(patterns.PatternIndex, "intersecting", counted)
     problems = extents_divide(([(A, A)], []), kids, limit=10_000)
     assert ("stopped", None, None, None) in problems
+    # Nine million pairs share a place; the search looked at the limit, plus
+    # at most one lookup's candidates.
+    assert sum(seen) <= 10_000 + len(kids)
