@@ -38,8 +38,10 @@ class Engine(abc.ABC):
     * :meth:`retry` starts a new run from a result's query and ledger. It
       takes a lease on the result's rows before it returns
       (:func:`cendat.engine.store.lease_result`) and holds it until the new
-      run ends, so the caller may close the result meanwhile; a result that
-      offers no lease is refused (``retry.incompatible``).
+      run ends, so the caller may close the result meanwhile. Whether a
+      result can be retried is decided nominally (it offers a lease:
+      :class:`cendat.engine.store.Leasable`), never by a runtime protocol
+      check, whose answer differs between Python versions.
     * :meth:`close` cancels the engine's runs and releases what it holds.
 
     Every started run reaches exactly one terminal state, whatever goes

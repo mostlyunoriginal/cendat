@@ -86,7 +86,6 @@ from cendat.contracts import (
     PlanLimitError,
     Progress,
     QueryError,
-    Result,
     RetryScheduled,
     RetrySelector,
     RunSettings,
@@ -113,6 +112,7 @@ from cendat.engine.credential import CancelToken, Credential, Redactor
 from cendat.engine.dispatch import EventDispatcher
 from cendat.engine.run import Run, RunControl
 from cendat.engine.store import (
+    Leasable,
     ResultLease,
     Segment,
     StoredFragment,
@@ -472,8 +472,12 @@ class ReferenceEngine(Engine):
         if not isinstance(which, RetrySelector):
             raise QueryError(_issue("settings.out_of_range", "which is a RetrySelector.", field="settings"))
         settings = check_settings(settings if settings is not None else RunSettings())
-        if not isinstance(result, Result):
-            raise QueryError(_issue("query.bad_value", "retry() takes a Result.", field="targets"))
+        # A nominal check, not the Result protocol: what a runtime protocol
+        # check accepts differs between Python versions. Only a result that
+        # can lease its rows to the engine can be retried.
+        if not isinstance(result, Leasable):
+            raise QueryError(_issue("query.bad_value", "retry() takes a result a run returned or load_result() read.",
+                                    field="targets"))
         policy = result.policy_version
         capability = result.capability_version
         if policy != settings.plan.version or capability != self._scenario.capability_version:

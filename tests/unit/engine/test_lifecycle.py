@@ -13,6 +13,7 @@ from cendat.contracts import (
     Feature,
     OperationCancelled,
     Progress,
+    QueryError,
     Result,
     RetrySelector,
     RunFinished,
@@ -365,10 +366,8 @@ def test_a_closed_result_or_one_without_a_lease_is_refused_for_retry(make):
     parent = _partial(e, case)
 
     class Imitation:
-        """Everything a Result has, read from a real one, but no lease."""
-
-        def __getattr__(self, name):
-            return getattr(parent, name)
+        """Every member of the Result interface, defined on the class and
+        read from a real result, but no lease."""
 
         def __len__(self):
             return len(parent)
@@ -379,11 +378,17 @@ def test_a_closed_result_or_one_without_a_lease_is_refused_for_retry(make):
         def __iter__(self):
             return iter(parent)
 
+    members = ("run_id", "parent_run_id", "query", "plan_digest", "catalog_generation", "started_at", "finished_at",
+               "sets", "coverage", "policy_version", "capability_version", "complete", "data_complete", "failures",
+               "notices", "column_names", "raise_for_incomplete", "view", "save", "estimate_archive_bytes", "close")
+    for name in members:
+        setattr(Imitation, name, property(lambda self, n=name: getattr(parent, n)))
+
     imitation = Imitation()
     assert isinstance(imitation, Result) and not isinstance(imitation, StoredResult)
-    with pytest.raises(RunStateError) as info:
+    with pytest.raises(QueryError) as info:
         e.retry(imitation)
-    assert info.value.codes == ("retry.incompatible",)
+    assert info.value.codes == ("query.bad_value",)
     parent.close()
     with pytest.raises(RunStateError) as info:
         e.retry(parent)
