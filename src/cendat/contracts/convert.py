@@ -1,0 +1,218 @@
+"""What a result offers user code and the app: records, CSV, data frames,
+tabulation; and the values they return.
+
+The signatures are fixed here (:class:`ResultExports` for a result,
+:class:`ViewExports` for a combined view). Two need no optional package and
+are implemented by every result: :meth:`ResultExports.to_records` and
+:meth:`ResultExports.to_csv`. The data-frame conversions and tabulation
+arrive with their own work package; until then they raise
+:class:`~.errors.ConversionError` with ``convert.not_available``
+(:func:`not_available`).
+
+**Rules shared by every export.**
+
+* Rows come set by set, in the result's order (or the order of ``sets``),
+  each set's rows in row order; fragments never appear.
+* ``typed=True`` gives each cell in its column's effective type (int,
+  float or text); ``typed=False`` every cell as the text received. A null
+  is ``None`` (an empty field in CSV).
+* ``context=True`` puts the context columns first: ``product`` (the
+  dataset path), ``vintage``, ``sumlev`` and ``desc`` (the level's name).
+  A data column with one of those names keeps its name and the context
+  column takes ``_ctx``, with more underscores until the name is free.
+* Columns are the union of the chosen sets' columns in first-seen order; a
+  set that lacks a column gives ``None`` there.
+* **Keys.** A column's key is its name; the second and later occurrence of
+  a repeated name in one set is ``NAME__2``, ``NAME__3`` (:func:`record_key`).
+* **Incomplete results.** A result with unresolved data in a chosen set
+  (a set whose state is ``partial`` or ``unresolved``) is exported only
+  when the caller passes ``allow_incomplete=True``; otherwise the export
+  raises :class:`~.errors.IncompleteResultError` (``result.incomplete``)
+  and writes nothing. Missing boundaries alone do not make a records or CSV
+  export incomplete.
+* Reading follows the result's rules: a result closed before or during the
+  export raises ``RunStateError``; the export never changes the result.
+
+**CSV** (:meth:`ResultExports.to_csv`): UTF-8 without a byte-order mark, a
+header row of keys, ``\\r\\n`` line ends, fields quoted only when they must
+be. It is written to a temporary file beside ``path`` and moved into place
+only when complete, so ``path`` is never left half written; an existing
+file at ``path`` is replaced. ``cancel`` is checked between pages; a cancel
+raises ``OperationCancelled`` and leaves ``path`` as it was. With
+``spreadsheet_safe=True`` (:func:`spreadsheet_cell`): a text cell that a
+spreadsheet would run as a formula (one starting with ``=``, ``+``, ``-``,
+``@``, a tab or a carriage return, unless it is a plain number) is written
+with a leading apostrophe, and a text cell of digits that a spreadsheet
+would turn into a number and so lose (a leading zero, or more than fifteen
+digits) is written as ``="0123"``, which a spreadsheet shows as that text.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Iterator, Optional, Protocol, Sequence
+
+from . import errors as E
+
+CONCAT = (False, True, "union", "strict")
+SENTINELS = ("keep", "null")
+JOINS = ("left", "inner")
+#: Why rows were left out of a tabulation, as :attr:`Tabulation.excluded`
+#: counts them.
+EXCLUDED_REASONS = ("null_weight",)
+#: The columns of a tabulation after its variables.
+TABULATION_COLUMNS = ("n", "pct", "cumn", "cumpct")
+
+_NUMBER = re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?")
+_DIGITS = re.compile(r"[0-9]+")
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def record_key(name: str, occurrence: int = 1) -> str:
+    """The key of a column in records, CSV and frames: its name, or
+    ``NAME__2`` for the second occurrence of a repeated name."""
+    return name if occurrence == 1 else f"{name}__{occurrence}"
+
+
+def spreadsheet_cell(value: Any) -> Any:
+    """``value`` as a spreadsheet-safe CSV field (see the module docstring).
+    Numbers and ``None`` are returned as they are."""
+    if not isinstance(value, str):
+        return value
+    if value.startswith(_FORMULA_START) and not _NUMBER.fullmatch(value):
+        return "'" + value
+    if _DIGITS.fullmatch(value) and ((value.startswith("0") and len(value) > 1) or len(value) > 15):
+        return f'="{value}"'
+    return value
+
+
+def not_available(what: str) -> E.ConversionError:
+    """The error of a conversion that is declared and not yet built."""
+    return E.ConversionError(
+        E.Issue(
+            code=E.CONVERT_NOT_AVAILABLE,
+            message=f"{what} is not available in this version; it arrives with its own release. "
+            "Use to_records() or to_csv(), which need no optional package.",
+        )
+    )
+
+
+def incomplete_error(result: Any, sets: Sequence[int]) -> E.IncompleteResultError:
+    return E.IncompleteResultError(
+        E.Issue(
+            code=E.RESULT_INCOMPLETE,
+            message=f"Set(s) {', '.join(str(i) for i in sets)} lack data that was asked for; pass allow_incomplete=True "
+            "to export what arrived.",
+        ),
+        result=result,
+    )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ExportInfo:
+    """What an export to a file wrote: the path, the data rows and the
+    bytes of the file."""
+
+    path: str
+    rows: int
+    bytes: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.path, str) or not self.path:
+            raise ValueError("ExportInfo.path is non-empty text")
+        for name in ("rows", "bytes"):
+            value = getattr(self, name)
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"ExportInfo.{name} is a non-negative int")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Tabulation:
+    """What ``tabulate`` computes: ``columns`` (the variables, then ``n``,
+    ``pct``, ``cumn``, ``cumpct``), ``rows`` (tuples in that order),
+    ``notices`` (sets left out, and other remarks), ``excluded`` (``(reason,
+    count)`` pairs among :data:`EXCLUDED_REASONS`), ``sets`` (the result
+    sets used) and ``digits`` (for display only; values are not rounded).
+    Not to be confused with a reply's :class:`~.plan.ReplyTable`."""
+
+    columns: tuple
+    rows: tuple
+    notices: tuple = ()
+    excluded: tuple = ()
+    sets: tuple = ()
+    digits: int = 1
+
+    def __post_init__(self) -> None:
+        columns = tuple(self.columns)
+        if not all(isinstance(c, str) for c in columns) or columns[-len(TABULATION_COLUMNS):] != TABULATION_COLUMNS:
+            raise ValueError(f"Tabulation.columns are the variables, then {TABULATION_COLUMNS}")
+        rows = tuple(tuple(r) for r in self.rows)
+        if any(len(r) != len(columns) for r in rows):
+            raise ValueError("every row of a tabulation is as wide as its columns")
+        if not all(isinstance(n, E.Issue) for n in self.notices):
+            raise ValueError("Tabulation.notices holds Issue")
+        excluded = tuple(tuple(p) for p in self.excluded)
+        if not all(len(p) == 2 and p[0] in EXCLUDED_REASONS and isinstance(p[1], int) and p[1] >= 0 for p in excluded):
+            raise ValueError("Tabulation.excluded holds (reason, count) pairs")
+        object.__setattr__(self, "columns", columns)
+        object.__setattr__(self, "rows", rows)
+        object.__setattr__(self, "notices", tuple(self.notices))
+        object.__setattr__(self, "excluded", excluded)
+        object.__setattr__(self, "sets", tuple(self.sets))
+
+    def to_polars(self) -> Any:
+        raise not_available("Tabulation.to_polars()")
+
+    def to_pandas(self) -> Any:
+        raise not_available("Tabulation.to_pandas()")
+
+
+class ViewExports(Protocol):
+    """What a combined view (:class:`~.result.TableView`) offers: its own
+    columns and rows, as records or CSV. ``context=False`` leaves out the
+    context columns."""
+
+    def to_records(self, *, typed: bool = True, context: bool = True, allow_incomplete: bool = False) -> Iterator[dict]: ...
+
+    def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, spreadsheet_safe: bool = False,
+               allow_incomplete: bool = False, cancel: Any = None) -> ExportInfo: ...
+
+
+class ResultExports(Protocol):
+    """What every result offers user code and the app (see the module
+    docstring). ``sets`` chooses the result sets (by index, in the order
+    given; None: every set)."""
+
+    def to_records(self, *, typed: bool = True, context: bool = True, sets: Optional[Sequence[int]] = None,
+                   allow_incomplete: bool = False) -> Iterator[dict]:
+        """One dictionary per row, keyed by :func:`record_key`."""
+        ...
+
+    def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, sets: Optional[Sequence[int]] = None,
+               spreadsheet_safe: bool = False, allow_incomplete: bool = False, cancel: Any = None) -> ExportInfo:
+        """Write the rows to ``path`` as CSV, atomically."""
+        ...
+
+    def to_polars(self, *, concat: Any = False, typed: bool = True, schema_overrides: Any = None, context: bool = True,
+                  sentinels: str = "keep", sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False) -> Any:
+        """One polars frame per set, or one stacked frame (``concat``)."""
+        ...
+
+    def to_pandas(self, *, concat: Any = False, typed: bool = True, dtypes: Any = None, context: bool = True,
+                  sentinels: str = "keep", sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False) -> Any:
+        """One pandas frame per set, or one stacked frame (``concat``)."""
+        ...
+
+    def to_geopandas(self, *, concat: Any = True, how: str = "left", typed: bool = True, dtypes: Any = None,
+                     context: bool = True, sentinels: str = "keep", sets: Optional[Sequence[int]] = None,
+                     allow_incomplete: bool = False) -> Any:
+        """Frames with each row's boundary, joined on the identifier."""
+        ...
+
+    def tabulate(self, *variables: str, strat_by: Optional[str] = None, weight_var: Optional[str] = None,
+                 weight_div: Optional[float] = None, where: Any = None, logic: str = "all", digits: int = 1,
+                 sets: Optional[Sequence[int]] = None) -> Tabulation:
+        """A frequency table of ``variables``; ``sets`` chooses which
+        result sets it uses (None: every set that has the columns named)."""
+        ...

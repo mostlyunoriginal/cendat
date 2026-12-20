@@ -148,7 +148,7 @@ def test_clause_describe():
 
 
 def test_options():
-    assert Options(geometry=True).geoids is True
+    assert Options(geometry=True).geoids is False  # a query records what was asked; the identifier is added where columns are computed
     with pytest.raises(QueryError) as info:
         Options(names="yes", geoids=1)
     assert codes_of(info.value) == ["query.bad_value", "query.bad_value"]

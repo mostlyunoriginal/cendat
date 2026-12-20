@@ -109,12 +109,13 @@ def test_only_the_public_surface_of_the_contracts_is_imported(path):
                     assert not any(part.startswith("_") for part in alias.name.split(".")), f"{path.name} imports {alias.name}"
 
 
-#: What a front end needs, and nothing else.
+#: What a front end needs, and nothing else: since the interface package,
+#: also what exports and tabulation return and reading a saved query.
 EXPORTED = {
     "ArchiveInfo", "Budgets", "CancelToken", "Column", "Credential", "Engine", "EngineSettings", "EventCallback",
-    "FailureRecord", "Feature", "Fragment", "GeometrySet", "Page", "PartitionRetry", "PlanPolicy", "Result", "ResultSet",
-    "RetryEligibility", "RetrySelector", "Run", "RunSettings", "RunState", "TableView", "archive_info", "load_result",
-    "retry_eligibility",
+    "ExportInfo", "FailureRecord", "Feature", "Fragment", "GeometrySet", "Page", "PartitionRetry", "PlanPolicy", "Result",
+    "ResultSet", "RetryEligibility", "RetrySelector", "Run", "RunSettings", "RunState", "TableView", "Tabulation",
+    "archive_info", "load_query", "load_result", "retry_eligibility",
 }  # fmt: skip
 
 

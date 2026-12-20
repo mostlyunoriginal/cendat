@@ -1,31 +1,43 @@
 """The reference engine's catalog: the scenario's metadata records, served
-from memory. Nothing is fetched; the generation changes only on
-:meth:`ScenarioCatalog.refresh`."""
+from memory. It implements :class:`cendat.contracts.catalog.Catalog`, with
+the errors, order, identity of codes, bounds on patterns and cancellation
+stated there. Nothing is fetched; the generation changes only on
+:meth:`ScenarioCatalog.refresh`.
+
+Two test hooks: :attr:`ScenarioCatalog.gate` makes every call wait (a slow
+catalog), and :attr:`ScenarioCatalog.unavailable` names products whose
+metadata cannot be read (``MetadataUnavailableError``, retryable).
+"""
 
 from __future__ import annotations
 
-import re
 import threading
 from typing import Any, Optional
 
 from cendat.contracts import (
-    ALL,
     CodeRecord,
     GroupSchema,
     Issue,
     Listing,
-    OperationCancelled,
+    MetadataUnavailableError,
     ProductRef,
-    QueryError,
     SelectionError,
 )
-
-_MATCH_IN = {
-    "products": ("title", "desc"),
-    "levels": ("name",),
-    "groups": ("description", "name"),
-    "variables": ("label", "name", "concept"),
-}
+from cendat.contracts.catalog import (
+    CANCEL_EVERY,
+    cancelled_error,
+    check_cancel,
+    check_logic,
+    check_match_in,
+    check_search_filters,
+    compile_patterns,
+    listing_filters,
+    normalize_groups,
+    normalize_within,
+    search_records,
+    unique_codes,
+    within_admits,
+)
 
 
 class ScenarioCatalog:
@@ -39,11 +51,15 @@ class ScenarioCatalog:
         #: slow catalog. A call whose ``cancel`` is cancelled meanwhile raises
         #: ``OperationCancelled``.
         self.gate: Any = None
+        #: Products whose metadata cannot be read: a call that needs it
+        #: raises ``MetadataUnavailableError`` (retryable).
+        self.unavailable: set = set()
 
     def _wait(self, cancel: Any) -> None:
+        check_cancel(cancel)
         gate = self.gate
         if gate is not None and not gate.enter(cancel):
-            raise OperationCancelled(Issue(code="operation.cancelled", message="The catalog call was cancelled."))
+            raise cancelled_error()
 
     @property
     def generation(self) -> int:
@@ -54,44 +70,65 @@ class ScenarioCatalog:
             self._generation += 1
             return self._generation
 
-    def products(self, *, cancel: Any = None) -> tuple:
-        return tuple(sorted(self._scenario.products, key=lambda r: r.ref))
+    # -- reading -------------------------------------------------------------
 
-    def _product(self, product: ProductRef) -> None:
+    def _read(self, product: ProductRef, cancel: Any) -> None:
+        """Wait as a fetch would, then check the product is listed and its
+        metadata can be read."""
+        self._wait(cancel)
         if not any(r.ref == product for r in self._scenario.products):
-            raise SelectionError(Issue(code="selection.unknown_product", message=f"{product} is not in the catalog.", field="products", product=product))
+            raise SelectionError(Issue(code="selection.unknown_product", message=f"{product} is not in the catalog.", field="products",
+                                       product=product, value=str(product)))
+        if product in self.unavailable:
+            raise MetadataUnavailableError(
+                Issue(code="metadata.unavailable", message=f"The metadata of {product} could not be read.", product=product,
+                      retryable=True)
+            )
+
+    def products(self, *, cancel: Any = None) -> tuple:
+        self._wait(cancel)
+        return tuple(sorted(self._scenario.products, key=lambda r: (r.ref.dataset, r.ref.vintage)))
 
     def levels(self, product: ProductRef, *, cancel: Any = None) -> tuple:
-        self._wait(cancel)
-        self._product(product)
+        self._read(product, cancel)
         return tuple(r for r in self._scenario.levels if r.product == product)
 
     def groups(self, product: ProductRef, *, cancel: Any = None) -> tuple:
-        self._wait(cancel)
-        self._product(product)
+        self._read(product, cancel)
         return tuple(sorted((r for r in self._scenario.groups if r.product == product), key=lambda r: r.name))
 
     def variables(self, product: ProductRef, *, cancel: Any = None) -> tuple:
-        self._wait(cancel)
-        self._product(product)
+        self._read(product, cancel)
         return tuple(sorted((r for r in self._scenario.variables if r.product == product), key=lambda r: r.name))
 
     def group_schema(self, product: ProductRef, group: str, *, cancel: Any = None) -> GroupSchema:
-        self._wait(cancel)
-        self._product(product)
-        members = tuple(r for r in self.variables(product) if group in r.groups)
+        members = tuple(r for r in self.variables(product, cancel=cancel) if group in r.groups)
         if not members:
-            raise SelectionError(Issue(code="selection.unknown_group", message=f"{group} is not a group of {product}.", field="groups", product=product, value=group))
+            raise SelectionError(Issue(code="selection.unknown_group", message=f"{group} is not a group of {product}.", field="groups",
+                                       product=product, value=str(group)))
         return GroupSchema(product=product, group=group, members=members)
 
-    def codes(self, product: ProductRef, level: Any, *, within: Optional[dict] = None, pattern: Optional[str] = None,
+    def _levels_of(self, product: ProductRef) -> tuple:
+        """The product's levels: its level records, and the levels its cases
+        ask for."""
+        found = [r.level for r in self._scenario.levels if r.product == product]
+        for case in self._scenario.cases:
+            found += [t.level for t in case.query.targets if t.product == product]
+        return tuple(dict.fromkeys(found))
+
+    def codes(self, product: ProductRef, level: Any, *, within: Any = None, pattern: Optional[str] = None,
               cancel: Any = None) -> Listing:
         """The codes of ``level`` found in the universes of the scenario's
-        cases for that product and level."""
-        self._product(product)
-        where = tuple((k, (v,) if isinstance(v, str) else ALL if v == "*" else tuple(v)) for k, v in (within or {}).items())
-        regex = re.compile(pattern, re.IGNORECASE) if pattern else None
-        found: dict = {}
+        cases for that product and level: unique by product, level, parent
+        path and code, in parent-path then code order."""
+        self._read(product, cancel)
+        if level not in self._levels_of(product):
+            raise SelectionError(Issue(code="selection.unknown_level", message=f"{product} has no level {getattr(level, 'name', level)!r}.",
+                                       field="levels", product=product, value=str(getattr(level, "name", level))))
+        constraint = normalize_within(level, within)
+        regexes = compile_patterns(pattern, kind="codes", name="pattern")
+        found = []
+        seen = 0
         for case in self._scenario.cases:
             for t, target in enumerate(case.query.targets):
                 if target.product != product or target.level != level:
@@ -100,53 +137,57 @@ class ScenarioCatalog:
                 pos = universe.position(level.name)
                 name_pos = universe.position("NAME")
                 parents = [(n, universe.position(n)) for n in level.requires]
-                for row in universe.select(where):
-                    code = row[pos]
-                    name = row[name_pos] if name_pos is not None else None
-                    if regex and not (name and regex.search(name)):
+                if pos is None or any(p is None for _, p in parents):
+                    continue
+                for row in universe.select(constraint):
+                    seen += 1
+                    if seen % CANCEL_EVERY == 0:
+                        check_cancel(cancel)
+                    path = tuple((n, row[p]) for n, p in parents)
+                    if row[pos] is None or any(c is None for _, c in path) or not within_admits(constraint, path):
                         continue
-                    found.setdefault(code, CodeRecord(product=product, level=level, code=code, name=name,
-                                                      parents=tuple((n, row[p]) for n, p in parents if p is not None)))
-        records = tuple(found[c] for c in sorted(found))
-        return Listing(kind="codes", records=records, products=(product,), generation=self._generation)
+                    name = row[name_pos] if name_pos is not None else None
+                    if regexes and not (name and regexes[0].search(name)):
+                        continue
+                    found.append(CodeRecord(product=product, level=level, code=row[pos], name=name, parents=path))
+        check_cancel(cancel)
+        filters = (("within", repr(constraint)),) if constraint else ()
+        if pattern is not None:
+            filters += (("pattern", pattern),)
+        return Listing(kind="codes", records=unique_codes(found), products=(product,), generation=self._generation, filters=filters)
 
-    def search(self, kind: str, *, products: Any = None, patterns: Any = None, logic: str = "all",
-               match_in: Optional[str] = None, years: Any = None, groups: Any = None, cancel: Any = None) -> Listing:
-        if kind not in _MATCH_IN:
-            raise QueryError(Issue(code="query.bad_value", message=f"kind is one of {', '.join(_MATCH_IN)}.", value=kind))
-        field = match_in or _MATCH_IN[kind][0]
-        if field not in _MATCH_IN[kind]:
-            raise QueryError(Issue(code="query.bad_value", message=f"match_in for {kind} is one of {', '.join(_MATCH_IN[kind])}.", value=field))
-        if logic in (all, any):
-            logic = logic.__name__
-        if logic not in ("all", "any"):
-            raise QueryError(Issue(code="query.bad_value", message="logic is 'all' or 'any'.", value=logic))
-        if isinstance(patterns, str):
-            patterns = [patterns]
-        try:
-            regexes = [re.compile(p, re.IGNORECASE) for p in patterns or ()]
-        except re.error:
-            raise QueryError(Issue(code="query.bad_pattern", message="A pattern is not a valid regular expression.")) from None
+    def search(self, kind: str, *, products: Any = None, patterns: Any = None, logic: Any = "all", match_in: Optional[str] = None,
+               years: Any = None, groups: Any = None, cancel: Any = None) -> Listing:
+        refs = check_search_filters(kind, products=products, years=years, groups=groups)
+        field = check_match_in(kind, match_in)
+        logic = check_logic(logic)
+        compile_patterns(patterns, kind=kind)  # refused before anything is read
+        generation = self._generation
+        problems = []
         if kind == "products":
-            records = self.products()
-            if years:
-                years = {years} if isinstance(years, int) else set(years)
-                records = tuple(r for r in records if r.ref.vintage in years)
-            text = (lambda r: r.display) if field == "title" else (lambda r: r.description)
-            refs = tuple(r.ref for r in records)
+            records = self.products(cancel=cancel)
+            if years is not None:
+                wanted = set(years) if not isinstance(years, int) else {years}
+                records = tuple(r for r in records if r.ref.vintage in wanted)
+            read = tuple(r.ref for r in records)
         else:
-            refs = tuple(products or ())
             getter = {"levels": self.levels, "groups": self.groups, "variables": self.variables}[kind]
-            records = tuple(r for ref in refs for r in getter(ref))
-            if kind == "variables" and groups:
-                wanted = {groups} if isinstance(groups, str) else set(groups)
-                records = tuple(r for r in records if wanted & set(r.groups))
-            if kind == "levels":
-                text = lambda r: r.level.name  # noqa: E731
-            else:
-                text = lambda r: getattr(r, field) or ""  # noqa: E731
-        if regexes:
-            combine = all if logic == "all" else any
-            records = tuple(r for r in records if combine(x.search(text(r)) for x in regexes))
-        return Listing(kind=kind, records=records, products=refs, generation=self._generation,
-                       filters=(("logic", logic), ("match_in", field)))
+            records = []
+            read = []
+            for ref in refs:
+                try:
+                    found = getter(ref, cancel=cancel)
+                except MetadataUnavailableError as exc:
+                    problems.extend(exc.issues)
+                    continue
+                records.extend(found)
+                read.append(ref)
+            if kind == "variables" and groups is not None:
+                wanted = normalize_groups(groups)
+                records = [r for r in records if wanted & set(r.groups)]
+        matched = search_records(kind, records, patterns=patterns, logic=logic, match_in=field, cancel=cancel)
+        listing = Listing(kind=kind, records=matched, products=tuple(read), generation=generation,
+                          filters=listing_filters(patterns=patterns, logic=logic, match_in=field, years=years, groups=groups))
+        if problems:
+            raise MetadataUnavailableError(tuple(problems), partial=listing)
+        return listing

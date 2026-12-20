@@ -16,9 +16,10 @@ identical rows that count separately), the column names in order, and the
 identifiers of the rows that have a boundary when boundaries are asked for.
 A clause applies to a target when every level it names is the target's
 level or one of its parents and, when it lists levels, the target's level
-is among them. Columns are the target's measures as listed, then ``NAME``
-and ``GEO_ID`` when the options ask for them, then the geography,
-outermost first.
+is among them (in every product that has that level). Columns are the
+target's measures as listed, then ``NAME`` when the options ask for it,
+``GEO_ID`` when they ask for it or for boundaries (boundaries are joined to
+rows by it), then the geography, outermost first.
 
 The named cases (:data:`CASE_NAMES`, :func:`case_query`) are the queries
 the exercise runs by name; generated cases build their own queries over the
@@ -279,7 +280,8 @@ def expected_answer(world: World, name: str, query: Query) -> Expected:
         universe = frozenset(places | named)
         region = frozenset(p for p in universe if any(_contains(c, hierarchy, p) for c in clauses))
         measures = tuple(target.measures.names)
-        columns = measures + (("NAME",) if query.options.names else ()) + (("GEO_ID",) if query.options.geoids else ()) + hierarchy
+        identifiers = query.options.geoids or query.options.geometry
+        columns = measures + (("NAME",) if query.options.names else ()) + (("GEO_ID",) if identifiers else ()) + hierarchy
         real = sorted(p for p in region if p in places)
         rows = []
         for p in real:

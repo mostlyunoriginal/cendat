@@ -12,9 +12,12 @@ from cendat.testing import Fatal, ReferenceEngine, Retryable, Scenario, county_c
 
 #: Object fields written only when they are set, and so optional on reading:
 #: a work record's ``found`` and ``run``, a partition's ``found_by`` and
-#: ``excluding``, a work item's ``fragments``, a view column's ``conflicts``
-#: and a failure's ``cause``. No other field of any document may be left out.
-OPTIONAL = {"found", "run", "found_by", "excluding", "fragments", "conflicts", "cause"}
+#: ``excluding``, a work item's ``fragments``, a view column's ``conflicts``,
+#: a failure's ``cause``, ``target_index`` and ``partition_ids``, a column's
+#: ``added_for`` and a TIGERweb query's ``out_fields``. No other field of any
+#: document may be left out.
+OPTIONAL = {"found", "run", "found_by", "excluding", "fragments", "conflicts", "cause", "target_index", "partition_ids",
+            "added_for", "out_fields"}
 
 
 @pytest.fixture(scope="module")
@@ -100,7 +103,7 @@ def test_every_written_field_is_required_and_only_the_listed_ones_are_optional(d
                 assert "file.missing_field" in info.value.codes, (cls.__name__, path, key)
                 checked += 1
     assert checked > 150
-    assert seen_optional >= {"found", "run", "fragments", "conflicts", "cause"}
+    assert seen_optional >= {"found", "run", "fragments", "conflicts", "cause", "target_index", "partition_ids"}
 
 
 def test_optional_fields_are_written_only_when_set(documents):

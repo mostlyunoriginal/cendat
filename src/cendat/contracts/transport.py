@@ -1,0 +1,433 @@
+"""The transport: one send, the context it needs, what it comes to, and the
+exact URL a request stands for.
+
+**The interface.** A :class:`Transport` sends one :class:`~.plan.Request`
+with a :class:`SendContext` and returns one :class:`~.plan.Reply`. It never
+raises for a network or HTTP problem and never returns an object of the
+HTTP library: every problem is a failed reply. It owns throttling, because
+every run shares it, and reports each change of its limit per host to the
+callbacks registered with :meth:`Transport.on_throttle`.
+
+**The URL.** :func:`request_url` is the exact URL, without the key, that a
+request stands for; :func:`encoded_length` its length in bytes once a key of
+a stated length is appended. The planner's URL budget and the transport's
+prepared request are both defined by these two functions, so a plan's
+promise that a request fits is the transport's promise too. The encoding
+is fixed:
+
+* The origin and path come from a fixed template per endpoint kind:
+  ``https://api.census.gov/data.json`` (``catalog``),
+  ``/data/{vintage}/{dataset}`` and its ``geography.json``,
+  ``groups.json``, ``variables.json``, ``groups/{NAME}.json``;
+  ``https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb`` and
+  ``/{service}/MapServer`` and ``/{service}/MapServer/{layer}/query``.
+* Query parameters are written in a fixed order (:func:`request_params`),
+  as ``name=value`` joined by ``&``. Each value is percent-encoded as UTF-8,
+  every character except ASCII letters, digits and ``- . _ ~ * , : ( )``,
+  so a space is ``%20`` (never ``+``), a quote ``%27`` and ``=`` ``%3D``.
+* A data request: ``get`` (``group(NAME)`` first when a group is asked
+  for, then the names, joined by commas), ``for`` (``level:codes``, codes
+  joined by commas, ``*`` for every code), and ``in`` when there are
+  parents (``level:codes`` for each parent, joined by spaces).
+* The key is appended last as ``&key=...`` to data requests only; a key is
+  letters and digits, so it is never encoded and adds exactly
+  ``len("&key=") + key_length`` bytes.
+* TIGERweb: the service listing and a service's layers are asked for with
+  ``f=pjson``. A count and a page ask for ``where`` (the filters as
+  ``FIELD IN ('a','b')`` joined by `` AND ``, or ``1=1`` with none),
+  ``outFields`` (the fields, or ``*``), ``returnGeometry``,
+  ``returnCountOnly``, ``outSR=4326``, ``f=geojson``, ``timeout=30``, then
+  for a page ``resultOffset`` and ``resultRecordCount`` (when a page size
+  is set) and ``orderByFields`` (when an ordering field is set).
+
+**What a send comes to.** :func:`classify` turns what was observed of one
+send (:class:`SendFacts`) into one of the closed set of outcomes
+(:data:`~.plan.REPLY_OUTCOMES`), with its failure kind, deciding in this
+order; the first row that matches decides:
+
+====  ==================================================  =======================================
+1     no reply: connection error, no-bytes timeout,       ``retryable``, ``connection_error``
+      hard deadline
+2     the reply passed the ceiling on reply bytes         ``final``, ``reply_too_large``
+3     the reply holds the key (any form)                  ``final``, ``credential_echo``
+4     the API's invalid-key answer                        ``key_refused``, ``invalid_key``
+5     any other 3xx (redirects are never followed)        ``final``, ``redirect``
+6     a batched request that is too long for the          ``too_long`` (subdivide, do not resend)
+      service: HTTP 414, or over :data:`OVER_LONG_URL`
+      bytes and an HTML 400 or an HTTP 520
+7     HTTP 429, 500, 502, 503, 504, 520 to 524            ``retryable``, ``server_error``; the wait
+                                                          the service asked for, capped
+8     HTTP 204, or a table with a header and no rows      ``empty``
+9     HTTP 200 whose body is the API's error object       ``final``, ``error_object``
+10    HTTP 200 with the expected JSON                     ``table`` or ``document``
+11    HTTP 200 that is not the expected JSON              ``retryable``, ``malformed_reply``
+12    HTTP 400 or 404 whose body is the API's error text  ``final``, ``error_object``
+13    any other status                                    ``final``, ``unexpected_status``
+====  ==================================================  =======================================
+
+This module imports only the standard library and the contracts.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any, Callable, Optional, Protocol
+from urllib.parse import quote
+
+from .ids import ALL
+from .plan import FailureInfo, Request
+
+API_ORIGIN = "https://api.census.gov"
+TIGER_ORIGIN = "https://tigerweb.geo.census.gov"
+#: The two hosts a transport ever sends to.
+HOSTS = ("api.census.gov", "tigerweb.geo.census.gov")
+TIGER_SERVICES = f"{TIGER_ORIGIN}/arcgis/rest/services/TIGERweb"
+#: The server-side time limit every TIGERweb count and page asks for.
+TIGER_SERVER_TIMEOUT = 30
+#: Characters written as they are in a query value, beside ASCII letters,
+#: digits and ``-._~``; everything else is percent-encoded as UTF-8.
+URL_SAFE = "*,:()"
+#: The name of the parameter that carries the key.
+KEY_PARAMETER = "key"
+#: Above this many bytes, an HTML 400 or an HTTP 520 to a batched request
+#: means the URL was too long for the service.
+OVER_LONG_URL = 2000
+#: The longest wait a service may impose before a retry, in seconds.
+MAX_RETRY_WAIT = 120.0
+#: The longest key a credential holds.
+MAX_KEY_LENGTH = 128
+
+_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _codes_text(codes: Any) -> str:
+    return "*" if codes is ALL else ",".join(codes)
+
+
+# --------------------------------------------------------------------------
+# The URL
+# --------------------------------------------------------------------------
+
+
+def request_path(request: Request) -> str:
+    """The origin and path a request is sent to, with no query string: what
+    a failure record shows as its ``url``."""
+    if not isinstance(request, Request):
+        raise TypeError("request is a Request")
+    endpoint = request.endpoint
+    if endpoint == "catalog":
+        return f"{API_ORIGIN}/data.json"
+    if request.product is not None:
+        base = f"{API_ORIGIN}/data/{request.product.api_path}"
+        if endpoint == "data":
+            return base
+        if endpoint == "group":
+            return f"{base}/groups/{request.group}.json"
+        return f"{base}/{endpoint}.json"
+    if endpoint == "tiger_services":
+        return TIGER_SERVICES
+    tiger = request.tiger
+    if endpoint == "tiger_layers":
+        return f"{TIGER_SERVICES}/{tiger.service}/MapServer"
+    return f"{TIGER_SERVICES}/{tiger.service}/MapServer/{tiger.layer}/query"
+
+
+def request_params(request: Request) -> tuple:
+    """The query parameters of a request, as ``(name, value)`` pairs in the
+    order they are written, values not yet encoded; never the key."""
+    if not isinstance(request, Request):
+        raise TypeError("request is a Request")
+    endpoint = request.endpoint
+    if endpoint == "data":
+        items = ([f"group({request.group})"] if request.group is not None else []) + list(request.get)
+        name, codes = request.for_
+        out = [("get", ",".join(items)), ("for", f"{name}:{_codes_text(codes)}")]
+        if request.in_:
+            out.append(("in", " ".join(f"{n}:{_codes_text(c)}" for n, c in request.in_)))
+        return tuple(out)
+    if endpoint in ("tiger_services", "tiger_layers"):
+        return (("f", "pjson"),)
+    if endpoint in ("tiger_count", "tiger_query"):
+        tiger = request.tiger
+        where = " AND ".join(f"{field} IN ({','.join(repr_code(c) for c in codes)})" for field, codes in tiger.filters) or "1=1"
+        count = endpoint == "tiger_count"
+        out = [
+            ("where", where),
+            ("outFields", ",".join(tiger.out_fields) or "*"),
+            ("returnGeometry", "false" if count else "true"),
+            ("returnCountOnly", "true" if count else "false"),
+            ("outSR", "4326"),
+            ("f", "geojson"),
+            ("timeout", str(TIGER_SERVER_TIMEOUT)),
+        ]
+        if not count:
+            out.append(("resultOffset", str(tiger.offset)))
+            if tiger.page_size is not None:
+                out.append(("resultRecordCount", str(tiger.page_size)))
+            if tiger.order_by is not None:
+                out.append(("orderByFields", tiger.order_by))
+        return tuple(out)
+    return ()
+
+
+def repr_code(code: str) -> str:
+    """A code as a quoted literal in a TIGERweb filter. Codes never hold a
+    quote, so no escaping is needed."""
+    return f"'{code}'"
+
+
+def encode_value(value: str) -> str:
+    """One query value, percent-encoded as the module docstring states."""
+    return quote(value, safe=URL_SAFE, encoding="utf-8", errors="strict")
+
+
+def request_url(request: Request) -> str:
+    """The exact URL a request stands for, without the key."""
+    params = request_params(request)
+    path = request_path(request)
+    if not params:
+        return path
+    return path + "?" + "&".join(f"{name}={encode_value(value)}" for name, value in params)
+
+
+def encoded_length(request: Request, *, key_length: int) -> int:
+    """The length in bytes of the request's complete URL once a key of
+    ``key_length`` characters is appended (``0``: no key). Only a data
+    request carries the key."""
+    _require(
+        isinstance(key_length, int) and not isinstance(key_length, bool) and 0 <= key_length <= MAX_KEY_LENGTH,
+        f"key_length is a whole number from 0 to {MAX_KEY_LENGTH}",
+    )
+    size = len(request_url(request).encode("ascii"))
+    if request.keyed and key_length:
+        size += len(f"&{KEY_PARAMETER}=") + key_length
+    return size
+
+
+# --------------------------------------------------------------------------
+# One send
+# --------------------------------------------------------------------------
+
+
+def _positive(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SendContext:
+    """What one send needs beyond its request.
+
+    * ``credential``: the key to attach to a data request, or ``None``; a
+      credential object, never the key as text. It is used for data
+      requests to ``api.census.gov`` only, and every reply is searched for
+      it while it is in use.
+    * ``timeout``: seconds without receiving a byte before the send is
+      abandoned (``connection_error``).
+    * ``deadline``: the hard limit on one send, first byte to last, in
+      seconds; not shorter than ``timeout``.
+    * ``max_reply_bytes``: the ceiling on the reply body, after
+      decompression, enforced while reading (``reply_too_large``).
+    * ``cancel``: a token with a ``cancelled`` flag. It is checked before the
+      send and while the transport waits for a slot or a throttle pause; a
+      send already on the wire is not interrupted, and keeps its slot until
+      it returns or reaches its deadline.
+    """
+
+    credential: Any = None
+    timeout: float = 30.0
+    deadline: float = 300.0
+    max_reply_bytes: int = 256 * 1024 * 1024
+    cancel: Any = None
+
+    def __post_init__(self) -> None:
+        _require(not isinstance(self.credential, (str, bytes, bytearray)), "SendContext.credential is a credential object, never the key as text")
+        _require(_positive(self.timeout), "SendContext.timeout is a positive number of seconds")
+        _require(_positive(self.deadline) and self.deadline >= self.timeout, "SendContext.deadline is a number of seconds, not below timeout")
+        _require(
+            isinstance(self.max_reply_bytes, int) and not isinstance(self.max_reply_bytes, bool) and self.max_reply_bytes >= 1,
+            "SendContext.max_reply_bytes is a positive whole number",
+        )
+        _require(self.cancel is None or hasattr(self.cancel, "cancelled"), "SendContext.cancel has a 'cancelled' flag")
+
+    @classmethod
+    def for_run(cls, settings: Any, *, credential: Any = None, cancel: Any = None) -> "SendContext":
+        """The context of every send of a run with these
+        :class:`~.settings.RunSettings`."""
+        return cls(
+            credential=credential,
+            timeout=settings.timeout,
+            deadline=settings.deadline,
+            max_reply_bytes=settings.budgets.reply_bytes,
+            cancel=cancel,
+        )
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel is not None and bool(self.cancel.cancelled)
+
+
+#: ``(host, new limit on requests in flight, why)``.
+ThrottleCallback = Callable[[str, int, str], None]
+
+
+class Transport(Protocol):
+    """Sends requests. Shared by every run of an engine and safe to use from
+    any thread.
+
+    * :meth:`send` makes exactly one send and returns its
+      :class:`~.plan.Reply`, classified by :func:`classify`; it never
+      raises for a network or HTTP problem. A request outside the approved
+      endpoints raises :class:`~.errors.TransportPolicyError`, a programming
+      error. It never follows a redirect, never stores or sends a cookie,
+      and attaches the key to data requests only.
+    * :meth:`on_throttle` registers a callback told of every change of the
+      limit on requests in flight to one host (halved on a 429 or a 503,
+      never below one; raised by one after twenty healthy replies); it
+      returns a function that unregisters it. The callback must not block.
+    * :meth:`close` closes the connections; a send in progress returns.
+    """
+
+    def send(self, request: Request, context: SendContext) -> Any: ...
+
+    def on_throttle(self, callback: ThrottleCallback) -> Callable[[], None]: ...
+
+    def close(self) -> None: ...
+
+
+# --------------------------------------------------------------------------
+# Classifying a send
+# --------------------------------------------------------------------------
+
+#: What went wrong before any reply arrived.
+SEND_ERRORS = ("connection", "timeout", "deadline", "too_large")
+#: What a reply's body was found to be.
+BODY_KINDS = ("table", "empty_table", "document", "error_object", "error_text", "html", "other")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SendFacts:
+    """What was observed of one send, for :func:`classify`.
+
+    ``error`` is set when no complete reply arrived: ``connection``,
+    ``timeout`` (no bytes for ``timeout`` seconds), ``deadline`` or
+    ``too_large`` (the body passed the ceiling). Otherwise ``status`` is the
+    HTTP status and ``body`` what the body was found to be: a table with
+    rows (``table``), a table with a header and no rows (``empty_table``),
+    a JSON document (``document``), the API's error object in JSON
+    (``error_object``), the API's ``error:`` text (``error_text``), an HTML
+    page (``html``) or anything else (``other``). ``expects`` says which a
+    success must be. ``invalid_key`` is the API's invalid-key answer (a
+    redirect to its error page, its error header, or the page itself);
+    ``echoed_key`` that the reply holds the key in any form.
+    ``url_bytes`` and ``batched`` (the request asks for more than one code
+    at its level) decide whether a failure means the URL was too long.
+    ``retry_after`` is the wait the service asked for, in seconds.
+    """
+
+    error: Optional[str] = None
+    status: Optional[int] = None
+    body: Optional[str] = None
+    expects: str = "table"
+    invalid_key: bool = False
+    echoed_key: bool = False
+    url_bytes: int = 0
+    batched: bool = False
+    retry_after: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        _require(self.error is None or self.error in SEND_ERRORS, f"SendFacts.error is one of {SEND_ERRORS} or None")
+        _require(self.status is None or (isinstance(self.status, int) and not isinstance(self.status, bool)), "SendFacts.status is an int or None")
+        _require(self.error is not None or self.status is not None, "a send that did not fail has a status")
+        _require(self.body is None or self.body in BODY_KINDS, f"SendFacts.body is one of {BODY_KINDS} or None")
+        _require(self.expects in ("table", "document"), "SendFacts.expects is 'table' or 'document'")
+        _require(isinstance(self.url_bytes, int) and self.url_bytes >= 0, "SendFacts.url_bytes is a non-negative int")
+        _require(self.retry_after is None or (isinstance(self.retry_after, (int, float)) and math.isfinite(self.retry_after)
+                                              and self.retry_after >= 0), "SendFacts.retry_after is None or a non-negative number")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Classification:
+    """The outcome of one send: one of :data:`~.plan.REPLY_OUTCOMES`, its
+    failure kind (None for a success), and the wait before a retry (only for
+    ``retryable``, capped at :data:`MAX_RETRY_WAIT`)."""
+
+    outcome: str
+    kind: Optional[str] = None
+    retry_after: Optional[float] = None
+
+    @property
+    def failed(self) -> bool:
+        return self.kind is not None
+
+    @property
+    def retryable(self) -> bool:
+        return self.outcome == "retryable"
+
+    def failure(self, reason: str) -> Optional[FailureInfo]:
+        """The :class:`~.plan.FailureInfo` a failed reply carries, with
+        ``reason`` (newly written text, never the key)."""
+        if self.kind is None:
+            return None
+        return FailureInfo(kind=self.kind, reason=reason, retryable=self.retryable)
+
+
+def _wait(value: Optional[float]) -> Optional[float]:
+    return None if value is None else min(MAX_RETRY_WAIT, float(value))
+
+
+def classify(facts: SendFacts) -> Classification:
+    """The outcome of one send, by the table in the module docstring."""
+    if not isinstance(facts, SendFacts):
+        raise TypeError("facts is a SendFacts")
+    if facts.error in ("connection", "timeout", "deadline"):
+        return Classification(outcome="retryable", kind="connection_error", retry_after=_wait(facts.retry_after))
+    if facts.error == "too_large":
+        return Classification(outcome="final", kind="reply_too_large")
+    if facts.echoed_key:
+        return Classification(outcome="final", kind="credential_echo")
+    if facts.invalid_key:
+        return Classification(outcome="key_refused", kind="invalid_key")
+    status = facts.status
+    if 300 <= status < 400:
+        return Classification(outcome="final", kind="redirect")
+    if facts.batched and (
+        status == 414 or (facts.url_bytes > OVER_LONG_URL and (status == 520 or (status == 400 and facts.body != "error_text")))
+    ):
+        return Classification(outcome="too_long", kind="server_error" if status == 520 else "http_error")
+    if status in _RETRY_STATUSES:
+        return Classification(outcome="retryable", kind="server_error", retry_after=_wait(facts.retry_after))
+    if status == 204 or (status == 200 and facts.body == "empty_table"):
+        return Classification(outcome="empty")
+    if status == 200:
+        if facts.body == "error_object":
+            return Classification(outcome="final", kind="error_object")
+        if facts.body == facts.expects:
+            return Classification(outcome=facts.expects)
+        return Classification(outcome="retryable", kind="malformed_reply")
+    if status in (400, 404) and facts.body == "error_text":
+        return Classification(outcome="final", kind="error_object")
+    return Classification(outcome="final", kind="unexpected_status")
+
+
+__all__ = [
+    "API_ORIGIN",
+    "Classification",
+    "HOSTS",
+    "OVER_LONG_URL",
+    "SendContext",
+    "SendFacts",
+    "TIGER_ORIGIN",
+    "Transport",
+    "classify",
+    "encoded_length",
+    "request_params",
+    "request_path",
+    "request_url",
+]
+

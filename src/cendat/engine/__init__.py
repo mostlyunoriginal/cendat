@@ -13,7 +13,9 @@ What a front end needs, and nothing else:
   :class:`Budgets`, :class:`PlanPolicy`, :class:`RetrySelector`;
   :class:`Result`, :class:`ResultSet`, :class:`TableView`,
   :class:`GeometrySet`, :class:`Fragment`, :class:`Column`, :class:`Page`,
-  :class:`Feature`, :class:`FailureRecord`, :class:`ArchiveInfo`; and the
+  :class:`Feature`, :class:`FailureRecord`, :class:`ArchiveInfo`; the
+  values exports and tabulation return, :class:`ExportInfo` and
+  :class:`Tabulation`; reading a saved query, :func:`load_query`; and the
   retry answer, :func:`retry_eligibility` with :class:`RetryEligibility`
   and :class:`PartitionRetry`.
 
@@ -36,6 +38,7 @@ from cendat.contracts import (
     Budgets,
     Column,
     EngineSettings,
+    ExportInfo,
     FailureRecord,
     Feature,
     Fragment,
@@ -50,6 +53,8 @@ from cendat.contracts import (
     RunSettings,
     RunState,
     TableView,
+    Tabulation,
+    load_query,
     retry_eligibility,
 )
 
@@ -67,6 +72,7 @@ __all__ = [
     "Engine",
     "EngineSettings",
     "EventCallback",
+    "ExportInfo",
     "FailureRecord",
     "Feature",
     "Fragment",
@@ -82,7 +88,9 @@ __all__ = [
     "RunSettings",
     "RunState",
     "TableView",
+    "Tabulation",
     "archive_info",
+    "load_query",
     "load_result",
     "retry_eligibility",
 ]

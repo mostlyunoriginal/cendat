@@ -67,6 +67,7 @@ from cendat.contracts import (
     TableView,
     WorkAdded,
     WorkFinished,
+    event_problems,
 )
 from cendat.engine import (
     Budgets,
@@ -269,6 +270,8 @@ def check_events(tracked: Tracked, result) -> None:
     expect(all(a < b for a, b in zip(phases, phases[1:])), "events", f"{who}: phases out of order: {phases}")
     ready = [i for i, e in enumerate(events) if isinstance(e, PlanReady)]
     expect(len(ready) <= 1, "events", f"{who}: more than one PlanReady")
+    for problem in event_problems(events, "run"):  # the shared statement of each operation's events
+        expect(False, "events", f"{who}: {problem}")
     if result is not None:
         lookups = {r.work.id for r in result.coverage.work if r.work.kind == "lookup"}
         for i, e in enumerate(events):
@@ -305,6 +308,8 @@ def check_preview_events(recorder: Recorder) -> None:
     expect([e.seq for e in events] == list(range(1, len(events) + 1)), "events", "a preview's seq is not 1, 2, 3 ...")
     expect(isinstance(events[-1], PlanReady) and not any(isinstance(e, RunFinished) for e in events), "events",
            "a preview's events do not end with PlanReady")
+    for problem in event_problems(events, "preview"):
+        expect(False, "events", f"a preview: {problem}")
 
 
 # --------------------------------------------------------------------------

@@ -10,6 +10,49 @@ under pressure in :attr:`Event.delivery`:
 * ``"capped"``: the first hundred are delivered, the rest counted.
 
 :attr:`Event.droppable` is true for every delivery but ``"always"``.
+
+**Which events each operation emits, in which order.** :data:`OPERATIONS`
+names the four operations; :func:`event_problems` checks a delivered stream
+against these rules, and every engine's tests (and the acceptance exercise)
+call it:
+
+* every stream starts with ``RunStarted``; ``seq`` is 1, 2, 3 ... in
+  delivery order (numbered at delivery, so a dropped event leaves no gap);
+  ``at`` never decreases; every event names the same run;
+* ``PhaseChanged`` events come in the order of :data:`PHASES`, each at most
+  once, and only those the operation has (:data:`OPERATION_PHASES`): a
+  preview ``resolving`` then ``planning``; a run of a query and a retry
+  all five; a run of a plan starts planned, so ``executing``,
+  ``reconciling`` and ``finishing`` only;
+* ``PlanReady`` comes at most once: in a preview and a run of a query or a
+  retry after ``planning`` and before ``executing``; in a run of a plan
+  before ``executing``. A preview that returns a plan ends with it;
+* work events (``AttemptFinished``, ``RetryScheduled``, ``WorkFinished``)
+  come before ``PlanReady`` only while ``resolving`` (the lookups);
+  ``WorkAdded`` and ``Progress`` come only after ``PlanReady``;
+* ``Notice``, ``ThrottleChanged`` and ``EventsDropped`` may come anywhere
+  after ``RunStarted``;
+* a run (not a preview) ends with exactly one ``RunFinished``, and nothing
+  is delivered after it; a preview delivers none;
+* the last ``Progress`` of a run that ended is exact: ``done == total`` and
+  ``estimated`` is false.
+
+A run that is cancelled or refused may stop anywhere: its stream is a prefix
+of the above, followed by ``RunFinished``.
+
+**Units of the counters.** In ``Progress``: ``done`` and ``total`` count
+this run's work items (planned and added at run time; lookups made while
+resolving are not counted), ``done`` those that ended in any state;
+``total`` grows as work is added and ``estimated`` says whether unfinished
+work may still add more. ``rows`` is the rows the result holds so far
+(rows shared from a retried parent included): the last ``Progress`` of a
+run equals the result's row count. ``bytes`` is the bytes of reply bodies
+this run received, after decompression, every kind of request included,
+cumulative. ``failures`` is the work items of this run that ended
+unresolved so far, cumulative (a work item recovered later by another
+stays counted). In ``AttemptFinished``, ``rows`` and ``bytes`` are one
+reply's, ``bytes`` after decompression. ``ThrottleChanged`` names the host
+whose limit changed (:data:`~.transport.HOSTS`).
 """
 
 from __future__ import annotations
@@ -202,14 +245,16 @@ class WorkFinished(Event):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ThrottleChanged(Event):
-    """The limit on requests in flight changed, and why."""
+    """The limit on requests in flight to ``host`` changed, and why."""
 
     delivery: ClassVar[str] = "coalesced"
 
+    host: str
     limit: int
     reason: str
 
     def _check(self) -> None:
+        _require(isinstance(self.host, str) and self.host != "" and "/" not in self.host, "host is a host name")
         _require(_is_int(self.limit) and self.limit >= 1, "limit is 1 or more")
         _require(isinstance(self.reason, str), "reason is text")
 
@@ -217,7 +262,8 @@ class ThrottleChanged(Event):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Progress(Event):
     """Work done of the total (an estimate until the plan's expansions are
-    known), rows, bytes and failures so far."""
+    known), rows, bytes and failures so far; the units are in the module
+    docstring."""
 
     delivery: ClassVar[str] = "coalesced"
 
@@ -290,3 +336,97 @@ EVENT_TYPES = (
     EventsDropped,
     RunFinished,
 )
+
+
+# --------------------------------------------------------------------------
+# The events of each operation
+# --------------------------------------------------------------------------
+
+#: ``preview``: ``Engine.plan``; ``run_query``: ``Engine.start`` of a query;
+#: ``run_plan``: ``Engine.start`` of a plan; ``retry``: ``Engine.retry``.
+#: ``run`` stands for any of the last three, when the caller does not know.
+OPERATIONS = ("preview", "run_query", "run_plan", "retry", "run")
+OPERATION_PHASES = {
+    "preview": ("resolving", "planning"),
+    "run_query": PHASES,
+    "retry": PHASES,
+    "run_plan": ("executing", "reconciling", "finishing"),
+    "run": PHASES,
+}
+_WORK_EVENTS = (AttemptFinished, RetryScheduled, WorkFinished)
+
+
+def event_problems(events: Any, operation: str, *, ended: bool = True) -> list:
+    """What is wrong with a delivered event stream of ``operation`` (see the
+    module docstring); empty when nothing is. ``ended``: the operation has
+    returned (a preview its plan) or the run has reached a terminal state,
+    so the stream is complete."""
+    if operation not in OPERATIONS:
+        raise ValueError(f"operation is one of {OPERATIONS}")
+    events = list(events)
+    out: list = []
+    if not events:
+        return ["no event was delivered"]
+    if not isinstance(events[0], RunStarted):
+        out.append(f"the stream starts with {type(events[0]).__name__}, not RunStarted")
+    if [e.seq for e in events] != list(range(1, len(events) + 1)):
+        out.append("seq is not 1, 2, 3 ...")
+    if len({e.run_id for e in events}) != 1:
+        out.append("the events name more than one run")
+    if any(b.at < a.at for a, b in zip(events, events[1:])):
+        out.append("'at' decreases")
+    allowed = OPERATION_PHASES[operation]
+    phase_index = -1
+    phase: Optional[str] = None
+    ready_at: Optional[int] = None
+    finished_at: Optional[int] = None
+    for i, e in enumerate(events):
+        name = type(e).__name__
+        if finished_at is not None:
+            out.append(f"{name} (seq {e.seq}) after RunFinished")
+            continue
+        if isinstance(e, RunStarted):
+            if i:
+                out.append(f"a second RunStarted (seq {e.seq})")
+        elif isinstance(e, PhaseChanged):
+            if e.phase not in allowed:
+                out.append(f"phase {e.phase!r} (seq {e.seq}) is not one of this operation's")
+            elif PHASES.index(e.phase) <= phase_index:
+                out.append(f"phase {e.phase!r} (seq {e.seq}) is out of order")
+            else:
+                phase_index = PHASES.index(e.phase)
+                phase = e.phase
+            if e.phase in ("executing", "reconciling", "finishing") and ready_at is None and operation != "preview":
+                out.append(f"phase {e.phase!r} (seq {e.seq}) before PlanReady")
+        elif isinstance(e, PlanReady):
+            if ready_at is not None:
+                out.append(f"a second PlanReady (seq {e.seq})")
+            elif operation in ("preview", "run_query", "retry") and phase != "planning":
+                out.append(f"PlanReady (seq {e.seq}) outside the planning phase")
+            elif phase in ("executing", "reconciling", "finishing"):
+                out.append(f"PlanReady (seq {e.seq}) after execution began")
+            ready_at = i
+        elif isinstance(e, _WORK_EVENTS):
+            if ready_at is None and phase != "resolving":
+                out.append(f"{name} (seq {e.seq}) before PlanReady and outside resolving")
+        elif isinstance(e, (WorkAdded, Progress)):
+            if ready_at is None:
+                out.append(f"{name} (seq {e.seq}) before PlanReady")
+        elif isinstance(e, RunFinished):
+            if operation == "preview":
+                out.append(f"a preview delivered RunFinished (seq {e.seq})")
+            finished_at = i
+        elif not isinstance(e, (Notice, ThrottleChanged, EventsDropped)):
+            out.append(f"{name} (seq {e.seq}) is not an event of this package")
+    if ended:
+        if operation == "preview":
+            if not isinstance(events[-1], PlanReady):
+                out.append("a preview that returned its plan does not end with PlanReady")
+        elif finished_at is None:
+            out.append("a run that ended delivered no RunFinished")
+        progress = [e for e in events if isinstance(e, Progress)]
+        if progress and operation != "preview":
+            last = progress[-1]
+            if last.done != last.total or last.estimated:
+                out.append(f"the last Progress is {last.done} of {last.total}{' (estimated)' if last.estimated else ''}, not exact")
+    return out

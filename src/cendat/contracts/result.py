@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Iterator, Optional, Protocol, Sequence, runtime_checkable
 
 from .errors import FAILURE_KINDS, QUERY_BAD_VALUE, Issue, QueryError, describe_value, is_utf8_text
-from .ids import WORK_ID_RE, LevelRef, ProductRef, mapping_view
+from .ids import PARTITION_ID_RE, WORK_ID_RE, LevelRef, ProductRef, mapping_view
 
 if TYPE_CHECKING:  # pragma: no cover
     from .coverage import Coverage
@@ -49,6 +49,8 @@ FAILURE_KEYS = (
     "attempts",
     "retryable",
 )
+#: Why the engine added a column the user did not ask for.
+ADDED_FOR = ("geometry",)
 
 
 def _require(condition: bool, message: str) -> None:
@@ -139,6 +141,10 @@ class Column:
     #: empty in the view's column (``role`` keeps the first set's); each
     #: set's own column is reachable through the view. Empty everywhere else.
     conflicts: tuple = ()
+    #: Why the engine added this column although the query does not ask
+    #: for it: ``"geometry"`` for ``GEO_ID`` fetched only to join
+    #: boundaries to rows. None for a column the query asks for.
+    added_for: Optional[str] = None
     _numeric: Any = field(default=None, init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
@@ -161,6 +167,8 @@ class Column:
             f"Column.conflicts names fields among {CONFLICT_FIELDS}",
         )
         object.__setattr__(self, "conflicts", tuple(sorted(conflicts, key=CONFLICT_FIELDS.index)))
+        _require(self.added_for is None or self.added_for in ADDED_FOR, f"Column.added_for is one of {ADDED_FOR} or None")
+        _require(self.added_for is None or self.name == "GEO_ID", "only GEO_ID is added for geometry")
         _fits_record(
             self,
             [self.name, *(v for v in (self.label, self.concept, self.group, self.attribute_of) if v), *(x for p in self.value_labels for x in p)],
@@ -228,6 +236,8 @@ class Column:
         }
         if self.conflicts:  # written only when set: only a view's columns have them
             out["conflicts"] = list(self.conflicts)
+        if self.added_for is not None:  # written only when set
+            out["added_for"] = self.added_for
         return out
 
     @classmethod
@@ -365,11 +375,30 @@ class FailureRecord(Mapping):
     """A recorded failure. Frozen, and also a read-only mapping with 0.9.0's
     keys (``stage``, ``kind``, ``url``, ``params``, ``status``, ``reason``,
     ``product``, ``vintage``, ``sumlev``) and new ones (``level``,
-    ``work_id``, ``attempts``, ``retryable``).
+    ``work_id``, ``attempts``, ``retryable``); ``target_index`` and
+    ``partition_ids`` are attributes only, so the mapping keeps the keys code written for
+    0.9.0 expects.
 
     As a mapping, ``product`` is ``"acs/acs5@2023"`` and ``vintage`` an
     ``int``. ``url`` never has a query string and ``params`` never holds a
     key.
+
+    **What it bears on.** ``target_index`` is the index of the result set it
+    bears on and ``partition_ids`` the ids of the ledger partitions (where it has
+    them: a planning failure of a whole query has neither), so a front end
+    can address the rows, the retry selector and the map to it.
+
+    **How many a result carries** (the one rule, implemented by
+    :func:`cendat.contracts.coverage.failure_records`): one record per work
+    item that ended unresolved, is the latest work of its kind (data,
+    discovery or geometry) for some partition it serves, and bears on a
+    partition still unresolved; one per unresolved leaf partition that no
+    such record covers; and one geometry summary per target whose rows
+    lack boundaries (``geometry_unsupported`` when no layer has them, else
+    ``incomplete_geometry``). Attempts that failed before a later success are
+    history, kept in the coverage's work records, and are not failures: a
+    complete result has none. Order: stage (planning, discovery, data,
+    geometry), then plan order.
     """
 
     stage: str
@@ -388,8 +417,21 @@ class FailureRecord(Mapping):
     #: attempted ``not_attempted``), the kind of the failure that caused it,
     #: such as ``invalid_key`` when the API refused the key; None otherwise.
     cause: Optional[str] = None
+    #: The result set it bears on, where it has one.
+    target_index: Optional[int] = None
+    #: The ledger partitions it bears on, where it has them.
+    partition_ids: tuple = ()
 
     def __post_init__(self) -> None:
+        _require(self.target_index is None or (_is_int(self.target_index) and self.target_index >= 0),
+                 "FailureRecord.target_index is a set index or None")
+        partitions = tuple(self.partition_ids) if isinstance(self.partition_ids, list) else self.partition_ids
+        _require(
+            isinstance(partitions, tuple) and all(isinstance(p, str) and PARTITION_ID_RE.fullmatch(p) for p in partitions)
+            and len(set(partitions)) == len(partitions),
+            "FailureRecord.partition_ids holds partition ids, each once",
+        )
+        object.__setattr__(self, "partition_ids", partitions)
         _require(self.stage in FAILURE_STAGES, f"FailureRecord.stage is one of {FAILURE_STAGES}")
         _require(self.kind in FAILURE_KINDS, "FailureRecord.kind is a known failure kind")
         _require(is_utf8_text(self.reason), "FailureRecord.reason is text")
@@ -452,6 +494,8 @@ class FailureRecord(Mapping):
             "attempts": self.attempts,
             "retryable": self.retryable,
             **({"cause": self.cause} if self.cause is not None else {}),  # written only when set
+            **({"target_index": self.target_index} if self.target_index is not None else {}),
+            **({"partition_ids": list(self.partition_ids)} if self.partition_ids else {}),
         }
 
     @classmethod
@@ -537,12 +581,12 @@ COLUMN_FIELDS = (
     "index", "name", "occurrence", "role", "label", "concept", "group",
     "declared_type", "effective_type", "attribute_of", "value_labels",
 )  # fmt: skip
-#: The fields a failure document must have (``cause`` is written only when
-#: set, so it may be left out).
+#: The fields a failure document must have (``cause``, ``target_index`` and
+#: ``partition_ids`` are written only when set, so they may be left out).
 FAILURE_FIELDS = (
     "stage", "kind", "reason", "url", "params", "status", "product", "level", "work_id", "attempts", "retryable",
 )  # fmt: skip
-FAILURE_OPTIONAL_FIELDS = ("cause",)
+FAILURE_OPTIONAL_FIELDS = ("cause", "target_index", "partition_ids")
 
 
 def _read_pairs(r: Any, value: Any, path: tuple) -> Any:
@@ -563,7 +607,7 @@ def read_column(r: Any, value: Any, path: tuple) -> Any:
     :class:`~._json.Reader`."""
     from ._json import BAD
 
-    o = r.obj(value, path, COLUMN_FIELDS, ("conflicts",))
+    o = r.obj(value, path, COLUMN_FIELDS, ("conflicts", "added_for"))
     if o is BAD:
         return BAD
     return r.build(
@@ -581,6 +625,7 @@ def read_column(r: Any, value: Any, path: tuple) -> Any:
         attribute_of=r.text(o["attribute_of"], path + ("attribute_of",), nullable=True),
         value_labels=_read_pairs(r, o["value_labels"], path + ("value_labels",)),
         conflicts=r.array(o.get("conflicts", []), path + ("conflicts",), r.text),
+        added_for=r.text(o.get("added_for"), path + ("added_for",), nullable=True),
     )
 
 
@@ -610,6 +655,8 @@ def read_failure(r: Any, value: Any, path: tuple) -> Any:
         attempts=r.integer(o["attempts"], path + ("attempts",)),
         retryable=r.boolean(o["retryable"], path + ("retryable",)),
         cause=r.text(o.get("cause"), path + ("cause",), nullable=True),
+        target_index=r.integer(o.get("target_index"), path + ("target_index",), nullable=True),
+        partition_ids=r.array(o.get("partition_ids", []), path + ("partition_ids",), r.text),
     )
 
 
@@ -658,6 +705,9 @@ class Fragment(Protocol):
 @runtime_checkable
 class TableView(Protocol):
     """Several result sets read as one table, without building a frame.
+    Every view also offers :class:`~.convert.ViewExports` (records and CSV
+    of its rows); that interface is checked by signature, not here, so this
+    protocol's runtime check is unchanged.
 
     Columns are the context columns ``product``, ``vintage``, ``sumlev`` and
     ``desc``, then the union of the sets' columns in first-seen order.
@@ -714,7 +764,10 @@ class ResultSet(Protocol):
 
 @runtime_checkable
 class Result(Protocol):
-    """What a run returns: one set per query target, with its coverage."""
+    """What a run returns: one set per query target, with its coverage.
+    Every result also offers :class:`~.convert.ResultExports` (records, CSV,
+    data frames, tabulation); that interface is checked by signature, not
+    here, so this protocol's runtime check is unchanged."""
 
     run_id: str
     parent_run_id: Optional[str]

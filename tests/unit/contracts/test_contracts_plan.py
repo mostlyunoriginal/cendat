@@ -24,7 +24,7 @@ from cendat.contracts import (
     Reply,
     Request,
     ScopeError,
-    Table,
+    ReplyTable,
     TigerQuery,
     TransportPolicyError,
     Work,
@@ -205,7 +205,7 @@ def test_tiger_query_rules(kwargs):
 
 
 def test_replies():
-    table = Table(header=["NAME", "state"], rows=[["Delaware", "10"], [None, "44"]])
+    table = ReplyTable(header=["NAME", "state"], rows=[["Delaware", "10"], [None, "44"]])
     assert table.rows == (("Delaware", "10"), (None, "44"))
     assert Reply(outcome="table", status=200, table=table, bytes=10, seconds=0.5).table is table
     doc = Reply(outcome="document", status=200, document={"b": [1, {"c": None}], "a": "x"})
@@ -213,8 +213,8 @@ def test_replies():
     assert doc.document["b"][1]["c"] is None and list(doc.document) == ["a", "b"]
     hash(doc)
     Reply(outcome="empty", status=204)
-    failed = Reply(outcome="failed", status=503, failure=FailureInfo(kind="server_error", reason="503", retryable=True), retry_after=2)
-    assert failed.failure.retryable
+    failed = Reply(outcome="retryable", status=503, failure=FailureInfo(kind="server_error", reason="503", retryable=True), retry_after=2)
+    assert failed.failure.retryable and failed.failed
 
 
 @pytest.mark.parametrize(
@@ -222,12 +222,13 @@ def test_replies():
     [
         {"outcome": "ok"},
         {"outcome": "table"},
-        {"outcome": "empty", "table": Table(header=("a",), rows=())},
+        {"outcome": "empty", "table": ReplyTable(header=("a",), rows=())},
         {"outcome": "document"},
         {"outcome": "document", "document": {"x": float("inf")}},
         {"outcome": "document", "document": {1: "x"}},
         {"outcome": "document", "document": {"x": object()}},
         {"outcome": "failed"},
+        {"outcome": "retryable"},
         {"outcome": "empty", "failure": FailureInfo(kind="redirect", reason="x")},
         {"outcome": "empty", "bytes": -1},
         {"outcome": "empty", "seconds": float("nan")},
@@ -248,7 +249,7 @@ def test_table_rules(kwargs):
     fields = dict(header=("a", "b"), rows=())
     fields.update(kwargs)
     with pytest.raises(ValueError):
-        Table(**fields)
+        ReplyTable(**fields)
 
 
 def test_failure_info_rules():

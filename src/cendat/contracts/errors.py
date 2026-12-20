@@ -77,6 +77,12 @@ PLAN_REQUEST_TOO_LONG = "plan.request_too_long"
 # Geometry remarks a plan or a run can make.
 GEOMETRY_UNSUPPORTED = "geometry.unsupported"
 GEOMETRY_LIMIT_EXCEEDED = "geometry.limit_exceeded"
+#: Every row got its boundary although the count announced more features
+#: than arrived.
+GEOMETRY_COUNT_MISMATCH = "geometry.count_mismatch"
+#: The same identifier arrived with two different shapes: its rows have no
+#: boundary.
+GEOMETRY_CONFLICTING_FEATURE = "geometry.conflicting_feature"
 
 # Everything else.
 METADATA_UNAVAILABLE = "metadata.unavailable"
@@ -86,6 +92,9 @@ RESULT_INCOMPLETE = "result.incomplete"
 CONVERT_MISSING_PACKAGE = "convert.missing_package"
 CONVERT_FAILED = "convert.failed"
 CONVERT_TYPE_MISMATCH = "convert.type_mismatch"
+#: A conversion or generation that is declared and arrives with its own
+#: work package.
+CONVERT_NOT_AVAILABLE = "convert.not_available"
 TYPE_FALLBACK_TEXT = "type.fallback_text"
 RETRY_INCOMPATIBLE = "retry.incompatible"
 RETRY_NOT_RETRYABLE = "retry.not_retryable"
@@ -175,6 +184,24 @@ def _declared_codes() -> frozenset:
 #: docstring.
 ISSUE_CODES: frozenset = _declared_codes()
 
+#: The issue codes a result's ``notices`` (and ``Notice`` events, and a
+#: plan's ``warnings``) may carry: remarks that are not failures.
+NOTICE_CODES = frozenset(
+    {
+        SCOPE_CODE_RETURNED_NOTHING,
+        SCOPE_CODE_RECOVERED,
+        SCOPE_PARENT_NOT_LISTABLE,
+        GEOMETRY_UNSUPPORTED,
+        GEOMETRY_LIMIT_EXCEEDED,
+        GEOMETRY_COUNT_MISMATCH,
+        GEOMETRY_CONFLICTING_FEATURE,
+        TYPE_FALLBACK_TEXT,
+        RETRY_NOT_RETRYABLE,
+        PLAN_TOO_LARGE,
+        PLAN_REQUEST_TOO_LONG,
+    }
+)
+
 #: The values ``Issue.field`` may take: the control a problem belongs to.
 ISSUE_FIELDS = frozenset(
     {
@@ -208,6 +235,28 @@ MAX_ISSUES = 100
 # --------------------------------------------------------------------------
 # Issue
 # --------------------------------------------------------------------------
+
+#: **Where an issue is.** One convention holds for every issue the library
+#: raises or records:
+#:
+#: * ``field`` names the control the problem belongs to, one of
+#:   :data:`ISSUE_FIELDS`, or is None when it belongs to none (an engine
+#:   failure, a remark about a run). A saved document that cannot be read
+#:   is ``"file"``.
+#: * ``path`` locates the offending value inside the value the raising call
+#:   was given, from that value's top: its first part is a field name (or
+#:   mapping key) of that value, or an index when the value is a sequence.
+#:   So a constructor of one value (``Clause``, ``Variables``, ``Options``,
+#:   a settings value) gives paths inside that value (``("state", 1)``,
+#:   ``("names", 2)``, ``("max_workers",)``); a call given a whole query,
+#:   selection, saved document or ``within`` argument gives paths from its
+#:   top (``("targets", 1)``, ``("within", 1, "county", 3)``); a call given
+#:   several arguments gives paths that start with the argument's name
+#:   (``("within", "state")``, ``("patterns", 0)``).
+#: * a non-empty ``path`` always has a ``field``.
+#:
+#: :func:`issue_location_problems` checks the parts that can be checked on
+#: an issue alone.
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -296,6 +345,21 @@ class Issue:
         document = load_document(data, limit_bytes=1_000_000, what="issue")
         reader = Reader()
         return reader.finish(read_issue(reader, document, ()))
+
+
+def issue_location_problems(issue: "Issue", roots: Any = None) -> list:
+    """What breaks the location convention above in ``issue``: a ``field``
+    outside :data:`ISSUE_FIELDS`, a path with no field, or (when ``roots``
+    is given: the field names, keys or indices the raising call's value
+    has at its top) a path whose first part is not among them."""
+    out = []
+    if issue.field is not None and issue.field not in ISSUE_FIELDS:
+        out.append(f"{issue.code}: field {issue.field!r} is not a control")
+    if issue.path and issue.field is None:
+        out.append(f"{issue.code}: a path {issue.path!r} without a field")
+    if roots is not None and issue.path and issue.path[0] not in roots and issue.path[0] != "\u2026":
+        out.append(f"{issue.code}: path {issue.path!r} does not start at the top of the value given")
+    return out
 
 
 def describe_value(value: Any) -> str:

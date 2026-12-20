@@ -54,9 +54,11 @@ TRACT = LevelRef(name="tract", sumlev="140", requires=("state", "county"))
 
 
 def set_columns(level: LevelRef, measures: Sequence[str], *, names: bool = False, geoids: bool = False,
-                types: Optional[dict] = None, labels: Optional[dict] = None) -> tuple:
+                types: Optional[dict] = None, labels: Optional[dict] = None, geometry: bool = False) -> tuple:
     """A result set's columns: the measures, then ``NAME`` and ``GEO_ID`` when
-    asked, then the geography, outermost first."""
+    asked, then the geography, outermost first. With ``geometry`` and
+    without ``geoids``, ``GEO_ID`` is there all the same, marked as added
+    for the boundaries (``added_for="geometry"``)."""
     types = types or {}
     labels = labels or {}
     out = []
@@ -65,8 +67,9 @@ def set_columns(level: LevelRef, measures: Sequence[str], *, names: bool = False
                           effective_type=types.get(m, "int") or "string", label=labels.get(m)))
     if names:
         out.append(Column(index=len(out), name="NAME", role="name", declared_type="string"))
-    if geoids:
-        out.append(Column(index=len(out), name="GEO_ID", role="geoid", declared_type="string"))
+    if geoids or geometry:
+        out.append(Column(index=len(out), name="GEO_ID", role="geoid", declared_type="string",
+                          added_for=None if geoids else "geometry"))
     for g in level.hierarchy:
         out.append(Column(index=len(out), name=g, role="geography"))
     return tuple(out)
@@ -113,7 +116,7 @@ def county_case(
     else:
         scope = (Clause(where={"state": sorted(states)}),)
     query = Query(targets=(target,), scope=scope, options=Options(names=names, geoids=geoids, geometry=geometry))
-    columns = set_columns(COUNTY, variables, names=names, geoids=geoids or geometry)
+    columns = set_columns(COUNTY, variables, names=names, geoids=geoids, geometry=geometry)
     universe_names = tuple(variables) + ("NAME", "GEO_ID", "state", "county")
     rows = []
     features = {}

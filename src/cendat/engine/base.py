@@ -20,6 +20,8 @@ from cendat.contracts import (
     RunSettings,
 )
 
+from cendat.contracts.catalog import Catalog
+
 from .credential import CancelToken, Credential
 from .run import Run
 
@@ -51,8 +53,9 @@ class Engine(abc.ABC):
 
     @property
     @abc.abstractmethod
-    def catalog(self) -> Any:
-        """The engine's metadata catalog."""
+    def catalog(self) -> Catalog:
+        """The engine's metadata catalog, a
+        :class:`~cendat.contracts.catalog.Catalog`."""
 
     @abc.abstractmethod
     def set_credential(self, credential: Optional[Credential]) -> None:

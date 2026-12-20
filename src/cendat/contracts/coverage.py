@@ -725,6 +725,115 @@ class ResolvedQuery:
 
 
 # --------------------------------------------------------------------------
+# The failures a result carries
+# --------------------------------------------------------------------------
+
+
+def _work_stage(record: WorkRecord) -> str:
+    kind = record.work.kind
+    return "lookup" if kind == "lookup" else "geometry" if kind.startswith("geometry") else "data"
+
+
+def failure_records(coverage: Coverage, query: Query, extra: Optional[Mapping] = None) -> tuple:
+    """The failures a result with ``coverage`` carries, by the one rule
+    stated on :class:`~.result.FailureRecord`: one per work item that ended
+    unresolved, is the latest work of its kind for some partition it
+    serves, and bears on a partition still unresolved; one per unresolved
+    leaf partition no such record covers (``extra`` may give the record of
+    a leaf, by partition id); one geometry summary per target whose rows
+    lack boundaries (kind ``geometry_unsupported`` when the capability map
+    has none for every such row, else ``incomplete_geometry``). Each names
+    its ``target_index`` and ``partition_ids``. Ordered
+    by stage, then plan order."""
+    import dataclasses
+
+    from . import errors as _E
+
+    by_id = {pc.id: pc for pc in coverage.partitions}
+    children: dict = {}
+    for pc in coverage.partitions:
+        if pc.partition.split_from is not None:
+            children.setdefault(pc.partition.split_from, []).append(pc.id)
+
+    def open_below(pid: str) -> bool:
+        stack = [pid]
+        seen = set()
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            pc = by_id.get(node)
+            if pc is None:
+                continue
+            if pc.is_leaf:
+                if pc.unresolved:
+                    return True
+                continue
+            stack.extend(children.get(node, ()))
+        return False
+
+    records = list(coverage.work)
+    order = {r.work.id: k for k, r in enumerate(records)}
+    runs = run_order(records)
+    latest: dict = {}
+    for r in records:
+        for pid in r.work.partitions:
+            key = (pid, _work_stage(r))
+            latest[key] = max(latest.get(key, -1), runs.get(r.run, -1))
+
+    def target_of(pids: Sequence[str]) -> Optional[int]:
+        targets = {by_id[p].partition.target for p in pids if p in by_id}
+        return targets.pop() if len(targets) == 1 else None
+
+    out = []
+    covered: set = set()
+    for r in records:
+        if r.failure is None:
+            continue
+        mine = runs.get(r.run, -1)
+        if all(latest[(pid, _work_stage(r))] > mine for pid in r.work.partitions):
+            continue
+        if any(open_below(pid) for pid in r.work.partitions):
+            pids = tuple(p for p in r.work.partitions if p in by_id)
+            rec = dataclasses.replace(r.failure, target_index=target_of(pids), partition_ids=pids)
+            out.append((rec.sort_key(order[r.work.id]), rec))
+            covered.update(r.work.partitions)
+    n = len(records)
+    extra = extra or {}
+    for k, pc in enumerate(coverage.partitions):
+        if not (pc.is_leaf and pc.data == "unresolved"):
+            continue
+        p = pc.partition
+        if pc.id in extra:
+            rec = dataclasses.replace(extra[pc.id], target_index=p.target, partition_ids=(pc.id,))
+            out.append((rec.sort_key(n + k), rec))
+            continue
+        if pc.id in covered:
+            continue
+        kind = pc.reason if pc.reason in _E.FAILURE_KINDS else (
+            "parent_not_listable" if pc.reason == _E.SCOPE_PARENT_NOT_LISTABLE else "not_attempted")
+        target = query.targets[p.target]
+        rec = FailureRecord(stage="discovery" if kind in ("parent_not_listable", "lookup_failed") else "planning",
+                            kind=kind, reason=f"Partition {p.id} is unresolved: {pc.reason}.",
+                            product=target.product, level=target.level, target_index=p.target, partition_ids=(pc.id,))
+        out.append((rec.sort_key(n + k), rec))
+    for i, target in enumerate(query.targets):
+        lacking = tuple(pc.id for pc in coverage.partitions if pc.is_leaf and pc.partition.target == i and pc.rows_without_geometry)
+        if lacking:
+            count = sum(by_id[pid].rows_without_geometry for pid in lacking)
+            # Boundaries the capability map does not have are named as such:
+            # trying again cannot help.
+            unsupported = all(by_id[pid].reason == "geometry_unsupported" for pid in lacking)
+            kind = "geometry_unsupported" if unsupported else "incomplete_geometry"
+            rec = FailureRecord(stage="geometry", kind=kind, reason=f"{count} row(s) of set {i} have no boundaries.",
+                                product=target.product, level=target.level, target_index=i, partition_ids=lacking)
+            out.append((rec.sort_key(2 * n + i), rec))
+    out.sort(key=lambda kv: kv[0])
+    return tuple(rec for _, rec in out)
+
+
+# --------------------------------------------------------------------------
 # Conservation of the ledger: see ledger_rules
 # --------------------------------------------------------------------------
 
@@ -738,6 +847,7 @@ __all__ = [
     "WorkRecord",
     "assert_conserved",
     "check_conservation",
+    "failure_records",
     "is_complete",
     "is_data_complete",
 ]

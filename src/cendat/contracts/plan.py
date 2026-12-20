@@ -8,7 +8,18 @@ preview shows.
 
 :class:`Request` and :class:`Reply` are what crosses the transport. A request
 names an endpoint kind and carries validated parts; it has no place for a
-URL, a host, a path fragment or a parameter called ``key``.
+URL, a host, a path fragment or a parameter called ``key``. The exact URL a
+request stands for, and its length with a key, are defined once in
+:mod:`cendat.contracts.transport`.
+
+**Endpoint safety, not product policy.** A :class:`Request` (and its
+:class:`TigerQuery`) refuses only what could never be safe to send: an
+endpoint kind outside the approved list, a level, column, group, service,
+field or ordering name that is not a plain name or is ``key`` in any case,
+and parts that do not belong to the endpoint. What a given product or level
+permits (which batching shapes, how many columns, whether columns may be
+chunked, which boundary layer) is the planner's policy, carried in
+:class:`~cendat.contracts.planning.PlanningInputs`.
 
 These values are built by the library, so a value that breaks its own rules
 is a programming error and raises ``ValueError``; :class:`Request` raises
@@ -79,7 +90,15 @@ ENDPOINTS = (
     "tiger_count",
     "tiger_query",
 )
-REPLY_OUTCOMES = ("table", "document", "empty", "failed")
+#: What one send came to, as an engine must branch on it, in the order the
+#: transport decides it (see :func:`cendat.contracts.transport.classify`):
+#: a table, a metadata or boundary document, a confirmed empty answer, the
+#: API refusing the key, a request too long for the service (eligible for
+#: subdivision), a failure that trying again may cure (with any wait the
+#: service asked for), and a final failure.
+REPLY_OUTCOMES = ("table", "document", "empty", "key_refused", "too_long", "retryable", "final")
+#: The outcomes that carry a :class:`FailureInfo`.
+FAILED_OUTCOMES = ("key_refused", "too_long", "retryable", "final")
 
 _REQUEST_ENDPOINT = {
     "lookup": ("data",),
@@ -350,6 +369,12 @@ def _policy_error(message: str) -> E.TransportPolicyError:
     return E.TransportPolicyError(E.Issue(code=E.TRANSPORT_POLICY, message=message))
 
 
+def is_safe_name(value: Any) -> bool:
+    """A plain name (letters, digits, underscore) that is not ``key`` in any
+    case: what every free-text name of a request may be."""
+    return is_name(value) and value.lower() != "key"
+
+
 def _safe_level_name(value: Any) -> bool:
     return (
         is_level_name(value)
@@ -374,9 +399,13 @@ def _predicate(value: Any, what: str) -> tuple:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TigerQuery:
-    """The parts of a TIGERweb request: service, layer, filter terms and page.
+    """The parts of a TIGERweb request: service, layer, filter terms, the
+    fields to return, the ordering field and the page.
 
-    ``filters`` are ``(field, codes)`` pairs, built only from validated codes.
+    ``filters`` are ``(field, codes)`` pairs, built only from validated
+    codes. Every name (service, filter field, returned field, ordering
+    field) is a plain name and never ``key``. ``out_fields`` is written to
+    JSON only when set.
     """
 
     service: Optional[str] = None
@@ -385,10 +414,11 @@ class TigerQuery:
     order_by: Optional[str] = None
     offset: int = 0
     page_size: Optional[int] = None
+    out_fields: tuple = ()
 
     def __post_init__(self) -> None:
-        if self.service is not None and not is_name(self.service):
-            raise _policy_error("A TIGERweb service is named by letters, digits and underscores only.")
+        if self.service is not None and not is_safe_name(self.service):
+            raise _policy_error("A TIGERweb service is named by letters, digits and underscores only, and is not 'key'.")
         if self.layer is not None and not (_is_int(self.layer) and 0 <= self.layer <= 9999):
             raise _policy_error("A TIGERweb layer is a whole number from 0 to 9999.")
         filters = self.filters
@@ -396,22 +426,30 @@ class TigerQuery:
             raise _policy_error("TIGERweb filters are (field, codes) pairs.")
         out = []
         for pair in filters:
-            if not isinstance(pair, (tuple, list)) or len(pair) != 2 or not is_name(pair[0]) or pair[0].lower() == "key":
-                raise _policy_error("A TIGERweb filter is (field name, codes).")
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2 or not is_safe_name(pair[0]):
+                raise _policy_error("A TIGERweb filter is (field name, codes); the field is a plain name, not 'key'.")
             codes = pair[1]
             if not isinstance(codes, (tuple, list)) or not codes or not all(is_code(c) for c in codes):
                 raise _policy_error("A TIGERweb filter holds one or more codes.")
             out.append((pair[0], tuple(codes)))
-        if self.order_by is not None and not is_name(self.order_by):
-            raise _policy_error("A TIGERweb ordering field is a plain name.")
+        if len({f for f, _ in out}) != len(out):
+            raise _policy_error("A TIGERweb query filters each field once.")
+        if self.order_by is not None and not is_safe_name(self.order_by):
+            raise _policy_error("A TIGERweb ordering field is a plain name, not 'key'.")
+        fields = self.out_fields
+        if isinstance(fields, str) or not isinstance(fields, (tuple, list)) or not all(is_safe_name(f) for f in fields):
+            raise _policy_error("TIGERweb fields to return are plain names, none of them 'key'.")
+        if len(set(fields)) != len(fields):
+            raise _policy_error("A TIGERweb query names each field to return once.")
         if not (_is_int(self.offset) and self.offset >= 0):
             raise _policy_error("A TIGERweb offset is a non-negative whole number.")
         if self.page_size is not None and not (_is_int(self.page_size) and self.page_size > 0):
             raise _policy_error("A TIGERweb page size is a positive whole number.")
         object.__setattr__(self, "filters", tuple(out))
+        object.__setattr__(self, "out_fields", tuple(fields))
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "service": self.service,
             "layer": self.layer,
             "filters": [[f, list(c)] for f, c in self.filters],
@@ -419,6 +457,9 @@ class TigerQuery:
             "offset": self.offset,
             "page_size": self.page_size,
         }
+        if self.out_fields:  # written only when set, so other digests are unchanged
+            out["out_fields"] = list(self.out_fields)
+        return out
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -447,8 +488,8 @@ class Request:
             raise _policy_error("A request's product is a ProductRef.")
         if (self.product is None) != (self.endpoint == "catalog" or tiger_kind):
             raise _policy_error(f"A {self.endpoint!r} request {'needs' if self.product is None else 'takes no'} product.")
-        if self.group is not None and not is_name(self.group):
-            raise _policy_error("A request's group is a plain name.")
+        if self.group is not None and not is_safe_name(self.group):
+            raise _policy_error("A request's group is a plain name, not 'key'.")
         if self.endpoint == "group" and self.group is None:
             raise _policy_error("A 'group' request names its group.")
         if self.group is not None and self.endpoint not in ("group", "data"):
@@ -456,8 +497,8 @@ class Request:
         get = self.get
         if isinstance(get, str) or not isinstance(get, (tuple, list)):
             raise _policy_error("A request's 'get' is a sequence of names.")
-        if not all(is_name(g) for g in get):
-            raise _policy_error("A request's 'get' holds plain names only.")
+        if not all(is_safe_name(g) for g in get):
+            raise _policy_error("A request's 'get' holds plain names only, none of them 'key'.")
         if len(set(get)) != len(get):
             raise _policy_error("A request's 'get' names each column once.")
         for_ = None if self.for_ is None else _predicate(self.for_, "A request's 'for'")
@@ -506,16 +547,20 @@ class Request:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class Table:
-    """A data reply: a header and rows of text or ``None``."""
+class ReplyTable:
+    """The table a data reply holds: a header and rows of text or ``None``.
+
+    Not to be confused with a tabulation
+    (:class:`~cendat.contracts.convert.Tabulation`), which is what
+    ``Result.tabulate`` computes."""
 
     header: tuple
     rows: tuple
 
     def __post_init__(self) -> None:
-        header = _tuple(self.header, "Table.header")
-        _require(len(header) > 0 and all(isinstance(h, str) for h in header), "Table.header holds column names")
-        rows = tuple(tuple(r) for r in _tuple(self.rows, "Table.rows"))
+        header = _tuple(self.header, "ReplyTable.header")
+        _require(len(header) > 0 and all(isinstance(h, str) for h in header), "ReplyTable.header holds column names")
+        rows = tuple(tuple(r) for r in _tuple(self.rows, "ReplyTable.rows"))
         for row in rows:
             _require(len(row) == len(header), "every row of a table is as long as its header")
             _require(all(c is None or isinstance(c, str) for c in row), "a table cell is text or None")
@@ -540,12 +585,21 @@ class FailureInfo:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Reply:
-    """What one send returned: a table, a parsed document (made immutable),
-    a confirmed empty answer, or a failure."""
+    """What one send returned, an immutable value.
+
+    ``outcome`` is one of :data:`REPLY_OUTCOMES`. A ``table`` reply holds
+    its :class:`ReplyTable`; a ``document`` reply its parsed JSON, made
+    immutable (mappings become read-only, lists tuples); every failed
+    outcome its :class:`FailureInfo`, whose ``retryable`` agrees with the
+    outcome (true exactly for ``retryable``). ``key_refused`` is always kind
+    ``invalid_key``. ``retry_after`` (seconds the service asked to wait) is
+    set only on a ``retryable`` reply. ``bytes`` counts the reply body after
+    decompression; ``seconds`` the time from sending to the last byte.
+    """
 
     outcome: str
     status: Optional[int] = None
-    table: Optional[Table] = None
+    table: Optional[ReplyTable] = None
     document: Any = None
     failure: Optional[FailureInfo] = None
     bytes: int = 0
@@ -556,15 +610,25 @@ class Reply:
         _require(self.outcome in REPLY_OUTCOMES, f"Reply.outcome is one of {REPLY_OUTCOMES}")
         _require(self.status is None or _is_int(self.status), "Reply.status is an int or None")
         _require((self.table is not None) == (self.outcome == "table"), "a reply has a table exactly when its outcome is 'table'")
-        _require(self.table is None or isinstance(self.table, Table), "Reply.table is a Table")
+        _require(self.table is None or isinstance(self.table, ReplyTable), "Reply.table is a ReplyTable")
         _require((self.document is not None) == (self.outcome == "document"), "a reply has a document exactly when its outcome is 'document'")
-        _require((self.failure is not None) == (self.outcome == "failed"), "a reply has a failure exactly when its outcome is 'failed'")
+        failed = self.outcome in FAILED_OUTCOMES
+        _require((self.failure is not None) == failed, "a reply has a failure exactly when its outcome is a failure")
         _require(self.failure is None or isinstance(self.failure, FailureInfo), "Reply.failure is a FailureInfo")
+        if self.failure is not None:
+            _require(self.failure.retryable == (self.outcome == "retryable"), "a failure is retryable exactly when the outcome is 'retryable'")
+            _require((self.failure.kind == "invalid_key") == (self.outcome == "key_refused"), "the API refusing the key is kind 'invalid_key', and only that")
         _nonneg_int(self.bytes, "Reply.bytes")
         _require(_finite_nonneg(self.seconds), "Reply.seconds is a finite, non-negative number")
         _require(self.retry_after is None or _finite_nonneg(self.retry_after), "Reply.retry_after is None or a finite, non-negative number")
+        _require(self.retry_after is None or self.outcome == "retryable", "only a retryable reply asks for a wait")
         if self.document is not None:
             object.__setattr__(self, "document", freeze_json(self.document))
+
+    @property
+    def failed(self) -> bool:
+        """Whether the send failed (any outcome that carries a failure)."""
+        return self.outcome in FAILED_OUTCOMES
 
 
 def _finite_nonneg(value: Any) -> bool:
@@ -971,7 +1035,7 @@ def _read_predicate(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_tiger(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("service", "layer", "filters", "order_by", "offset", "page_size"))
+    o = r.obj(value, path, ("service", "layer", "filters", "order_by", "offset", "page_size"), ("out_fields",))
     if o is BAD:
         return BAD
 
@@ -991,6 +1055,7 @@ def _read_tiger(r: Reader, value: Any, path: tuple) -> Any:
         order_by=r.text(o["order_by"], path + ("order_by",), nullable=True),
         offset=r.integer(o["offset"], path + ("offset",)),
         page_size=r.integer(o["page_size"], path + ("page_size",), nullable=True),
+        out_fields=r.array(o.get("out_fields", []), path + ("out_fields",), r.text),
     )
 
 

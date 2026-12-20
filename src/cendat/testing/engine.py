@@ -26,6 +26,16 @@ new result that shares the rows its parent had settled.
 
 Every request it would have sent is logged in :attr:`ReferenceEngine.sent`.
 
+**Planning inputs.** The plan is made from a
+:class:`~cendat.contracts.planning.PlanningInputs` value filled from the
+case: the key's length (never the key), batching of codes, chunking
+(``Case.chunking``; the join key is the geography and ``GEO_ID`` where
+fetched) and each target's boundary capability (``Case.capabilities``). A
+target whose boundaries are not available gets a plan warning and no
+boundary work; its data is returned and only its geometry is unresolved
+(``geometry_unsupported``). Reply bytes (in ``AttemptFinished`` and
+``Progress``) are those of the reply's JSON as the API would send it.
+
 **The wire.** Each attempt takes a place under the engine's shared limit
 (``EngineSettings.max_in_flight``) and is counted on the engine's
 :class:`Wire` until it returns. A send held by a stall whose run is
@@ -99,6 +109,7 @@ from __future__ import annotations
 
 import dataclasses
 import hmac
+import json
 import logging
 import secrets
 import threading
@@ -145,10 +156,11 @@ from cendat.contracts import (
     retry_scope_problems,
     work_id,
 )
-from cendat.contracts.coverage import UNRESOLVED_WORK_STATES
+from cendat.contracts.coverage import UNRESOLVED_WORK_STATES, failure_records
+from cendat.contracts.transport import request_params, request_path
 from cendat.contracts import is_name
 from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
-from cendat.contracts.ledger_rules import outermost, run_order
+from cendat.contracts.ledger_rules import outermost
 from cendat.contracts.scope_merge import merge_scope
 from cendat.engine import checks as C
 from cendat.engine import ledger as L
@@ -197,8 +209,6 @@ MAX_RETRY_WAIT = 120.0
 FINGERPRINTS_KEPT = 1024
 #: How many plans (from plan() and from runs of a query) start() can run.
 PLANS_KEPT = 64
-API_ORIGIN = "https://api.census.gov"
-TIGER_URL = "https://tigerweb.geo.census.gov/arcgis/rest/services"
 
 
 class _Cancelled(Exception):
@@ -375,14 +385,18 @@ def _issue(code: str, message: str, **kw: Any) -> Issue:
 
 
 def _params(request: Any) -> tuple:
+    """A data request's parameters, as the transport writes them (never the
+    key)."""
     if request is None or request.endpoint != "data":
         return ()
-    out = [("get", ",".join(request.get) if request.get else f"group({request.group})")]
-    name, codes = request.for_
-    out.append(("for", f"{name}:{'*' if codes is ALL else ','.join(codes)}"))
-    if request.in_:
-        out.append(("in", " ".join(f"{n}:{'*' if c is ALL else ','.join(c)}" for n, c in request.in_)))
-    return tuple(out)
+    return request_params(request)
+
+
+def reply_bytes(header: Any, rows: Any) -> int:
+    """The bytes of a table reply's body as the API sends it: its JSON
+    (a header row, then the rows), UTF-8. The reference engine has no wire,
+    so this is how it counts the bytes a reply would have taken."""
+    return len(json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
 def _stage(kind: str) -> str:
@@ -405,12 +419,15 @@ class ReferenceEngine(Engine):
     ``dispatcher_options`` are passed to every run's
     :class:`~cendat.engine.dispatch.EventDispatcher` (capacity, pacing);
     ``wire`` counts the sends on the wire (:class:`Wire`), shared with other
-    engines when given.
+    engines when given; ``run_ids`` makes each new run identifier (random by
+    default; a fixed sequence makes a result byte-stable, for golden
+    archives).
     """
 
     def __init__(self, scenario: Scenario, credential: Optional[Credential] = None, *,
                  settings: EngineSettings = EngineSettings(), clock: Optional[Clock] = None,
-                 dispatcher_options: Optional[dict] = None, wire: Optional[Wire] = None) -> None:
+                 dispatcher_options: Optional[dict] = None, wire: Optional[Wire] = None,
+                 run_ids: Optional[Any] = None) -> None:
         if credential is not None and not isinstance(credential, Credential):
             raise TypeError("credential is a Credential or None")
         if not isinstance(settings, EngineSettings):
@@ -435,6 +452,7 @@ class ReferenceEngine(Engine):
         #: engines when given.
         self.wire = wire if wire is not None else Wire()
         self._dispatcher_options = dict(dispatcher_options or {})
+        self._new_run_id = run_ids if run_ids is not None else new_run_id
         self.sent: list = []
 
     # -- interface -----------------------------------------------------------
@@ -523,7 +541,7 @@ class ReferenceEngine(Engine):
         check_settings(settings)
         credential = self._snapshot_credential()
         case = self._case(query)
-        run_id = new_run_id()
+        run_id = self._new_run_id()
         options = dict(self._dispatcher_options)
         options.setdefault("redact", self._redactor.redact)
         dispatcher = EventDispatcher(run_id, on_event, start=False, **options)
@@ -700,7 +718,7 @@ class ReferenceEngine(Engine):
                 plan: Optional[Plan] = None, resolution: Optional[_Resolution] = None, parent: Any = None,
                 needs: Any = None, lease: Optional[ResultLease] = None) -> Run:
         control = RunControl(
-            new_run_id(),
+            self._new_run_id(),
             query,
             clock=self._clock,
             on_event=on_event,
@@ -850,6 +868,23 @@ class _Context:
         #: Set at the first reply refusing the key: no keyed request is sent
         #: after it, by this run or its planning.
         self.key_refused = False
+        #: Bytes of the lookups' replies, counted in the run's progress.
+        self.lookup_bytes = 0
+
+    def planning_inputs(self, columns: tuple, policy: PlanPolicy) -> Any:
+        """What the planner needs beyond the resolved query: the policy, the
+        key's length, and each target's qualifications and boundary
+        capability, from the case."""
+        case = self.case
+        return P.default_inputs(
+            case.query,
+            columns,
+            policy,
+            key_length=self.credential.length if self.credential is not None else 0,
+            capability_version=self.engine._scenario.capability_version,
+            chunking=case.chunking,
+            capabilities=None if case.capabilities is None else tuple(case.capability(i) for i in range(len(case.query.targets))),
+        )
 
     def emit(self, cls: type, **fields: Any) -> None:
         self.emitter.emit(cls, **fields)
@@ -1175,7 +1210,9 @@ class _Context:
                                   retryable=kind != "invalid_key", redact=self.redact, cause=kind if kind in FAILURE_KINDS else None)
             return ws
         found = outcome
-        self.attempt(ws, "ok" if found else "empty", status=200 if found else 204, rows=len(found), nbytes=sum(map(len, found)),
+        nbytes = reply_bytes(("NAME", level), [("", c) for c in found]) if found else 0
+        self.lookup_bytes += nbytes
+        self.attempt(ws, "ok" if found else "empty", status=200 if found else 204, rows=len(found), nbytes=nbytes,
                      started=started)
         ws.found = found
         ws.state = "answered" if found else "empty"
@@ -1185,13 +1222,13 @@ class _Context:
     def initial_plan(self, resolution: _Resolution) -> Plan:
         query = self.case.query
         geometry = [p.id for p in resolution.partitions if p.state == "resolved" and resolution.intents[p.target].geometry]
+        columns = tuple(tuple(c.name for c in cols) for cols in resolution.columns)
         return P.make_plan(
             query=query,
             intents=resolution.intents,
-            columns=tuple(tuple(c.name for c in cols) for cols in resolution.columns),
+            columns=columns,
             partitions=resolution.partitions,
-            policy=self.settings.plan,
-            capability_version=self.engine._scenario.capability_version,
+            inputs=self.planning_inputs(columns, self.settings.plan),
             catalog_generation=self.engine.catalog.generation,
             first_work=resolution.next_work,
             data=[p.id for p in resolution.partitions if p.state == "resolved"],
@@ -1223,11 +1260,9 @@ def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = 
     request = w.request
     url = None
     product = None
-    if request is not None and request.product is not None:
-        url = f"{API_ORIGIN}/data/{request.product.api_path}"
+    if request is not None:
+        url = request_path(request)
         product = request.product
-    elif request is not None and request.tiger is not None:
-        url = TIGER_URL
     if status is None:
         status = next((a.status for a in reversed(ws.attempts) if a.status is not None), None)
     return FailureRecord(
@@ -1485,13 +1520,13 @@ class _Driver:
             codes = self._missing_boundaries(case, by_id[pid], lease, features)
             if codes is not None:
                 narrowed[pid] = codes
+        names = tuple(tuple(c.name for c in cols) for cols in columns)
         plan = P.make_plan(
             query=self.query,
             intents=intents,
-            columns=tuple(tuple(c.name for c in cols) for cols in columns),
+            columns=names,
             partitions=tuple(partitions),
-            policy=self.settings.plan,
-            capability_version=self.engine._scenario.capability_version,
+            inputs=self.ctx.planning_inputs(names, self.settings.plan),
             catalog_generation=self.engine.catalog.generation,
             first_work=next_work,
             data=data,
@@ -1703,7 +1738,8 @@ class _Execution:
         self.geometry_queue: deque = deque()
         self.cancelled = False
         self.rows_total = sum(s.n_rows for v in self.segments.values() for s in v)
-        self.bytes_total = 0
+        #: Reply bytes this run received, lookups made while resolving included.
+        self.bytes_total = driver.ctx.lookup_bytes if driver.ctx is not None else 0
         self.failures = 0
         self.done = 0
         self.expanded_from: dict = {}
@@ -1887,7 +1923,9 @@ class _Execution:
             return
         header, rows, http = outcome
         if not rows:
-            self.ctx.attempt(ws, "empty", status=http, rows=0, nbytes=0, started=started)
+            nbytes = reply_bytes(header, rows) if http == 200 else 0
+            self.bytes_total += nbytes
+            self.ctx.attempt(ws, "empty", status=http, rows=0, nbytes=nbytes, started=started)
             self._end(ws, "empty", rows=0)
             if siblings:
                 self.chunks[w.id] = (header, [])
@@ -1896,11 +1934,11 @@ class _Execution:
                     self._notice(_issue("scope.code_returned_nothing", f"Code {code!r} returned nothing; a code typed without its leading zeros is the usual cause.",
                                         field="within", value=code))
             return
-        nbytes = sum(len(c) for r in rows for c in r if c is not None)
+        nbytes = reply_bytes(header, rows)
         self.ctx.attempt(ws, "ok", status=200, rows=len(rows), nbytes=nbytes, started=started)
+        self.bytes_total += nbytes
         if siblings:
             self.chunks[w.id] = (header, rows)
-            self.bytes_total += nbytes
             self._end(ws, "answered", rows=len(rows))
             return
         self._settle_rows(ws, p, header, rows, nbytes)
@@ -1960,7 +1998,6 @@ class _Execution:
             return False
         self.segments.setdefault(pid, []).append(seg)
         self.rows_total += len(rows)
-        self.bytes_total += nbytes
         return True
 
     def _settle_rows(self, ws: _WorkState, p: Partition, header: Sequence[str], rows: list, nbytes: int) -> None:
@@ -1979,7 +2016,7 @@ class _Execution:
             # out belongs to other partitions, so those rows are not its own.
             excluded = PatternIndex((e, None) for e in p.excluding)
             rows = [r for r in rows if not excluded.any_superset(tuple(r[q] for q in positions))]
-            nbytes = sum(len(c) for r in rows for c in r if c is not None)
+            nbytes = reply_bytes(header, rows)
             if not rows:
                 self._end(ws, "empty", rows=0)
                 return
@@ -2117,7 +2154,7 @@ class _Execution:
                       reason=f"The chunks do not hold every column asked for (without {', '.join(sorted(lacking)[:5])}).")
             return
         self.fragments.pop(p.id, None)
-        nbytes = sum(len(c) for r in rows for c in r if c is not None)
+        nbytes = reply_bytes(header, rows)
         self._settle_rows(ws, p, header, rows, nbytes)
 
     def _keep_arrived_chunks(self) -> None:
@@ -2196,8 +2233,9 @@ class _Execution:
             return
         for g, f in found.items():
             held.setdefault(g, f)
-        self.ctx.attempt(ws, "ok" if found else "empty", status=200, rows=len(found), nbytes=sum(len(f.geojson) for f in found.values()),
-                         started=started)
+        nbytes = sum(len(t.encode("utf-8")) + len(g.encode("utf-8")) for g, t in pairs if isinstance(g, str) and isinstance(t, str))
+        self.bytes_total += nbytes
+        self.ctx.attempt(ws, "ok" if found else "empty", status=200, rows=len(found), nbytes=nbytes, started=started)
         self._end(ws, "answered" if found else "empty", rows=len(found))
 
     # -- the result ----------------------------------------------------------
@@ -2228,6 +2266,9 @@ class _Execution:
             # it (features carried from the parent count); the latest
             # boundary work gives the reason when rows still lack one.
             kind = None
+            if self.ctx.case.capability(leaf.target) is None:
+                facts[leaf.id] = L.GeometryFacts(kind="geometry_unsupported")
+                continue
             if g is None:
                 kind = "not_attempted"
             elif g.state not in ("answered", "empty"):
@@ -2328,7 +2369,7 @@ class _Execution:
             extra[pid] = FailureRecord(stage="data", kind="exception", reason=f"The rows check against the ledger failed: {message}.",
                                        product=t.product, level=t.level)
         redactor = self.ctx.engine._redactor
-        failures = tuple(_redacted_failure(f, redactor) for f in _failures(coverage, records, self.query, extra))
+        failures = tuple(_redacted_failure(f, redactor) for f in failure_records(coverage, self.query, extra))
         notices = [redactor.redact_issue(n) for n in notices]
         prov = self.provenance
         return StoredResult(
@@ -2406,78 +2447,3 @@ def _join_rows(replies: list, target: Any) -> Any:
                 sources.append((k, i))
     rows = [tuple(keyed[k][1][key][i] for k, i in sources) for key in first_keys]
     return out_header, rows
-
-
-def _failures(coverage: Any, records: list, query: Any, extra: Optional[dict] = None) -> tuple:
-    """One record per unresolved work item that bears on a partition still
-    unresolved, one per unresolved partition with no such work, and one
-    summary per target whose rows lack boundaries; by stage, then plan
-    order."""
-    by_id = {pc.id: pc for pc in coverage.partitions}
-    children: dict = {}
-    for pc in coverage.partitions:
-        if pc.partition.split_from is not None:
-            children.setdefault(pc.partition.split_from, []).append(pc.id)
-
-    def open_below(pid: str) -> bool:
-        pc = by_id.get(pid)
-        if pc is None:
-            return False
-        if pc.is_leaf:
-            return pc.unresolved
-        return any(open_below(c) for c in children.get(pid, ()))
-
-    order = {r.work.id: k for k, r in enumerate(records)}
-    runs = run_order(records)
-
-    def stage(r: Any) -> str:
-        return "lookup" if r.work.kind == "lookup" else "geometry" if r.work.kind.startswith("geometry") else "data"
-
-    # A failure is history once a later run did the same kind of work for a
-    # partition it bears on: only the latest attempt at it is listed.
-    latest: dict = {}
-    for r in records:
-        for pid in r.work.partitions:
-            key = (pid, stage(r))
-            latest[key] = max(latest.get(key, -1), runs.get(r.run, -1))
-    out = []
-    covered: set = set()
-    for r in records:
-        if r.failure is None:
-            continue
-        mine = runs.get(r.run, -1)
-        if all(latest[(pid, stage(r))] > mine for pid in r.work.partitions):
-            continue
-        if any(open_below(pid) for pid in r.work.partitions):
-            out.append((r.failure.sort_key(order[r.work.id]), r.failure))
-            covered.update(r.work.partitions)
-    n = len(records)
-    extra = extra or {}
-    for k, pc in enumerate(coverage.partitions):
-        if pc.id in extra and pc.is_leaf and pc.data == "unresolved":
-            out.append((extra[pc.id].sort_key(n + k), extra[pc.id]))
-            continue
-        if pc.is_leaf and pc.data == "unresolved" and pc.id not in covered:
-            p = pc.partition
-            kind = pc.reason if pc.reason in _kinds() else "not_attempted" if pc.reason is None else (
-                "parent_not_listable" if pc.reason == "scope.parent_not_listable" else "not_attempted")
-            target = query.targets[p.target]
-            rec = FailureRecord(stage="discovery" if kind in ("parent_not_listable", "lookup_failed") else "planning",
-                                kind=kind, reason=f"Partition {p.id} is unresolved: {pc.reason}.",
-                                product=target.product, level=target.level)
-            out.append((rec.sort_key(n + k), rec))
-    for i, target in enumerate(query.targets):
-        tc = coverage.for_target(i)
-        if tc.rows_without_geometry:
-            rec = FailureRecord(stage="geometry", kind="incomplete_geometry",
-                                reason=f"{tc.rows_without_geometry} row(s) of set {i} have no boundaries.",
-                                product=target.product, level=target.level)
-            out.append((rec.sort_key(2 * n + i), rec))
-    out.sort(key=lambda kv: kv[0])
-    return tuple(rec for _, rec in out)
-
-
-def _kinds() -> frozenset:
-    from cendat.contracts import FAILURE_KINDS
-
-    return FAILURE_KINDS

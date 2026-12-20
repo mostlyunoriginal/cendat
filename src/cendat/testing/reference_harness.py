@@ -175,7 +175,8 @@ class ReferenceHarness:
         for t in query.targets:
             level = t.level
             measures = tuple(t.measures.names)
-            columns.append(set_columns(level, measures, names=query.options.names, geoids=query.options.geoids))
+            columns.append(set_columns(level, measures, names=query.options.names, geoids=query.options.geoids,
+                                       geometry=query.options.geometry))
             names = measures + ("NAME", "GEO_ID") + tuple(level.hierarchy)
             rows = []
             boundaries = {}
@@ -189,8 +190,11 @@ class ReferenceHarness:
             levels.append(world.wildcard.get(level.name, ()))
             features.append(boundaries if query.options.geometry else None)
             layouts.append(IdentifierLayout(f"{level.sumlev}0000US", tuple(level.hierarchy)))
+        # The microdata-like product is not qualified for asking its columns
+        # in chunks: its rows are not unique by geography.
+        chunking = [t.product != MICRO for t in query.targets]
         case = Case(query, columns=columns, universes=universes, levels=levels, features=features, layouts=layouts,
-                    name=name)
+                    chunking=chunking, name=name)
         case.intercept = self._intercept
         return case
 

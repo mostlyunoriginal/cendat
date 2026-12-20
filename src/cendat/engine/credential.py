@@ -156,6 +156,13 @@ class Credential:
         """The key itself. For the transport only, when it builds a request."""
         return self._secret().key
 
+    @property
+    def length(self) -> int:
+        """How many characters the key has: what a planner needs to size a
+        URL (:class:`~cendat.contracts.planning.PlanningInputs`), never the
+        key."""
+        return len(self._secret().key)
+
     def same_as(self, other: Any) -> bool:
         """Whether ``other`` is a credential holding the same key. The values
         are compared in constant time and never returned."""

@@ -56,6 +56,7 @@ from cendat.contracts import (
     fragment_id,
 )
 from cendat.contracts.errors import describe_value
+from cendat.contracts.convert import not_available
 from cendat.contracts.retry import retry_eligibility
 
 NULL32 = 1 << 31
@@ -803,6 +804,34 @@ class StoredView:
     def __repr__(self) -> str:
         return f"TableView(sets={self._indices}, rows={self.n_rows}, columns={len(self.columns)})"
 
+    @property
+    def set_indices(self) -> tuple:
+        """The result sets the view stacks, in order."""
+        return tuple(self._indices)
+
+    @property
+    def set_states(self) -> tuple:
+        """The state of each stacked set (``data``, ``empty``, ``partial``
+        or ``unresolved``), in order."""
+        return tuple(s.state for s in self._sets)
+
+    def to_records(self, *, typed: bool = True, context: bool = True, allow_incomplete: bool = False) -> Iterator[dict]:
+        """One dictionary per row (rules in :mod:`cendat.contracts.convert`)."""
+        from .export import records
+
+        owner = self._sets[0]._owner if self._sets else None
+        return records(owner, self, typed=typed, context=context, allow_incomplete=allow_incomplete)
+
+    def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, spreadsheet_safe: bool = False,
+               allow_incomplete: bool = False, cancel: Any = None) -> Any:
+        """Write the rows to ``path`` as CSV, atomically (rules in
+        :mod:`cendat.contracts.convert`)."""
+        from .export import write_csv
+
+        owner = self._sets[0]._owner if self._sets else None
+        return write_csv(owner, self, path, typed=typed, context=context, spreadsheet_safe=spreadsheet_safe,
+                         allow_incomplete=allow_incomplete, cancel=cancel)
+
     def row_id(self, row: int) -> tuple:
         row = _int_arg(row, "row")
         if row >= self.n_rows:
@@ -1267,6 +1296,43 @@ class StoredResult(Leasable):
                         seen.add(id(seg))
                         total += seg.nbytes
             return total
+
+    # -- conversions and exports -------------------------------------------
+
+    def to_records(self, *, typed: bool = True, context: bool = True, sets: Optional[Sequence[int]] = None,
+                   allow_incomplete: bool = False) -> Iterator[dict]:
+        """One dictionary per row of the chosen sets (rules in
+        :mod:`cendat.contracts.convert`)."""
+        from .export import records
+
+        return records(self, self.view(sets), typed=typed, context=context, allow_incomplete=allow_incomplete)
+
+    def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, sets: Optional[Sequence[int]] = None,
+               spreadsheet_safe: bool = False, allow_incomplete: bool = False, cancel: Any = None) -> Any:
+        """Write the chosen sets' rows to ``path`` as CSV, atomically (rules
+        in :mod:`cendat.contracts.convert`)."""
+        from .export import write_csv
+
+        return write_csv(self, self.view(sets), path, typed=typed, context=context, spreadsheet_safe=spreadsheet_safe,
+                         allow_incomplete=allow_incomplete, cancel=cancel)
+
+    def to_polars(self, *, concat: Any = False, typed: bool = True, schema_overrides: Any = None, context: bool = True,
+                  sentinels: str = "keep", sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False) -> Any:
+        raise not_available("Result.to_polars()")
+
+    def to_pandas(self, *, concat: Any = False, typed: bool = True, dtypes: Any = None, context: bool = True,
+                  sentinels: str = "keep", sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False) -> Any:
+        raise not_available("Result.to_pandas()")
+
+    def to_geopandas(self, *, concat: Any = True, how: str = "left", typed: bool = True, dtypes: Any = None,
+                     context: bool = True, sentinels: str = "keep", sets: Optional[Sequence[int]] = None,
+                     allow_incomplete: bool = False) -> Any:
+        raise not_available("Result.to_geopandas()")
+
+    def tabulate(self, *variables: str, strat_by: Optional[str] = None, weight_var: Optional[str] = None,
+                 weight_div: Optional[float] = None, where: Any = None, logic: str = "all", digits: int = 1,
+                 sets: Optional[Sequence[int]] = None) -> Any:
+        raise not_available("Result.tabulate()")
 
     # -- saving --------------------------------------------------------------
 

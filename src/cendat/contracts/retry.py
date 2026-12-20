@@ -137,26 +137,15 @@ def retry_eligibility(coverage: Any) -> RetryEligibility:
 
 def query_columns(query: Query, target: int, *, members: Optional[Sequence[str]] = None,
                   attributes: Iterable[str] = ()) -> frozenset:
-    """The names of the columns ``query`` asks of target ``target``: its
-    variables (for a group, ``members``, the group's columns as the catalog
-    gives them; required), ``NAME`` and ``GEO_ID`` when the options ask for
-    them, the attribute columns given in ``attributes`` when the options ask
-    for attributes, and the level's geography."""
-    t = query.targets[target]
-    names = set(t.level.hierarchy)
-    if isinstance(t.measures, Group):
-        if members is None:
-            raise ValueError("the columns of a group target come from the catalog: pass its members")
-        names.update(members)
-    else:
-        names.update(t.measures.names)
-    if query.options.names:
-        names.add("NAME")
-    if query.options.geoids:
-        names.add("GEO_ID")
-    if query.options.attributes:
-        names.update(attributes)
-    return frozenset(names)
+    """The names of the columns ``query`` asks of target ``target``, as
+    :func:`~.query.planned_columns` lists them: its variables (for a group,
+    ``members``, the group's columns as the catalog gives them; required),
+    the attribute columns given in ``attributes`` when the options ask for
+    attributes, ``NAME`` and ``GEO_ID`` when the options ask for them,
+    ``GEO_ID`` when boundaries are asked for, and the level's geography."""
+    from .query import planned_columns
+
+    return frozenset(name for name, _ in planned_columns(query, target, members=members, attributes=tuple(attributes)))
 
 
 def _inside(values: Sequence, codes: Any, clause: Any, names: Sequence[str]) -> bool:

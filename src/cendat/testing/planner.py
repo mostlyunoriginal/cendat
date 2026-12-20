@@ -1,7 +1,17 @@
 """A deliberately simple planner for the reference engine.
 
+It is a pure function of the resolved query and a
+:class:`~cendat.contracts.planning.PlanningInputs` value (the policy, the
+key's length, each target's batching, chunking and geometry capability),
+which it checks first (:func:`cendat.contracts.planning.check_planning_inputs`).
+Every request's size is the exact encoded length of its URL with a key of
+the stated length (:func:`cendat.contracts.transport.encoded_length`); a
+request that cannot fit the URL budget even with one code is refused with
+``plan.request_too_long``.
+
 Each partition's explicit codes are batched under its path, as many to a
-request as the URL budget allows; before execution the partition is split
+request as the URL budget allows (one per request where the target's
+product is not qualified for batching); before execution the partition is split
 into one leaf per batch (:func:`cendat.engine.ledger.split_for_batches`), so
 every data item serves exactly one leaf and asks for exactly its pattern. A
 target with more requested columns than the policy allows is asked for in
@@ -14,7 +24,6 @@ never collide with its parent's. Pure: the same input gives the same plan.
 from __future__ import annotations
 
 from typing import Any, Optional, Sequence
-from urllib.parse import quote
 
 from cendat.contracts import (
     ALL,
@@ -26,6 +35,7 @@ from cendat.contracts import (
     Partition,
     Plan,
     PlanEstimates,
+    PlanPolicy,
     Request,
     Target,
     TigerQuery,
@@ -33,12 +43,43 @@ from cendat.contracts import (
     is_name,
     work_id,
 )
+from cendat.contracts.planning import GeometryCapability, PlanningInputs, TargetInputs, check_planning_inputs
+from cendat.contracts.transport import encoded_length
 
 GEOMETRY_SERVICE = "TIGERweb"
-API_ORIGIN = "https://api.census.gov"
-#: Room left in every URL for the credential: ``&key=`` and a key of up to
-#: 59 characters. The planner never sees the key itself.
-KEY_ALLOWANCE = 64
+
+
+def default_capability(target: Target) -> GeometryCapability:
+    """The reference engine's boundary layer for a target: one layer,
+    filtered by each level whose upper-case name is a plain field name,
+    ordered by ``GEOID``."""
+    hierarchy = tuple(target.level.hierarchy)
+    return GeometryCapability(
+        service=GEOMETRY_SERVICE,
+        layer=0,
+        id_prefix=f"{target.level.sumlev}0000US" if target.level.sumlev else "",
+        id_parts=hierarchy,
+        order_by="GEOID",
+        filters=tuple((n, n.upper()) for n in hierarchy if is_name(n.upper()) and n.upper().lower() != "key"),
+    )
+
+
+def default_inputs(query: Any, columns: Sequence[Sequence[str]], policy: Any, *, key_length: int = 0,
+                   capability_version: int = 0, chunking: Optional[Sequence[bool]] = None,
+                   capabilities: Optional[Sequence[Any]] = None) -> PlanningInputs:
+    """Planning inputs as the reference engine fills them: batching of codes
+    qualified for every product, chunking where ``chunking`` says (every
+    target by default) with the geography and ``GEO_ID`` (where asked for)
+    as the join key, and each target's capability (the default layer unless
+    ``capabilities`` gives one, or None for no geometry)."""
+    entries = []
+    for i, target in enumerate(query.targets):
+        geo = tuple(target.level.hierarchy)
+        key = geo + (("GEO_ID",) if "GEO_ID" in columns[i] else ())
+        capability = default_capability(target) if capabilities is None else capabilities[i]
+        entries.append(TargetInputs(target=i, batching=("codes",), chunking=True if chunking is None else bool(chunking[i]),
+                                    join_key=key, geometry=capability))
+    return PlanningInputs(policy=policy, key_length=key_length, targets=tuple(entries), capability_version=capability_version)
 
 
 def geography_names(target: Target) -> tuple:
@@ -69,37 +110,46 @@ def data_request(target: Target, path: tuple, codes: Any, get: Sequence[str]) ->
     )
 
 
-def url_length(request: Request) -> int:
-    """The length of the encoded URL of a data request, with room for the
-    credential."""
-    params = [("get", ",".join(request.get) if request.get else f"group({request.group})")]
-    name, codes = request.for_
-    params.append(("for", f"{name}:{'*' if codes is ALL else ','.join(codes)}"))
-    if request.in_:
-        params.append(("in", " ".join(f"{n}:{'*' if c is ALL else ','.join(c)}" for n, c in request.in_)))
-    query = "&".join(f"{k}={quote(v, safe='*,:')}" for k, v in params)
-    return len(f"{API_ORIGIN}/data/{request.product.api_path}?{query}") + KEY_ALLOWANCE
+def url_length(request: Request, key_length: int = 0) -> int:
+    """The exact encoded length of a request's URL with a key of
+    ``key_length`` characters."""
+    return encoded_length(request, key_length=key_length)
 
 
-def batches(target: Target, partition: Partition, get: Sequence[str], url_budget: int) -> list:
+def _too_long(partition: Partition, budget: int) -> PlanLimitError:
+    return PlanLimitError(
+        Issue(code="plan.request_too_long", field="settings", path=("plan", "url_budget"),
+              message=f"A request for one code of {partition.id} is longer than the URL budget of {budget:,} bytes.")
+    )
+
+
+def batches(target: Target, partition: Partition, get: Sequence[str], url_budget: int, *, key_length: int = 0,
+            batch_codes: bool = True) -> list:
     """The partition's codes in request batches: sorted, split greedily so
-    that every URL stays within ``url_budget``. A wildcard is one batch. A
-    request that cannot fit even with one code is ``PlanLimitError``."""
+    that every URL, with a key of ``key_length`` characters, stays within
+    ``url_budget``; one code to a batch when ``batch_codes`` is false. A
+    wildcard is one batch. A request that cannot fit even with one code is
+    ``PlanLimitError`` (``plan.request_too_long``)."""
+    def fits(codes: Any) -> bool:
+        return url_length(data_request(target, partition.path, codes, get), key_length) <= url_budget
+
     if partition.codes is ALL:
+        if not fits(ALL):
+            raise _too_long(partition, url_budget)
         return [ALL]
     out: list = []
     current: list = []
     for code in sorted(partition.codes):
         trial = current + [code]
-        if url_length(data_request(target, partition.path, tuple(trial), get)) <= url_budget:
+        if (batch_codes or not current) and fits(tuple(trial)):
             current = trial
             continue
         if not current:
-            raise PlanLimitError(
-                Issue(code="plan.request_too_long", message=f"A request for one code of {partition.id} is longer than the URL budget of {url_budget:,} bytes.")
-            )
+            raise _too_long(partition, url_budget)
         out.append(current)
         current = [code]
+        if not fits(tuple(current)):
+            raise _too_long(partition, url_budget)
     out.append(current)
     return out
 
@@ -115,13 +165,15 @@ def expansions(partition: Partition) -> tuple:
     return ()
 
 
-def chunk_columns(target: Target, columns: Sequence[str], max_columns: int) -> list:
+def chunk_columns(target: Target, columns: Sequence[str], max_columns: int, key: Optional[Sequence[str]] = None) -> list:
     """The ``get`` items of each chunk, or one list when no chunking is
-    needed. Every chunk repeats ``GEO_ID`` when it is requested."""
+    needed. Every chunk repeats the join key's columns other than the
+    geography (``key``; by default ``GEO_ID`` when it is requested)."""
     get = list(get_names(target, columns))
     if isinstance(target.measures, Group) or len(get) <= max_columns:
         return [get]
-    key = ["GEO_ID"] if "GEO_ID" in get else []
+    geo = set(geography_names(target))
+    key = [k for k in key if k not in geo] if key is not None else (["GEO_ID"] if "GEO_ID" in get else [])
     rest = [n for n in get if n not in key]
     size = max_columns - len(key)
     return [key + rest[i:i + size] for i in range(0, len(rest), size)]
@@ -129,12 +181,13 @@ def chunk_columns(target: Target, columns: Sequence[str], max_columns: int) -> l
 
 def data_work(next_id: int, partition: Partition, target: Target, columns: Sequence[str], max_columns: int, *,
               only: Optional[Sequence[str]] = None, parent: Optional[str] = None, kind: str = "data",
-              fragments: Sequence[str] = ()) -> list:
+              fragments: Sequence[str] = (), key: Optional[Sequence[str]] = None) -> list:
     """The work for one partition's data: one request, or chunks and a join.
     ``only`` limits chunks to those holding these columns, and ``fragments``
-    names the kept fragments the join combines with them (a re-join)."""
+    names the kept fragments the join combines with them (a re-join);
+    ``key`` is the join key."""
     geo = geography_names(target)
-    chunks = chunk_columns(target, columns, max_columns)
+    chunks = chunk_columns(target, columns, max_columns, key)
     expects_all = Expectation(columns=tuple(columns), level=target.level, path=partition.path, codes=partition.codes,
                               asserted=partition.asserted)
     if len(chunks) == 1:
@@ -180,21 +233,27 @@ def data_work(next_id: int, partition: Partition, target: Target, columns: Seque
     return out
 
 
-def geometry_work(next_id: int, partition: Partition, target: Target, page_size: int, codes: Any = None) -> Work:
-    """A boundary request for the partition; ``codes`` narrows it to those
+def geometry_work(next_id: int, partition: Partition, target: Target, page_size: int, codes: Any = None,
+                  capability: Optional[GeometryCapability] = None) -> Work:
+    """A boundary request for the partition, from the target's capability
+    entry (the default layer when None); ``codes`` narrows it to those
     codes at the target level (a retry asking only for the boundaries still
     missing), else it asks for the partition's own codes."""
+    capability = capability or default_capability(target)
     codes = partition.codes if codes is None else codes
-    filters = tuple((name.upper(), (code,)) for name, code in partition.path if code is not ALL and is_name(name.upper()))
-    if codes is not ALL and is_name(target.level.name.upper()):
-        filters += ((target.level.name.upper(), tuple(codes)),)
+    filters = tuple((capability.field_for(name), (code,)) for name, code in partition.path
+                    if code is not ALL and capability.field_for(name) is not None)
+    level_field = capability.field_for(target.level.name)
+    if codes is not ALL and level_field is not None:
+        filters += ((level_field, tuple(codes)),)
     return Work(
         id=work_id(next_id),
         kind="geometry_page",
         partitions=(partition.id,),
         request=Request(
             endpoint="tiger_query",
-            tiger=TigerQuery(service=GEOMETRY_SERVICE, layer=0, filters=filters, order_by="GEOID", page_size=page_size),
+            tiger=TigerQuery(service=capability.service, layer=capability.layer, filters=filters, order_by=capability.order_by,
+                             page_size=page_size, out_fields=capability.out_fields),
         ),
         expects=Expectation(level=target.level, path=partition.path, codes=codes),
     )
@@ -216,8 +275,8 @@ def make_plan(
     intents: tuple,
     columns: tuple,
     partitions: tuple,
-    policy: Any,
-    capability_version: int,
+    policy: Any = None,
+    capability_version: Optional[int] = None,
     catalog_generation: int,
     first_work: int,
     data: Sequence[str],
@@ -227,15 +286,27 @@ def make_plan(
     lookups_sent: int = 0,
     warnings: tuple = (),
     geometry_codes: Optional[dict] = None,
+    inputs: Optional[PlanningInputs] = None,
 ) -> Plan:
     """The plan: data work for the partitions in ``data`` (in ledger order),
-    then boundary work for those in ``geometry``. ``rejoin`` maps a
-    partition to ``(columns still missing, ids of its kept fragments)``; a
-    join naming a fragment not in ``held_fragments`` is a ``ValueError``.
-    ``geometry_codes`` maps a partition to the codes its boundary request
-    is narrowed to."""
+    then boundary work for those in ``geometry`` whose target has a
+    capability entry (a target without one gets a ``geometry.unsupported``
+    warning and no boundary work). ``inputs`` are the planning inputs
+    (made by :func:`default_inputs` from ``policy`` when None); they are
+    checked first. ``rejoin`` maps a partition to ``(columns still missing,
+    ids of its kept fragments)``; a join naming a fragment not in
+    ``held_fragments`` is a ``ValueError``. ``geometry_codes`` maps a
+    partition to the codes its boundary request is narrowed to."""
     from cendat.engine import ledger as L
 
+    if inputs is None:
+        inputs = default_inputs(query, columns, policy if policy is not None else PlanPolicy(),
+                                capability_version=capability_version or 0)
+    elif policy is not None and policy != inputs.policy:
+        raise ValueError("make_plan() was given two different policies")
+    policy = inputs.policy
+    capability_version = inputs.capability_version if capability_version is None else capability_version
+    check_planning_inputs(inputs, query, columns)
     rejoin = rejoin or {}
     held = set(held_fragments)
     by_id = {p.id: p for p in partitions}
@@ -246,25 +317,33 @@ def make_plan(
     for pid in data:
         p = by_id[pid]
         target = query.targets[p.target]
+        entry = inputs[p.target]
         only, kept = rejoin.get(pid, (None, ()))
         unknown = [f for f in kept if f not in held]
         if unknown:
             raise ValueError(f"a join of {pid} names fragments the earlier result does not hold: {', '.join(unknown)}")
-        chunks = chunk_columns(target, columns[p.target], policy.max_columns)
-        widest = max(chunks, key=lambda c: url_length(data_request(target, p.path, ALL, c)))
-        leaves = (p,) if kept else L.split_for_batches(p, batches(target, p, widest, policy.url_budget))
+        chunks = chunk_columns(target, columns[p.target], policy.max_columns, entry.join_key)
+        widest = max(chunks, key=lambda c: url_length(data_request(target, p.path, ALL, c), inputs.key_length))
+        cut = batches(target, p, widest, policy.url_budget, key_length=inputs.key_length, batch_codes=entry.batches_codes)
+        leaves = (p,) if kept else L.split_for_batches(p, cut)
         if leaves != (p,):
             added.extend(leaves)
         leaves_of[pid] = leaves
         for leaf in leaves:
-            items = data_work(n, leaf, target, columns[p.target], policy.max_columns, only=only, fragments=kept)
+            items = data_work(n, leaf, target, columns[p.target], policy.max_columns, only=only, fragments=kept, key=entry.join_key)
             work.extend(items)
             n += len(items)
     narrowed = geometry_codes or {}
+    warned: set = set()
     for pid in geometry:
         for leaf in leaves_of.get(pid, (by_id[pid],)):
-            work.append(geometry_work(n, leaf, query.targets[leaf.target], policy.page_size, narrowed.get(leaf.id)))
+            capability = inputs[leaf.target].geometry
+            if capability is None:
+                warned.add(leaf.target)
+                continue
+            work.append(geometry_work(n, leaf, query.targets[leaf.target], policy.page_size, narrowed.get(leaf.id), capability))
             n += 1
+    warnings = tuple(warnings) + unsupported_geometry(query, intents, inputs, warned)
     if added:
         partitions = L.ledger_order(tuple(partitions) + tuple(added))
     exact = sum(1 for w in work if w.request is not None)
@@ -283,3 +362,18 @@ def make_plan(
         estimates=PlanEstimates(requests_exact=exact, requests_estimated=exact + extra),
         lookups_sent=lookups_sent,
     )
+
+
+def unsupported_geometry(query: Any, intents: Sequence[Any], inputs: PlanningInputs, also: Any = ()) -> tuple:
+    """A ``geometry.unsupported`` warning for each target that owes
+    boundaries and has no capability entry."""
+    out = []
+    for intent in intents:
+        t = intent.target
+        if (intent.geometry and inputs[t].geometry is None) or t in also:
+            target = query.targets[t]
+            out.append(Issue(code="geometry.unsupported", field="options", path=("geometry",), product=target.product,
+                             level=target.level,
+                             message=f"Boundaries of {target.level.name!r} in {target.product} are not available; "
+                             f"the data of set {t} is returned without them."))
+    return tuple(dict.fromkeys(out))

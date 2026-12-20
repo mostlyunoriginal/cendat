@@ -147,7 +147,7 @@ def test_coalesced_progress_keeps_only_the_latest_and_the_last_is_exact():
     for done in range(101):
         d.emit(progress(done))
     for limit in (8, 4, 2):
-        d.emit(ev(ThrottleChanged, limit=limit, reason="429"))
+        d.emit(ev(ThrottleChanged, host="api.census.gov", limit=limit, reason="429"))
     d.emit(finished())
     cb.release.set()
     assert d.join(5)
@@ -381,7 +381,7 @@ def test_a_coalesced_event_takes_the_place_of_its_latest_emission():
     d.emit(Progress(run_id=RUN, seq=1, at=1.0, done=1, total=9, estimated=False))
     d.emit(AttemptFinished(run_id=RUN, seq=1, at=2.0, work_id="w000001", attempt=1, outcome="ok"))
     d.emit(Progress(run_id=RUN, seq=1, at=3.0, done=2, total=9, estimated=False))
-    d.emit(ev(ThrottleChanged, limit=4, reason="429"))
+    d.emit(ev(ThrottleChanged, host="api.census.gov", limit=4, reason="429"))
     d.emit(finished())
     cb.release.set()
     assert d.join(5)
@@ -446,7 +446,7 @@ def test_superseded_coalesced_slots_do_not_pile_up():
     assert cb.entered.wait(5)
     for k in range(5_000):
         d.emit(progress(k % 100))
-        d.emit(ev(ThrottleChanged, limit=1 + k % 8, reason="429"))
+        d.emit(ev(ThrottleChanged, host="api.census.gov", limit=1 + k % 8, reason="429"))
     assert len(d._queue) < 200
     d.emit(finished())
     cb.release.set()

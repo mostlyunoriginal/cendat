@@ -6,14 +6,32 @@ shape of everything and reports every problem at once as a
 :class:`~.errors.QueryError`. Whether a product, level or name exists is not
 checked here; that needs metadata.
 
-Also here: converting what a ``within`` argument accepts into clauses, and
-deciding which clauses apply to which targets.
+Also here: converting what a ``within`` argument accepts into clauses,
+deciding which clauses apply to which targets, and the columns a target is
+asked for (:func:`planned_columns`).
+
+**A level selector applies to that level in every product.** A clause's
+``levels`` names levels as :class:`~.ids.LevelRef` values, which carry no
+product: when several products or vintages of a query share a level, a
+clause limited to it applies to that level in each of them. A selector may
+be given product-qualified (a ``(ProductRef, LevelRef)`` pair, or a level
+record of the catalog); the query then checks that the level is selected in
+no other product, and a query that would need different scopes for the
+same level in two products or vintages is refused with ``query.bad_scope``
+and a message saying to run two queries. The model is not extended: a
+qualified selector is stored as its plain level.
+
+**What a query records.** A query records what the user asked for and
+nothing the engine adds: asking for boundaries leaves ``Options.geoids`` as
+given. Whether an identifier column is fetched because the user asked or
+because boundaries need it is decided by :func:`planned_columns`, and the
+result's :class:`~.result.Column` says which (``added_for``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional, Sequence, Union
 
 from . import errors as E
@@ -252,6 +270,20 @@ def _normalize_where(raw: Any, problems: E.Problems, path: tuple) -> Any:
     return tuple(sorted(out, key=lambda kv: kv[0]))
 
 
+def _selector(item: Any) -> tuple:
+    """A level selector as ``(level, product or None)``: a LevelRef, a
+    ``(ProductRef, LevelRef)`` pair, or a record with ``product`` and
+    ``level`` (a catalog level record). None when it is none of those."""
+    if isinstance(item, LevelRef):
+        return item, None
+    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], ProductRef) and isinstance(item[1], LevelRef):
+        return item[1], item[0]
+    product, level = getattr(item, "product", None), getattr(item, "level", None)
+    if isinstance(product, ProductRef) and isinstance(level, LevelRef):
+        return level, product
+    return None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Clause:
     """Part of a scope: level name -> codes (or ``ALL``), optionally limited to
@@ -263,19 +295,27 @@ class Clause:
     changes neither equality nor the query's digest. A clause
     with no keys (``where=()``) means "everything". ``levels=None`` lets the
     clause apply to every target it fits; a tuple of :class:`LevelRef` limits
-    it to those levels; they are stored sorted, duplicates removed.
+    it to those levels, in every product that has them (see the module
+    docstring); they are stored sorted, duplicates removed. A selector may
+    also be given product-qualified, as a ``(ProductRef, LevelRef)`` pair or
+    a level record: it is stored as its level, and the query it joins checks
+    that no other product selects the same level.
     """
 
     where: tuple = ()
     levels: Optional[tuple] = None
+    #: Product-qualified selectors as given: ``(level, products)`` pairs.
+    #: Not part of the clause's value (equality, hash, JSON, digest).
+    qualified: tuple = field(default=(), init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         problems = E.Problems("within")
         where = _normalize_where(self.where, problems, ())
         levels = self.levels
+        qualified: dict = {}
         if levels is not None:
-            if isinstance(levels, LevelRef):
-                levels = (levels,)
+            if not isinstance(levels, list) and _selector(levels) is not None:
+                levels = (levels,)  # one selector: a LevelRef, a (ProductRef, LevelRef) pair or a record
             if not isinstance(levels, (tuple, list)):
                 problems.add(E.QUERY_BAD_SCOPE, "A clause's levels are a sequence of LevelRef.", path=("levels",), value=levels)
                 levels = BAD
@@ -287,13 +327,25 @@ class Clause:
                 )
                 levels = BAD
             else:
-                for i, level in enumerate(levels):
-                    if not isinstance(level, LevelRef):
-                        problems.add(E.QUERY_BAD_SCOPE, "A clause's levels are LevelRef values.", path=("levels", i), value=level)
-                levels = tuple(sorted(set(levels), key=LevelRef.sort_key)) if not problems else BAD
+                plain = []
+                for i, item in enumerate(levels):
+                    found = _selector(item)
+                    if found is None:
+                        problems.add(E.QUERY_BAD_SCOPE, "A clause's levels are LevelRef values.", path=("levels", i), value=item)
+                        continue
+                    level, product = found
+                    plain.append(level)
+                    if product is not None:
+                        qualified.setdefault(level, set()).add(product)
+                levels = tuple(sorted(set(plain), key=LevelRef.sort_key)) if not problems else BAD
         problems.raise_if_any()
         object.__setattr__(self, "where", where)
         object.__setattr__(self, "levels", levels)
+        object.__setattr__(
+            self,
+            "qualified",
+            tuple((lv, tuple(sorted(ps, key=lambda p: (p.dataset, p.vintage)))) for lv, ps in sorted(qualified.items(), key=lambda kv: LevelRef.sort_key(kv[0]))),
+        )
 
     @property
     def where_map(self):
@@ -332,8 +384,12 @@ NATION = (Clause(where=()),)
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Options:
-    """Extra columns and geometry. ``geometry=True`` implies ``geoids=True``,
-    and is stored that way."""
+    """Extra columns and geometry, as the user asked for them.
+
+    ``geometry=True`` does not change ``geoids``: boundaries are joined to
+    rows by their identifier, so the identifier column is fetched for them
+    whether or not it was asked for, and the result's column says why
+    (:func:`planned_columns`)."""
 
     names: bool = False
     geoids: bool = False
@@ -346,8 +402,6 @@ class Options:
             if not isinstance(getattr(self, name), bool):
                 problems.add(E.QUERY_BAD_VALUE, f"Option {name!r} is True or False.", path=(name,), value=getattr(self, name))
         problems.raise_if_any()
-        if self.geometry and not self.geoids:
-            object.__setattr__(self, "geoids", True)
 
     def to_json(self) -> dict:
         return {"names": self.names, "geoids": self.geoids, "attributes": self.attributes, "geometry": self.geometry}
@@ -393,6 +447,30 @@ def check_json_size(document: dict, what: str) -> None:
                 value=str(size),
             )
         )
+
+
+def _qualified_problems(scope: Sequence, targets: Sequence, problems: E.Problems) -> None:
+    """A product-qualified level selector whose level is also selected in
+    another product: a level selector applies to that level in every
+    product, so the query cannot scope them apart."""
+    for ci, clause in enumerate(scope):
+        if not isinstance(clause, Clause) or not clause.qualified:
+            continue
+        for level, products in clause.qualified:
+            others = sorted({str(t.product) for t in targets if isinstance(t, Target) and t.level == level and t.product not in products})
+            if not others:
+                continue
+            li = clause.levels.index(level)
+            problems.add(
+                E.QUERY_BAD_SCOPE,
+                f"Clause {ci} is limited to level {level.name!r} of {', '.join(str(p) for p in products)}, but a clause's level "
+                f"selector applies to that level in every product of the query, and {', '.join(others)} also selects it. "
+                "To scope the same level differently in two products or vintages, run two queries.",
+                path=("within", ci, "levels", li),
+                field="within",
+                level=level,
+                value=level.name,
+            )
 
 
 # --------------------------------------------------------------------------
@@ -449,6 +527,7 @@ class Query:
             if not isinstance(clause, Clause):
                 problems.add(E.QUERY_BAD_SCOPE, "A query's scope holds Clause values.", path=("within", i), field="within", value=clause)
         scope_limit_problems(scope, problems)
+        _qualified_problems(scope, targets, problems)
 
         if not isinstance(self.options, Options):
             problems.add(E.QUERY_BAD_VALUE, "A query's options are an Options value.", path=("options",), field="options", value=self.options)
@@ -487,6 +566,28 @@ class Query:
     def digest(self) -> str:
         """``"sha256:"`` and the hash of the canonical JSON."""
         return digest_of(self.to_json())
+
+    def save(self, path: Any, *, overwrite: bool = False) -> None:
+        """Write the query to ``path`` as JSON, atomically
+        (:func:`~.queryfile.save_query`)."""
+        from .queryfile import save_query
+
+        save_query(self, path, overwrite=overwrite)
+
+    @classmethod
+    def load(cls, path: Any) -> "Query":
+        """Read a query file as untrusted input
+        (:func:`~.queryfile.load_query`)."""
+        from .queryfile import load_query
+
+        return load_query(path)
+
+    def to_python(self) -> str:
+        """The Python script that rebuilds and runs the query
+        (:func:`~.queryfile.query_to_python`; declared)."""
+        from .queryfile import query_to_python
+
+        return query_to_python(self)
 
     @property
     def levels(self) -> tuple:
@@ -571,7 +672,8 @@ def clause_applies(clause: Clause, level: LevelRef) -> bool:
 
     It does when its ``levels`` is ``None`` or contains ``level`` (as a full
     reference), and every key it names is the level's name or one of its
-    parents.
+    parents. A level reference carries no product, so a clause limited to a
+    level applies to that level in every product and vintage that has it.
     """
     if clause.levels is not None and level not in clause.levels:
         return False
@@ -644,6 +746,53 @@ def _suggest_clause(scope: tuple, level: LevelRef) -> str:
             fitted = Clause(where=kept, levels=(level,))
             return f" Write a separate clause for it, for example {fitted.describe()}."
     return " Add a clause for it, for example Clause(where=(), levels=(that level,))."
+
+
+# --------------------------------------------------------------------------
+# The columns a target is asked for
+# --------------------------------------------------------------------------
+
+#: Why the engine added a column the user did not ask for: boundaries are
+#: joined to rows by ``GEO_ID``.
+ADDED_FOR = ("geometry",)
+
+
+def planned_columns(query: Query, target: int, *, members: Optional[Sequence[str]] = None,
+                    attributes: Sequence[str] = ()) -> tuple:
+    """The columns target ``target`` of ``query`` is asked for, in result
+    order, as ``(name, added_for)`` pairs: ``added_for`` is None for a
+    column the query asks for and ``"geometry"`` for ``GEO_ID`` fetched only
+    because boundaries need it.
+
+    For variables: the names as given, then their attribute columns
+    (``attributes``, when the options ask for them), then ``NAME`` and
+    ``GEO_ID`` when asked. For a group: its members as the catalog gives
+    them (``members``, required). Then ``GEO_ID`` for boundaries when it is
+    not there already, and last the geography, outermost first. A name is
+    listed once."""
+    t = query.targets[target]
+    out: dict = {}
+    if isinstance(t.measures, Group):
+        if members is None:
+            raise ValueError("the columns of a group target come from the catalog: pass its members")
+        names = list(members)
+    else:
+        names = list(t.measures.names)
+        if query.options.attributes:
+            names += list(attributes)
+        if query.options.names:
+            names.append("NAME")
+        if query.options.geoids:
+            names.append("GEO_ID")
+    geography = tuple(t.level.hierarchy)
+    for name in names:
+        if name not in geography:
+            out.setdefault(name, None)
+    if query.options.geometry and "GEO_ID" not in out:
+        out["GEO_ID"] = "geometry"
+    for name in geography:
+        out.setdefault(name, None)
+    return tuple(out.items())
 
 
 # --------------------------------------------------------------------------

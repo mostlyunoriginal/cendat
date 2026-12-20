@@ -387,6 +387,8 @@ class Case:
         features: Optional[Sequence[Optional[dict]]] = None,
         conflicting: Sequence[str] = (),
         layouts: Optional[Sequence[Any]] = None,
+        capabilities: Optional[Sequence[Any]] = None,
+        chunking: Optional[Sequence[bool]] = None,
         name: str = "case",
     ) -> None:
         self.query = query
@@ -401,6 +403,14 @@ class Case:
         #: :class:`~cendat.engine.checks.IdentifierLayout`) or None: where one
         #: is given, a reply's ``GEO_ID`` must agree with its own codes.
         self.layouts = tuple(layouts) if layouts is not None else (None,) * len(query.targets)
+        #: Each target's boundary capability entry (a
+        #: :class:`~cendat.contracts.planning.GeometryCapability`, or None
+        #: where boundaries are not available); None: the default layer for
+        #: every target.
+        self.capabilities = tuple(capabilities) if capabilities is not None else None
+        #: Whether each target's product is qualified for asking its columns
+        #: in chunks; None: every one is.
+        self.chunking = tuple(chunking) if chunking is not None else None
         self.rules: list = []
         #: Consulted before the rules for every attempt: a callable
         #: ``(case, kind, target, path, codes, chunk, request)`` returning an
@@ -411,6 +421,8 @@ class Case:
         if not (len(self.columns) == len(self.universes) == len(self.features) == len(self.levels) == len(self.layouts)
                 == len(query.targets)):
             raise ValueError("a case has columns, a universe, features, levels and layouts for every target")
+        if any(x is not None and len(x) != len(query.targets) for x in (self.capabilities, self.chunking)):
+            raise ValueError("a case's capabilities and chunking have one entry per target")
 
     def __repr__(self) -> str:
         return f"Case({self.name!r}, targets={len(self.query.targets)}, branches={len(self.branches)})"
@@ -452,6 +464,15 @@ class Case:
 
     def wildcards(self, target: int) -> frozenset:
         return frozenset(self.levels[target])
+
+    def capability(self, target: int) -> Any:
+        """The target's boundary capability entry, or None when boundaries
+        are not available for it."""
+        from .planner import default_capability
+
+        if self.capabilities is None:
+            return default_capability(self.query.targets[target])
+        return self.capabilities[target]
 
     def feature(self, target: int, geoid: str) -> Optional[Feature]:
         table = self.features[target]
