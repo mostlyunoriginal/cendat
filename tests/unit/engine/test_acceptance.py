@@ -14,6 +14,7 @@ from . import acceptance as A
 SCENARIOS = [
     A.exercise_preview_then_start,
     A.exercise_complete_cases,
+    A.exercise_products_with_different_levels,
     A.exercise_paging_and_view,
     A.exercise_boundaries,
     # Recovery at every boundary.
@@ -51,6 +52,7 @@ SCENARIOS = [
     # Concurrency, callbacks, closing.
     A.exercise_two_runs_share_the_limit,
     A.exercise_three_runs_share_a_limit_of_two,
+    A.exercise_replies_delivered_in_reverse,
     A.exercise_cancelled_send_keeps_its_place,
     A.exercise_callbacks,
     A.exercise_close_during_run_and_preview,
@@ -72,3 +74,4 @@ def test_every_named_case_has_an_expected_answer(harness):
     for name in CASE_NAMES:
         ex = harness.expected(name)
         assert ex.query == harness.query(name) and len(ex.targets) == len(ex.query.targets)
+

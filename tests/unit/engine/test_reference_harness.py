@@ -111,7 +111,13 @@ def test_a_fault_matches_requests_as_the_transport_sees_them():
         (Fault("data", "wrong_columns", path={"state": "44"}), "schema_mismatch"),
         (Fault("data", "echo_key", path={"state": "44"}), "credential_echo"),
         (Fault("data", "refuse_key", path={"state": "44"}), "invalid_key"),
-        (Fault("data", "too_long", path={"state": "44"}), "http_error"),
+        # A wildcard request cannot be divided: what an over-long URL
+        # produces is, for it, a final unexpected status.
+        (Fault("data", "too_long", path={"state": "44"}), "unexpected_status"),
+        (Fault("data", "html", path={"state": "44"}), "malformed_reply"),
+        (Fault("data", "short_header", path={"state": "44"}), "schema_mismatch"),
+        # Aggregate data has one row per place: a place twice is malformed.
+        (Fault("data", "repeat_row", path={"state": "44"}), "malformed_reply"),
     ],
 )
 def test_each_fault_fails_a_data_request_as_its_kind(h, fault, kind):
@@ -186,3 +192,40 @@ def test_a_held_catalog_holds_every_engine_until_lifted(h):
     assert other.catalog.gate is None and first.hits == 0 and not first.entered
     assert not first.wait_entered(0.01)
     assert other.catalog.levels(ACS5_2023)
+
+
+def test_paging_of_boundaries_is_not_implemented_so_rows_past_the_first_page_are_reported_without_boundaries():
+    """Paging of boundaries is not implemented in the reference engine: it
+    asks for one page of a leaf's boundaries and does not follow
+    ``exceededTransferLimit``. The live boundary services return up to
+    100,000 features a page, so a leaf seldom passes one page by count (an
+    engine may still want smaller pages, to bound the size of a reply);
+    here the fake services' page is two features. Today's behaviour, which
+    this test pins and which changes when paging is built: the first page's
+    features are kept, the rows past it are reported as without boundaries
+    with their reason, the result is not complete, and nothing is silently
+    lost."""
+    h = ReferenceHarness(max_records=2)
+    try:
+        r = h.engine.start(h.query("geometry")).result(timeout=10)
+        pages = [s for s in h.sends() if s.kind == "geometry"]
+        assert len(pages) == 2 and all(s.status == 200 and s.document["exceededTransferLimit"] for s in pages)
+        assert sorted(f.geoid for f in r[0].geometry.features()) == [
+            "0500000US10001", "0500000US10003", "0500000US44001", "0500000US44003"]
+        assert r.data_complete and not r.complete
+        leaves = [pc for pc in r.coverage.partitions if pc.is_leaf]
+        assert [(pc.data, pc.geometry, pc.rows_without_geometry, pc.reason) for pc in leaves] == [
+            ("answered", "unresolved", 1, "incomplete_geometry"), ("answered", "unresolved", 2, "incomplete_geometry")]
+        assert [(f["stage"], f["kind"], f["reason"]) for f in r.failures] == [
+            ("geometry", "incomplete_geometry", "3 row(s) of set 0 have no boundaries.")]
+        held = {r[0].geoid(k) for k in range(r[0].n_rows)}
+        assert len(held) == 7 and r.coverage.summary().rows_without_geometry == 3
+        r.close()
+    finally:
+        h.close()
+
+
+def test_the_metadata_of_every_product_a_query_names_is_read(h):
+    h.engine.start(h.query("two_products")).result(timeout=10)
+    assert [s.url for s in h.sends() if s.kind == "metadata"] == [
+        "https://api.census.gov/data/2023/acs/acs5/geography.json", "https://api.census.gov/data/2023/test/micro/geography.json"]

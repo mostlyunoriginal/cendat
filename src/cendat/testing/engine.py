@@ -1,8 +1,13 @@
 """The reference engine: simple, sequential and correct.
 
-It implements :class:`cendat.engine.Engine` over a
-:class:`~cendat.testing.Scenario` instead of the network, and drives the real
-run handle, event dispatcher, ledger operations and result storage. Each run
+It implements :class:`cendat.engine.Engine`, reading its catalog from a
+:class:`~cendat.testing.Scenario` and sending every request through an
+injected :class:`~cendat.contracts.transport.Transport` (by default the
+scenario's scripted :class:`~cendat.testing.scenario_transport.ScenarioTransport`;
+in the acceptance exercise the fake services behind
+:class:`~cendat.testing.transport.FakeTransport`), and drives the real
+run handle, event dispatcher, ledger operations and result storage. What it
+learns of the data comes only from the replies its transport returns. Each run
 has one thread of its own that resolves (lookups are a cancellable phase),
 plans, then executes the work in plan order, one request at a time, with
 one retry budget per work item; boundaries are fetched and reconciled
@@ -10,9 +15,11 @@ after the data. Waits go through the injected clock (a
 :class:`~cendat.engine.clock.VirtualClock` by default, so retries never sleep) and
 a stall waits on a :class:`~cendat.testing.Gate`, never on a timer.
 
-Resolution merges each target's clauses with the shared scope merge
-(:func:`cendat.contracts.merge_scope`), its lookups answered from the
-scenario; the evidence of what was resolved is kept on the result. The
+Resolution reads the metadata (a ``geography.json`` request through the
+transport stands for that read: a service that cannot answer it stops the
+run), then merges each target's clauses with the shared scope merge
+(:func:`cendat.contracts.merge_scope`), its lookups sent through the
+transport; the evidence of what was resolved is kept on the result. The
 coverage it publishes is built only by
 :func:`cendat.engine.ledger.derive_coverage`, from what the query owes
 (:func:`cendat.contracts.obligations`); before a result is published its
@@ -31,7 +38,10 @@ budgets (``limit_exceeded``), an invalid key, an internal error mid-run,
 cancellation at every checkpoint, and retry of an incomplete result into a
 new result that shares the rows its parent had settled.
 
-Every request it would have sent is logged in :attr:`ReferenceEngine.sent`.
+Every request it sends is logged in :attr:`ReferenceEngine.sent`. Each send
+carries a :class:`~cendat.contracts.transport.SendContext` naming every key
+the engine holds when the reply arrives (``held``) and who the send belongs
+to (``trace``: run, work, attempt, what the work is).
 
 **Planning inputs.** The plan is made from a
 :class:`~cendat.contracts.planning.PlanningInputs` value filled from the
@@ -44,22 +54,28 @@ boundary work; its data is returned and only its geometry is unresolved
 ``Progress``) are those of the reply's JSON as the API would send it.
 
 **The wire.** Each attempt takes a place under the engine's shared limit
-(``EngineSettings.max_in_flight``) and is counted on the engine's
-:class:`Wire` until it returns. A send held by a stall whose run is
-cancelled does not return at once: the run ends, but the send keeps its
-place, and stays on the wire, until its gate is released (its reply comes,
-and is discarded) or its run's ``RunSettings.deadline`` passes on the
-engine's clock, so the shared limit is never exceeded.
+(``EngineSettings.max_in_flight``) and is counted on the transport's
+:class:`~cendat.testing.wire.Wire` while it is inside ``send``. A send a
+test transport holds when its run is cancelled is handed to the send's
+cancel token (``linger``): the run ends, but the send keeps its place, and
+stays on the wire, until its gate is released (its reply comes, and is
+discarded) or its run's ``RunSettings.deadline`` passes on the engine's
+clock, so the shared limit is never exceeded.
 
-**Replies** go through the checks every engine makes
+**Replies** come from the transport as :class:`~cendat.contracts.Reply`
+values (a reply repeating a held key is already refused there), and go
+through the checks every engine makes
 (:mod:`cendat.engine.checks`): data and confirmation tables (a header with
 no rows included, before it settles as empty), lookups, against everything
 their request asked for (a missing or extra column, a null or a repeated
 code fails the lookup, a header without rows included) and boundaries (a
 geometry that is not a closed polygon, or a second shape for an identifier
-in this reply or an earlier one of the run, gives its row none). Only
-:class:`~cendat.testing.Empty` (HTTP 204) is empty without a header to
-check; every attempt records its status, 200 or 204.
+in this reply or an earlier one of the run, gives its row none). A
+boundary reply is a collection of features; each one's identifier is the
+target's capability prefix and its identifier field, and its geometry text
+is written with ``type`` and ``coordinates`` first. Only HTTP 204 is empty
+without a header to check; every attempt records the status its reply
+had.
 
 **Plans and provenance.** A result records the policy, capability-map
 version and catalog generation of the plan it ran, as the plan has them, so
@@ -151,6 +167,7 @@ import threading
 import traceback
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
+from collections.abc import Mapping
 from typing import Any, Optional, Sequence
 
 from cendat.contracts import (
@@ -174,6 +191,7 @@ from cendat.contracts import (
     PlanPolicy,
     Progress,
     QueryError,
+    Request,
     Resolution,
     ResolutionListing,
     ResolvedQuery,
@@ -197,7 +215,7 @@ from cendat.contracts import (
 )
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES, failure_records
 from cendat.contracts.query import planned_columns
-from cendat.contracts.transport import request_params, request_path
+from cendat.contracts.transport import SendContext, SendTrace, request_params, request_path
 from cendat.contracts import is_name
 from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
 from cendat.contracts.ledger_rules import outermost
@@ -223,22 +241,9 @@ from cendat.engine.store import (
 
 from . import planner as P
 from .catalog import ScenarioCatalog
-from .scenario import (
-    Auto,
-    Case,
-    Drop,
-    Empty,
-    EmptyTable,
-    Fatal,
-    Features,
-    InternalError,
-    MissingFeatures,
-    Retryable,
-    Rows,
-    Scenario,
-    Stall,
-    TooLong,
-)
+from .scenario import Case, Scenario
+from .scenario_transport import OTHER_SHAPE, InjectedInternalError, ScenarioTransport, reply_bytes
+from .wire import Wire
 
 logger = logging.getLogger("cendat.testing")
 
@@ -248,9 +253,6 @@ MAX_RETRY_WAIT = 120.0
 FINGERPRINTS_KEPT = 1024
 #: How many plans (from plan() and from runs of a query) start() can run.
 PLANS_KEPT = 64
-#: The second shape a case's ``conflicting`` identifiers arrive with: a
-#: usable boundary unlike any the builders make.
-OTHER_SHAPE = '{"type":"Polygon","coordinates":[[[-179,-89],[-178,-89],[-178,-88],[-179,-88],[-179,-89]]]}'
 
 
 class _Cancelled(Exception):
@@ -280,60 +282,6 @@ class SentRequest:
     codes: Any
     get: tuple
     partitions: tuple
-
-
-class Wire:
-    """The sends of one or more engines that are on the wire: sent and not
-    yet returned. A send held by a :class:`~cendat.testing.Stall` whose run
-    is cancelled stays on the wire, and keeps its place under its engine's
-    shared limit (``EngineSettings.max_in_flight``), until its gate is
-    released (the reply comes) or its deadline passes on its engine's
-    clock; :meth:`reap` gives back the places of those that have. Engines
-    that share a ``Wire`` are counted together."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._now = 0
-        self._peak = 0
-        self._lingering: list = []  # (gate, clock, deadline, release)
-
-    def enter(self) -> None:
-        with self._lock:
-            self._now += 1
-            self._peak = max(self._peak, self._now)
-
-    def exit(self) -> None:
-        with self._lock:
-            self._now -= 1
-
-    def linger(self, gate: Any, clock: Clock, deadline: float, release: Any) -> None:
-        """Keep a cancelled send on the wire until ``gate`` is released or
-        ``clock`` reaches ``deadline``; then call ``release`` (which gives
-        back its place under the limit)."""
-        with self._lock:
-            self._lingering.append((gate, clock, deadline, release))
-
-    def reap(self) -> None:
-        """End the lingering sends whose reply came or whose deadline
-        passed."""
-        with self._lock:
-            done = [x for x in self._lingering if x[0].released or x[1].monotonic() >= x[2]]
-            self._lingering = [x for x in self._lingering if x not in done]
-            self._now -= len(done)
-        for _, _, _, release in done:
-            release()
-
-    def in_flight(self) -> int:
-        self.reap()
-        with self._lock:
-            return self._now
-
-    def peak(self, *, reset: bool = False) -> int:
-        with self._lock:
-            peak = self._peak
-            if reset:
-                self._peak = self._now
-            return peak
 
 
 @dataclass(frozen=True)
@@ -504,13 +452,6 @@ def _params(request: Any) -> tuple:
     return request_params(request)
 
 
-def reply_bytes(header: Any, rows: Any) -> int:
-    """The bytes of a table reply's body as the API sends it: its JSON
-    (a header row, then the rows), UTF-8. The reference engine has no wire,
-    so this is how it counts the bytes a reply would have taken."""
-    return len(json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
-
-
 def _stage(kind: str) -> str:
     if kind == "lookup":
         return "discovery"
@@ -525,21 +466,25 @@ def _stage(kind: str) -> str:
 
 
 class ReferenceEngine(Engine):
-    """An engine that answers from a :class:`~cendat.testing.Scenario`.
+    """An engine whose catalog is a :class:`~cendat.testing.Scenario` and
+    whose every request goes through its transport.
 
     ``clock`` defaults to a :class:`~cendat.engine.clock.VirtualClock`;
     ``dispatcher_options`` are passed to every run's
     :class:`~cendat.engine.dispatch.EventDispatcher` (capacity, pacing);
     ``wire`` counts the sends on the wire (:class:`Wire`), shared with other
-    engines when given; ``run_ids`` makes each new run identifier (random by
-    default; a fixed sequence makes a result byte-stable, for golden
-    archives).
+    engines when given (by default the wire of the transport, when it has
+    one); ``run_ids`` makes each new run identifier (random by default; a
+    fixed sequence makes a result byte-stable, for golden archives);
+    ``transport`` is the :class:`~cendat.contracts.transport.Transport`
+    every request goes through (by default the scenario's scripted
+    :class:`~cendat.testing.scenario_transport.ScenarioTransport`).
     """
 
     def __init__(self, scenario: Scenario, credential: Optional[Credential] = None, *,
                  settings: EngineSettings = EngineSettings(), clock: Optional[Clock] = None,
                  dispatcher_options: Optional[dict] = None, wire: Optional[Wire] = None,
-                 run_ids: Optional[Any] = None) -> None:
+                 run_ids: Optional[Any] = None, transport: Any = None) -> None:
         if credential is not None and not isinstance(credential, Credential):
             raise TypeError("credential is a Credential or None")
         if not isinstance(settings, EngineSettings):
@@ -562,7 +507,13 @@ class ReferenceEngine(Engine):
         self._in_flight = threading.BoundedSemaphore(settings.max_in_flight)
         #: The sends on the wire (see :class:`Wire`); shared with other
         #: engines when given.
-        self.wire = wire if wire is not None else Wire()
+        if wire is None:
+            wire = getattr(transport, "wire", None)
+        self.wire = wire if isinstance(wire, Wire) else Wire()
+        #: Every request goes through this transport's ``send``: the one
+        #: given, or the scenario's scripted transport.
+        self._own_transport = transport is None
+        self._transport = transport if transport is not None else ScenarioTransport(wire=self.wire, clock=self._clock)
         self._dispatcher_options = dict(dispatcher_options or {})
         self._new_run_id = run_ids if run_ids is not None else new_run_id
         self.sent: list = []
@@ -580,6 +531,21 @@ class ReferenceEngine(Engine):
     @property
     def scenario(self) -> Scenario:
         return self._scenario
+
+    @property
+    def transport(self) -> Any:
+        """The transport every request goes through."""
+        return self._transport
+
+    @classmethod
+    def for_world(cls, world: Any, credential: Optional[Credential] = None, *, transport: Any, clock: Optional[Clock] = None,
+                  settings: EngineSettings = EngineSettings(), **kwargs: Any) -> "ReferenceEngine":
+        """A reference engine whose catalog is ``world``'s metadata (a case
+        is made for each query from it, when the query is first run) and
+        whose every request goes through ``transport``."""
+        from .world_case import world_scenario
+
+        return cls(world_scenario(world), credential, transport=transport, clock=clock, settings=settings, **kwargs)
 
     def set_credential(self, credential: Optional[Credential]) -> None:
         if credential is not None and not isinstance(credential, Credential):
@@ -993,6 +959,54 @@ def _run_all(functions: list) -> None:
 # --------------------------------------------------------------------------
 
 
+class _SendToken:
+    """The cancel token one send is given: the run's flag, and a way for a
+    test transport holding the send when the run is cancelled to let the
+    run end while the send stays on the wire (:meth:`linger`): the send
+    keeps its place under the engine's shared limit until its gate is
+    released or its deadline passes."""
+
+    def __init__(self, cancel: CancelToken, wire: Wire, clock: Clock, release: Any) -> None:
+        self._cancel = cancel
+        self._wire = wire
+        self._clock = clock
+        self._release = release
+        self.deadline = 0.0
+        self.lingering = False
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.cancelled
+
+    def on_cancel(self, callback: Any) -> Any:
+        return self._cancel.on_cancel(callback)
+
+    def linger(self, gate: Any) -> None:
+        self.lingering = True
+        self._wire.linger(gate, self._clock, self.deadline, self._release)
+
+
+@dataclass(frozen=True)
+class _Failure:
+    """A failed reply, as the work that sent it sees it."""
+
+    kind: str
+    status: Optional[int]
+    retryable: bool
+    reason: str
+
+    @classmethod
+    def of(cls, reply: Any) -> "_Failure":
+        failure = reply.failure
+        if failure.kind == "credential_echo":
+            reason = "The reply contained the API key; it was refused."
+        elif failure.kind == "malformed_reply":
+            reason = failure.reason
+        else:
+            reason = f"The request failed: {failure.kind}."
+        return cls(failure.kind, reply.status, failure.retryable, reason)
+
+
 class _Context:
     """What one run (or planning call) sends, and how it records attempts."""
 
@@ -1051,11 +1065,7 @@ class _Context:
         keys = self.keys()
         if not keys:
             return False
-        try:
-            body = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
-        except (TypeError, ValueError):
-            body = None
-        return K.reply_echoes(keys, body=body, parsed=parsed)
+        return K.reply_echoes(keys, body=json.dumps(parsed, separators=(",", ":")).encode("utf-8"), parsed=parsed)
 
     def check_metadata(self, columns: Any) -> None:
         """Refuse metadata that repeats a key: the run cannot use it, and
@@ -1099,89 +1109,99 @@ class _Context:
 
     def send(self, ws: Optional[_WorkState], kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None,
              request: Any = None, check: Any = None) -> tuple:
-        """Attempt a request until it gives an answer, fails for good or
-        runs out of retries: ``("ok", outcome, started)``,
-        ``("failed", outcome, started)`` or ``("toolong", outcome,
-        started)``. Raises ``_Cancelled`` at a checkpoint, and ``_Internal``
-        for an injected internal error.
+        """Attempt a request through the engine's transport until it gives
+        an answer, fails for good or runs out of retries:
+        ``("ok", value, started)``, ``("failed", failure, started)`` or
+        ``("toolong", failure, started)``, where a failure is a
+        :class:`_Failure` or a :class:`~cendat.engine.checks.ReplyProblem`.
+        Raises ``_Cancelled`` at a checkpoint, and ``_Internal`` for an
+        injected internal error.
 
-        ``check`` (when given) is applied to an answer: it returns what the
-        caller gets in place of the outcome, or a
+        ``check`` (when given) is applied to an answer (a ``table``,
+        ``document`` or ``empty`` :class:`~cendat.contracts.Reply`): it
+        returns what the caller gets in place of the reply, or a
         :class:`~cendat.engine.checks.ReplyProblem`. A retryable problem (a
         reply that is not a well-formed table) is sent again within the same
         budget, like a timeout; any other problem fails the work at once and
-        is returned as the outcome."""
+        is returned as the failure. Without ``check`` the caller gets the
+        reply."""
         budget = 1 + self.settings.retries
+        transport = self.engine._transport
+        trace_kind = "metadata" if ws is None else ws.work.kind
         n = 0
         while True:
             n += 1
             self.checkpoint()
             self._acquire()
-            held = True  # the send's place under the shared limit
+            token = _SendToken(self.cancel, self.engine.wire, self.clock, self.engine._in_flight.release)
             try:
                 self.checkpoint()
-                wire = self.engine.wire
-                wire.enter()
-                on_wire = True
+                started = self.clock.monotonic()
+                token.deadline = started + self.settings.deadline
+                if ws is not None:
+                    self.engine._log(
+                        SentRequest(self.run_id, ws.work.id, ws.work.kind, target, path, codes,
+                                    tuple(request.get) if request is not None else (), tuple(ws.work.partitions))
+                    )
+                context = SendContext(
+                    credential=self.credential,
+                    timeout=self.settings.timeout,
+                    deadline=self.settings.deadline,
+                    max_reply_bytes=self.settings.budgets.reply_bytes,
+                    cancel=token,
+                    held=self.keys,
+                    trace=SendTrace(run=self.run_id, work=None if ws is None else ws.work.id, attempt=len(ws.attempts) + 1
+                                    if ws is not None else n, kind=trace_kind),
+                )
+                if isinstance(transport, ScenarioTransport):
+                    transport.note(self.case, kind, target, path, codes, chunk)
                 try:
-                    outcome = self.case.next_outcome(kind, target, path, codes, chunk, request=request)
-                    started = self.clock.monotonic()
-                    if ws is not None:
-                        self.engine._log(
-                            SentRequest(self.run_id, ws.work.id, ws.work.kind, target, path, codes,
-                                        tuple(request.get) if request is not None else (), tuple(ws.work.partitions))
-                        )
-                    while isinstance(outcome, Stall):
-                        if not outcome.gate.enter(self.cancel):
-                            self.attempt(ws, "cancelled", started=started)
-                            # The run stops now, but the send is on the wire:
-                            # it keeps its place under the shared limit until
-                            # its reply comes or its deadline passes, so the
-                            # limit is never exceeded.
-                            wire.linger(outcome.gate, self.clock, started + self.settings.deadline,
-                                        self.engine._in_flight.release)
-                            held = on_wire = False
-                            raise _Cancelled()
-                        outcome = outcome.then
-                finally:
-                    if on_wire:
-                        wire.exit()
+                    reply = transport.send(request, context)
+                except InjectedInternalError as exc:
+                    raise _Internal(str(exc)) from None
             finally:
-                if held:
+                if not token.lingering:
                     self.engine._in_flight.release()
-            if isinstance(outcome, InternalError):
-                raise _Internal(outcome.message)
-            if isinstance(outcome, Retryable):
+            if token.lingering:
+                # The run stops now, but the send is on the wire: it keeps its
+                # place under the shared limit until its reply comes or its
+                # deadline passes, so the limit is never exceeded.
+                self.attempt(ws, "cancelled", started=started)
+                raise _Cancelled()
+            if reply.outcome == "retryable":
+                failure = _Failure.of(reply)
                 last = n >= budget
                 delay = None
                 if not last:
-                    delay = min(MAX_RETRY_WAIT, outcome.retry_after if outcome.retry_after is not None else float(2 ** (n - 1)))
-                self.attempt(ws, "retryable", status=outcome.status, kind=outcome.kind, started=started, wait=delay)
+                    delay = min(MAX_RETRY_WAIT, reply.retry_after if reply.retry_after is not None else float(2 ** (n - 1)))
+                self.attempt(ws, "retryable", status=reply.status, kind=failure.kind, started=started, wait=delay)
                 if last:
-                    return "failed", outcome, started
+                    return "failed", failure, started
                 if ws is not None:
-                    self.emit(RetryScheduled, work_id=ws.work.id, attempt=n, delay=delay, reason=outcome.kind)
+                    self.emit(RetryScheduled, work_id=ws.work.id, attempt=n, delay=delay, reason=failure.kind)
                 if self.clock.sleep(delay, self.cancel):
                     raise _Cancelled()
                 continue
-            if isinstance(outcome, Fatal):
-                self.attempt(ws, "refused" if outcome.kind == "invalid_key" else "fatal", status=outcome.status,
-                             kind=outcome.kind, started=started)
-                return "failed", outcome, started
-            if isinstance(outcome, TooLong):
-                self.attempt(ws, "fatal", status=outcome.status, kind="http_error", started=started)
-                return "toolong", outcome, started
+            if reply.outcome in ("final", "key_refused"):
+                failure = _Failure.of(reply)
+                self.attempt(ws, "refused" if reply.outcome == "key_refused" else "fatal", status=reply.status,
+                             kind=failure.kind, started=started)
+                return "failed", failure, started
+            if reply.outcome == "too_long":
+                failure = _Failure.of(reply)
+                self.attempt(ws, "fatal", status=reply.status, kind=failure.kind, started=started)
+                return "toolong", failure, started
             if check is None:
-                return "ok", outcome, started
-            value = check(outcome)
+                return "ok", reply, started
+            value = check(reply)
             if not isinstance(value, C.ReplyProblem):
                 return "ok", value, started
             if not value.retryable:
-                self.attempt(ws, "fatal", status=200, kind=value.kind, started=started)
+                self.attempt(ws, "fatal", status=reply.status, kind=value.kind, started=started)
                 return "failed", value, started
             last = n >= budget
             delay = None if last else min(MAX_RETRY_WAIT, float(2 ** (n - 1)))
-            self.attempt(ws, "retryable", status=200, kind=value.kind, started=started, wait=delay)
+            self.attempt(ws, "retryable", status=reply.status, kind=value.kind, started=started, wait=delay)
             if last:
                 return "failed", value, started
             if ws is not None:
@@ -1198,15 +1218,22 @@ class _Context:
         so from the metadata, nothing sent)."""
         case = self.case
         query = case.query
-        try:
-            status, outcome, _ = self.send(None, "metadata", 0, (), None)
-        except _Cancelled:
-            raise _CancelledBeforePlan(False, []) from None
-        if status != "ok":
-            raise MetadataUnavailableError(
-                _issue("metadata.unavailable", "Metadata could not be read.", retryable=isinstance(outcome, Retryable),
-                       status=getattr(outcome, "status", None))
-            )
+        # The metadata is the case's; one request for each product the query
+        # names stands for reading it, so a service that cannot answer one
+        # stops the run here.
+        products = list(dict.fromkeys(t.product for t in query.targets))
+        for product in products:
+            target = next(i for i, t in enumerate(query.targets) if t.product == product)
+            request = Request(endpoint="geography", product=product)
+            try:
+                status, outcome, _ = self.send(None, "metadata", target, (), None, request=request)
+            except _Cancelled:
+                raise _CancelledBeforePlan(False, []) from None
+            if status != "ok":
+                raise MetadataUnavailableError(
+                    _issue("metadata.unavailable", f"Metadata of {product} could not be read.", retryable=outcome.retryable,
+                           status=getattr(outcome, "status", None), product=product)
+                )
         self.check_metadata(case.columns)
         intents = _intents(query)
         return self._resolve_clauses(intents, first_work)
@@ -1276,31 +1303,20 @@ class _Context:
             ws.failure = _failure(ws, "lookup_failed", "Not attempted: the API refused the key.", cause="invalid_key",
                                   redact=self.redact)
             return ws
-        universe = self.case.universes[target_index]
         request = ws.work.request
 
-        def check(outcome: Any) -> Any:
+        def check(reply: Any) -> Any:
             # The lookup's reply checks, against everything its request asked
             # for: a missing or extra column, a null or a repeated code is a
             # malformed reply, sent again within the budget; it never makes a
             # shorter list. A header with no rows is checked the same way;
-            # only HTTP 204 is empty without a header. ``(codes, status)``.
-            if isinstance(outcome, Empty):
-                return (), 204
-            if isinstance(outcome, (Rows, EmptyTable)):
-                header, rows = (outcome.header, outcome.rows) if isinstance(outcome, Rows) else (C.lookup_columns(request), ())
-                if self.echoed([list(header)] + [list(r) for r in rows]):
-                    return C.ReplyProblem("credential_echo", "The reply contained the API key; it was refused.")
-                checked = C.check_lookup(header, rows, request)
-                return checked if isinstance(checked, C.ReplyProblem) else (checked, 200)
-            pos = universe.position(level)
-            codes = [row[pos] for row in universe.select(P._predicates(path))]
-            if isinstance(outcome, Drop):
-                codes = [c for c in codes if c not in outcome.codes]
-            found = tuple(sorted(set(c for c in codes if c is not None)))
-            if self.echoed(list(found)):
-                return C.ReplyProblem("credential_echo", "The reply contained the API key; it was refused.")
-            return found, 200 if found else 204
+            # only HTTP 204 is empty without a header. ``(codes, reply)``.
+            if reply.outcome == "empty":
+                return (), reply
+            if reply.outcome != "table":
+                return C.ReplyProblem("malformed_reply", "The lookup's reply is not a table.")
+            checked = C.check_lookup(reply.table.header, reply.table.rows, request)
+            return checked if isinstance(checked, C.ReplyProblem) else (checked, reply)
 
         try:
             status, outcome, started = self.send(ws, "lookup", target_index, path, None, request=ws.work.request, check=check)
@@ -1310,25 +1326,23 @@ class _Context:
             return ws
         if status != "ok":
             ws.state = "failed"
-            if isinstance(outcome, C.ReplyProblem):
-                if outcome.kind == "credential_echo":
-                    ws.failure = _failure(ws, "credential_echo", outcome.reason, redact=self.redact)
-                else:
-                    ws.failure = _failure(ws, "lookup_failed", f"The lookup's reply was refused: {outcome.reason}",
-                                          retryable=outcome.retryable, redact=self.redact, cause=outcome.kind)
-                return ws
-            kind = getattr(outcome, "kind", None) or "http_error"
-            if kind == "invalid_key":
-                self.key_refused = True
-            ws.failure = _failure(ws, "lookup_failed", f"The lookup failed: {kind}.", status=getattr(outcome, "status", None),
-                                  retryable=kind != "invalid_key", redact=self.redact, cause=kind if kind in FAILURE_KINDS else None)
+            if outcome.kind == "credential_echo":
+                ws.failure = _failure(ws, "credential_echo", outcome.reason, redact=self.redact)
+            elif isinstance(outcome, C.ReplyProblem) or outcome.kind == "malformed_reply":
+                ws.failure = _failure(ws, "lookup_failed", f"The lookup's reply was refused: {outcome.reason}",
+                                      retryable=outcome.retryable, redact=self.redact, cause=outcome.kind)
+            else:
+                kind = outcome.kind or "http_error"
+                if kind == "invalid_key":
+                    self.key_refused = True
+                ws.failure = _failure(ws, "lookup_failed", f"The lookup failed: {kind}.", status=outcome.status,
+                                      retryable=kind != "invalid_key", redact=self.redact,
+                                      cause=kind if kind in FAILURE_KINDS else None)
             return ws
-        found, http = outcome
-        nbytes = reply_bytes(("NAME", level), [("", c) for c in found]) if found else 0
-        if not found and http == 200:
-            nbytes = reply_bytes(C.lookup_columns(request), [])
+        found, reply = outcome
+        nbytes = reply.bytes
         self.lookup_bytes += nbytes
-        self.attempt(ws, "ok" if found else "empty", status=http, rows=len(found), nbytes=nbytes, started=started)
+        self.attempt(ws, "ok" if found else "empty", status=reply.status, rows=len(found), nbytes=nbytes, started=started)
         ws.found = found
         ws.state = "answered" if found else "empty"
         ws.rows = len(found)
@@ -1356,14 +1370,6 @@ class _Context:
         once, where the plan is made: what ``plan()`` returns, what
         ``run.plan()`` returns and what the result's provenance names."""
         return redacted_plan(plan, self.redact)
-
-
-def _full(path: tuple, names: Sequence[str]) -> tuple:
-    """A path with every parent position written out (``ALL`` where the
-    path stops short)."""
-    if tuple(n for n, _ in path) != tuple(names[: len(path)]):
-        return tuple(path)
-    return tuple(path) + tuple((n, ALL) for n in names[len(path):])
 
 
 def _intents(query: Any) -> tuple:
@@ -1877,6 +1883,47 @@ def _coverage_of(result: Any, pid: str) -> Any:
 # --------------------------------------------------------------------------
 
 
+def _boundary_pairs(document: Any, capability: Any) -> Optional[list]:
+    """A boundary reply's features as ``(GEO_ID, geometry text)`` pairs: the
+    identifier is the capability's prefix and the feature's identifier
+    field, the geometry its GeoJSON text (``"null"`` when it has none); an
+    identifier that is not text is passed on for the checks to refuse. None
+    when the document is not a collection of features."""
+    if not isinstance(document, Mapping):
+        return None
+    features = document.get("features")
+    if not isinstance(features, (tuple, list)):
+        return None
+    prefix = capability.id_prefix if capability is not None else ""
+    id_field = capability.id_field if capability is not None else "GEOID"
+    pairs = []
+    for feature in features:
+        if not isinstance(feature, Mapping):
+            continue
+        props = feature.get("properties")
+        own = props.get(id_field) if isinstance(props, Mapping) else None
+        geoid = prefix + own if isinstance(own, str) else own
+        try:
+            text = json.dumps(_geojson_order(feature.get("geometry")), separators=(",", ":"), allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            text = "null"
+        pairs.append((geoid, text))
+    return pairs
+
+
+def _geojson_order(value: Any) -> Any:
+    """A parsed JSON value as plain lists and dicts, each object's members
+    in GeoJSON's usual order: ``type``, then ``coordinates``, then the rest
+    by name. A geometry's text is thereby the same however the reply's
+    parser kept the members."""
+    if isinstance(value, Mapping):
+        keys = [k for k in ("type", "coordinates") if k in value] + sorted(k for k in value if k not in ("type", "coordinates"))
+        return {k: _geojson_order(value[k]) for k in keys}
+    if isinstance(value, (list, tuple)):
+        return [_geojson_order(v) for v in value]
+    return value
+
+
 class _Execution:
     """The work of one run after its plan is fixed, and the assembly of its
     result."""
@@ -2094,20 +2141,19 @@ class _Execution:
         kind = "confirm" if w.kind == "confirm" else "data"
         expectation = self._expectation(w, p)
 
-        def check(outcome: Any) -> Any:
-            header, rows, http = self._answer(ws, p, outcome)
-            if http == 204:
+        def check(reply: Any) -> Any:
+            if reply.outcome == "empty":
                 # No content: no header to check (the one written here is the
                 # request's, for the bookkeeping of chunks).
-                return header, rows, http
-            if self.ctx.echoed([list(header)] + [list(r) for r in rows]):
-                return C.ReplyProblem("credential_echo", "The reply contained the API key; it was refused.")
+                return self._request_header(w, p), [], reply
+            if reply.outcome != "table":
+                return C.ReplyProblem("malformed_reply", "The reply is not a table.")
             # Every table is checked, a header with no rows included, before
             # anything settles: only then is it an empty answer.
-            checked = C.check_table(header, rows, expectation)
+            checked = C.check_table(reply.table.header, reply.table.rows, expectation)
             if isinstance(checked, C.ReplyProblem):
                 return checked
-            return list(checked.header), list(checked.rows), http
+            return list(checked.header), list(checked.rows), reply
 
         status, outcome, started = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request,
                                                  check=check)
@@ -2117,18 +2163,16 @@ class _Execution:
                 self.ctx.key_refused = True
             if w.kind == "confirm" and fkind != "credential_echo":
                 fkind = "code_unconfirmed"
-            retryable = outcome.retryable if isinstance(outcome, C.ReplyProblem) else isinstance(outcome, Retryable)
-            reason = outcome.reason if isinstance(outcome, C.ReplyProblem) else f"The request failed: {outcome.kind}."
-            self._end(ws, "failed", kind=fkind, reason=reason, retryable=retryable, cause=outcome.kind)
+            self._end(ws, "failed", kind=fkind, reason=outcome.reason, retryable=outcome.retryable, cause=outcome.kind)
             return
         if status == "toolong":
             self._subdivide(ws, p)
             return
-        header, rows, http = outcome
+        header, rows, reply = outcome
         if not rows:
-            nbytes = reply_bytes(header, rows) if http == 200 else 0
+            nbytes = reply.bytes
             self.bytes_total += nbytes
-            self.ctx.attempt(ws, "empty", status=http, rows=0, nbytes=nbytes, started=started)
+            self.ctx.attempt(ws, "empty", status=reply.status, rows=0, nbytes=nbytes, started=started)
             self._end(ws, "empty", rows=0)
             if siblings:
                 self.chunks[w.id] = (header, [])
@@ -2137,8 +2181,8 @@ class _Execution:
                     self._notice(_issue("scope.code_returned_nothing", f"Code {code!r} returned nothing; a code typed without its leading zeros is the usual cause.",
                                         field="within", value=code))
             return
-        nbytes = reply_bytes(header, rows)
-        self.ctx.attempt(ws, "ok", status=200, rows=len(rows), nbytes=nbytes, started=started)
+        nbytes = reply.bytes
+        self.ctx.attempt(ws, "ok", status=reply.status, rows=len(rows), nbytes=nbytes, started=started)
         self.bytes_total += nbytes
         if siblings:
             self.chunks[w.id] = (header, rows)
@@ -2157,29 +2201,22 @@ class _Execution:
             asked=tuple(req.in_) + (req.for_,),
             sumlev=target.level.sumlev,
             layout=self.ctx.case.layouts[p.target],
+            one_per_place=self._one_per_place(p.target),
         )
 
-    def _answer(self, ws: _WorkState, p: Partition, outcome: Any) -> tuple:
-        """The reply as ``(header, rows, status)``."""
-        w = ws.work
+    def _one_per_place(self, target: int) -> bool:
+        """Whether the target's rows are one per place, by the resolution
+        evidence (a product not described there is taken as aggregate)."""
+        unique = self.resolution.unique_rows
+        return bool(unique[target]) if unique and 0 <= target < len(unique) else True
+
+    def _request_header(self, w: Work, p: Partition) -> list:
+        """The columns a reply to ``w``'s request is written with: its
+        ``get`` (a group's members), the parents it names, its level."""
         req = w.request
         target = self.query.targets[p.target]
         header = list(req.get if req.group is None else P.get_names(target, [c.name for c in self.columns[p.target]]))
-        header += [n for n, _ in req.in_] + [req.for_[0]]
-        if isinstance(outcome, Empty):
-            return header, [], 204
-        if isinstance(outcome, EmptyTable):
-            return header, [], 200
-        if isinstance(outcome, Rows):
-            return list(outcome.header), [tuple(r) for r in outcome.rows], 200
-        universe = self.ctx.case.universes[p.target]
-        where = list(req.in_) + [req.for_]
-        positions = [universe.position(h) for h in header]
-        rows = [tuple(None if q is None else row[q] for q in positions) for row in universe.select(where)]
-        if isinstance(outcome, Drop):
-            k = header.index(req.for_[0])
-            rows = [r for r in rows if r[k] not in outcome.codes]
-        return header, rows, 200 if rows else 204
+        return header + [n for n, _ in req.in_] + [req.for_[0]]
 
     # -- settling rows -------------------------------------------------------
 
@@ -2376,13 +2413,20 @@ class _Execution:
         names = {c.name: c for c in self.columns[p.target]}
         geo = set(self.query.targets[p.target].level.hierarchy)
         for wid, header, rows in replies:
+            if not rows:
+                # A chunk that came back without rows holds nothing to
+                # inspect (and a saved result cannot hold an empty column).
+                continue
             cols = tuple(
                 Column(index=i, name=h, role="geography" if h in geo else names[h].role if h in names else "measure")
                 for i, h in enumerate(header)
             )
             seg = Segment.from_rows(rows, list(range(len(header))), partition=p.id, work=wid)
             frags.append(StoredFragment(wid, p.id, cols, seg))
-        self.fragments[p.id] = frags
+        if frags:
+            self.fragments[p.id] = frags
+        else:
+            self.fragments.pop(p.id, None)
 
     # -- geometry ------------------------------------------------------------
 
@@ -2392,33 +2436,26 @@ class _Execution:
         # The codes the request names: the partition's, or fewer for a retry
         # asking only for the boundaries still missing.
         codes = w.expects.codes
-        status, outcome, started = self.ctx.send(ws, "geometry", p.target, p.path, codes, None, request=w.request)
+        capability = self.ctx.case.capability(p.target)
+
+        def check(reply: Any) -> Any:
+            if reply.outcome == "empty":
+                return [], reply
+            pairs = _boundary_pairs(reply.document, capability)
+            if pairs is None:
+                return C.ReplyProblem("malformed_reply", "The boundary reply is not a collection of features.")
+            return pairs, reply
+
+        status, outcome, started = self.ctx.send(ws, "geometry", p.target, p.path, codes, None, request=w.request, check=check)
         if status != "ok":
+            if outcome.kind == "credential_echo":
+                self._end(ws, "failed", kind="credential_echo", reason=outcome.reason)
+                return
             self._end(ws, "failed", kind="geometry_unavailable", reason="The boundaries could not be fetched.",
-                      retryable=isinstance(outcome, Retryable))
+                      retryable=outcome.retryable)
             return
-        if isinstance(outcome, Features):
-            pairs = list(outcome.items)
-        else:
-            universe = self.ctx.case.universes[p.target]
-            pos = universe.position("GEO_ID")
-            level = self.query.targets[p.target].level.name
-            where = list(P._predicates(p.path)) + [(level, codes)]
-            geoids = [] if pos is None or isinstance(outcome, (Empty, EmptyTable)) else [row[pos] for row in universe.select(where)]
-            if isinstance(outcome, MissingFeatures):
-                geoids = [g for g in geoids if g not in outcome.geoids]
-            pairs = []
-            for g in geoids:
-                f = self.ctx.case.feature(p.target, g)
-                if f is not None:
-                    pairs.append((g, f.geojson))
-                    if g in self.ctx.case.conflicting:  # the same identifier with another shape
-                        pairs.append((g, OTHER_SHAPE))
-        http = 204 if isinstance(outcome, Empty) else 200
-        if http == 200 and self.ctx.echoed([[g, t] for g, t in pairs]):
-            self.ctx.attempt(ws, "fatal", status=200, kind="credential_echo", started=started)
-            self._end(ws, "failed", kind="credential_echo", reason="The reply contained the API key; it was refused.")
-            return
+        pairs, reply = outcome
+        http = reply.status
         # The boundary checks: an unusable geometry gives its row no
         # boundary, and so does a second, different shape for an identifier,
         # in this reply or an earlier one (one rule, in the checks).
@@ -2431,7 +2468,7 @@ class _Execution:
             return
         self.features[p.target] = merged
         self.refused_features[p.target] = refused
-        nbytes = sum(len(t.encode("utf-8")) + len(g.encode("utf-8")) for g, t in pairs if isinstance(g, str) and isinstance(t, str))
+        nbytes = reply.bytes
         self.bytes_total += nbytes
         self.ctx.attempt(ws, "ok" if n else "empty", status=http, rows=n, nbytes=nbytes, started=started)
         self._end(ws, "answered" if n else "empty", rows=n)

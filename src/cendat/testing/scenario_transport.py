@@ -1,0 +1,298 @@
+"""The scripted transport of a :class:`~cendat.testing.Scenario`.
+
+:class:`ScenarioTransport` implements
+:class:`cendat.contracts.transport.Transport` for the reference engine's
+own unit tests, whose scenarios script outcomes by the engine's view of a
+request (its kind, target, parent path, codes and chunk number). It is
+**not** the acceptance boundary: the acceptance exercise runs the engine
+against :class:`~cendat.testing.fake_api.FakeCensusAPI` through
+:class:`~cendat.testing.transport.FakeTransport`, which sees only the
+request.
+
+What it is told and what it answers from:
+
+* Before each send the engine says which case and target the send is for,
+  and the work's view of it (:meth:`ScenarioTransport.note`); the case's
+  scripts are matched against that (``Case.on``), as they always were.
+* The content of an answer comes from the request: a data request's rows
+  are the rows of the target's universe that its ``for`` and ``in`` select,
+  projected onto its ``get`` (a request for another product than the
+  target's is the API's 404); a boundary request's features are those of
+  the target's rows that its filters select. A lookup lists the codes its
+  request asks for.
+* A scripted outcome becomes the :class:`~cendat.contracts.Reply` a
+  transport would return for it: :class:`~cendat.testing.Retryable`,
+  :class:`~cendat.testing.Fatal` and :class:`~cendat.testing.TooLong` as
+  failed replies with their status and kind (a final failure with any
+  status, as scripted, though a real service's 500 would be retryable);
+  :class:`~cendat.testing.Rows` as a table, or as a malformed reply when it
+  is not a well-formed table; :class:`~cendat.testing.Empty` as HTTP 204;
+  :class:`~cendat.testing.EmptyTable` as a header without rows;
+  :class:`~cendat.testing.Drop`, :class:`~cendat.testing.MissingFeatures`
+  and :class:`~cendat.testing.Features` as the answer less, or exactly,
+  what they name; :class:`~cendat.testing.Stall` holds the send at its
+  gate; :class:`~cendat.testing.InternalError` cannot be sent by any
+  service: it raises :class:`InjectedInternalError`, which stands for a
+  defect in the engine's own send path.
+
+Every reply is searched for every credential the context holds, as a
+transport must. Reply bytes are counted as the reference engine always
+counted them (a table's compact JSON; a boundary reply's identifiers and
+geometry texts), so results made before are made again byte for byte.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from typing import Any, Optional
+
+from cendat.contracts import FailureInfo, Reply, ReplyTable
+from cendat.contracts.transport import MAX_RETRY_WAIT
+from cendat.engine.checks import lookup_columns
+from cendat.engine.credential import reply_echoes
+
+from .scenario import (
+    Drop,
+    Empty,
+    EmptyTable,
+    Fatal,
+    Features,
+    InternalError,
+    MissingFeatures,
+    Retryable,
+    Rows,
+    Stall,
+    TooLong,
+)
+from .wire import Wire, hold
+
+__all__ = ["ABANDONED", "InjectedInternalError", "OTHER_SHAPE", "ScenarioTransport", "reply_bytes"]
+
+#: The second shape a case's ``conflicting`` identifiers arrive with: a
+#: usable boundary unlike any the builders make.
+OTHER_SHAPE = '{"type":"Polygon","coordinates":[[[-179,-89],[-178,-89],[-178,-88],[-179,-88],[-179,-89]]]}'
+
+#: What a test transport returns for a send whose run was cancelled while
+#: it was held, once the send lingers on the wire without its caller.
+ABANDONED = Reply(outcome="retryable", failure=FailureInfo(kind="connection_error", retryable=True,
+                                                          reason="The run was cancelled while the send was on the wire."))
+
+
+class InjectedInternalError(Exception):
+    """A scripted defect inside the engine's send path (no service can
+    send one)."""
+
+
+def reply_bytes(header: Any, rows: Any) -> int:
+    """The bytes of a table reply's body: its JSON (a header row, then the
+    rows), UTF-8."""
+    return len(json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def _echoed(context: Any, parsed: Any) -> bool:
+    keys = context.credentials
+    if not keys:
+        return False
+    try:
+        body = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError):
+        body = None
+    return reply_echoes(keys, body=body, parsed=parsed)
+
+
+def _failed(outcome: str, kind: str, reason: str, status: Optional[int] = None, retry_after: Optional[float] = None) -> Reply:
+    return Reply(outcome=outcome, status=status, failure=FailureInfo(kind=kind, reason=reason, retryable=outcome == "retryable"),
+                 retry_after=retry_after if outcome == "retryable" else None)
+
+
+_ECHO = _failed("final", "credential_echo", "The reply contained the API key; it was refused.", 200)
+_MALFORMED = _failed("retryable", "malformed_reply", "The reply is not a well-formed table.", 200)
+
+
+def _table(header: Any, rows: Any) -> Optional[ReplyTable]:
+    try:
+        return ReplyTable(header=tuple(header), rows=tuple(tuple(r) for r in rows))
+    except (ValueError, TypeError):
+        return None
+
+
+class _Note:
+    __slots__ = ("case", "kind", "target", "path", "codes", "chunk")
+
+    def __init__(self, case: Any, kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int]) -> None:
+        self.case, self.kind, self.target, self.path, self.codes, self.chunk = case, kind, target, path, codes, chunk
+
+
+class ScenarioTransport:
+    """A transport answering from a scenario's cases (see the module
+    docstring). ``wire`` counts its sends; ``clock`` measures a held send's
+    deadline."""
+
+    def __init__(self, *, wire: Optional[Wire] = None, clock: Any = None) -> None:
+        self.wire = wire if wire is not None else Wire()
+        self.clock = clock
+        self._local = threading.local()
+
+    def note(self, case: Any, kind: str, target: int, path: tuple = (), codes: Any = None, chunk: Optional[int] = None) -> None:
+        """Say what the next send on this thread is for, as the case's
+        scripts name it."""
+        self._local.note = _Note(case, kind, target, tuple(path), codes, chunk)
+
+    def on_throttle(self, callback: Any) -> Any:
+        return lambda: None
+
+    def close(self) -> None:
+        pass
+
+    def send(self, request: Any, context: Any) -> Reply:
+        note = getattr(self._local, "note", None)
+        self._local.note = None
+        if note is None:
+            raise RuntimeError("a scenario transport is told what each send is for before it is sent")
+        wire = self.wire
+        wire.enter()
+        on_wire = True
+        try:
+            outcome = note.case.next_outcome(note.kind, note.target, note.path, note.codes, note.chunk, request=request)
+            started = self.clock.monotonic() if self.clock is not None else 0.0
+            while isinstance(outcome, Stall):
+                verdict = hold(outcome.gate, context, self.clock, started)
+                if verdict == "lingering":
+                    on_wire = False  # the wire's count ends when the send stops lingering
+                    return ABANDONED
+                if verdict == "deadline":
+                    return _failed("retryable", "connection_error", "The send passed its deadline.")
+                outcome = outcome.then
+            if isinstance(outcome, InternalError):
+                raise InjectedInternalError(outcome.message)
+            return self._reply(note, request, outcome, context)
+        finally:
+            if on_wire:
+                wire.exit()
+
+    # -- replies -------------------------------------------------------------
+
+    def _reply(self, note: _Note, request: Any, outcome: Any, context: Any) -> Reply:
+        if isinstance(outcome, Retryable):
+            wait = None if outcome.retry_after is None else min(MAX_RETRY_WAIT, float(outcome.retry_after))
+            return _failed("retryable", outcome.kind, f"The request failed: {outcome.kind}.", outcome.status, wait)
+        if isinstance(outcome, Fatal):
+            refused = outcome.kind == "invalid_key"
+            return _failed("key_refused" if refused else "final", outcome.kind, f"The request failed: {outcome.kind}.", outcome.status)
+        if isinstance(outcome, TooLong):
+            return _failed("too_long", "http_error", "The request was too long for the service.", outcome.status)
+        if note.kind == "metadata":
+            if isinstance(outcome, Empty):
+                return Reply(outcome="empty", status=204)
+            return Reply(outcome="document", status=200, document={"fips": []})
+        if note.kind == "geometry":
+            return self._geometry(note, request, outcome, context)
+        if note.kind == "lookup":
+            return self._lookup(note, request, outcome, context)
+        return self._data(note, request, outcome, context)
+
+    def _rows_reply(self, header: Any, rows: Any, context: Any, nbytes: Optional[int] = None) -> Reply:
+        table = _table(header, rows)
+        if table is None:
+            return _MALFORMED
+        if _echoed(context, [list(table.header)] + [list(r) for r in table.rows]):
+            return _ECHO
+        size = reply_bytes(table.header, table.rows) if nbytes is None else nbytes
+        return Reply(outcome="table", status=200, table=table, bytes=size)
+
+    def _lookup(self, note: _Note, request: Any, outcome: Any, context: Any) -> Reply:
+        if isinstance(outcome, Empty):
+            return Reply(outcome="empty", status=204)
+        if isinstance(outcome, EmptyTable):
+            return self._rows_reply(lookup_columns(request), (), context)
+        if isinstance(outcome, Rows):
+            return self._rows_reply(outcome.header, outcome.rows, context)
+        universe = note.case.universes[note.target]
+        level = request.for_[0]
+        parents = [n for n, _ in request.in_]
+        positions = [universe.position(n) for n in parents + [level]]
+        if any(p is None for p in positions):
+            return Reply(outcome="empty", status=204)
+        keys = set()
+        for row in universe.select(list(request.in_)):
+            key = tuple(row[p] for p in positions)
+            if any(c is None for c in key):
+                continue
+            if isinstance(outcome, Drop) and key[-1] in outcome.codes:
+                continue
+            keys.add(key)
+        if not keys:
+            return Reply(outcome="empty", status=204)
+        found = sorted({k[-1] for k in keys})
+        rows = [tuple("" for _ in request.get) + k for k in sorted(keys)]
+        # Counted as the reference engine always counted a listing's bytes.
+        size = reply_bytes(("NAME", level), [("", c) for c in found])
+        return self._rows_reply(lookup_columns(request), rows, context, nbytes=size)
+
+    def _data(self, note: _Note, request: Any, outcome: Any, context: Any) -> Reply:
+        target = note.case.query.targets[note.target]
+        if request.product != target.product:
+            return _failed("final", "error_object", "The service does not hold this product.", 404)
+        if request.group is not None:
+            geography = set(target.level.hierarchy)
+            names = [c.name for c in note.case.columns[note.target]]
+            get = [n for n in names if n not in geography]
+        else:
+            get = list(request.get)
+        header = get + [n for n, _ in request.in_] + [request.for_[0]]
+        if isinstance(outcome, Empty):
+            return Reply(outcome="empty", status=204)
+        if isinstance(outcome, EmptyTable):
+            return self._rows_reply(header, (), context)
+        if isinstance(outcome, Rows):
+            return self._rows_reply(outcome.header, outcome.rows, context)
+        universe = note.case.universes[note.target]
+        positions = [universe.position(h) for h in header]
+        rows = [tuple(None if q is None else row[q] for q in positions) for row in universe.select(list(request.in_) + [request.for_])]
+        if isinstance(outcome, Drop):
+            k = header.index(request.for_[0])
+            rows = [r for r in rows if r[k] not in outcome.codes]
+        if not rows:
+            return Reply(outcome="empty", status=204)
+        return self._rows_reply(header, rows, context)
+
+    def _geometry(self, note: _Note, request: Any, outcome: Any, context: Any) -> Reply:
+        if isinstance(outcome, Empty):
+            return Reply(outcome="empty", status=204)
+        case, t = note.case, note.target
+        capability = case.capability(t)
+        if isinstance(outcome, Features):
+            pairs = list(outcome.items)
+        elif isinstance(outcome, (Rows, EmptyTable)) or capability is None:
+            pairs = []
+        else:
+            universe = case.universes[t]
+            pos = universe.position("GEO_ID")
+            level_of = {field: level for level, field in capability.filters}
+            where = [(level_of[f], codes) for f, codes in request.tiger.filters if f in level_of]
+            geoids = [] if pos is None else [row[pos] for row in universe.select(where)]
+            if isinstance(outcome, MissingFeatures):
+                geoids = [g for g in geoids if g not in outcome.geoids]
+            pairs = []
+            for g in geoids:
+                f = case.feature(t, g)
+                if f is not None:
+                    pairs.append((g, f.geojson))
+                    if g in case.conflicting:  # the same identifier with another shape
+                        pairs.append((g, OTHER_SHAPE))
+        if _echoed(context, [[g, x] for g, x in pairs]):
+            return _ECHO
+        prefix = capability.id_prefix if capability is not None else ""
+        id_field = capability.id_field if capability is not None else "GEOID"
+        features = []
+        for geoid, text in pairs:
+            own = geoid[len(prefix):] if isinstance(geoid, str) and prefix and geoid.startswith(prefix) else geoid
+            try:
+                geometry = json.loads(text) if isinstance(text, str) else text
+            except ValueError:
+                geometry = text
+            features.append({"type": "Feature", "properties": {id_field: own}, "geometry": geometry})
+        size = sum(len(x.encode("utf-8")) + len(g.encode("utf-8")) for g, x in pairs if isinstance(g, str) and isinstance(x, str))
+        return Reply(outcome="document", status=200, document={"type": "FeatureCollection", "features": features}, bytes=size)
+

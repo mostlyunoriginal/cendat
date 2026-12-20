@@ -68,6 +68,11 @@ order; the first row that matches decides:
 13    any other status                                    ``final``, ``unexpected_status``
 ====  ==================================================  =======================================
 
+Every transport decides by the same function from the bytes it observed:
+:func:`cendat.engine.replies.decode_reply` reads the status, headers and
+body, finds what the body is, looks for every held key, and applies this
+table.
+
 **Empty answers.** Only HTTP 204 is ``empty``. An HTTP 200 table with a
 header and no data rows is a ``table`` reply with zero rows: the
 :class:`~.plan.Reply` carries its :class:`~.plan.ReplyTable`, and the
@@ -238,6 +243,35 @@ def _positive(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
 
 
+#: What a send is for, as its trace names it: the kind of the work it
+#: belongs to (:data:`~.plan.WORK_KINDS`), or ``metadata``.
+TRACE_KINDS = ("metadata", "lookup", "data", "confirm", "geometry_count", "geometry_page")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SendTrace:
+    """Who a send belongs to, for observation only: the run, the work item
+    (None for a send that belongs to no work, such as metadata), the
+    attempt (1, 2 ...) and what the work is (:data:`TRACE_KINDS`).
+
+    A transport may record these, and a test transport may let them steer
+    a fault or a pause; they never decide the content of an answer, which
+    comes from the request alone. They are what tells a lookup apart from a
+    data request with the same URL."""
+
+    run: str
+    work: Optional[str] = None
+    attempt: int = 1
+    kind: str = "data"
+
+    def __post_init__(self) -> None:
+        _require(isinstance(self.run, str) and self.run != "", "SendTrace.run is a run id")
+        _require(self.work is None or (isinstance(self.work, str) and self.work != ""), "SendTrace.work is a work id or None")
+        _require(isinstance(self.attempt, int) and not isinstance(self.attempt, bool) and self.attempt >= 1,
+                 "SendTrace.attempt is 1 or more")
+        _require(self.kind in TRACE_KINDS, f"SendTrace.kind is one of {TRACE_KINDS}")
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class SendContext:
     """What one send needs beyond its request.
@@ -248,6 +282,13 @@ class SendContext:
       searched for every key the engine holds (this one, the engine's
       current key, and the key of every run still alive), not only this
       one, by :func:`cendat.engine.credential.reply_echoes`.
+    * ``held``: those keys, as credential objects: a tuple, or a function
+      of no arguments that returns one, read when the reply arrives (a key
+      the engine is given while a send is on the wire is looked for too).
+      ``credential`` is looked for whether or not it is among them. The
+      transport cannot know them otherwise.
+    * ``trace``: a :class:`SendTrace`, or None: who the send belongs to,
+      for observation.
     * ``timeout``: seconds without receiving a byte before the send is
       abandoned (``connection_error``).
     * ``deadline``: the hard limit on one send, first byte to last, in
@@ -265,9 +306,15 @@ class SendContext:
     deadline: float = 300.0
     max_reply_bytes: int = 256 * 1024 * 1024
     cancel: Any = None
+    held: Any = ()
+    trace: Optional[SendTrace] = None
 
     def __post_init__(self) -> None:
         _require(not isinstance(self.credential, (str, bytes, bytearray)), "SendContext.credential is a credential object, never the key as text")
+        _require(callable(self.held) or (isinstance(self.held, tuple) and not any(isinstance(c, (str, bytes, bytearray))
+                                                                                   for c in self.held)),
+                 "SendContext.held is a tuple of credential objects (never keys as text), or a function returning one")
+        _require(self.trace is None or isinstance(self.trace, SendTrace), "SendContext.trace is a SendTrace or None")
         _require(_positive(self.timeout), "SendContext.timeout is a positive number of seconds")
         _require(_positive(self.deadline) and self.deadline >= self.timeout, "SendContext.deadline is a number of seconds, not below timeout")
         _require(
@@ -291,6 +338,16 @@ class SendContext:
     @property
     def cancelled(self) -> bool:
         return self.cancel is not None and bool(self.cancel.cancelled)
+
+    @property
+    def credentials(self) -> tuple:
+        """Every credential a reply is searched for, now: ``held``, and
+        ``credential`` when it is not among them."""
+        held = self.held() if callable(self.held) else self.held
+        held = tuple(c for c in held if not isinstance(c, (str, bytes, bytearray)))
+        if self.credential is None or any(c is self.credential for c in held):
+            return held
+        return held + (self.credential,)
 
 
 #: ``(host, new limit on requests in flight, why)``.
@@ -446,7 +503,9 @@ __all__ = [
     "OVER_LONG_URL",
     "SendContext",
     "SendFacts",
+    "SendTrace",
     "TIGER_ORIGIN",
+    "TRACE_KINDS",
     "Transport",
     "classify",
     "encoded_length",

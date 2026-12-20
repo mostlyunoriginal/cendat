@@ -196,15 +196,43 @@ def test_answered_data_with_its_geometry_changed_to_empty_is_refused_at_load(tmp
     assert {i.code for i in info.value.issues} == {"file.damaged"}
 
 
-def test_an_aggregate_row_supplied_twice_is_not_published(engines):
-    case = county_case({"10": ["001", "003"]}, name="twice")
+def _twice(name: str):
+    case = county_case({"10": ["001", "003"]}, name=name)
     universe = case.universes[0]
     header = tuple(c.name for c in case.columns[0])
     rows = [tuple(row[universe.position(n)] for n in header) for row in universe.select([("state", ("10",))])]
-    case.on("data", Rows(header, tuple(rows) + (rows[0],)))
+    return case, Rows(header, tuple(rows) + (rows[0],))
+
+
+def test_an_aggregate_reply_that_repeats_a_place_is_malformed(engines):
+    """Aggregate data has one row per place: a reply naming a place twice is
+    refused where replies are checked, sent again within the retry budget,
+    and then recorded as a malformed reply."""
+    case, twice = _twice("twice")
+    case.on("data", twice, twice)
     e = engines(case)
-    run = e.start(case.query)
-    r = run.result(timeout=30)
+    r = e.start(case.query, settings=RunSettings(retries=1)).result(timeout=30)
+    assert not r.complete and r[0].n_rows == 0
+    assert [f["kind"] for f in r.failures] == ["malformed_reply"]
+    record = next(w for w in r.coverage.work if w.work.kind == "data")
+    assert [a.outcome for a in record.attempts] == ["retryable", "retryable"]
+    assert "repeats a place" in r.failures[0]["reason"]
+
+
+def test_a_place_twice_that_passes_the_reply_checks_is_still_not_published(engines, monkeypatch):
+    """The check before publication stays the last line of defence. No route
+    in the reference engine combines valid replies into a repeated place:
+    each reply is refused if it repeats one, a join refuses a chunk that
+    repeats one and pairs the chunks' places one to one, and rows of
+    carved-out places are dropped before they are stored. So it is reached
+    here by switching the reply check off: the leaf is still set aside."""
+    from cendat.testing import engine as reference
+
+    monkeypatch.setattr(reference._Execution, "_one_per_place", lambda self, target: False)
+    case, twice = _twice("twice-unchecked")
+    case.on("data", twice)
+    e = engines(case)
+    r = e.start(case.query).result(timeout=30)
     assert not r.complete and r[0].n_rows == 0
     assert [f["kind"] for f in r.failures] == ["exception"]
 
@@ -629,5 +657,7 @@ def _repeated(kind, chunking, engines):
 def test_one_row_per_place_is_what_the_product_record_says_not_its_chunking_qualification(engines):
     # Microdata, though qualified for chunking: its repeated rows are kept.
     assert _repeated("microdata", True, engines) == (True, 3, (False,))
-    # Aggregate, though not qualified for chunking: a place twice is refused.
-    assert _repeated("aggregate", False, engines) == (False, 0, (True,))
+    # Aggregate, though not qualified for chunking: the reply naming a place
+    # twice is refused as malformed and asked again, and the second reply is
+    # the one kept.
+    assert _repeated("aggregate", False, engines) == (True, 2, (True,))

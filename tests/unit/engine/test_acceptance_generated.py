@@ -1,20 +1,25 @@
 """Generated acceptance cases, run through the engine under test.
 
-For each case a seeded generator writes a query over the harness's small
-world (counties or tracts; explicit codes, wildcards, overlapping clauses,
-omitted parents, codes that do not exist; names, identifiers and
-boundaries at random), scripts random faults through the harness (failures
-that clear after a few attempts or once lifted, malformed and wrong replies,
-echoes, over-long requests, codes a clause named withheld from a reply,
-boundaries withheld), and runs it. Some runs are cancelled at a random
-boundary, some results are saved and loaded before they are retried; the
-case is retried until nothing more can be done.
+For each case a seeded generator writes a query over the harness's world:
+a product and vintage (two vintages of an aggregate product, and a
+microdata product), counties or tracts; one variable, a few, or more than
+one request may carry (past the API's limit of fifty), or a whole group;
+names and identifiers on or off, boundaries on or off; explicit codes,
+wildcards, overlapping clauses, parents left out, codes that do not exist.
+It scripts random faults through the harness (failures that clear after a
+few attempts or once lifted, malformed, HTML and wrong replies, shortened
+headers, echoes, over-long requests, codes a clause named withheld from a
+reply, boundaries withheld), and runs it. Some runs are cancelled at a
+random moment (a send held when submitted, or its reply held before it is
+delivered), some results are saved and loaded before they are retried;
+the case is retried until nothing more can be done.
 
 Every intermediate result is checked against the expected answer (coverage,
-rows, columns, boundaries), and, unless it was cancelled, every place it
-left unresolved must be one that a faulted request of that run asked about;
-every retry asks only for what was outstanding and, unless cancelled, for
-all of it; the final result is the expected answer.
+rows, columns, boundaries) and against the trace (requests, attempts and
+replies), and, unless it was cancelled, every place it left unresolved must
+be one that a faulted request of that run asked about; every retry asks
+only for what was outstanding and, unless cancelled, for all of it; the
+final result is the expected answer.
 
 Run with other seeds by setting ``CENDAT_ACCEPTANCE_SEED`` (an integer, the
 first seed of the batch); ``CENDAT_ACCEPTANCE_CASES`` sets how many cases.
@@ -25,7 +30,7 @@ from __future__ import annotations
 import os
 import random
 
-from cendat.contracts import Clause, Options, Query, Target, Variables
+from cendat.contracts import Clause, Group, Options, Query, Target, Variables
 from cendat.engine import RetrySelector, RunSettings, RunState, retry_eligibility
 from cendat.testing.harness import FAILING_BEHAVIORS, Fault
 
@@ -34,7 +39,8 @@ from . import acceptance as A
 SEED = int(os.environ.get("CENDAT_ACCEPTANCE_SEED", "20261219"))
 CASES = int(os.environ.get("CENDAT_ACCEPTANCE_CASES", "300"))
 MAX_RETRIES = 8
-MEASURES = ("B01001_001E", "B01001_002E")
+#: The group the aggregate products offer.
+GROUP = "B01001"
 
 
 def _codes(rng, pool, missing):
@@ -47,16 +53,35 @@ def _codes(rng, pool, missing):
     return sorted(rng.sample(choices, k=min(len(choices), rng.randint(1, 3))))
 
 
+def _measures(rng, h, product, microdata):
+    """Variables of the product: one, a few, or more than a request may
+    carry; or, for an aggregate product, its group."""
+    offered = [v for v in h.variables(product) if v.upper() == v]
+    if microdata:
+        return Variables(names=tuple(rng.sample(offered, k=rng.randint(1, min(3, len(offered))))))
+    roll = rng.random()
+    if roll < 0.2:
+        return Group(name=GROUP)
+    k = rng.randint(40, 60) if roll < 0.35 else rng.randint(1, 3)
+    return Variables(names=tuple(rng.sample(offered, k=min(k, len(offered)))))
+
+
 def random_query(rng, h):
-    """A query over the world: counties or tracts of one product."""
-    county = h.query("counties").targets[0]
-    tract = h.query("tracts").targets[0]
-    level = rng.choice([county.level, county.level, tract.level])
-    product = county.product
-    world = h.world
-    states = [p[0] for p in world.places(product, "state")]
-    counties = [p[1] for p in world.places(product, "county")]
-    tracts = [p[2] for p in world.places(product, "tract")]
+    """A query over the world: counties or tracts of one product and
+    vintage."""
+    app = h.query("app").targets
+    micro = h.query("micro").targets[0]
+    county, tract = app[0].level, app[2].level
+    choice = rng.random()
+    if choice < 0.2:
+        product, level = micro.product, county
+    else:
+        product = rng.choice([app[0].product, app[1].product])
+        level = rng.choice([county, county, tract])
+    microdata = product == micro.product
+    states = [p[0] for p in h.places(product, "state")]
+    counties = [p[1] for p in h.places(product, "county")]
+    tracts = [p[2] for p in h.places(product, "tract")]
     clauses = []
     for _ in range(rng.randint(1, 3)):
         where = {}
@@ -67,11 +92,9 @@ def random_query(rng, h):
             if codes is not None:
                 where[name] = codes
         clauses.append(Clause(where=where) if where else Clause(where=()))
-    geometry = rng.random() < 0.3
-    options = Options(names=rng.random() < 0.5, geoids=geometry or rng.random() < 0.5, geometry=geometry)
-    measures = tuple(rng.sample(MEASURES, k=rng.randint(1, 2)))
-    return Query(targets=(Target(product=product, level=level, measures=Variables(names=measures)),), scope=tuple(clauses),
-                 options=options)
+    options = Options(names=rng.random() < 0.5, geoids=rng.random() < 0.5, geometry=rng.random() < 0.35)
+    measures = _measures(rng, h, product, microdata)
+    return Query(targets=(Target(product=product, level=level, measures=measures),), scope=tuple(clauses), options=options)
 
 
 def random_faults(rng, h, ex):
@@ -85,7 +108,7 @@ def random_faults(rng, h, ex):
         path = {"state": rng.choice(states)} if rng.random() < 0.7 else {}
         times = rng.choice([1, 1, 2, 3, None])
         if kind == "geometry":
-            behavior = rng.choice(["fail", "fail", "malformed", "withhold"])
+            behavior = rng.choice(["fail", "fail", "malformed", "html", "withhold"])
             if behavior == "withhold":
                 geoids = sorted(te.geoids)
                 if not geoids:
@@ -93,12 +116,13 @@ def random_faults(rng, h, ex):
                 faults.append(Fault("geometry", "withhold", path=path, withhold=tuple(rng.sample(geoids, k=min(2, len(geoids)))),
                                     times=times))
                 continue
-            faults.append(Fault("geometry", behavior if behavior != "malformed" else "fail", path=path, times=times))
+            faults.append(Fault("geometry", behavior, path=path, times=times))
             continue
         if kind == "lookup":
-            faults.append(Fault("lookup", rng.choice(["fail", "fail", "malformed", "fail_final"]), path=path, times=times))
+            faults.append(Fault("lookup", rng.choice(["fail", "fail", "malformed", "fail_final", "html"]), path=path, times=times))
             continue
-        behavior = rng.choice(["fail", "fail", "malformed", "wrong_columns", "fail_final", "echo_key", "too_long", "withhold"])
+        behavior = rng.choice(["fail", "fail", "malformed", "wrong_columns", "fail_final", "echo_key", "too_long", "withhold",
+                               "html", "short_header"])
         if behavior == "withhold":
             # Only a code whose every place a clause named can be withheld (a
             # reply leaves the code out under every parent it covers): the
@@ -117,12 +141,13 @@ def random_faults(rng, h, ex):
 
 
 def random_stall(rng, ex):
+    """A send held when submitted, or its reply held before delivery."""
     te = ex.targets[0]
     kinds = ["data", "data", "metadata"] + (["lookup", "lookup"] if te.level == "tract" else []) + (["geometry"] if te.geometry else [])
     kind = rng.choice(kinds)
     states = sorted({p[0] for p in te.places})
     path = {"state": rng.choice(states)} if states and kind != "metadata" and rng.random() < 0.6 else {}
-    return Fault(kind, "stall", path=path, times=1)
+    return Fault(kind, "stall" if rng.random() < 0.7 else "hold_reply", path=path, times=1, skip=rng.choice([0, 0, 1]))
 
 
 def run_maybe_cancelled(s, tracked, stall):

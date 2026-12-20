@@ -23,10 +23,17 @@ Write a scenario in a few lines with the builders::
     result = run.result()
 
 **Acceptance.** :mod:`cendat.testing.harness` is the interface the
-acceptance exercise runs against (an :class:`AcceptanceHarness`);
-:mod:`cendat.testing.world` the engine-neutral world and expected answers;
-:class:`ReferenceHarness` implements the interface for the reference
-engine.
+acceptance exercise runs against (an :class:`AcceptanceHarness`) and says
+what an engine must provide; :mod:`cendat.testing.world` the
+engine-neutral world and expected answers;
+:class:`~cendat.testing.fake_api.FakeCensusAPI` the fake services, which
+answer from the world and the request alone;
+:class:`~cendat.testing.transport.FakeTransport` the transport the exercise
+injects (faults, barriers, the trace); :class:`WorldHarness` the harness
+over any engine given as a constructor, and :class:`ReferenceHarness` that
+for the reference engine. A scenario's scripts reach the reference engine
+through :class:`~cendat.testing.scenario_transport.ScenarioTransport`, the
+transport it uses when none is given.
 
 Waits never sleep: the engine's clock is a
 :class:`~cendat.engine.clock.VirtualClock` unless another is given, and a
@@ -50,9 +57,14 @@ from .builders import (
     wide_case,
 )
 from .catalog import ScenarioCatalog
-from .engine import ReferenceEngine, SentRequest, Wire
+from .engine import ReferenceEngine, SentRequest
+from .fake_api import FakeCensusAPI, HttpRequest, HttpResponse
 from .harness import TEST_KEY, AcceptanceHarness, Fault, FaultHandle, Sent
 from .reference_harness import ReferenceHarness
+from .scenario_transport import InjectedInternalError, ScenarioTransport
+from .transport import FakeTransport
+from .wire import Wire
+from .world_harness import WorldHarness
 from .scenario import (
     Auto,
     Case,
@@ -77,6 +89,13 @@ from .world import World
 
 __all__ = [
     "ACS5_2022",
+    "FakeCensusAPI",
+    "FakeTransport",
+    "HttpRequest",
+    "HttpResponse",
+    "InjectedInternalError",
+    "ScenarioTransport",
+    "WorldHarness",
     "ACS5_2023",
     "AcceptanceHarness",
     "Auto",

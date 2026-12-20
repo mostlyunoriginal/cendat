@@ -14,12 +14,17 @@ the engine can run. A case says:
   resolved are not offered: a ledger the query does not give could not be
   checked against it.)
 * each target's **columns** and its **universe**: the rows that exist, from
-  which every data request, lookup and confirmation is answered;
+  which the scenario's transport
+  (:class:`~cendat.testing.scenario_transport.ScenarioTransport`) answers
+  every data request, lookup and confirmation, by what the request asks;
 * each target's **features** (boundaries), keyed by ``GEO_ID``, and its
   identifier **layout** where its ``GEO_ID`` values follow one;
 * **scripts**: for requests that match a rule, the outcomes of their next
-  attempts, in order, consumed across runs. Anything unscripted is answered
-  from the universe (:class:`Auto`).
+  attempts, in order, consumed across runs, matched against the engine's
+  view of each request (its kind, target, parent path, codes and chunk).
+  Anything unscripted is answered from the universe (:class:`Auto`).
+* optionally a **source** (:class:`Scenario`): a function making the case of
+  a query no case holds yet.
 
 Outcomes are plain values: :class:`Auto`, :class:`Rows`, :class:`Drop`,
 :class:`Empty`, :class:`EmptyTable`, :class:`Retryable`, :class:`Fatal`,
@@ -152,6 +157,10 @@ class Gate:
     def wait_entered(self, timeout: float = 5.0) -> bool:
         """Wait until a run is held at the gate."""
         return self._entered.wait(timeout)
+
+    def wait_released(self, timeout: float) -> bool:
+        """Wait until the gate is released; whether it is."""
+        return self._released.wait(timeout)
 
     def release(self) -> None:
         with self._lock:
@@ -393,11 +402,6 @@ class Case:
         #: in chunks; None: every one is.
         self.chunking = tuple(chunking) if chunking is not None else None
         self.rules: list = []
-        #: Consulted before the rules for every attempt: a callable
-        #: ``(case, kind, target, path, codes, chunk, request)`` returning an
-        #: outcome, or None to go on to the rules. An acceptance harness
-        #: answers its faults (and records each send) here.
-        self.intercept: Optional[Callable[..., Any]] = None
         self._lock = threading.Lock()
         if not (len(self.columns) == len(self.universes) == len(self.features) == len(self.levels) == len(self.layouts)
                 == len(query.targets)):
@@ -423,14 +427,9 @@ class Case:
     def next_outcome(self, kind: str, target: int, path: tuple = (), codes: Any = None, chunk: Optional[int] = None,
                      request: Any = None) -> Any:
         """The scripted outcome of the next attempt of such a request, or
-        :class:`Auto`: what :attr:`intercept` answers, else the first rule
-        that matches. ``request`` is the request being sent (None for
-        metadata). Safe from several threads; called once per attempt."""
-        intercept = self.intercept
-        if intercept is not None:
-            outcome = intercept(self, kind, target, path, codes, chunk, request)
-            if outcome is not None:
-                return outcome
+        :class:`Auto`: the first rule that matches. ``request`` is the
+        request being sent. Safe from several threads; called once per
+        attempt."""
         with self._lock:
             for rule in self.rules:
                 if rule.outcomes and rule.matches(kind, target, path, codes, chunk):
@@ -475,8 +474,12 @@ class Scenario:
     """Catalog records and the cases an engine can run."""
 
     def __init__(self, *cases: Case, products: Sequence = (), levels: Sequence = (), groups: Sequence = (),
-                 variables: Sequence = (), capability_version: int = 1, requires_key: bool = True) -> None:
+                 variables: Sequence = (), capability_version: int = 1, requires_key: bool = True,
+                 source: Optional[Callable[[Query], Case]] = None) -> None:
         self.cases = list(cases)
+        #: Makes the case of a query no case holds yet (None: such a query
+        #: is not in the scenario).
+        self.source = source
         self.products = tuple(products)
         self.levels = tuple(levels)
         self.groups = tuple(groups)
@@ -492,7 +495,8 @@ class Scenario:
         return case
 
     def case_for(self, query: Query) -> Optional[Case]:
-        """The first case whose query is ``query`` (by digest), or None."""
+        """The first case whose query is ``query`` (by digest); else the case
+        :attr:`source` makes for it (kept from then on), or None."""
         digest = query.digest()
         with self._lock:
             if self._indexed != self.cases:
@@ -500,4 +504,11 @@ class Scenario:
                 for case in self.cases:
                     self._index.setdefault(case.query.digest(), case)
                 self._indexed = list(self.cases)
-            return self._index.get(digest)
+            found = self._index.get(digest)
+            if found is not None or self.source is None:
+                return found
+            case = self.source(query)
+            self.cases.append(case)
+            self._index[digest] = case
+            self._indexed = list(self.cases)
+            return case

@@ -1035,3 +1035,21 @@ def test_a_refined_branch_whose_child_fails_is_finished_by_a_further_retry(make)
     assert third.complete and third[0].n_rows == 6
     assert {s.partitions for s in e.sent[before:]} == {("p000001.2",)}
     assert not [s for s in e.sent[before:] if s.kind == "lookup"]
+
+
+def test_a_chunk_that_came_back_without_rows_is_not_kept_and_the_result_reads_back(tmp_path):
+    """A failed join whose other chunk came back empty keeps no fragment of
+    it (there is nothing to inspect), so the result saves and loads."""
+    from cendat.engine import load_result
+
+    case = wide_case(60, {"10": ["001"]})
+    case.on("data", Empty(), chunk=1).on("data", Fatal(), chunk=2)
+    e = ReferenceEngine(Scenario(case), Credential(TEST_KEY))
+    try:
+        r = e.start(case.query, settings=RunSettings(retries=0)).result(timeout=30)
+        assert not r.complete and not r[0].fragments
+        r.save(tmp_path / "saved")
+        load_result(tmp_path / "saved").close()
+        r.close()
+    finally:
+        e.close()

@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from cendat import engine as engine_package
-from cendat.contracts import FailureRecord, Issue, Progress, RunFinished, RunSettings
+from cendat.contracts import Feature, FailureRecord, Issue, Progress, RunFinished, RunSettings
 from cendat.engine import archive as archive_module
 from cendat.engine import checks as checks_module
 from cendat.engine import credential as credential_module
@@ -326,12 +326,135 @@ def reads_a_sets_state_from_the_manifest(mp):
     mp.setattr(archive_module, "_derived_problems", lambda result, plans: None)
 
 
+def replaces_every_data_requests_vintage(mp):
+    """Every data request goes out for vintage 1901 of its product."""
+    send = reference._Context.send
+
+    def wrong(self, ws, kind, target, path, codes, chunk=None, request=None, check=None):
+        if request is not None and request.endpoint == "data":
+            request = dataclasses.replace(request, product=dataclasses.replace(request.product, vintage=1901))
+        return send(self, ws, kind, target, path, codes, chunk, request, check)
+
+    mp.setattr(reference._Context, "send", wrong)
+
+
+def replaces_each_boundary_layer_and_drops_its_filters(mp):
+    """Every boundary request goes to layer 9999, with no filters."""
+    send = reference._Context.send
+
+    def wrong(self, ws, kind, target, path, codes, chunk=None, request=None, check=None):
+        if request is not None and request.tiger is not None:
+            request = dataclasses.replace(request, tiger=dataclasses.replace(request.tiger, layer=9999, filters=()))
+        return send(self, ws, kind, target, path, codes, chunk, request, check)
+
+    mp.setattr(reference._Context, "send", wrong)
+
+
+TRIANGLE = '{"type":"Polygon","coordinates":[[[0,0],[1,0],[0,1],[0,0]]]}'
+
+
+def returns_one_triangle_for_every_boundary(mp):
+    """Every boundary kept is the same triangle, with the bounds the true
+    shape had."""
+    reconcile = checks_module.reconcile_features
+
+    def wrong(held, refused, items):
+        features, out = reconcile(held, refused, items)
+        return {k: Feature(geoid=f.geoid, geojson=TRIANGLE, bounds=f.bounds) for k, f in features.items()}, out
+
+    mp.setattr(checks_module, "reconcile_features", wrong)
+
+
+def records_status_599_on_success(mp):
+    """A successful attempt is recorded with status 599."""
+    attempt = reference._Context.attempt
+
+    def wrong(self, ws, outcome, **kw):
+        if outcome in ("ok", "empty"):
+            kw["status"] = 599
+        return attempt(self, ws, outcome, **kw)
+
+    mp.setattr(reference._Context, "attempt", wrong)
+
+
+def discards_every_microdata_reply(mp):
+    """Every microdata reply is dropped: the schema is said to be unknown and
+    the work finished as empty."""
+    settle = reference._Execution._settle_rows
+
+    def wrong(self, ws, p, header, rows, nbytes):
+        if self.query.targets[p.target].product.dataset == "test/micro":
+            self.columns = (None,)
+            return self._end(ws, "empty", rows=0)
+        return settle(self, ws, p, header, rows, nbytes)
+
+    mp.setattr(reference._Execution, "_settle_rows", wrong)
+
+
+def plans_every_product_by_the_first_targets_levels(mp):
+    """Every target is resolved and planned with the first target's level
+    record (which parents may stay a wildcard)."""
+    from cendat.testing import world_case as cases
+
+    make = cases.world_case
+
+    def wrong(world, query, name="case"):
+        case = make(world, query, name)
+        case.levels = (case.levels[0],) * len(case.levels)
+        return case
+
+    mp.setattr(cases, "world_case", wrong)
+
+
+def drops_one_more_row_than_a_carve_out_explains(mp):
+    """For a partition with carve-outs, one row that belongs to it is
+    dropped as well as the carved rows."""
+    settle = reference._Execution._settle_rows
+
+    def wrong(self, ws, p, header, rows, nbytes):
+        if p.excluding and rows:
+            names = [n for n, _ in p.path] + [self.query.targets[p.target].level.name]
+            at = [list(header).index(n) for n in names]
+            carved = reference.PatternIndex((e, None) for e in p.excluding)
+            keep = [r for r in rows if carved.any_superset(tuple(r[q] for q in at))]
+            own = [r for r in rows if not carved.any_superset(tuple(r[q] for q in at))]
+            rows = keep + own[1:]
+        return settle(self, ws, p, header, rows, nbytes)
+
+    mp.setattr(reference._Execution, "_settle_rows", wrong)
+
+
+#: The checks of the trace, which a wrong engine may be run without, to
+#: show that the checks of the result catch it too.
+TRACE_CHECKS = ("check_trace", "check_requests")
+
 WRONG_ENGINES = [
-    (drops_a_returned_row, A.exercise_complete_cases, "rows"),
-    # The engine's own check before publication (one row per place for
-    # aggregate data) sets the leaf aside, so the result is not complete.
-    (duplicates_a_row, A.exercise_complete_cases, "complete"),
-    (reports_complete_with_a_partition_unanswered, A.exercise_wrong_columns, "rows"),
+    # Wrong requests, wrong replies and wrong records, each caught against
+    # the trace or the world.
+    (replaces_every_data_requests_vintage, A.exercise_complete_cases, "requests"),
+    (replaces_every_data_requests_vintage, A.exercise_complete_cases, "complete", TRACE_CHECKS),
+    (replaces_each_boundary_layer_and_drops_its_filters, A.exercise_boundaries, "requests"),
+    (replaces_each_boundary_layer_and_drops_its_filters, A.exercise_boundaries, "complete", TRACE_CHECKS),
+    (returns_one_triangle_for_every_boundary, A.exercise_boundaries, "boundaries"),
+    (records_status_599_on_success, A.exercise_complete_cases, "trace"),
+    (discards_every_microdata_reply, A.exercise_complete_cases, "trace"),
+    (discards_every_microdata_reply, A.exercise_complete_cases, "rows", TRACE_CHECKS),
+    (plans_every_product_by_the_first_targets_levels, A.exercise_products_with_different_levels, "complete"),
+    (drops_one_more_row_than_a_carve_out_explains, A.exercise_listing_fails_under_a_broader_clause, "trace"),
+    (drops_one_more_row_than_a_carve_out_explains, A.exercise_listing_fails_under_a_broader_clause, "rows", TRACE_CHECKS),
+    # The trace catches these first; without it, the checks of the result
+    # still do.
+    (drops_a_returned_row, A.exercise_complete_cases, "trace"),
+    (drops_a_returned_row, A.exercise_complete_cases, "rows", TRACE_CHECKS),
+    (duplicates_a_row, A.exercise_complete_cases, "trace"),
+    (duplicates_a_row, A.exercise_complete_cases, "complete", TRACE_CHECKS),
+    (reports_complete_with_a_partition_unanswered, A.exercise_wrong_columns, "trace"),
+    (reports_complete_with_a_partition_unanswered, A.exercise_wrong_columns, "rows", TRACE_CHECKS),
+    (accepts_a_join_after_a_failed_chunk, A.exercise_chunk_fails_then_retry, "trace"),
+    (accepts_a_join_after_a_failed_chunk, A.exercise_chunk_fails_then_retry, "rows", TRACE_CHECKS),
+    (trusts_a_saved_results_intents_on_retry, A.exercise_saved_intents_are_not_authority, "requests"),
+    (trusts_a_saved_results_intents_on_retry, A.exercise_saved_intents_are_not_authority, "retry-sends", TRACE_CHECKS),
+
     (requests_settled_partitions_again, A.exercise_budget_reached, "retry-sends"),
     (skips_an_outstanding_partition, A.exercise_budget_reached, "retry-sends"),
     (ignores_cancel, A.exercise_cancel_before_geometry, "cancel"),
@@ -349,19 +472,24 @@ WRONG_ENGINES = [
     (checks_only_the_runs_own_key, A.exercise_key_echoed_from_another_live_run, "key"),
     (redacts_only_the_message, A.exercise_key_set_during_a_run, "key"),
     (drops_an_asserted_code_when_a_listing_fails, A.exercise_listing_fails_under_a_broader_clause, "rows"),
-    (accepts_a_join_after_a_failed_chunk, A.exercise_chunk_fails_then_retry, "rows"),
-    (trusts_a_saved_results_intents_on_retry, A.exercise_saved_intents_are_not_authority, "retry-sends"),
     (reads_a_sets_state_from_the_manifest, A.exercise_saved_state_is_not_authority, "export"),
 ]
 
 
-@pytest.mark.parametrize("wrong, scenario, check", WRONG_ENGINES,
-                         ids=[f"{w.__name__}-{s.__name__.removeprefix('exercise_')}" for w, s, _ in WRONG_ENGINES])
-def test_a_wrong_engine_fails_the_exercise(wrong, scenario, check, monkeypatch, tmp_path):
+def _id(entry) -> str:
+    wrong, scenario = entry[0], entry[1]
+    return f"{wrong.__name__}-{scenario.__name__.removeprefix('exercise_')}" + ("-without-the-trace" if len(entry) > 3 else "")
+
+
+@pytest.mark.parametrize("entry", WRONG_ENGINES, ids=[_id(e) for e in WRONG_ENGINES])
+def test_a_wrong_engine_fails_the_exercise(entry, monkeypatch, tmp_path):
+    wrong, scenario, check = entry[:3]
     # A wrong engine shows itself at once; waiting longer for what must not
     # happen only makes the catch certain.
     monkeypatch.setattr(A, "QUIET", 5.0)
     monkeypatch.setattr(A, "CANCEL_SECONDS", 0.5)
+    for name in entry[3] if len(entry) > 3 else ():
+        monkeypatch.setattr(A, name, lambda *args, **kwargs: None)
     wrong(monkeypatch)
     harness = ReferenceHarness()
     try:

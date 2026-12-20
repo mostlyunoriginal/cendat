@@ -14,7 +14,9 @@ and the reason; a reply that fails a check is not used.
   each explicit parent, compared exactly (``schema_mismatch``); and where the
   level has a summary level, each ``GEO_ID`` begins with it, and where an
   identifier layout is supplied, the rest of it agrees with the row's own
-  codes (``level_mismatch``). A table with a header and no rows (an HTTP
+  codes (``level_mismatch``); and, for a product whose rows are one per
+  place (``ReplyExpectation.one_per_place``), no place twice
+  (``malformed_reply``). A table with a header and no rows (an HTTP
   200 table without data) passes the same checks and only then is an empty
   answer; only HTTP 204 is empty without a header to check.
 * :func:`check_lookup`: a lookup reply, the codes of one level, checked
@@ -115,7 +117,9 @@ class ReplyExpectation:
     target and each parent in the request; a code returned where explicit
     codes were asked must be one of them. ``sumlev``: the level's summary
     level, when known. ``layout``: the level's identifier layout, when
-    known.
+    known. ``one_per_place``: the product's rows are one per place
+    (aggregate data, as the resolution evidence says), so a reply that
+    names a place twice is malformed.
     """
 
     columns: tuple
@@ -124,6 +128,7 @@ class ReplyExpectation:
     asked: tuple = ()
     sumlev: Optional[str] = None
     layout: Optional[IdentifierLayout] = None
+    one_per_place: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,6 +231,14 @@ def check_table(header: Any, rows: Any, expected: ReplyExpectation) -> Any:
         for r in rows:
             if r[k] not in allowed:
                 return ReplyProblem("schema_mismatch", f"The reply holds a {name} code that was not asked for.")
+    if expected.one_per_place is True:
+        geo = [position[n] for n in geography]
+        seen: set = set()
+        for r in rows:
+            key = tuple(r[q] for q in geo)
+            if key in seen:
+                return ReplyProblem("malformed_reply", "The reply repeats a place: two rows have the same geography codes.")
+            seen.add(key)
     if "GEO_ID" in position and (expected.sumlev or expected.layout is not None):
         k = position["GEO_ID"]
         geo = [position[n] for n in geography]
