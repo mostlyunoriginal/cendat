@@ -3,6 +3,16 @@
 All notable changes to `cendat` are recorded in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 1.0.0 (unreleased)
+
+### Changed
+
+- `cendat` 1.0 requires Python 3.11 or later.
+  The 0.9.x releases continue to support Python 3.9 and 3.10;
+  on those versions, `pip install cendat` installs the latest 0.9.x release.
+- The `pandas` and `geopandas` extras now declare minimum versions,
+  pandas 2.1.2 and GeoPandas 1.0.0; the Polars minimum stays at 1.22.
+
 ## 0.9.0 (unreleased)
 
 This release fixes defects in 0.8.1 and keeps the same public API:

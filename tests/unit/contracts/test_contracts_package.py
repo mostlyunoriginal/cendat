@@ -1,4 +1,4 @@
-"""Rules for the package as a whole: imports, grammar, immutability, text."""
+"""Rules for the package as a whole: imports, immutability, text."""
 
 import ast
 import dataclasses
@@ -55,11 +55,6 @@ def test_imports_neither_the_engine_nor_the_testing_package(path):
         names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
         for name in names:
             assert not name.startswith(("cendat.engine", "cendat.testing", "cendat.CenDat")), f"{path.name} imports {name}"
-
-
-@pytest.mark.parametrize("path", MODULES, ids=lambda p: p.name)
-def test_parses_with_python_3_9_grammar(path):
-    ast.parse(path.read_text(encoding="utf-8"), feature_version=(3, 9))
 
 
 @pytest.mark.parametrize("path", MODULES, ids=lambda p: p.name)

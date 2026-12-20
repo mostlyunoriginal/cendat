@@ -1,9 +1,6 @@
 [run]
 source = cendat
 branch = True
-# Measured separately until the Python floor moves to 3.11: their tests are not
-# collected on 3.9 and 3.10, where it would otherwise count as 0%.
-omit = */cendat/contracts/*, */cendat/engine/*, */cendat/testing/*
 
 [report]
 show_missing = True

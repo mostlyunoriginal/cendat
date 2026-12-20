@@ -23,10 +23,10 @@ concurrency:
 env:
   # Pinned so every job resolves and installs with the same uv; bump deliberately.
   UV_VERSION: "0.14.0"
-  # Measured 73.19% (lines plus branches, per .coveragerc) on 2026-12-18 at
-  # d27e34e; 76.4% with the 0.9.0 hotfix tests in progress. Raise it
-  # as coverage grows; never lower it to make a change pass.
-  COVERAGE_FLOOR: "72"
+  # Measured 95.38% (lines plus branches, the whole package, per .coveragerc)
+  # on Python 3.11 and 3.14 on 2026-12-19, when the floor moved to Python 3.11.
+  # Raise it as coverage grows; never lower it to make a change pass.
+  COVERAGE_FLOOR: "95"
   PIP_AUDIT_VERSION: "2.10.1"
 
 jobs:
@@ -38,7 +38,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
-        python: ["3.9", "3.10", "3.11", "3.12", "3.13", "3.14"]
+        python: ["3.11", "3.12", "3.13", "3.14"]
         include:
           - os: windows-latest
             python: "3.13"
@@ -64,7 +64,7 @@ jobs:
           --cov-fail-under=${{ env.COVERAGE_FLOOR }}
 
   lowest:
-    name: lowest direct dependencies (Python 3.9)
+    name: lowest direct dependencies (Python 3.11)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -76,11 +76,11 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
 
-      - name: Resolve the declared lower bounds of the package and the test group
+      - name: Resolve the declared lower bounds of the package, its extras and the test group
         run: |
-          uv venv --python 3.9 "$RUNNER_TEMP/lowest"
+          uv venv --python 3.11 "$RUNNER_TEMP/lowest"
           VIRTUAL_ENV="$RUNNER_TEMP/lowest" uv pip install \
-            --resolution lowest-direct -e . --group test
+            --resolution lowest-direct -e '.[all]' --group test
           VIRTUAL_ENV="$RUNNER_TEMP/lowest" uv pip list
 
       - name: Unit tests

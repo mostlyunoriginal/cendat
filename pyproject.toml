@@ -7,15 +7,19 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cendat"
-version = "0.9.0"
+version = "1.0.0.dev0"
 authors = [
   { name="G. Lance Couzens", email="lance.couzens@gmail.com" },
 ]
 description = "A helper library for exploring and fetching data from the U.S. Census Bureau API."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 classifiers = [
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
 ]
@@ -29,11 +33,13 @@ dependencies = [
 
 # This section defines the optional dependencies
 [project.optional-dependencies]
-pandas = ["pandas"]
+# Each floor is the lowest release the unit suite has been run against on
+# Python 3.11 with lowest-direct resolution (the "lowest" job in tests.yml).
+pandas = ["pandas>=2.1.2"]
 polars = ["polars>=1.22"]
-geopandas = ["geopandas"]
+geopandas = ["geopandas>=1.0.0"]
 
-all = ["pandas", "polars>=1.22", "geopandas"]
+all = ["pandas>=2.1.2", "polars>=1.22", "geopandas>=1.0.0"]
 
 [dependency-groups]
 test = [
