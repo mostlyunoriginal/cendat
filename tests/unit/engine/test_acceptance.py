@@ -43,7 +43,7 @@ def regions(result):
 
 def conserved(result, origin=None):
     assert isinstance(result, Result)
-    assert_conserved(regions(origin or result), result.coverage.partitions)
+    assert_conserved(regions(origin or result), result.coverage.partitions, work=result.coverage.work)
     leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
     assert all(pc.data in ("answered", "empty", "unresolved") for pc in leaves)
     assert result.complete == (not any(pc.unresolved for pc in leaves))
@@ -168,7 +168,11 @@ def test_acceptance(harness, tmp_path):
         assert children and {c.found_by for c in children} != {None} and len({c.found_by for c in children}) == 1
         lookup = next(w for w in listed.coverage.work if w.work.id == children[0].found_by)
         assert lookup.work.kind == "lookup" and lookup.state == "answered"
-        assert {c.path[: len(pc.partition.path)] for c in children} == {pc.partition.path}
+        # Each child names a code where its parent had a wildcard, and keeps
+        # every code its parent named.
+        for c in children:
+            assert all(v is ALL or v == cv for (_, v), (_, cv) in zip(pc.partition.path, c.path))
+            assert any(v is ALL and cv is not ALL for (_, v), (_, cv) in zip(pc.partition.path, c.path))
     allowed = open_partitions(unlisted, listed)
     for sent in harness.sent(rerun.id):
         assert set(sent.partitions) <= allowed

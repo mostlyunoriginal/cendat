@@ -21,7 +21,18 @@ from typing import Any, Optional, Sequence
 
 from . import errors as E
 from ._json import BAD, Reader, load_document
-from .ids import ALL, PARTITION_ID_RE, WORK_ID_RE, is_code, is_level_name
+from .ids import RUN_ID_RE, WORK_ID_RE, is_code
+from .ledger_rules import (
+    DATA_WORK_KINDS,
+    asks_for_problems,
+    assert_conserved,
+    check_conservation,
+    deciding_work,
+    run_order,
+    split_graph,
+    split_problems,
+    target_names,
+)
 from .plan import Intent, Partition, Work, _read_intent, _read_partition, _read_work
 from .query import Query
 from .result import FailureRecord, read_failure
@@ -115,6 +126,10 @@ class WorkRecord:
 
     ``expanded`` means the item's outcome is carried by ``children``. A work
     item that ended unresolved carries its :class:`~.result.FailureRecord`.
+    ``found`` holds the codes an answered lookup returned: the evidence a
+    refinement of the ledger is checked against. ``run`` names the run that
+    made the record, so that a leaf's outcome is decided by its latest
+    run's work.
     """
 
     work: Work
@@ -123,6 +138,8 @@ class WorkRecord:
     rows: Optional[int] = None
     children: tuple = ()
     failure: Optional[FailureRecord] = None
+    found: tuple = ()
+    run: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require(isinstance(self.work, Work), "WorkRecord.work is a Work")
@@ -144,11 +161,23 @@ class WorkRecord:
             self.failure is None or self.failure.work_id in (None, self.work.id),
             "a work record's failure names its own work item",
         )
+        found = _tuple(self.found, "WorkRecord.found")
+        _require(all(is_code(c) for c in found), "WorkRecord.found holds codes")
+        _require(len(set(found)) == len(found), "WorkRecord.found names each code once")
+        _require(
+            not found or (self.work.kind == "lookup" and self.state == "answered"),
+            "only an answered lookup keeps the codes it found",
+        )
+        _require(
+            self.run is None or (isinstance(self.run, str) and RUN_ID_RE.fullmatch(self.run) is not None),
+            "WorkRecord.run is a run id or None",
+        )
         object.__setattr__(self, "attempts", attempts)
         object.__setattr__(self, "children", children)
+        object.__setattr__(self, "found", tuple(sorted(found)))
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "work": self.work.to_json(),
             "state": self.state,
             "attempts": [a.to_json() for a in self.attempts],
@@ -156,6 +185,11 @@ class WorkRecord:
             "children": list(self.children),
             "failure": None if self.failure is None else self.failure.to_json(),
         }
+        if self.found:  # written only when set, so other digests are unchanged
+            out["found"] = list(self.found)
+        if self.run is not None:
+            out["run"] = self.run
+        return out
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -295,11 +329,17 @@ def _counts(partitions: Sequence[PartitionCoverage]) -> dict:
 class Coverage:
     """A run's ledger with its outcomes, and every work record.
 
-    ``complete`` and ``data_complete`` are derived from the partitions.
-    Construction checks that the record is internally consistent (ids
-    unique; every partition, work, child, parent and dependency named exists;
-    splits marked; no dependency cycle) and raises ``ValueError`` listing
-    every inconsistency found.
+    ``complete`` and ``data_complete`` are derived from the partitions, and
+    are false when there is no partition to be complete about.
+    Construction checks that the record is internally consistent and raises
+    ``ValueError`` listing every inconsistency found: ids unique; every
+    partition, work, child, parent and dependency named exists; splits
+    marked; no dependency cycle and no cycle of ``split_from``; a root
+    partition for every intent's target and no partition without an intent;
+    every split one of the three kinds (:func:`~.ledger_rules.split_problems`,
+    a refinement checked against the lookups among the work records); every
+    data, confirmation or join item serving exactly one partition and asking
+    for exactly its pattern; no run with two items deciding one partition.
     """
 
     intents: tuple
@@ -314,6 +354,7 @@ class Coverage:
         work = _tuple(self.work, "Coverage.work")
         _require(all(isinstance(w, WorkRecord) for w in work), "Coverage.work holds WorkRecord")
         problems = _coverage_inconsistencies(partitions, work)
+        problems.extend(p for p in _structure_problems(intents, partitions, work) if p not in problems)
         if problems:
             raise ValueError("Coverage is inconsistent:\n  " + "\n  ".join(problems))
         object.__setattr__(self, "intents", intents)
@@ -322,11 +363,11 @@ class Coverage:
 
     @property
     def complete(self) -> bool:
-        return is_complete(self.partitions)
+        return bool(self.partitions) and is_complete(self.partitions)
 
     @property
     def data_complete(self) -> bool:
-        return is_data_complete(self.partitions)
+        return bool(self.partitions) and is_data_complete(self.partitions)
 
     def unresolved(self) -> tuple:
         """The partitions unresolved in data or geometry."""
@@ -399,6 +440,121 @@ def _coverage_inconsistencies(partitions: tuple, work: tuple) -> list:
     return problems
 
 
+def _structure_problems(intents: tuple, partitions: tuple, work: tuple) -> list:
+    """The ledger's shape: roots, split graph, splits, and which work serves
+    which partition."""
+    problems: list = []
+    by_target_intent: dict = {}
+    for i in intents:
+        if i.target in by_target_intent:
+            problems.append(f"target {i.target} has more than one intent")
+        by_target_intent[i.target] = i
+    entries = {pc.id: pc.partition for pc in partitions}
+    children, cyclic, graph = split_graph(entries)
+    problems.extend(graph)
+    roots: dict = {}
+    for p in entries.values():
+        if p.target not in by_target_intent:
+            problems.append(f"partition {p.id} belongs to target {p.target}, which has no intent")
+        elif p.split_from is None:
+            roots.setdefault(p.target, []).append(p)
+            extra = set(p.clauses) - set(by_target_intent[p.target].clauses)
+            if extra:
+                problems.append(f"partition {p.id} names clauses {sorted(extra)}, which do not apply to target {p.target}")
+    for t in sorted(by_target_intent):
+        if t not in roots:
+            problems.append(f"target {t} has no root partition")
+    records = {r.work.id: r for r in work}
+    by_target: dict = {}
+    for p in entries.values():
+        by_target.setdefault(p.target, []).append(p)
+    names_of = {t: target_names(ps) for t, ps in by_target.items()}
+    for t, names in names_of.items():
+        if isinstance(names, str):
+            problems.append(f"target {t}: {names}")
+    for parent, kids in sorted(children.items()):
+        if parent in cyclic or isinstance(names_of.get(entries[parent].target), str):
+            continue
+        found = split_problems(entries[parent], [entries[k] for k in kids], names=names_of[entries[parent].target], lookups=records)
+        problems.extend(found)
+    order = run_order(work)
+    serving: dict = {}
+    for r in work:
+        w = r.work
+        if w.kind not in DATA_WORK_KINDS:
+            continue
+        if len(w.partitions) != 1:
+            problems.append(f"work {w.id} ({w.kind}) serves {len(w.partitions)} partitions; one request batch serves one leaf")
+            continue
+        pid = w.partitions[0]
+        if pid in entries:
+            problems.extend(asks_for_problems(r, entries[pid]))
+            serving.setdefault(pid, []).append(r)
+    looked = {pid for r in work if r.work.kind == "lookup" for pid in r.work.partitions}
+    deciders: dict = {}
+    for pid, own in serving.items():
+        decider, found = deciding_work(own, order)
+        deciders[pid] = decider
+        problems.extend(f"partition {pid}: {m}" for m in found)
+        if decider is not None and decider.state == "expanded" and pid in children:
+            idle = [k for k in children[pid] if k not in serving and k not in looked]
+            if len(idle) > 1:
+                problems.append(
+                    f"partition {pid}: the reply of {decider.work.id} can settle only one of its children without work of "
+                    f"their own, not {', '.join(sorted(idle))}"
+                )
+    problems.extend(_outcome_problems(by_target_intent, partitions, work, children, serving, looked, deciders))
+    return problems
+
+
+#: Work states that settle a leaf's data, by outcome.
+_SETTLES = {"answered": ("answered", "expanded"), "empty": ("empty",)}
+
+
+def _outcome_problems(intents: Mapping, partitions: tuple, work: tuple, children: Mapping,
+                      serving: Mapping, looked: set, deciders: Mapping) -> list:
+    """Each leaf's outcome against the work that decides it, and its
+    geometry against its intent. One pass over the leaves."""
+    out: list = []
+    lookups: dict = {}
+    for r in work:
+        if r.work.kind == "lookup":
+            for pid in r.work.partitions:
+                lookups[pid] = r  # the latest, in record order
+    decider = deciders.get
+
+    for pc in partitions:
+        if not pc.is_leaf:
+            continue
+        p = pc.partition
+        d = decider(p.id)
+        if pc.data in _SETTLES:
+            settled = d is not None and d.state in _SETTLES[pc.data]
+            if d is None and not settled:
+                lk = lookups.get(p.id)
+                if pc.data == "empty" and lk is not None and lk.state in ("empty", "answered") and p.state != "resolved":
+                    settled = True
+                elif pc.data == "answered" and p.split_from is not None:
+                    pdec = decider(p.split_from)
+                    idle = [k for k in children.get(p.split_from, ()) if k not in serving and k not in looked]
+                    settled = pdec is not None and pdec.state == "expanded" and idle == [p.id]
+            if not settled:
+                what = "answered it" if pc.data == "answered" else "found it empty"
+                out.append(f"partition {p.id} is {pc.data}, but no work on record {what}")
+        elif pc.data == "unresolved" and d is not None and d.state in ("answered", "expanded", "empty") and pc.reason != "exception":
+            out.append(f"partition {p.id} is unresolved, but its deciding work {d.work.id} ended {d.state}")
+        intent = intents.get(p.target)
+        if intent is None:
+            continue
+        if pc.data == "empty" and pc.geometry != "not_owed":
+            out.append(f"partition {p.id} has empty data, so no geometry is owed, but its geometry is {pc.geometry!r}")
+        elif intent.geometry and pc.data == "answered" and pc.geometry == "not_owed":
+            out.append(f"partition {p.id} has answered data and its target owes geometry, but its geometry is 'not_owed'")
+        elif not intent.geometry and pc.geometry != "not_owed":
+            out.append(f"partition {p.id} belongs to a target that does not owe geometry, but its geometry is {pc.geometry!r}")
+    return out
+
+
 def _dependency_cycles(work: tuple) -> list:
     graph = {r.work.id: r.work.depends_on for r in work}
     state: dict = {}  # 1: on the current path, 2: done
@@ -453,7 +609,7 @@ def read_attempt(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def read_work_record(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("work", "state"), ("attempts", "rows", "children", "failure"))
+    o = r.obj(value, path, ("work", "state"), ("attempts", "rows", "children", "failure", "found", "run"))
     if o is BAD:
         return BAD
     failure = o.get("failure")
@@ -466,6 +622,8 @@ def read_work_record(r: Reader, value: Any, path: tuple) -> Any:
         rows=r.integer(o.get("rows"), path + ("rows",), nullable=True),
         children=r.array(o.get("children", []), path + ("children",), r.text),
         failure=None if failure is None else read_failure(r, failure, path + ("failure",)),
+        found=r.array(o.get("found", []), path + ("found",), r.text),
+        run=r.text(o.get("run"), path + ("run",), nullable=True),
     )
 
 
@@ -544,366 +702,19 @@ class ResolvedQuery:
 
 
 # --------------------------------------------------------------------------
-# Conservation of the ledger
+# Conservation of the ledger: see ledger_rules
 # --------------------------------------------------------------------------
-#
-# A partition covers a set of "atoms": one per target code (or one for ALL),
-# each the parent path's values followed by the code. Because wildcards are
-# always innermost, every atom is an explicit prefix followed only by ALL, and
-# two atoms overlap exactly when one prefix is a prefix of the other. That
-# makes every check below a dictionary lookup per prefix instead of a
-# comparison of every pair.
 
-
-class _Entry:
-    __slots__ = ("pid", "target", "path", "codes", "asserted", "parent", "outcome", "coverage", "children", "found_by")
-
-    def __init__(self, item: Any) -> None:
-        if isinstance(item, PartitionCoverage):
-            partition = item.partition
-            self.outcome = item.data
-            self.coverage = True
-        elif isinstance(item, Partition):
-            partition = item
-            self.outcome = item.state
-            self.coverage = False
-        else:
-            raise TypeError(f"a ledger holds Partition or PartitionCoverage values, not {type(item).__name__}")
-        self.pid = partition.id
-        self.target = partition.target
-        self.path = partition.path
-        self.codes = partition.codes
-        self.asserted = partition.asserted
-        self.parent = partition.split_from
-        self.found_by = partition.found_by
-        self.children: list = []
-
-
-def _show(names: tuple, atom: tuple) -> str:
-    labels = names + ("<target>",)
-    return " ".join(f"{labels[i]}={'*' if v is ALL else v}" for i, v in enumerate(atom))
-
-
-def _show_prefix(names: tuple, prefix: tuple) -> str:
-    atom = prefix + (ALL,) * (len(names) + 1 - len(prefix))
-    return _show(names, atom)
-
-
-def _region_atoms(path: tuple, codes: Any, names: tuple) -> Any:
-    """The prefixes of a region's atoms, or a text problem."""
-    values = [c for _, c in path] + [ALL] * (len(names) - len(path))
-    out = []
-    for code in (ALL,) if codes is ALL else codes:
-        full = tuple(values) + (code,)
-        k = next((i for i, v in enumerate(full) if v is ALL), len(full))
-        if any(v is not ALL for v in full[k:]):
-            return f"has an explicit code below a wildcard ({_show(names, full)})"
-        out.append(full[:k])
-    return out
-
-
-def _normalize_region(region: Any) -> tuple:
-    if isinstance(region, (Partition, PartitionCoverage)):
-        part = region.partition if isinstance(region, PartitionCoverage) else region
-        return part.path, part.codes
-    if not isinstance(region, (tuple, list)) or len(region) != 2:
-        raise TypeError("an intended region is (path, codes)")
-    path, codes = region
-    path = tuple(tuple(p) for p in path)
-    if not all(len(p) == 2 and is_level_name(p[0]) and (p[1] is ALL or p[1] == "*" or is_code(p[1])) for p in path):
-        raise ValueError("an intended path holds (level name, code or ALL) pairs")
-    path = tuple((n, ALL if c == "*" else c) for n, c in path)
-    if codes == "*" or codes is ALL:
-        codes = ALL
-    else:
-        codes = tuple(codes)
-        if not codes or not all(is_code(c) for c in codes):
-            raise ValueError("intended codes are ALL or one or more codes")
-    return path, codes
-
-
-def check_conservation(intended: Any, ledger: Iterable) -> tuple:
-    """Check that a ledger covers exactly what was intended, once.
-
-    ``intended`` maps each target index to its intended regions, each a
-    ``(path, codes)`` pair in the form a :class:`~.plan.Partition` uses
-    (``"*"`` may stand for ``ALL``). Regions that a lookup has expanded must be
-    given expanded: a wildcard is only covered by a wildcard. A sequence is
-    read as target 0, 1, 2 ...
-
-    ``ledger`` holds :class:`~.plan.Partition` or :class:`PartitionCoverage`
-    values, split children included (``split_from``). A partition with
-    children is a parent; the others are leaves and carry the outcomes.
-
-    Returns one precise message per problem, empty when the ledger is
-    conserved:
-
-    * a gap: an intended atom no leaf covers;
-    * an overlap: two leaves covering the same atom, except a wildcard
-      remainder and an explicit child carved out beside it (see below);
-    * an atom covered beyond what was intended;
-    * a split whose children do not cover exactly their parent;
-    * a partition without exactly one outcome: a leaf marked ``split``, a
-      parent with an outcome of its own, an unknown or cyclic ``split_from``,
-      or a duplicate id.
-
-    Splits follow these rules. A partition with explicit codes splits into
-    children whose atoms add up to its own. A wildcard partition splits into
-    a remainder (a child with the same path and ``ALL``) and explicit
-    children carved out of it: a child with explicit codes under the same
-    path (codes a clause asserted, or codes a reply showed to be missing), or
-    a child matching one of the parent's ``asserted`` entries. The remainder
-    means "everything under this path except its explicit siblings", so a
-    remainder and a carved child, and their descendants, are not an overlap.
-    Two carved children covering the same code are.
-
-    A wildcard partition whose branch could not be listed may also be
-    *refined* once a lookup lists it: into one child per code found at its
-    first wildcard parent position, each extending its explicit path by
-    exactly that position, all with the same ``found_by`` (the lookup's work
-    id), and no remainder. The children stand for the parent on the lookup's
-    authority, so the parent counts as covered; two children with the same
-    code still overlap.
-    """
-    if isinstance(intended, Mapping):
-        intended_by_target = {int(k): [_normalize_region(r) for r in v] for k, v in intended.items()}
-    else:
-        intended_by_target = {i: [_normalize_region(r) for r in v] for i, v in enumerate(intended)}
-
-    problems: list = []
-    entries: dict = {}
-    for item in ledger:
-        entry = _Entry(item)
-        if entry.pid in entries:
-            problems.append(f"partition {entry.pid}: the id appears more than once in the ledger")
-            continue
-        entries[entry.pid] = entry
-
-    for entry in entries.values():
-        if entry.parent is None:
-            continue
-        parent = entries.get(entry.parent)
-        if parent is None:
-            problems.append(f"partition {entry.pid}: split_from names {entry.parent}, which is not in the ledger")
-        elif parent.target != entry.target:
-            problems.append(
-                f"partition {entry.pid}: belongs to target {entry.target} but was split from {parent.pid} of target {parent.target}"
-            )
-        else:
-            parent.children.append(entry)
-
-    # Cycles in split_from.
-    cyclic = set()
-    for entry in entries.values():
-        seen = []
-        node = entry
-        while node is not None and node.parent is not None:
-            if node.pid in seen:
-                cyclic.update(seen[seen.index(node.pid):])
-                break
-            seen.append(node.pid)
-            node = entries.get(node.parent)
-    for pid in sorted(cyclic):
-        problems.append(f"partition {pid}: split_from forms a cycle")
-
-    by_target: dict = {}
-    for entry in entries.values():
-        by_target.setdefault(entry.target, []).append(entry)
-    for target in sorted(set(by_target) | set(intended_by_target)):
-        if target not in intended_by_target:
-            ids = ", ".join(sorted(e.pid for e in by_target[target]))
-            problems.append(f"target {target}: nothing was intended, but the ledger holds {ids}")
-            continue
-        problems.extend(
-            _check_target(target, intended_by_target[target], by_target.get(target, []), entries, cyclic)
-        )
-    return tuple(problems)
-
-
-def _check_target(target: int, regions: list, entries: list, all_entries: dict, cyclic: set) -> list:
-    out: list = []
-    tag = f"target {target}"
-
-    # The parent names, from the longest path; every path must be a prefix.
-    sequences = [tuple(n for n, _ in path) for path, _ in regions] + [tuple(n for n, _ in e.path) for e in entries]
-    names = max(sequences, key=len) if sequences else ()
-    for seq in sequences:
-        if seq != names[: len(seq)]:
-            return [f"{tag}: path levels {' > '.join(seq) or '(none)'} do not follow {' > '.join(names)}"]
-
-    intended_atoms: list = []
-    for path, codes in regions:
-        atoms = _region_atoms(path, codes, names)
-        if isinstance(atoms, str):
-            out.append(f"{tag}: an intended region {atoms}")
-            continue
-        intended_atoms.extend(atoms)
-    if not regions:
-        out.append(f"{tag}: no region is intended")
-
-    atoms_of: dict = {}
-    for e in entries:
-        atoms = _region_atoms(e.path, e.codes, names)
-        if isinstance(atoms, str):
-            out.append(f"{tag}: partition {e.pid} {atoms}")
-            atoms = []
-        atoms_of[e.pid] = atoms
-
-    # Outcomes: a parent's is carried by its children; a leaf has its own.
-    # (A Partition's state says how it was resolved; only a PartitionCoverage
-    # records 'split'.)
-    for e in sorted(entries, key=lambda x: x.pid):
-        if e.children and e.coverage and e.outcome != "split":
-            out.append(
-                f"{tag}: partition {e.pid} is split into {', '.join(sorted(c.pid for c in e.children))} "
-                f"but has its own outcome {e.outcome!r}; a split partition's data outcome is 'split'"
-            )
-        elif not e.children and e.outcome == "split":
-            out.append(f"{tag}: partition {e.pid} is marked 'split' but has no children, so it has no outcome")
-
-    # Each split is covered exactly by its children.
-    carved: dict = {}  # pid of a carve-out child -> pid of its wildcard parent
-    remainder_of: dict = {}  # pid of a remainder child -> pid of its parent
-    refined: set = set()  # atoms of parents covered by a refinement, on a lookup's authority
-    for e in sorted(entries, key=lambda x: x.pid):
-        if not e.children or e.pid in cyclic:
-            continue
-        if _is_refinement(e, atoms_of, names):
-            refined.update(atoms_of[e.pid])
-            continue
-        parent_atoms = set(atoms_of[e.pid])
-        asserted = {_asserted_prefix(a, names) for a in e.asserted}
-        child_atoms: set = set()
-        remainders = [c for c in e.children if set(atoms_of[c.pid]) == parent_atoms and e.codes is ALL]
-        for c in e.children:
-            for atom in atoms_of[c.pid]:
-                if atom in parent_atoms:
-                    child_atoms.add(atom)
-                    if c in remainders:
-                        remainder_of[c.pid] = e.pid
-                elif remainders and (atom in asserted or (c.path == e.path and c.codes is not ALL)):
-                    carved[c.pid] = e.pid
-                else:
-                    out.append(
-                        f"{tag}: partition {c.pid} (split from {e.pid}) covers {_show_prefix(names, atom)}, "
-                        "which its parent does not cover"
-                        + (" as a whole, as an explicit code under its path, or as an asserted code" if e.codes is ALL else "")
-                    )
-        missing = parent_atoms - child_atoms
-        for atom in sorted(missing, key=_prefix_sort_key):
-            out.append(
-                f"{tag}: partition {e.pid} is split, but none of its children "
-                f"({', '.join(sorted(c.pid for c in e.children))}) covers {_show_prefix(names, atom)}"
-            )
-
-    leaves = [e for e in entries if not e.children]
-    index: dict = {}
-    for e in leaves:
-        for atom in atoms_of[e.pid]:
-            index.setdefault(atom, []).append(e.pid)
-
-    # Overlaps between leaves: equal prefixes, or one a prefix of the other.
-    reported = set()
-    for atom, owners in sorted(index.items(), key=lambda kv: _prefix_sort_key(kv[0])):
-        for j in range(len(atom) + 1):
-            broader = atom[:j]
-            for other in index.get(broader, ()):
-                for mine in owners:
-                    if other == mine or (other, mine) in reported:
-                        continue
-                    if j == len(atom) and (mine, other) in reported:
-                        continue
-                    if _excused(mine, other, all_entries, carved, remainder_of):
-                        continue
-                    reported.add((other, mine))
-                    out.append(
-                        f"{tag}: partitions {min(other, mine)} and {max(other, mine)} overlap: "
-                        f"both cover {_show_prefix(names, atom)}"
-                    )
-
-    # Gaps: every intended atom lies inside some leaf atom, or inside a
-    # parent that a lookup refined.
-    for atom in sorted(set(intended_atoms), key=_prefix_sort_key):
-        if not any(atom[:j] in index or atom[:j] in refined for j in range(len(atom) + 1)):
-            out.append(f"{tag}: gap: {_show_prefix(names, atom)} is intended but no leaf partition covers it")
-
-    # Nothing beyond the intent: every leaf atom lies inside some intended atom.
-    intended_set = set(intended_atoms)
-    for atom, owners in sorted(index.items(), key=lambda kv: _prefix_sort_key(kv[0])):
-        if not any(atom[:j] in intended_set for j in range(len(atom) + 1)):
-            out.append(
-                f"{tag}: partition {', '.join(sorted(owners))} covers {_show_prefix(names, atom)}, which was not intended"
-            )
-    return out
-
-
-def _is_refinement(e: Any, atoms_of: dict, names: tuple) -> bool:
-    """Whether a split is a refinement: a parent with a wildcard at some
-    parent position, split into children that each extend its explicit path
-    by exactly that one position, all listed by the same lookup, with no
-    remainder."""
-    parent = atoms_of[e.pid]
-    if e.codes is not ALL or len(parent) != 1:
-        return False
-    (prefix,) = parent
-    k = len(prefix)
-    if k >= len(names):
-        return False
-    found = {c.found_by for c in e.children}
-    if len(found) != 1 or None in found:
-        return False
-    for c in e.children:
-        explicit = [v for _, v in c.path if v is not ALL]
-        if len(explicit) != k + 1 or tuple(n for n, _ in c.path[: k + 1]) != names[: k + 1]:
-            return False
-        if any(v is ALL for _, v in c.path[: k + 1]) or tuple(v for _, v in c.path[:k]) != prefix:
-            return False
-    return True
-
-
-def _asserted_prefix(asserted: tuple, names: tuple) -> tuple:
-    values = list(asserted[:-1]) + [ALL] * (len(names) - (len(asserted) - 1)) + [asserted[-1]]
-    k = next((i for i, v in enumerate(values) if v is ALL), len(values))
-    return tuple(values[:k])
-
-
-def _prefix_sort_key(prefix: tuple) -> tuple:
-    return (len(prefix), prefix)
-
-
-def _ancestors(pid: str, entries: dict) -> list:
-    chain = [pid]
-    seen = {pid}
-    node = entries.get(pid)
-    while node is not None and node.parent is not None and node.parent not in seen:
-        chain.append(node.parent)
-        seen.add(node.parent)
-        node = entries.get(node.parent)
-    return chain[::-1]
-
-
-def _excused(a: str, b: str, entries: dict, carved: dict, remainder_of: dict) -> bool:
-    """Two overlapping leaves are excused when, below their closest common
-    ancestor, one descends from the wildcard remainder and the other from a
-    child carved out of it for an asserted code."""
-    pa = _ancestors(a, entries)
-    pb = _ancestors(b, entries)
-    common = None
-    k = 0
-    while k < min(len(pa), len(pb)) and pa[k] == pb[k]:
-        common = pa[k]
-        k += 1
-    if common is None or k >= len(pa) or k >= len(pb):
-        return False
-    ca, cb = pa[k], pb[k]
-    return (remainder_of.get(ca) == common and carved.get(cb) == common) or (
-        remainder_of.get(cb) == common and carved.get(ca) == common
-    )
-
-
-def assert_conserved(intended: Any, ledger: Iterable) -> None:
-    """Raise ``AssertionError`` listing every problem :func:`check_conservation`
-    finds."""
-    problems = check_conservation(intended, ledger)
-    if problems:
-        raise AssertionError("ledger not conserved:\n  " + "\n  ".join(problems))
+__all__ = [
+    "Attempt",
+    "Coverage",
+    "CoverageSummary",
+    "PartitionCoverage",
+    "ResolvedQuery",
+    "TargetCoverage",
+    "WorkRecord",
+    "assert_conserved",
+    "check_conservation",
+    "is_complete",
+    "is_data_complete",
+]

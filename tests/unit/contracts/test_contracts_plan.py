@@ -335,12 +335,27 @@ def test_expectation():
 def test_plan_policy_defaults_and_ranges():
     p = PlanPolicy()
     assert p.url_budget == 4000 and p.max_columns == 50 and p.page_size == 1000
-    assert p.batch_inner_parent == (("state", "county"), ("county", "tract"))
-    assert PlanPolicy(batch_inner_parent=[["state", "county"]]).batch_inner_parent == (("state", "county"),)
+    assert p.batch_inner_parent == ()
+    assert PlanPolicy(batch_inner_parent=[]).batch_inner_parent == ()
     with pytest.raises(QueryError) as info:
         PlanPolicy(max_columns=51, url_budget=10, page_size=0, version=0, batch_inner_parent=(("state",),))
     assert [i.code for i in info.value.issues] == ["settings.out_of_range"] * 5
     assert all(i.field == "settings" for i in info.value.issues)
+
+
+def test_batching_under_a_list_of_parents_is_not_available():
+    with pytest.raises(QueryError) as info:
+        PlanPolicy(batch_inner_parent=[["state", "county"]])
+    (issue,) = info.value.issues
+    assert issue.code == "settings.out_of_range" and "not available" in issue.message
+    doc = PlanPolicy().to_json()
+    assert doc["batch_inner_parent"] == []
+    from cendat.contracts._json import Reader
+    from cendat.contracts.plan import _read_policy
+
+    r = Reader()
+    with pytest.raises(QueryFileError):
+        r.finish(_read_policy(r, {**doc, "batch_inner_parent": [["county", "tract"]]}, ("policy",)))
 
 
 def test_plan_estimates():

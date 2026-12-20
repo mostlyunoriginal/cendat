@@ -49,3 +49,23 @@ def simple_plan(q=None):
         work=(work,),
         estimates=PlanEstimates(requests_exact=1, requests_estimated=1),
     )
+
+
+def supporting_work(partitions, first=1):
+    """One data record per answered or empty leaf, asking for exactly its
+    pattern and ending as the leaf did: the evidence a coverage needs."""
+    from cendat.contracts import Attempt, Expectation, Request, Work, WorkRecord
+
+    out = []
+    for pc in partitions:
+        if not pc.is_leaf or pc.data not in ("answered", "empty"):
+            continue
+        p = pc.partition
+        level = "tract" if "county" in p.names else "county"
+        wid = f"w{first + len(out):06d}"
+        request = Request(endpoint="data", product=ACS5, get=("A",), for_=(level, p.codes),
+                          in_=tuple((n, ALL if c is ALL else (c,)) for n, c in p.path))
+        work = Work(id=wid, kind="data", partitions=(p.id,), request=request, expects=Expectation(path=p.path, codes=p.codes))
+        outcome = "ok" if pc.data == "answered" else "empty"
+        out.append(WorkRecord(work=work, state=pc.data, attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome=outcome),)))
+    return tuple(out)

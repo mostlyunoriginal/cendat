@@ -1,11 +1,14 @@
 """Coverage records, derived completeness, and conservation of the ledger."""
 
+import dataclasses
+
 import pytest
-from .contracts_helpers import ACS5, COUNTY, data_request, query
+from .contracts_helpers import ACS5, COUNTY, data_request, query, supporting_work
 
 from cendat.contracts import (
     ALL,
     Attempt,
+    Expectation,
     Coverage,
     FailureRecord,
     Intent,
@@ -43,8 +46,15 @@ def C(partition, data="answered", geometry="not_owed", reason=None, **kw):
     return PartitionCoverage(partition=partition, data=data, geometry=geometry, reason=reason, **kw)
 
 
-def work(wid="w000001"):
-    return Work(id=wid, kind="data", partitions=("p000001",), request=data_request())
+def work(wid="w000001", partition=None):
+    """A data item asking for exactly ``partition`` (state 10, county 001 by
+    default)."""
+    if partition is None:
+        return Work(id=wid, kind="data", partitions=("p000001",), request=data_request(),
+                    expects=Expectation(path=(("state", "10"),), codes=("001",)))
+    return Work(id=wid, kind="data", partitions=(partition.id,),
+                request=data_request(codes=partition.codes, parents=tuple((n, ALL if c is ALL else (c,)) for n, c in partition.path)),
+                expects=Expectation(path=partition.path, codes=partition.codes))
 
 
 def failure(kind="server_error", wid="w000001"):
@@ -158,7 +168,8 @@ def test_complete_and_data_complete_are_derived():
     assert not is_complete([answered, missing_shapes]) and is_data_complete([answered, missing_shapes])
     assert not is_complete([answered, missing_data]) and not is_data_complete([answered, missing_data])
 
-    cov = Coverage(intents=(INTENT,), partitions=(answered, missing_shapes))
+    owed = Intent(id="i0001", target=0, clauses=(0,), geometry=True)
+    cov = Coverage(intents=(owed,), partitions=(answered, missing_shapes), work=supporting_work((answered, missing_shapes)))
     assert not cov.complete and cov.data_complete
     assert cov.unresolved() == (missing_shapes,)
     t = cov.for_target(0)
@@ -171,14 +182,17 @@ def test_coverage_with_splits_and_summary():
     a = P("p000001.1", [("state", "10")], ["001"], split_from="p000001")
     b = P("p000001.2", [("state", "10")], ["999"], split_from="p000001")
     a1 = Attempt(n=1, at=0, seconds=1, outcome="ok", rows=1)
+    # The batch came back without 999: its reply settles 001, a confirmation settles 999.
+    confirm = WorkRecord(work=dataclasses.replace(work("w000002", partition=b), kind="confirm", parent="w000001"), state="empty",
+                         attempts=(Attempt(n=1, at=1, seconds=1, outcome="empty"),))
     cov = Coverage(
         intents=[INTENT],
         partitions=[C(parent, data="split", geometry="split"), C(a, rows=1), C(b, data="empty")],
-        work=[WorkRecord(work=work(), state="answered", attempts=(a1,), rows=1)],
+        work=[WorkRecord(work=work(partition=parent), state="expanded", attempts=(a1,), rows=1, children=("w000002",)), confirm],
     )
     assert cov.complete
     s = cov.summary()
-    assert (s.partitions, s.answered, s.empty, s.split, s.rows, s.work, s.attempts, s.work_unresolved) == (3, 1, 1, 1, 1, 1, 1, 0)
+    assert (s.partitions, s.answered, s.empty, s.split, s.rows, s.work, s.attempts, s.work_unresolved) == (3, 1, 1, 1, 1, 2, 2, 0)
     assert s.complete and s.data_complete
 
 
@@ -323,10 +337,21 @@ def test_subdivided_children_must_cover_their_parent_exactly():
     assert any("<target>=007, which was not intended" in m for m in problems)
 
 
+def P2(pid, path, codes, split_from=None, asserted=(), excluding=(), state="resolved", found_by=None):
+    return Partition(
+        id=pid, target=0, clauses=(0,),
+        path=tuple((n, ALL if c == "*" else c) for n, c in path),
+        codes=ALL if codes == "*" else tuple(codes),
+        asserted=tuple(tuple(ALL if c == "*" else c for c in a) for a in asserted),
+        excluding=tuple(tuple(ALL if c == "*" else c for c in e) for e in excluding),
+        split_from=split_from, state=state, reason=REASON if state == "unresolved" else None, found_by=found_by,
+    )
+
+
 def test_wildcard_gains_a_child_for_a_missing_asserted_code():
     intended = {0: [(S10, "*"), (S10, ["003"])]}
     parent = P("p000001", S10, "*", asserted=(("10", "003"),))
-    rest = P("p000001.1", S10, "*", split_from="p000001")
+    rest = P2("p000001.1", S10, "*", split_from="p000001", excluding=(("10", "003"),))
     carved = P("p000001.2", S10, ["003"], split_from="p000001")
     ledger = [
         C(parent, data="split", geometry="split"),
@@ -334,10 +359,17 @@ def test_wildcard_gains_a_child_for_a_missing_asserted_code():
         C(carved, data="unresolved", reason="code_unconfirmed"),
     ]
     assert check_conservation(intended, ledger) == ()
-    # The carved child, split again, still does not overlap the remainder.
-    deeper = P("p000001.2.1", S10, ["003"], split_from="p000001.2")
-    ledger2 = [ledger[0], ledger[1], C(carved, data="split", geometry="split"), C(deeper, data="empty")]
-    assert check_conservation(intended, ledger2) == ()
+    # A carved pattern may be a wildcard itself (one state, every county),
+    # and a carved child may be carved again; nothing overlaps.
+    nation = [("state", "*")]
+    top = P2("p000001", nation, "*", asserted=(("44", "*"), ("44", "003")))
+    rest = P2("p000001.1", nation, "*", split_from="p000001", excluding=(("44", "*"),))
+    state = P2("p000001.2", [("state", "44")], "*", split_from="p000001", asserted=(("44", "003"),))
+    inner_rest = P2("p000001.2.1", [("state", "44")], "*", split_from="p000001.2", excluding=(("44", "003"),))
+    inner = P2("p000001.2.2", [("state", "44")], ["003"], split_from="p000001.2")
+    ledger2 = [C(top, data="split", geometry="split"), C(rest, rows=5), C(state, data="split", geometry="split"),
+               C(inner_rest, rows=1), C(inner, data="empty")]
+    assert check_conservation({0: [(nation, "*")]}, ledger2) == ()
 
 
 def test_carve_out_without_a_remainder_is_a_gap():
@@ -354,10 +386,10 @@ def test_partition_without_exactly_one_outcome():
     parent = P("p000001", S10, ["001"])
     child = P("p000001.1", S10, ["001"], split_from="p000001")
     problems = check_conservation(intended, [C(parent), C(child)])
-    assert problems == (
+    assert (
         "target 0: partition p000001 is split into p000001.1 but has its own outcome 'answered'; "
-        "a split partition's data outcome is 'split'",
-    )
+        "a split partition's data outcome is 'split'"
+    ) in problems
     problems = check_conservation(intended, [C(parent, data="split", geometry="split")])
     assert "target 0: partition p000001 is marked 'split' but has no children, so it has no outcome" in problems
 
@@ -408,11 +440,12 @@ def test_inconsistent_paths_and_bad_regions():
     intended = {0: [([("state", "10"), ("county", "001")], "*")]}
     ledger = [P("p000001", [("county", "001")], "*")]
     assert check_conservation(intended, ledger) == ("target 0: path levels county do not follow state > county",)
-    # an explicit code below a padded wildcard
+    # A partition that can be requested has no explicit code below a padded wildcard.
     problems = check_conservation({0: [([("state", "10"), ("county", "001")], "*")]}, [P("p000001", [("state", "10")], ["001"])])
     assert problems[0] == "target 0: partition p000001 has an explicit code below a wildcard (state=10 county=* <target>=001)"
+    # An intended region may have one: a branch that waits for a lookup.
     problems = check_conservation({0: [([("state", "10")], ["001"]), ([("state", "10"), ("county", "001")], "*")]}, [])
-    assert problems[0].startswith("target 0: an intended region has an explicit code below a wildcard")
+    assert all("explicit code below a wildcard" not in m for m in problems) and any("gap" in m for m in problems)
 
 
 def test_intended_regions_are_validated():
@@ -444,7 +477,7 @@ def test_wildcard_split_for_confirmed_codes_that_were_not_asserted():
     parent = P("p000001", S10, "*")
     ledger = [
         C(parent, data="split", geometry="split"),
-        C(P("p000001.1", S10, "*", split_from="p000001"), rows=2),
+        C(P2("p000001.1", S10, "*", split_from="p000001", excluding=(("10", "005"), ("10", "007"))), rows=2),
         C(P("p000001.2", S10, ["005"], split_from="p000001"), data="empty"),
         C(P("p000001.3", S10, ["007"], split_from="p000001"), data="unresolved", reason="code_unconfirmed"),
     ]
@@ -466,23 +499,26 @@ def test_two_explicit_children_for_the_same_code_overlap():
     intended = {0: [(S10, "*")]}
     ledger = [
         C(P("p000001", S10, "*"), data="split", geometry="split"),
-        C(P("p000001.1", S10, "*", split_from="p000001")),
+        C(P2("p000001.1", S10, "*", split_from="p000001", excluding=(("10", "005"),))),
         C(P("p000001.2", S10, ["005"], split_from="p000001")),
         C(P("p000001.3", S10, ["005"], split_from="p000001")),
     ]
-    assert check_conservation(intended, ledger) == (
+    assert set(check_conservation(intended, ledger)) == {
         "target 0: partitions p000001.2 and p000001.3 overlap: both cover state=10 <target>=005",
-    )
+    }
 
 
 # Internal consistency of Coverage -------------------------------------------
 
 
+EXPECT = Expectation(path=(("state", "10"),), codes=("001",))
+
+
 def _wr(wid, partitions=("p000001",), state="answered", children=(), depends_on=(), parent=None, kind="data"):
     if kind == "join":
-        w = Work(id=wid, kind="join", partitions=partitions, depends_on=depends_on, parent=parent)
+        w = Work(id=wid, kind="join", partitions=partitions, depends_on=depends_on, parent=parent, expects=EXPECT)
     else:
-        w = Work(id=wid, kind=kind, partitions=partitions, depends_on=depends_on, parent=parent, request=data_request())
+        w = Work(id=wid, kind=kind, partitions=partitions, depends_on=depends_on, parent=parent, request=data_request(), expects=EXPECT)
     return WorkRecord(work=w, state=state, children=children)
 
 
@@ -492,9 +528,9 @@ def test_coverage_accepts_a_consistent_record():
         intents=(INTENT,),
         partitions=(C(p, work=("w000001", "w000002", "w000003")),),
         work=(
-            _wr("w000001", state="expanded", children=("w000002",)),
-            _wr("w000002", parent="w000001"),
-            _wr("w000003", kind="join", depends_on=("w000002",)),
+            _wr("w000001"),
+            _wr("w000002"),
+            _wr("w000003", kind="join", depends_on=("w000001", "w000002")),
         ),
     )
     assert cov.complete

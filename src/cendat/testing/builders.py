@@ -1,10 +1,15 @@
 """Builders that write a scenario case in a few lines.
 
 * :func:`county_case`: counties of some states, one wildcard partition per
-  state; optional explicit codes (with codes that do not exist), names,
-  identifiers and boundaries.
+  state; optional explicit codes (with codes that do not exist), any other
+  scope, names, identifiers and boundaries.
 * :func:`tract_case`: tracts of one state, found by listing its counties
-  first (a lookup branch).
+  first (a lookup).
+
+Every case resolves from its query's own clauses, through the shared scope
+merge; a level's ``levels`` entry names the parents the API lets stay a
+wildcard (a county under every state; a tract's county is listed here, so
+that the lookups are exercised).
 * :func:`wide_case`: more columns than one request may carry, so each
   partition is fetched in chunks and joined.
 * :func:`large_case`: a generated table of any size, one or more vintages.
@@ -37,7 +42,7 @@ from cendat.contracts import (
     Variables,
 )
 
-from .scenario import Case, LookupBranch, Region, Scenario, SyntheticUniverse, TableUniverse
+from .scenario import Case, Scenario, SyntheticUniverse, TableUniverse
 
 ACS5_2023 = ProductRef(dataset="acs/acs5", vintage=2023)
 ACS5_2022 = ProductRef(dataset="acs/acs5", vintage=2022)
@@ -86,24 +91,25 @@ def county_case(
     geometry: bool = False,
     without_features: Sequence[str] = (),
     product: ProductRef = ACS5_2023,
+    scope: Optional[Sequence[Clause]] = None,
     name: str = "counties",
 ) -> Case:
     """Counties of ``states`` (``{"10": ["001", "003", "005"]}``).
 
     With ``codes`` (``{"10": ["001", "999"]}``) the query asks for those
     explicit codes in those states instead of every county; a code that is
-    not among the state's counties does not exist. With ``geometry`` every
-    county has a square boundary except those whose ``GEO_ID`` is in
-    ``without_features``.
+    not among the state's counties does not exist. ``scope`` gives the
+    clauses outright instead. With ``geometry`` every county has a square
+    boundary except those whose ``GEO_ID`` is in ``without_features``.
     """
     states = states or {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
     target = Target(product=product, level=COUNTY, measures=Variables(names=tuple(variables)))
-    if codes:
+    if scope is not None:
+        scope = tuple(scope)
+    elif codes:
         scope = tuple(Clause(where={"state": s, "county": list(c)}) for s, c in sorted(codes.items()))
-        branches = [Region(0, (("state", s),), tuple(c)) for s, c in sorted(codes.items())]
     else:
         scope = (Clause(where={"state": sorted(states)}),)
-        branches = [Region(0, (("state", s),), "*") for s in sorted(states)]
     query = Query(targets=(target,), scope=scope, options=Options(names=names, geoids=geoids, geometry=geometry))
     columns = set_columns(COUNTY, variables, names=names, geoids=geoids or geometry)
     universe_names = tuple(variables) + ("NAME", "GEO_ID", "state", "county")
@@ -118,7 +124,7 @@ def county_case(
     return Case(
         query,
         columns=(columns,),
-        branches=branches,
+        levels=(("state",),),
         universes=(TableUniverse(universe_names, rows),),
         features=(features if geometry else None,),
         name=name,
@@ -142,7 +148,7 @@ def tract_case(state: str = "44", counties: Optional[dict] = None, *, variables:
     return Case(
         query,
         columns=(columns,),
-        branches=[LookupBranch(0, (("state", state),), "county")],
+        levels=((),),
         universes=(TableUniverse(universe_names, rows),),
         name=name,
     )
@@ -170,7 +176,6 @@ def large_case(rows_per_vintage: int = 50_000, *, n_measures: int = 10, vintages
     query = Query(targets=targets, scope=(Clause(where={"state": "06", "county": county_codes}),),
                   options=Options(names=True, geoids=True))
     columns = set_columns(TRACT, measures, names=True, geoids=True)
-    branches = [Region(t, (("state", "06"), ("county", c)), "*") for t in range(len(targets)) for c in county_codes]
 
     def universe(v: int) -> SyntheticUniverse:
         return SyntheticUniverse(
@@ -183,7 +188,7 @@ def large_case(rows_per_vintage: int = 50_000, *, n_measures: int = 10, vintages
         )
 
     universes = tuple(universe(v) for v in vintages)
-    return Case(query, columns=(columns,) * len(targets), branches=branches, universes=universes, name=name)
+    return Case(query, columns=(columns,) * len(targets), levels=(("county",),) * len(targets), universes=universes, name=name)
 
 
 # --------------------------------------------------------------------------
@@ -240,7 +245,7 @@ def recorded_cases(folder: Any) -> Scenario:
     tracts = Case(
         tract_query,
         columns=(tract_columns,),
-        branches=[LookupBranch(0, (("state", "44"),), "county")],
+        levels=((),),
         universes=(TableUniverse(("NAME", "state", "county", "tract"), tract_rows),),
         name="ri_tracts",
     )
@@ -252,7 +257,7 @@ def recorded_cases(folder: Any) -> Scenario:
     counties = Case(
         county_query,
         columns=(set_columns(COUNTY, ("B01001_001E",), types={"B01001_001E": declared}, labels=labels),),
-        branches=[Region(0, (("state", "10"),), "*")],
+        levels=(("state",),),
         universes=(TableUniverse(tuple(de[0]), [tuple(r) for r in de[1:]]),),
         name="de_counties",
     )

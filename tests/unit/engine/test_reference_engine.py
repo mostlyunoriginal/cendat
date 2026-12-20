@@ -83,7 +83,8 @@ def make(key):
 
 def conserved(result, roots=None):
     roots = roots if roots is not None else result
-    assert_conserved(ledger.intended_regions(pc.partition for pc in roots.coverage.partitions), result.coverage.partitions)
+    assert_conserved(ledger.intended_regions(pc.partition for pc in roots.coverage.partitions), result.coverage.partitions,
+                     work=result.coverage.work)
     return result
 
 
@@ -654,14 +655,18 @@ def test_an_unlistable_branch_is_unresolved_from_the_start_and_left_by_a_retry(m
     assert any(n.code == "retry.not_retryable" for n in again.notices) and not again.complete
 
 
-def test_a_retry_that_cannot_find_the_branch_reports_it(make):
+def test_a_retry_lists_a_failed_branch_from_its_own_ledger_entry_not_from_the_scenario(make):
     case = tract_case("44", {"001": 2})
     case.on("lookup", *[Retryable()] * 4)
     e = make(case)
     run, r = finish(e, case.query)
-    case.branches = (LookupBranch(0, (("state", "99"),), "county"),)
+    (pc,) = r.coverage.partitions
+    assert pc.partition.path == (("state", "44"), ("county", ALL)) and pc.reason == "lookup_failed"
+    case.branches = (LookupBranch(0, (("state", "99"),), "county"),)  # what the scenario says no longer matters
     again = conserved(run.retry().result(timeout=5), r)
-    assert any("cannot be resolved again" in n.message for n in again.notices)
+    assert again.complete and again[0].n_rows == 2
+    lookup = [w for w in again.coverage.work if w.work.kind == "lookup"][-1]
+    assert lookup.work.request.in_ == (("state", ("44",)),) and lookup.found == ("001",)
 
 
 # --------------------------------------------------------------------------
@@ -1051,3 +1056,16 @@ def test_a_refined_branch_whose_child_fails_is_finished_by_a_further_retry(make)
     assert third.complete and third[0].n_rows == 6
     assert {s.partitions for s in e.sent[before:]} == {("p000001.2",)}
     assert not [s for s in e.sent[before:] if s.kind == "lookup"]
+
+
+def test_a_case_given_as_resolved_branches_still_resolves_and_conserves(make):
+    case = tract_case("44", {"001": 2, "003": 1})
+    case.branches = (LookupBranch(0, (("state", "44"),), "county"), LookupBranch(0, (("state", "45"),), "county"),
+                     LookupBranch(0, (("state", "46"),), "county", codes=("000100",)))
+    case.on("lookup", *[Retryable()] * 4, where={"state": "46"})
+    run, r = finish(make(case), case.query)
+    by = {pc.partition.path: pc for pc in r.coverage.partitions}
+    assert by[(("state", "44"), ("county", "001"))].data == "answered" and r[0].n_rows == 3
+    assert by[(("state", "45"), ("county", ALL))].data == "empty"
+    failed = by[(("state", "46"), ("county", ALL))]
+    assert failed.data == "unresolved" and failed.reason == "lookup_failed" and failed.partition.codes == ("000100",)

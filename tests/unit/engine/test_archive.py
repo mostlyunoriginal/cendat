@@ -69,7 +69,8 @@ def test_save_and_load_are_lossless(engine, tmp_path):
     loaded = load_result(tmp_path / "a")
     try:
         same(result, loaded)
-        assert_conserved(ledger.intended_regions(pc.partition for pc in result.coverage.partitions), loaded.coverage.partitions)
+        assert_conserved(ledger.intended_regions(pc.partition for pc in result.coverage.partitions), loaded.coverage.partitions,
+                         work=loaded.coverage.work)
     finally:
         loaded.close()
 
@@ -350,24 +351,30 @@ def test_text_and_integer_buffers_are_checked(engine, tmp_path):
     case = county_case({"10": ["001", "003", "005"]}, variables=("B01001_001E",), name="text")
     rows = engine.start(engine.cases[0].query)  # keep the engine busy with something real
     rows.result(timeout=10)
+    from cendat.contracts import ALL, Attempt, Column, Expectation, Partition, WorkRecord, Work, intents_for
     from cendat.engine import Segment, StoredResult, StoredSet
+    from cendat.testing import planner as P
 
-    del case
     big = [str(10**6 + i * 7) for i in range(300)]
     text = [f"name {i}" for i in range(300)]
     seg = Segment.from_rows(list(zip(big, text, ["10"] * 300, [f"{i:03d}" for i in range(300)])), range(4), partition="p000001", work="w000001")
     assert [c.kind for c in seg.columns][:2] == ["int", "text"]
     base = rows.result()
-    from cendat.contracts import Column
-
     cols = (Column(index=0, name="B01001_001E", declared_type="int", effective_type="int"), Column(index=1, name="NAME", role="name"),
             Column(index=2, name="state", role="geography"), Column(index=3, name="county", role="geography"))
-    leaf = next(pc.id for pc in base.coverage.partitions if pc.is_leaf and pc.data == "answered")
-    seg = Segment(seg.columns, seg.n_rows, leaf, "w000001")
-    synthetic = StoredResult(run_id=base.run_id, parent_run_id=None, query=base.query, plan_digest=base.plan_digest,
+    # A result of its own whose ledger agrees with its rows: one wildcard
+    # leaf answered by one request.
+    q = case.query
+    leaf = Partition(id="p000001", target=0, clauses=(0,), path=(("state", "10"),), codes=ALL)
+    request = P.data_request(q.targets[0], leaf.path, ALL, ("B01001_001E", "NAME"))
+    record = WorkRecord(work=Work(id="w000001", kind="data", partitions=("p000001",), request=request,
+                                  expects=Expectation(path=leaf.path, codes=ALL)),
+                        state="answered", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="ok", rows=300),), rows=300)
+    coverage = ledger.build_coverage(intents_for(q), [leaf], [record], rows={"p000001": 300})
+    synthetic = StoredResult(run_id=base.run_id, parent_run_id=None, query=q, plan_digest=base.plan_digest,
                              catalog_generation=1, started_at=base.started_at, finished_at=base.finished_at,
-                             sets=(StoredSet(target=base.query.targets[0], columns=cols, segments=[seg]),),
-                             coverage=base.coverage)
+                             sets=(StoredSet(target=q.targets[0], columns=cols, segments=[seg]),),
+                             coverage=coverage)
     synthetic.save(tmp_path / "s")
     with load_result(tmp_path / "s") as loaded:
         assert loaded[0].page(0, 300).rows == synthetic[0].page(0, 300).rows

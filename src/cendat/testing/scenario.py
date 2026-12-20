@@ -4,9 +4,13 @@ requests are answered.
 A :class:`Scenario` holds catalog records and one :class:`Case` per query
 the engine can run. A case says:
 
-* how the query resolves: its **branches** (:class:`Region`, a partition
-  as is; :class:`LookupBranch`, a parent level listed first, one partition
-  per code found; :class:`Unlistable`, a branch that cannot be listed);
+* how the query resolves: from its own clauses, by the shared scope merge
+  (each target's ``levels`` entry names the parents the API lets stay a
+  wildcard; every other parent is listed by a lookup answered from the
+  universe); or, for a case that cannot be written as clauses, by
+  **branches** given already resolved (:class:`Region`, a partition as is;
+  :class:`LookupBranch`, a parent level listed first, one partition per
+  code found; :class:`Unlistable`, a branch that cannot be listed);
 * each target's **columns** and its **universe**: the rows that exist, from
   which every data request, lookup and confirmation is answered;
 * each target's **features** (boundaries), keyed by ``GEO_ID``;
@@ -27,7 +31,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Optional, Sequence
 
-from cendat.contracts import ALL, Column, Feature, Query
+from cendat.contracts import ALL, Column, Feature, LevelRecord, Query
 
 # --------------------------------------------------------------------------
 # Outcomes
@@ -360,8 +364,9 @@ class Case:
         query: Query,
         *,
         columns: Sequence[Sequence[Column]],
-        branches: Sequence[Any],
         universes: Sequence[Any],
+        branches: Sequence[Any] = (),
+        levels: Optional[Sequence[Sequence[str]]] = None,
         features: Optional[Sequence[Optional[dict]]] = None,
         conflicting: Sequence[str] = (),
         name: str = "case",
@@ -370,13 +375,14 @@ class Case:
         self.name = name
         self.columns = tuple(tuple(c) for c in columns)
         self.branches = tuple(branches)
+        self.levels = tuple(tuple(w) for w in levels) if levels is not None else ((),) * len(query.targets)
         self.universes = tuple(universes)
         self.features = tuple(features) if features is not None else (None,) * len(query.targets)
         self.conflicting = frozenset(conflicting)
         self.rules: list = []
         self._lock = threading.Lock()
-        if not (len(self.columns) == len(self.universes) == len(self.features) == len(query.targets)):
-            raise ValueError("a case has columns, a universe and features for every target")
+        if not (len(self.columns) == len(self.universes) == len(self.features) == len(self.levels) == len(query.targets)):
+            raise ValueError("a case has columns, a universe, features and levels for every target")
 
     def __repr__(self) -> str:
         return f"Case({self.name!r}, targets={len(self.query.targets)}, branches={len(self.branches)})"
@@ -401,6 +407,15 @@ class Case:
                 if rule.outcomes and rule.matches(kind, target, path, codes, chunk):
                     return rule.outcomes.pop(0)
         return Auto()
+
+    def level_record(self, target: int) -> LevelRecord:
+        """The target's level, with the parents the API lets stay a
+        wildcard."""
+        t = self.query.targets[target]
+        return LevelRecord(product=t.product, level=t.level, wildcard=self.levels[target])
+
+    def wildcards(self, target: int) -> frozenset:
+        return frozenset(self.levels[target])
 
     def feature(self, target: int, geoid: str) -> Optional[Feature]:
         table = self.features[target]

@@ -1,20 +1,25 @@
 """A deliberately simple planner for the reference engine.
 
-One data request per partition (its codes batched under its explicit
-path); a target with more requested columns than the policy allows is asked
-for in chunks of columns joined on the geography (and ``GEO_ID`` where it
-is requested); one boundary request per partition when geometry is owed.
-Work is numbered after the work already on record, so the ids of a retry's
-work never collide with its parent's. Pure: the same input gives the same
-plan.
+Each partition's explicit codes are batched under its path, as many to a
+request as the URL budget allows; before execution the partition is split
+into one leaf per batch (:func:`cendat.engine.ledger.split_for_batches`), so
+every data item serves exactly one leaf and asks for exactly its pattern. A
+target with more requested columns than the policy allows is asked for in
+chunks of columns joined on the geography (and ``GEO_ID`` where it is
+requested); one boundary request per leaf when geometry is owed. Work is
+numbered after the work already on record, so the ids of a retry's work
+never collide with its parent's. Pure: the same input gives the same plan.
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional, Sequence
+from urllib.parse import quote
 
 from cendat.contracts import (
     ALL,
+    Issue,
+    PlanLimitError,
     Expansion,
     Expectation,
     Group,
@@ -30,6 +35,10 @@ from cendat.contracts import (
 )
 
 GEOMETRY_SERVICE = "TIGERweb"
+API_ORIGIN = "https://api.census.gov"
+#: Room left in every URL for the credential: ``&key=`` and a key of up to
+#: 59 characters. The planner never sees the key itself.
+KEY_ALLOWANCE = 64
 
 
 def geography_names(target: Target) -> tuple:
@@ -58,6 +67,41 @@ def data_request(target: Target, path: tuple, codes: Any, get: Sequence[str]) ->
         for_=(target.level.name, codes),
         in_=in_,
     )
+
+
+def url_length(request: Request) -> int:
+    """The length of the encoded URL of a data request, with room for the
+    credential."""
+    params = [("get", ",".join(request.get) if request.get else f"group({request.group})")]
+    name, codes = request.for_
+    params.append(("for", f"{name}:{'*' if codes is ALL else ','.join(codes)}"))
+    if request.in_:
+        params.append(("in", " ".join(f"{n}:{'*' if c is ALL else ','.join(c)}" for n, c in request.in_)))
+    query = "&".join(f"{k}={quote(v, safe='*,:')}" for k, v in params)
+    return len(f"{API_ORIGIN}/data/{request.product.api_path}?{query}") + KEY_ALLOWANCE
+
+
+def batches(target: Target, partition: Partition, get: Sequence[str], url_budget: int) -> list:
+    """The partition's codes in request batches: sorted, split greedily so
+    that every URL stays within ``url_budget``. A wildcard is one batch. A
+    request that cannot fit even with one code is ``PlanLimitError``."""
+    if partition.codes is ALL:
+        return [ALL]
+    out: list = []
+    current: list = []
+    for code in sorted(partition.codes):
+        trial = current + [code]
+        if url_length(data_request(target, partition.path, tuple(trial), get)) <= url_budget:
+            current = trial
+            continue
+        if not current:
+            raise PlanLimitError(
+                Issue(code="plan.request_too_long", message=f"A request for one code of {partition.id} is longer than the URL budget of {url_budget:,} bytes.")
+            )
+        out.append(current)
+        current = [code]
+    out.append(current)
+    return out
 
 
 def expansions(partition: Partition) -> tuple:
@@ -183,9 +227,13 @@ def make_plan(
     then boundary work for those in ``geometry``. ``rejoin`` maps a
     partition to ``(columns still missing, ids of its kept fragments)``; a
     join naming a fragment not in ``held_fragments`` is a ``ValueError``."""
+    from cendat.engine import ledger as L
+
     rejoin = rejoin or {}
     held = set(held_fragments)
     by_id = {p.id: p for p in partitions}
+    added: list = []
+    leaves_of: dict = {}
     work: list = []
     n = first_work
     for pid in data:
@@ -195,13 +243,22 @@ def make_plan(
         unknown = [f for f in kept if f not in held]
         if unknown:
             raise ValueError(f"a join of {pid} names fragments the earlier result does not hold: {', '.join(unknown)}")
-        items = data_work(n, p, target, columns[p.target], policy.max_columns, only=only, fragments=kept)
-        work.extend(items)
-        n += len(items)
+        chunks = chunk_columns(target, columns[p.target], policy.max_columns)
+        widest = max(chunks, key=lambda c: url_length(data_request(target, p.path, ALL, c)))
+        leaves = (p,) if kept else L.split_for_batches(p, batches(target, p, widest, policy.url_budget))
+        if leaves != (p,):
+            added.extend(leaves)
+        leaves_of[pid] = leaves
+        for leaf in leaves:
+            items = data_work(n, leaf, target, columns[p.target], policy.max_columns, only=only, fragments=kept)
+            work.extend(items)
+            n += len(items)
     for pid in geometry:
-        p = by_id[pid]
-        work.append(geometry_work(n, p, query.targets[p.target], policy.page_size))
-        n += 1
+        for leaf in leaves_of.get(pid, (by_id[pid],)):
+            work.append(geometry_work(n, leaf, query.targets[leaf.target], policy.page_size))
+            n += 1
+    if added:
+        partitions = L.ledger_order(tuple(partitions) + tuple(added))
     exact = sum(1 for w in work if w.request is not None)
     extra = sum(max((x.limit for x in w.may_expand), default=0) for w in work)
     return Plan(

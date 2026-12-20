@@ -48,6 +48,7 @@ from .ids import (
     is_level_name,
     is_name,
 )
+from .patterns import extent_is_empty, is_prefix_pattern
 from .query import (
     Query,
     applicable_clauses,
@@ -117,8 +118,9 @@ def _ids(value: Any, pattern: "re.Pattern", what: str) -> tuple:
     return value
 
 
-def _path(value: Any, what: str) -> tuple:
-    """A parent path: (level name, code or ALL) pairs; wildcards innermost."""
+def _path(value: Any, what: str, innermost: bool = True) -> tuple:
+    """A parent path: (level name, code or ALL) pairs; wildcards innermost
+    unless ``innermost`` is false."""
     value = tuple(tuple(p) for p in _tuple(value, what))
     _require(
         all(len(p) == 2 and is_level_name(p[0]) and (p[1] is ALL or is_code(p[1])) for p in value),
@@ -131,7 +133,7 @@ def _path(value: Any, what: str) -> tuple:
         if code is ALL:
             seen_all = True
         else:
-            _require(not seen_all, f"{what}: a wildcard is always innermost")
+            _require(not seen_all or not innermost, f"{what}: a wildcard is always innermost")
     return value
 
 
@@ -156,6 +158,32 @@ def _asserted(value: Any, path: tuple, codes: Any, what: str) -> tuple:
             _require(own is ALL or own == named, f"{what}: an asserted path lies inside the partition's path")
         _require(codes is ALL or entry[-1] in codes, f"{what}: an asserted code lies inside the partition's codes")
     return tuple(sorted(set(value), key=lambda entry: tuple(code_sort_key(c) for c in entry)))
+
+
+def _excluding(value: Any, path: tuple, codes: Any, what: str) -> tuple:
+    """Patterns carved out of a partition: each one value per path position
+    and one for the target, inside the partition's own pattern; together
+    they leave some place of every code it names."""
+    value = tuple(tuple(a) for a in _tuple(value, what))
+    width = len(path) + 1
+    for entry in value:
+        _require(len(entry) == width, f"{what}: each entry is one value per path position and one for the target")
+        _require(all(c is ALL or is_code(c) for c in entry), f"{what} holds codes or ALL")
+        for (_, own), named in zip(path, entry):
+            _require(own is ALL or own == named, f"{what}: an excluded pattern lies inside the partition's path")
+        _require(
+            codes is ALL or (entry[-1] is not ALL and entry[-1] in codes),
+            f"{what}: an excluded pattern lies inside the partition's codes",
+        )
+    value = tuple(sorted(set(value), key=lambda entry: tuple(code_sort_key(c) for c in entry)))
+    if value:
+        values = tuple(c for _, c in path)
+        bases = [values + (ALL,)] if codes is ALL else [values + (c,) for c in codes]
+        _require(
+            not any(extent_is_empty([b], value) for b in bases),
+            f"{what}: the exclusions leave nothing of the partition, or nothing of one of its codes",
+        )
+    return value
 
 
 def path_to_json(path: tuple) -> list:
@@ -203,22 +231,26 @@ def intents_for(query: Query) -> tuple:
 class Partition:
     """One parent path and the target codes wanted under it.
 
-    Each parent position holds exactly one code or ``ALL``, wildcards
-    innermost. ``codes`` is ``ALL`` or explicit codes at the target level,
-    stored sorted without duplicates; explicit codes need an explicit path.
+    Each parent position holds exactly one code or ``ALL``. ``codes`` is
+    ``ALL`` or explicit codes at the target level, stored sorted without
+    duplicates. A partition that can be requested as it is (``resolved``)
+    has its wildcards innermost, and explicit codes only under an explicit
+    path; a branch still waiting for a lookup (``unresolved``, or ``empty``
+    once a lookup found nothing) may keep explicit codes below a wildcard,
+    so that what the query asked of it is not lost.
+
     ``asserted`` lists the full paths and codes that a clause named and that
-    this broader partition absorbed, also sorted.
+    this broader partition absorbed, also sorted. ``excluding`` lists the
+    patterns carved out of it (one value per path position and one for the
+    target): its **extent** is its own pattern less those. Both are sorted.
 
     ``split_from`` is set on partitions made at run time by splitting. The
-    children of a split partition together cover exactly what it covered:
-
-    * a partition with explicit codes splits into children whose codes are
-      disjoint and add up to its codes;
-    * a wildcard partition splits into one wildcard child under the same
-      path (the remainder) and explicit children carved out of it, each for
-      codes the parent asserted or a reply showed to be missing. The
-      remainder means "everything under this path except the codes of its
-      explicit siblings", so it does not overlap them.
+    children of a split partition together cover exactly its extent, by one
+    of three rules (see :func:`cendat.contracts.split_problems`): an explicit
+    split divides its codes; a carve-out makes children for patterns inside
+    it and a remainder that excludes them; a refinement lists, on a recorded
+    lookup's authority, one child per code found at its first wildcard
+    position (``found_by`` names that lookup).
     """
 
     id: str
@@ -232,19 +264,22 @@ class Partition:
     reason: Optional[E.Issue] = None
     #: On a child of a refinement: the lookup work whose reply listed it.
     found_by: Optional[str] = None
+    excluding: tuple = ()
 
     def __post_init__(self) -> None:
         _require(isinstance(self.id, str) and PARTITION_ID_RE.fullmatch(self.id) is not None, "Partition.id is a partition id")
         _nonneg_int(self.target, "Partition.target")
         clauses = _tuple(self.clauses, "Partition.clauses")
         _require(len(clauses) > 0 and all(_is_int(c) and c >= 0 for c in clauses), "Partition.clauses holds clause indices")
-        path = _path(self.path, "Partition.path")
+        requestable = self.state == "resolved"
+        path = _path(self.path, "Partition.path", innermost=requestable)
         codes = _codes(self.codes, "Partition.codes")
         _require(
-            codes is ALL or all(c is not ALL for _, c in path),
+            codes is ALL or not requestable or all(c is not ALL for _, c in path),
             "Partition: explicit target codes need an explicit parent path",
         )
         asserted = _asserted(self.asserted, path, codes, "Partition.asserted")
+        excluding = _excluding(self.excluding, path, codes, "Partition.excluding")
         _require(
             self.split_from is None or (isinstance(self.split_from, str) and PARTITION_ID_RE.fullmatch(self.split_from) is not None),
             "Partition.split_from is a partition id or None",
@@ -262,10 +297,30 @@ class Partition:
         object.__setattr__(self, "path", path)
         object.__setattr__(self, "codes", codes)
         object.__setattr__(self, "asserted", asserted)
+        object.__setattr__(self, "excluding", excluding)
 
     def sort_key(self) -> tuple:
         """Target, then path (codes in text order, wildcard last)."""
         return (self.target, tuple((name, code_sort_key(code)) for name, code in self.path))
+
+    @property
+    def names(self) -> tuple:
+        """The names of the path's levels."""
+        return tuple(name for name, _ in self.path)
+
+    def bases(self) -> tuple:
+        """The partition's own patterns: its path's values and one target
+        code each (or ``ALL``)."""
+        values = tuple(code for _, code in self.path)
+        if self.codes is ALL:
+            return (values + (ALL,),)
+        return tuple(values + (code,) for code in self.codes)
+
+    @property
+    def requestable(self) -> bool:
+        """Whether the partition's shape can be asked for as it is: wildcards
+        innermost, explicit codes only under an explicit path."""
+        return all(is_prefix_pattern(b) for b in self.bases())
 
     def to_json(self) -> dict:
         out = {
@@ -281,6 +336,8 @@ class Partition:
         }
         if self.found_by is not None:  # written only when set, so other digests are unchanged
             out["found_by"] = self.found_by
+        if self.excluding:  # written only when set, so other digests are unchanged
+            out["excluding"] = [[code_to_json(c) for c in e] for e in self.excluding]
         return out
 
 
@@ -642,14 +699,17 @@ def _setting(problems: E.Problems, name: str, value: Any, low: int, high: int) -
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlanPolicy:
-    """The planner's rules: URL budget, column limit, which (parent, level)
-    pairs may batch a wildcard target under a list of parents, and the
-    geometry page size."""
+    """The planner's rules: URL budget, column limit and geometry page size.
+
+    Target codes under one path are batched up to the URL budget.
+    ``batch_inner_parent`` stays empty: batching a wildcard level under a
+    list of parent codes would make one request serve several partitions,
+    so it is not available, and a non-empty value is refused."""
 
     version: int = 1
     url_budget: int = 4000
     max_columns: int = 50
-    batch_inner_parent: tuple = (("state", "county"), ("county", "tract"))
+    batch_inner_parent: tuple = ()
     page_size: int = 1000
 
     def __post_init__(self) -> None:
@@ -663,6 +723,14 @@ class PlanPolicy:
             isinstance(p, (tuple, list)) and len(p) == 2 and all(is_level_name(x) for x in p) for p in pairs
         ):
             problems.add(E.SETTINGS_OUT_OF_RANGE, "batch_inner_parent holds (parent, level) name pairs.", path=("batch_inner_parent",), value=pairs)
+        elif pairs:
+            problems.add(
+                E.SETTINGS_OUT_OF_RANGE,
+                "Batching a wildcard level under a list of parent codes is not available: such a request would serve "
+                "several partitions, and each request serves one. Leave batch_inner_parent empty.",
+                path=("batch_inner_parent",),
+                value=pairs,
+            )
         problems.raise_if_any()
         object.__setattr__(self, "batch_inner_parent", tuple(dict.fromkeys(tuple(p) for p in pairs)))
 
@@ -873,7 +941,7 @@ def _read_intent(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_partition(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("id", "target", "clauses", "path", "codes"), ("asserted", "split_from", "state", "reason", "found_by"))
+    o = r.obj(value, path, ("id", "target", "clauses", "path", "codes"), ("asserted", "split_from", "state", "reason", "found_by", "excluding"))
     if o is BAD:
         return BAD
     reason = o.get("reason")
@@ -890,6 +958,7 @@ def _read_partition(r: Reader, value: Any, path: tuple) -> Any:
         state=r.text(o.get("state", "resolved"), path + ("state",)),
         reason=None if reason is None else read_issue(r, reason, path + ("reason",)),
         found_by=r.text(o.get("found_by"), path + ("found_by",), nullable=True),
+        excluding=_read_asserted(r, o.get("excluding", []), path + ("excluding",)),
     )
 
 

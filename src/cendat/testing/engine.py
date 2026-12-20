@@ -10,9 +10,15 @@ after the data. Waits go through the injected clock (a
 :class:`~cendat.engine.VirtualClock` by default, so retries never sleep) and
 a stall waits on a :class:`~cendat.testing.Gate`, never on a timer.
 
+Resolution merges each target's clauses with the shared scope merge
+(:func:`cendat.contracts.merge_scope`), its lookups answered from the
+scenario. Before a result is published its stored rows are checked against
+its ledger (:func:`cendat.engine.ledger.rows_problems`).
+
 What it covers: missing codes in a batch (the partition is split; each
-missing code is confirmed on its own), an asserted code missing from a
-wildcard reply, subdividing an over-long batch, column chunks and their
+missing code is confirmed on its own), an asserted code or pattern missing
+from a wildcard reply (carved out), subdividing an over-long batch, codes
+batched one leaf per request under the URL budget, column chunks and their
 join (including a join that fails), boundaries with some rows unmatched,
 budgets (``limit_exceeded``), an invalid key, an internal error mid-run,
 cancellation at every checkpoint, and retry of an incomplete result into a
@@ -64,6 +70,9 @@ from cendat.contracts import (
     work_id,
 )
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES
+from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
+from cendat.contracts.ledger_rules import outermost
+from cendat.contracts.scope_merge import merge_scope
 from cendat.engine import ledger as L
 from cendat.engine.base import Engine, check_settings, check_what
 from cendat.engine.clock import Clock, VirtualClock
@@ -150,11 +159,12 @@ class _Resolution:
 class _WorkState:
     """A work item while its run goes on."""
 
-    __slots__ = ("work", "state", "attempts", "rows", "children", "failure", "target", "found")
+    __slots__ = ("work", "state", "attempts", "rows", "children", "failure", "target", "found", "run")
 
-    def __init__(self, work: Work, target: int) -> None:
+    def __init__(self, work: Work, target: int, run: Optional[str] = None) -> None:
         self.work = work
         self.target = target
+        self.run = run
         self.state: Optional[str] = None
         self.attempts: list = []
         self.rows: Optional[int] = None
@@ -174,6 +184,8 @@ class _WorkState:
             rows=self.rows,
             children=tuple(self.children),
             failure=self.failure,
+            found=self.found if self.state == "answered" and self.work.kind == "lookup" else (),
+            run=self.run,
         )
 
 
@@ -542,7 +554,10 @@ class _Context:
     # -- resolving -----------------------------------------------------------
 
     def resolve(self, *, first_work: int = 1) -> _Resolution:
-        """Metadata, then each branch in order, lookups included."""
+        """Metadata, then each target's scope: merged from the query's
+        clauses by :func:`cendat.contracts.merge_scope`, its lookups answered
+        from the scenario; or, for a case that gives its branches already
+        resolved, those branches in order."""
         case = self.case
         query = case.query
         try:
@@ -554,19 +569,65 @@ class _Context:
                 _issue("metadata.unavailable", "Metadata could not be read.", retryable=isinstance(outcome, Retryable),
                        status=getattr(outcome, "status", None))
             )
+        intents = _intents(query)
+        if not case.branches:
+            return self._resolve_clauses(intents, first_work)
+        return self._resolve_branches(intents, first_work)
+
+    def _resolve_clauses(self, intents: tuple, first_work: int) -> _Resolution:
+        case = self.case
+        query = case.query
+        budget = self.settings.budgets.partitions
+        lookups: list = []
+        partitions: list = []
+        n = first_work
+        for intent in intents:
+            made: list = []
+
+            def answer(level: str, path: tuple, target_index: int = intent.target, made: list = made) -> Any:
+                nonlocal n
+                try:
+                    self.checkpoint()
+                except _Cancelled:
+                    raise _CancelledBeforePlan(True, lookups) from None
+                ws = self.lookup_at(n, target_index, path, level)
+                n += 1
+                lookups.append(ws)
+                made.append(ws)
+                if ws.state == "cancelled":
+                    raise _CancelledBeforePlan(True, lookups)
+                if ws.state == "answered":
+                    return ws.found
+                if ws.state == "empty":
+                    return ()
+                return None
+
+            merged = merge_scope(case.level_record(intent.target), [(ci, query.scope[ci]) for ci in intent.clauses], answer,
+                                 budget=budget, target=intent.target, first_id=len(partitions) + 1)
+            for call, ws in zip(merged.lookups, made):
+                if call.partitions:
+                    ws.work = replace(ws.work, partitions=call.partitions)
+            partitions.extend(merged.partitions)
+        if len(partitions) > budget:
+            raise PlanLimitError(_issue("plan.too_large", f"The query needs more than {budget:,} partitions."))
+        return _Resolution(case, intents, case.columns, tuple(partitions), tuple(lookups), (), n)
+
+    def _resolve_branches(self, intents: tuple, first_work: int) -> _Resolution:
+        """Branches given already resolved: each one as the resolver would
+        have made it, lookups included. Paths are written out in full."""
+        case = self.case
         budgets = self.settings.budgets
         if len(case.branches) > budgets.partitions:
             raise PlanLimitError(_issue("plan.too_large", f"The query would need more than {budgets.partitions:,} partitions."))
-        intents = _intents(query)
         drafts: list = []  # (partition, lookup index or None)
         lookups: list = []
         n = first_work
-        notices: list = []
         for branch in case.branches:
             try:
                 self.checkpoint()
             except _Cancelled:
                 raise _CancelledBeforePlan(True, lookups) from None
+            names = case.query.targets[branch.target].level.requires
             if isinstance(branch, Region):
                 drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
                                          path=branch.path, codes=branch.codes, asserted=branch.asserted), None))
@@ -574,7 +635,7 @@ class _Context:
                 reason = _issue("scope.parent_not_listable",
                                 "A parent of this branch cannot be listed; supply its codes in the scope.", field="within")
                 drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
-                                         path=branch.path, codes=ALL, state="unresolved", reason=reason), None))
+                                         path=_full(branch.path, names), codes=ALL, state="unresolved", reason=reason), None))
             elif isinstance(branch, LookupBranch):
                 ws = self.lookup(n, branch)
                 n += 1
@@ -582,17 +643,18 @@ class _Context:
                 k = len(lookups) - 1
                 if ws.state == "cancelled":
                     raise _CancelledBeforePlan(True, lookups)
+                below = _full(branch.path + ((branch.parent, ALL),), names)
                 if ws.state == "answered":
                     for code in ws.found:
                         drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
                                                  path=branch.path + ((branch.parent, code),), codes=branch.codes), k))
                 elif ws.state == "empty":
                     drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
-                                             path=branch.path, codes=ALL, state="empty"), k))
+                                             path=below, codes=branch.codes, state="empty"), k))
                 else:
                     reason = _issue(failure_code("lookup_failed"), "The codes of a parent level could not be listed.", retryable=True)
                     drafts.append((Partition(id=partition_id(len(drafts)), target=branch.target, clauses=branch.clauses,
-                                             path=branch.path, codes=ALL, state="unresolved", reason=reason), k))
+                                             path=below, codes=branch.codes, state="unresolved", reason=reason), k))
             else:  # pragma: no cover - a scenario error
                 raise TypeError(f"unknown branch {branch!r}")
         if len(drafts) > budgets.partitions:
@@ -609,15 +671,19 @@ class _Context:
         for k, ws in enumerate(lookups):
             ws.work = replace(ws.work, partitions=tuple(served.get(k, ())) or ws.work.partitions)
             records.append(ws)
-        return _Resolution(case, intents, case.columns, tuple(partitions), tuple(records), tuple(notices), n)
+        return _Resolution(case, intents, case.columns, tuple(partitions), tuple(records), (), n)
 
     def lookup(self, n: int, branch: LookupBranch, partitions: Sequence[str] = ("p000000",)) -> _WorkState:
-        """List the codes of ``branch.parent`` under ``branch.path``. The work
-        state carries ``found`` codes when answered."""
-        target = self.case.query.targets[branch.target]
-        ws = _WorkState(P.lookup_work(n, target, branch.path, branch.parent, partitions), branch.target)
+        """List the codes of ``branch.parent`` under ``branch.path``."""
+        return self.lookup_at(n, branch.target, branch.path, branch.parent, partitions)
+
+    def lookup_at(self, n: int, target_index: int, path: tuple, level: str, partitions: Sequence[str] = ("p000000",)) -> _WorkState:
+        """List the codes of ``level`` under ``path`` (explicit ``(name, code)``
+        pairs). The work state carries ``found`` codes when answered."""
+        target = self.case.query.targets[target_index]
+        ws = _WorkState(P.lookup_work(n, target, path, level, partitions), target_index, self.run_id)
         try:
-            status, outcome, started = self.send(ws, "lookup", branch.target, branch.path, None, request=ws.work.request)
+            status, outcome, started = self.send(ws, "lookup", target_index, path, None, request=ws.work.request)
         except _Cancelled:
             ws.state = "cancelled"
             ws.failure = _failure(ws, "cancelled", "The run was cancelled during this lookup.")
@@ -627,15 +693,15 @@ class _Context:
             ws.failure = _failure(ws, "lookup_failed", f"The lookup failed: {getattr(outcome, 'kind', 'error')}.",
                                   status=getattr(outcome, "status", None), retryable=True)
             return ws
-        universe = self.case.universes[branch.target]
+        universe = self.case.universes[target_index]
         if isinstance(outcome, Empty):
             codes = []
         elif isinstance(outcome, Rows):
-            pos = list(outcome.header).index(branch.parent)
+            pos = list(outcome.header).index(level)
             codes = [r[pos] for r in outcome.rows]
         else:
-            pos = universe.position(branch.parent)
-            codes = [row[pos] for row in universe.select(P._predicates(branch.path))]
+            pos = universe.position(level)
+            codes = [row[pos] for row in universe.select(P._predicates(path))]
             if isinstance(outcome, Drop):
                 codes = [c for c in codes if c not in outcome.codes]
         found = tuple(sorted(set(c for c in codes if c is not None)))
@@ -662,6 +728,14 @@ class _Context:
             geometry=geometry,
             lookups_sent=sum(len(w.attempts) for w in resolution.lookups),
         )
+
+
+def _full(path: tuple, names: Sequence[str]) -> tuple:
+    """A path with every parent position written out (``ALL`` where the
+    path stops short)."""
+    if tuple(n for n, _ in path) != tuple(names[: len(path)]):
+        return tuple(path)
+    return tuple(path) + tuple((n, ALL) for n in names[len(path):])
 
 
 def _intents(query: Any) -> tuple:
@@ -756,7 +830,7 @@ class _Driver:
             plan=plan,
             intents=resolution.intents,
             columns=resolution.columns,
-            partitions=list(resolution.partitions),
+            partitions=list(plan.partitions),
             prior=[ws.record() for ws in resolution.lookups],
             segments={},
             fragments={},
@@ -794,31 +868,37 @@ class _Driver:
         for pid in set(data) - set(needs.rejoin):
             fragments.pop(pid, None)
         partitions = list(carried.partitions)
-        if needs.relookup:
+        relist = [pid for pid in data if pid in set(needs.relookup) or not self._requestable(case, by_id[pid])]
+        if relist:
             control.advance(RunState.RESOLVING)
             control.phase("resolving")
-            for pid in needs.relookup:
+            queue = list(relist)
+            while queue:
+                pid = queue.pop(0)
                 p = by_id[pid]
-                branch = next((b for b in case.branches if isinstance(b, LookupBranch) and b.target == p.target and b.path == p.path), None)
-                if branch is None:
+                position = _first_wildcard(p, case.query.targets[p.target].level.requires)
+                if position is None:
                     data.remove(pid)
-                    notices.append(_issue("retry.not_retryable", f"Partition {pid} cannot be resolved again by this engine."))
+                    notices.append(_issue("retry.not_retryable", f"Partition {pid} cannot be listed again by this engine."))
                     continue
-                ws = self.ctx.lookup(next_work, branch, (pid,))
+                k, level = position
+                ws = self.ctx.lookup_at(next_work, p.target, tuple(p.path[:k]), level, (pid,))
                 next_work += 1
-                prior.append(ws.record())
+                record = ws.record()
+                prior.append(record)
                 if ws.state == "cancelled":
                     stop = _CancelledBeforePlan(True, [])
-                    stop.retry_state = (carried, prior, segments, fragments, features, notices, intents, columns)  # type: ignore[attr-defined]
+                    stop.retry_state = (carried, prior, segments, fragments, features, notices, intents, columns, partitions)  # type: ignore[attr-defined]
                     raise stop
-                if ws.state == "answered":
-                    kids = L.split_refined(p, branch.parent, ws.found, ws.work.id, codes=branch.codes)
-                    partitions.extend(kids)
-                    by_id.update((k.id, k) for k in kids)
-                    at = data.index(pid)
-                    data[at:at + 1] = [k.id for k in kids]
-                else:
-                    data.remove(pid)
+                at = data.index(pid)
+                if ws.state != "answered":
+                    del data[at]
+                    continue
+                kids = L.split_refined(p, record)
+                partitions.extend(kids)
+                by_id.update((kid.id, kid) for kid in kids)
+                data[at:at + 1] = [kid.id for kid in kids]
+                queue.extend(kid.id for kid in kids if not self._requestable(case, kid))
         control.phase("planning")
         owed = {i.target for i in intents if i.geometry}
         wanted = set(needs.geometry) | {pid for pid in data if by_id[pid].target in owed}
@@ -846,7 +926,7 @@ class _Driver:
             plan=plan,
             intents=intents,
             columns=columns,
-            partitions=partitions,
+            partitions=list(plan.partitions),
             prior=prior,
             segments=segments,
             fragments=fragments,
@@ -855,6 +935,19 @@ class _Driver:
             holders=parent.holders,
         )
         self._execute(execution)
+
+    @staticmethod
+    def _requestable(case: Case, p: Partition) -> bool:
+        """Whether the API answers the partition's pattern as it is: its
+        shape is a prefix, and every wildcard parent is one the level lets
+        stay a wildcard (with every code at the target)."""
+        if not p.requestable:
+            return False
+        wild = case.wildcards(p.target)
+        names = case.query.targets[p.target].level.requires
+        values = dict(p.path)
+        loose = [n for n in names if values.get(n, ALL) is ALL]
+        return not loose or (p.codes is ALL and all(n in wild for n in loose))
 
     # -- endings -------------------------------------------------------------
 
@@ -884,8 +977,8 @@ class _Driver:
         query = self.query
         retry_state = getattr(stop, "retry_state", None)
         if retry_state is not None:
-            carried, prior, segments, fragments, features, notices, intents, columns = retry_state
-            partitions = list(carried.partitions)
+            carried, prior, segments, fragments, features, notices, intents, columns, partitions = retry_state
+            partitions = list(partitions)
             plan_free = _Execution(self, plan=None, intents=intents, columns=columns, partitions=partitions,
                                    prior=prior, segments=segments, fragments=fragments, features=features,
                                    notices=notices, holders=self.parent.holders)
@@ -913,6 +1006,18 @@ class _Driver:
                                segments={}, fragments={}, features={}, notices=[])
         result, _ = execution.assemble(self.started_at, self.engine.clock.now(), digest=None, cancelled_lookups=True)
         control.finish(RunState.CANCELLED, result=result, summary=result.coverage.summary())
+
+
+def _first_wildcard(p: Partition, names: Sequence[str]) -> Optional[tuple]:
+    """``(position, level name)`` of the partition's first parent position
+    that is a wildcard (written or left out), or ``None``."""
+    values = dict(p.path)
+    for k, name in enumerate(names):
+        if values.get(name, ALL) is ALL:
+            if tuple(n for n, _ in p.path[:k]) != tuple(names[:k]):
+                return None
+            return k, name
+    return None
 
 
 def _coverage_of(result: Any, pid: str) -> Any:
@@ -973,7 +1078,7 @@ class _Execution:
         return self.by_id[w.partitions[0]].target
 
     def _add(self, w: Work) -> _WorkState:
-        ws = _WorkState(w, self._target(w))
+        ws = _WorkState(w, self._target(w), self.ctx.run_id)
         self.states[w.id] = ws
         self.order.append(w.id)
         if w.kind == "join":
@@ -1161,9 +1266,22 @@ class _Execution:
         """Store rows for ``p`` (a reply or a join), splitting it first when
         some codes it asked for did not come back."""
         w = ws.work
+        # The leaf's rows have arrived whole: chunks kept for a re-join are
+        # spent, whatever request brought them.
+        self.fragments.pop(p.id, None)
         target = self.query.targets[p.target]
         level = target.level.name
         k = list(header).index(level)
+        positions = [list(header).index(n) for n in p.names + (level,)]
+        if p.excluding:
+            # The request asked for the partition's pattern; what it carved
+            # out belongs to other partitions, so those rows are not its own.
+            excluded = PatternIndex((e, None) for e in p.excluding)
+            rows = [r for r in rows if not excluded.any_superset(tuple(r[q] for q in positions))]
+            nbytes = sum(len(c) for r in rows for c in r if c is not None)
+            if not rows:
+                self._end(ws, "empty", rows=0)
+                return
         returned = {r[k] for r in rows}
         holder = p
         children: list = []
@@ -1173,10 +1291,13 @@ class _Execution:
                 kids = L.split_explicit(p, [sorted(returned & set(p.codes))] + [[c] for c in missing])
                 holder, children = kids[0], [(kid, kid.codes) for kid in kids[1:]]
         elif p.asserted:
-            names = [n for n, _ in p.path] + [level]
-            positions = [list(header).index(n) for n in names]
-            present = {tuple(r[q] for q in positions) for r in rows}
-            lacking = [a for a in p.asserted if not any(_entry_in(a, row) for row in present)]
+            asserted = PatternIndex((a, None) for a in p.asserted)
+            hit = {a for r in rows for a, _ in asserted.supersets(tuple(r[q] for q in positions))}
+            whole = p.bases()[0]
+            excluded = PatternIndex((e, None) for e in p.excluding)
+            lacking = [a for a in p.asserted
+                       if a != whole and is_prefix_pattern(a) and not excluded.any_superset(a) and a not in hit]
+            lacking = outermost(lacking)
             if lacking:
                 kids = L.split_wildcard(p, lacking)
                 holder, children = kids[0], [(kid, kid.codes) for kid in kids[1:]]
@@ -1375,16 +1496,42 @@ class _Execution:
         return facts
 
     def assemble(self, started_at: Any, finished_at: Any, *, digest: Any = "plan", cancelled_lookups: bool = False) -> tuple:
+        """The result, checked against its ledger before it is published
+        (:func:`cendat.engine.ledger.rows_problems`). A leaf whose stored
+        rows disagree with the ledger ends unresolved with an ``exception``
+        failure naming the check, and its rows are not published."""
+        result = self._build(started_at, finished_at, digest, {})
+        problems = L.rows_problems(result)
+        if problems:
+            leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
+            broken: dict = {}
+            for pid, message in problems:
+                for pc in leaves if pid is None else [pc for pc in leaves if pc.id == pid]:
+                    if pc.data == "answered":
+                        broken.setdefault(pc.id, message)
+            logger.error("cendat: run %s stored rows that disagree with its ledger: %s", self.control.run_id,
+                         "; ".join(m for _, m in problems[:5]))
+            result.close()
+            result = self._build(started_at, finished_at, digest, broken)
+        if self.cancelled or cancelled_lookups or digest is None:
+            state = RunState.CANCELLED
+        else:
+            state = RunState.COMPLETED if result.coverage.complete else RunState.INCOMPLETE
+        return result, state
+
+    def _build(self, started_at: Any, finished_at: Any, digest: Any, broken: dict) -> Any:
         records = self._records()
-        rows = {pid: sum(s.n_rows for s in segs) for pid, segs in self.segments.items()}
+        segments = {pid: segs for pid, segs in self.segments.items() if pid not in broken}
+        rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
         facts = self._geometry_facts(records, rows)
-        coverage = L.build_coverage(self.intents, self.partitions, records, rows=rows, geometry=facts)
+        coverage = L.build_coverage(self.intents, self.partitions, records, rows=rows, geometry=facts,
+                                    broken={pid: "exception" for pid in broken})
         leaves = [pc for pc in coverage.partitions if pc.is_leaf]
         notices = list(self.notices)
         sets = []
         for i, target in enumerate(self.query.targets):
             own = [pc for pc in leaves if pc.partition.target == i]
-            segs = [s for pc in own for s in self.segments.get(pc.id, ())]
+            segs = [s for pc in own for s in segments.get(pc.id, ())]
             columns = self.columns[i]
             if columns is not None:
                 columns, fallbacks = effective_columns(tuple(columns), segs)
@@ -1397,9 +1544,15 @@ class _Execution:
             owed = self.intents[i].geometry if i < len(self.intents) else False
             sets.append(StoredSet(target=target, columns=columns, segments=segs, fragments=frags, state=state,
                                   features=dict(self.features.get(i, {})) if owed and columns is not None else None))
-        failures = _failures(coverage, records, self.query)
+        extra = {}
+        for pid, message in broken.items():
+            p = self.by_id[pid]
+            t = self.query.targets[p.target]
+            extra[pid] = FailureRecord(stage="data", kind="exception", reason=f"The rows check against the ledger failed: {message}.",
+                                       product=t.product, level=t.level)
+        failures = _failures(coverage, records, self.query, extra)
         plan_digest = None if digest is None or self.plan is None else self.plan.digest()
-        result = StoredResult(
+        return StoredResult(
             run_id=self.control.run_id,
             parent_run_id=self.driver.parent.run_id if self.driver.parent is not None else None,
             query=self.query,
@@ -1415,15 +1568,6 @@ class _Execution:
             capability_version=self.driver.engine._scenario.capability_version,
             holders=self.holders,
         )
-        if self.cancelled or cancelled_lookups or digest is None:
-            state = RunState.CANCELLED
-        else:
-            state = RunState.COMPLETED if coverage.complete else RunState.INCOMPLETE
-        return result, state
-
-
-def _entry_in(asserted: tuple, row_codes: tuple) -> bool:
-    return all(a is ALL or a == r for a, r in zip(asserted, row_codes))
 
 
 def _check(header: Sequence[str], rows: list, w: Work, target: Any) -> Optional[tuple]:
@@ -1496,7 +1640,7 @@ def _join_rows(replies: list, target: Any) -> Any:
     return out_header, rows
 
 
-def _failures(coverage: Any, records: list, query: Any) -> tuple:
+def _failures(coverage: Any, records: list, query: Any, extra: Optional[dict] = None) -> tuple:
     """One record per unresolved work item that bears on a partition still
     unresolved, one per unresolved partition with no such work, and one
     summary per target whose rows lack boundaries; by stage, then plan
@@ -1525,7 +1669,11 @@ def _failures(coverage: Any, records: list, query: Any) -> tuple:
             out.append((r.failure.sort_key(order[r.work.id]), r.failure))
             covered.update(r.work.partitions)
     n = len(records)
+    extra = extra or {}
     for k, pc in enumerate(coverage.partitions):
+        if pc.id in extra and pc.is_leaf and pc.data == "unresolved":
+            out.append((extra[pc.id].sort_key(n + k), extra[pc.id]))
+            continue
         if pc.is_leaf and pc.data == "unresolved" and pc.id not in covered:
             p = pc.partition
             kind = pc.reason if pc.reason in _kinds() else "not_attempted" if pc.reason is None else (

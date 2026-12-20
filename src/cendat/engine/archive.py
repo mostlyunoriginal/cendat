@@ -66,6 +66,8 @@ from cendat.contracts import (
 from cendat.contracts.errors import describe_value
 from cendat.contracts.ids import FRAGMENT_ID_RE
 
+from .ledger import rows_problems
+
 from .store import (
     DictColumn,
     IntColumn,
@@ -737,6 +739,10 @@ def load_result(folder: Any) -> StoredResult:
             capability_version=_count(document["capability_version"], "capability_version"),
             holders=(files,),
         )
+        problems = rows_problems(result)
+        if problems:
+            result.close()
+            raise _damaged(f"The archive's rows disagree with its ledger: {problems[0][1]}.")
     except BaseException:
         files.close()
         raise

@@ -27,7 +27,7 @@ from cendat.contracts import (
 from cendat.engine import Segment, StoredFragment, StoredResult, StoredSet, effective_columns, encode_column
 from cendat.engine.store import DictColumn, IntColumn, TextColumn, convert, parses_float, parses_int
 
-from .helpers import ACS5, COUNTY, query
+from .helpers import ACS5, COUNTY, query, supporting_work
 
 # --------------------------------------------------------------------------
 # Encodings
@@ -255,7 +255,7 @@ def result_of(sets, complete=True):
         q = Query(targets=tuple(s.target for s in sets), scope=q.scope)
     return StoredResult(run_id="r-00000000000000aa", parent_run_id=None, query=q, plan_digest="sha256:00",
                         catalog_generation=1, started_at=now, finished_at=now, sets=tuple(sets),
-                        coverage=Coverage(intents=intents, partitions=parts))
+                        coverage=Coverage(intents=intents, partitions=parts, work=supporting_work(parts)))
 
 
 def other_set():
@@ -379,7 +379,7 @@ def test_geometry_alone_raises_only_when_asked():
 
     now = datetime(2027, 1, 1, tzinfo=timezone.utc)
     r = StoredResult(run_id="r-00000000000000aa", parent_run_id=None, query=query(), plan_digest=None, catalog_generation=1,
-                     started_at=now, finished_at=now, sets=(s,), coverage=Coverage(intents=intents, partitions=(pc,)))
+                     started_at=now, finished_at=now, sets=(s,), coverage=Coverage(intents=intents, partitions=(pc,), work=supporting_work((pc,))))
     assert r.raise_for_incomplete(geometry=False) is r
     with pytest.raises(IncompleteResultError) as info:
         r.raise_for_incomplete()
