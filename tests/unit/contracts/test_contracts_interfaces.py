@@ -171,6 +171,8 @@ def test_planning_inputs_carry_what_the_planner_needs():
         lambda: TargetInputs(target=-1),
         lambda: PlanningInputs(targets=(TargetInputs(target=1),)),
         lambda: PlanningInputs(key_length=129),
+        lambda: PlanningInputs(key_length=16),
+        lambda: PlanningInputs(key_length=31),
         lambda: GeometryCapability(service="key", layer=1),
         lambda: GeometryCapability(service="s", layer=1, order_by="key"),
         lambda: GeometryCapability(service="s", layer=1, filters=(("state", "key"),)),

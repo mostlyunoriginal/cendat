@@ -46,9 +46,13 @@ engine's clock, so the shared limit is never exceeded.
 
 **Replies** go through the checks every engine makes
 (:mod:`cendat.engine.checks`): data and confirmation tables (a header with
-no rows included, before it settles as empty), lookups (a wrong column, a
-null or a repeated code fails the lookup) and boundaries (a null or
-conflicting geometry gives its row none).
+no rows included, before it settles as empty), lookups, against everything
+their request asked for (a missing or extra column, a null or a repeated
+code fails the lookup, a header without rows included) and boundaries (a
+geometry that is not a closed polygon, or a second shape for an identifier
+in this reply or an earlier one of the run, gives its row none). Only
+:class:`~cendat.testing.Empty` (HTTP 204) is empty without a header to
+check; every attempt records its status, 200 or 204.
 
 **Plans and provenance.** A result records the policy, capability-map
 version and catalog generation of the plan it ran, as the plan has them, so
@@ -68,7 +72,11 @@ partition it would request must lie inside a clause of the query and every
 column be one the query asks for (the catalog gives a group's members);
 otherwise the run ends ``FAILED`` with ``retry.incompatible``, nothing
 sent. A refused key in the parent's latest run stops the whole retry until
-the key is replaced. Boundaries still owed to rows
+the key is replaced. Whether it was replaced is known only for a run this
+engine remembers: for a result read from disk in a new process, or one
+whose run the engine has forgotten, it cannot be known, so the retry is
+allowed and sends once more (with the same key, if it is the same); a
+second refusal ends it as before, and nothing keyed is sent after it. Boundaries still owed to rows
 already held are asked for only for those rows' codes when every parent
 of the partition is explicit (else for the whole partition). Budgets apply
 as to a first run. A cancel keeps the chunks that arrived as fragments, and a
@@ -95,14 +103,24 @@ every measure read as text, and, failing that, as an empty result whose
 targets are unresolved with ``exception``. Whatever still fails ends the run
 through :meth:`cendat.engine.run.RunControl.abort`.
 
-**The key.** Each run holds its credential in the engine's
-:class:`~cendat.engine.credential.Redactor` until its thread ends; every text
-the engine logs, or stores in a failure or a notice, is redacted against the
-credentials in use. A reply that contains the run's key is refused as the
-production transport refuses it: the work fails with ``credential_echo``,
-is not retried, and nothing of the reply is kept. Whether a retry's key was
+**The key.** ``plan()``, ``start()`` and ``retry()`` refuse a query in
+which a key the engine holds occurs (``query.contains_key``), before
+anything is planned or sent. Each run holds its credential in the engine's
+:class:`~cendat.engine.credential.Redactor` until its thread ends. Every
+reply of every kind (metadata, lookups, data, confirmations, boundaries) is
+checked by :func:`~cendat.engine.credential.reply_echoes` against every key
+the engine holds then (its current key, and the key of every run and
+preview still alive), not only the run's own; one that repeats a key is
+refused as the production transport refuses it: the work fails with
+``credential_echo`` (metadata: the run fails with
+``metadata.unavailable``), is not retried, and nothing of the reply is
+kept. Everything the engine logs, and every failure (those in the coverage
+included), partition reason, notice and event it stores or publishes, is
+redacted against the keys held, every text field at any depth, by
+:func:`~cendat.engine.credential.redact_record`. Whether a retry's key was
 replaced is decided by comparing keyed fingerprints, so the engine keeps no
-old credential once the runs that used it have ended, nor after ``close()``.
+old credential once the runs that used it have ended, nor after
+``close()``.
 """
 
 from __future__ import annotations
@@ -163,12 +181,13 @@ from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
 from cendat.contracts.ledger_rules import outermost
 from cendat.contracts.scope_merge import merge_scope
 from cendat.engine import checks as C
+from cendat.engine import credential as K
 from cendat.engine import ledger as L
 from cendat.engine.base import Engine, check_settings, check_what
 from cendat.engine.clock import Clock, VirtualClock
 from cendat.engine.credential import CancelToken, Credential, Redactor
 from cendat.engine.dispatch import EventDispatcher
-from cendat.engine.run import Run, RunControl
+from cendat.engine.run import Run, RunControl, redacted_plan
 from cendat.engine.store import (
     Leasable,
     ResultLease,
@@ -187,6 +206,7 @@ from .scenario import (
     Case,
     Drop,
     Empty,
+    EmptyTable,
     Fatal,
     Features,
     InternalError,
@@ -209,6 +229,9 @@ MAX_RETRY_WAIT = 120.0
 FINGERPRINTS_KEPT = 1024
 #: How many plans (from plan() and from runs of a query) start() can run.
 PLANS_KEPT = 64
+#: The second shape a case's ``conflicting`` identifiers arrive with: a
+#: usable boundary unlike any the builders make.
+OTHER_SHAPE = '{"type":"Polygon","coordinates":[[[-179,-89],[-178,-89],[-178,-88],[-179,-88],[-179,-89]]]}'
 
 
 class _Cancelled(Exception):
@@ -515,6 +538,26 @@ class ReferenceEngine(Engine):
         except BaseException:  # noqa: BLE001 - logging never breaks a run
             pass
 
+    def _refuse_keyed_query(self, query: Any) -> None:
+        """Refuse a query in which any credential the engine holds occurs,
+        anywhere (a name, a code, a filter's text), in any form
+        :func:`~cendat.engine.credential.reply_echoes` finds: nothing is
+        planned or sent, and the issue never repeats the value."""
+        to_json = getattr(query, "to_json", None)
+        if to_json is None:
+            return
+        with self._lock:
+            current = self._credential
+        keys = self._redactor.credentials() + ((current,) if current is not None else ())
+        if keys and K.reply_echoes(keys, parsed=to_json()):
+            raise QueryError(
+                _issue(
+                    "query.contains_key",
+                    "The query contains the API key. A query must not contain the key's value: remove it from every "
+                    "name, code and filter, and keep the key only where the engine asks for it.",
+                )
+            )
+
     def _snapshot_credential(self) -> Optional[Credential]:
         with self._lock:
             credential = self._credential
@@ -539,6 +582,7 @@ class ReferenceEngine(Engine):
         if not hasattr(query, "targets") or isinstance(query, Plan):
             raise QueryError(_issue("query.bad_value", "plan() takes a Query.", field="targets"))
         check_settings(settings)
+        self._refuse_keyed_query(query)
         credential = self._snapshot_credential()
         case = self._case(query)
         run_id = self._new_run_id()
@@ -619,6 +663,7 @@ class ReferenceEngine(Engine):
             query = what.query
         else:
             query = what
+        self._refuse_keyed_query(query)
         credential = self._snapshot_credential()
         return self._launch(query, settings, on_event, credential, plan=plan, resolution=resolution)
 
@@ -651,6 +696,7 @@ class ReferenceEngine(Engine):
                 )
             )
         settings = dataclasses.replace(settings, plan=policy)
+        self._refuse_keyed_query(result.query)
         credential = self._snapshot_credential()
         key_replaced = self._key_replaced(result.run_id, credential)
         # The lease keeps the parent's rows valid from here until the retry
@@ -893,22 +939,36 @@ class _Context:
         """``text`` redacted against the credentials in use."""
         return self.engine._redactor.redact(text)
 
-    def echoed(self, *texts: Any) -> bool:
-        """Whether the run's key is in any of ``texts`` (strings, or
-        sequences of rows of strings), in any form the transport looks for."""
-        if self.credential is None:
+    def keys(self) -> tuple:
+        """The credentials every reply is checked against: every one the
+        engine holds now (its current key, and the key of every run and
+        preview still alive), this run's own included."""
+        held = self.engine._redactor.credentials()
+        if self.credential is not None and self.credential not in held:
+            held += (self.credential,)
+        return held
+
+    def echoed(self, parsed: Any) -> bool:
+        """Whether a reply repeats a key (:meth:`keys`), by
+        :func:`~cendat.engine.credential.reply_echoes`: ``parsed`` is the
+        reply as parsed, and its body is that value as the service would
+        send it, JSON in UTF-8."""
+        keys = self.keys()
+        if not keys:
             return False
-        parts: list = []
-        for t in texts:
-            if isinstance(t, str):
-                parts.append(t)
-            elif t is not None:
-                for item in t:
-                    if isinstance(item, str):
-                        parts.append(item)
-                    elif item is not None:
-                        parts.extend(c for c in item if isinstance(c, str))
-        return self.credential.occurs_in("\x00".join(parts))
+        try:
+            body = json.dumps(parsed, separators=(",", ":")).encode("utf-8")
+        except (TypeError, ValueError):
+            body = None
+        return K.reply_echoes(keys, body=body, parsed=parsed)
+
+    def check_metadata(self, columns: Any) -> None:
+        """Refuse metadata that repeats a key: the run cannot use it, and
+        nothing of it is kept."""
+        if self.echoed([_plain(c) for cols in columns if cols is not None for c in cols]):
+            raise MetadataUnavailableError(
+                _issue("metadata.unavailable", "The metadata reply contained the API key; it was refused.")
+            )
 
     def checkpoint(self) -> None:
         if self.cancel.cancelled:
@@ -1052,6 +1112,7 @@ class _Context:
                 _issue("metadata.unavailable", "Metadata could not be read.", retryable=isinstance(outcome, Retryable),
                        status=getattr(outcome, "status", None))
             )
+        self.check_metadata(case.columns)
         intents = _intents(query)
         if not case.branches:
             return self._resolve_clauses(intents, first_work)
@@ -1171,22 +1232,30 @@ class _Context:
                                   redact=self.redact)
             return ws
         universe = self.case.universes[target_index]
+        request = ws.work.request
 
         def check(outcome: Any) -> Any:
-            # The lookup's reply checks: a wrong column, a null or a repeated
-            # code is a malformed reply, sent again within the budget; it
-            # never makes a shorter list.
-            if isinstance(outcome, Rows) and self.echoed(outcome.header, outcome.rows):
-                return C.ReplyProblem("credential_echo", "The reply contained the API key; it was refused.")
+            # The lookup's reply checks, against everything its request asked
+            # for: a missing or extra column, a null or a repeated code is a
+            # malformed reply, sent again within the budget; it never makes a
+            # shorter list. A header with no rows is checked the same way;
+            # only HTTP 204 is empty without a header. ``(codes, status)``.
             if isinstance(outcome, Empty):
-                return ()
-            if isinstance(outcome, Rows):
-                return C.check_lookup(outcome.header, outcome.rows, level, path)
+                return (), 204
+            if isinstance(outcome, (Rows, EmptyTable)):
+                header, rows = (outcome.header, outcome.rows) if isinstance(outcome, Rows) else (C.lookup_columns(request), ())
+                if self.echoed([list(header)] + [list(r) for r in rows]):
+                    return C.ReplyProblem("credential_echo", "The reply contained the API key; it was refused.")
+                checked = C.check_lookup(header, rows, request)
+                return checked if isinstance(checked, C.ReplyProblem) else (checked, 200)
             pos = universe.position(level)
             codes = [row[pos] for row in universe.select(P._predicates(path))]
             if isinstance(outcome, Drop):
                 codes = [c for c in codes if c not in outcome.codes]
-            return tuple(sorted(set(c for c in codes if c is not None)))
+            found = tuple(sorted(set(c for c in codes if c is not None)))
+            if self.echoed(list(found)):
+                return C.ReplyProblem("credential_echo", "The reply contained the API key; it was refused.")
+            return found, 200 if found else 204
 
         try:
             status, outcome, started = self.send(ws, "lookup", target_index, path, None, request=ws.work.request, check=check)
@@ -1209,11 +1278,12 @@ class _Context:
             ws.failure = _failure(ws, "lookup_failed", f"The lookup failed: {kind}.", status=getattr(outcome, "status", None),
                                   retryable=kind != "invalid_key", redact=self.redact, cause=kind if kind in FAILURE_KINDS else None)
             return ws
-        found = outcome
+        found, http = outcome
         nbytes = reply_bytes(("NAME", level), [("", c) for c in found]) if found else 0
+        if not found and http == 200:
+            nbytes = reply_bytes(C.lookup_columns(request), [])
         self.lookup_bytes += nbytes
-        self.attempt(ws, "ok" if found else "empty", status=200 if found else 204, rows=len(found), nbytes=nbytes,
-                     started=started)
+        self.attempt(ws, "ok" if found else "empty", status=http, rows=len(found), nbytes=nbytes, started=started)
         ws.found = found
         ws.state = "answered" if found else "empty"
         ws.rows = len(found)
@@ -1223,7 +1293,7 @@ class _Context:
         query = self.case.query
         geometry = [p.id for p in resolution.partitions if p.state == "resolved" and resolution.intents[p.target].geometry]
         columns = tuple(tuple(c.name for c in cols) for cols in resolution.columns)
-        return P.make_plan(
+        return self._redacted_plan(P.make_plan(
             query=query,
             intents=resolution.intents,
             columns=columns,
@@ -1234,7 +1304,13 @@ class _Context:
             data=[p.id for p in resolution.partitions if p.state == "resolved"],
             geometry=geometry,
             lookups_sent=sum(len(w.attempts) for w in resolution.lookups),
-        )
+        ))
+
+    def _redacted_plan(self, plan: Plan) -> Plan:
+        """The plan with its warnings redacted against the keys held, made
+        once, where the plan is made: what ``plan()`` returns, what
+        ``run.plan()`` returns and what the result's provenance names."""
+        return redacted_plan(plan, self.redact)
 
 
 def _full(path: tuple, names: Sequence[str]) -> tuple:
@@ -1253,9 +1329,8 @@ def _intents(query: Any) -> tuple:
 
 def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = None, retryable: bool = False,
              redact: Any = None, cause: Optional[str] = None) -> FailureRecord:
-    """The failure of a work item; its text redacted with ``redact``."""
-    if redact is not None:
-        reason = redact(reason)
+    """The failure of a work item; every text in it redacted with ``redact``
+    (:func:`_redacted`)."""
     w = ws.work
     request = w.request
     url = None
@@ -1265,7 +1340,7 @@ def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = 
         product = request.product
     if status is None:
         status = next((a.status for a in reversed(ws.attempts) if a.status is not None), None)
-    return FailureRecord(
+    record = FailureRecord(
         stage=_stage(w.kind),
         kind=kind,
         reason=reason,
@@ -1279,6 +1354,37 @@ def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = 
         retryable=retryable,
         cause=cause if cause != kind else None,
     )
+    return record if redact is None else _redacted(record, redact)
+
+
+def _redacted(record: Any, redact: Any) -> Any:
+    """``record`` with every text in it redacted
+    (:func:`cendat.engine.credential.redact_record`): what the engine
+    publishes or stores. A record that cannot be rebuilt without a key is
+    replaced by one that says only that."""
+    try:
+        return K.redact_record(record, redact)
+    except ValueError:
+        if isinstance(record, Issue):
+            return Issue(code=record.code, message="A detail of this remark held the API key and was removed.")
+        if isinstance(record, FailureRecord):
+            return FailureRecord(stage=record.stage, kind=record.kind, reason="A detail of this failure held the API key and was removed.",
+                                 work_id=record.work_id, attempts=record.attempts, retryable=record.retryable)
+        raise
+
+
+def _plain(value: Any) -> Any:
+    """A value as JSON-shaped data (a dataclass as a mapping of its fields),
+    for the reply checks."""
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return {f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value) if f.init}
+    if isinstance(value, (tuple, list)):
+        return [_plain(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    return str(value)
 
 
 # --------------------------------------------------------------------------
@@ -1459,6 +1565,9 @@ class _Driver:
             self.engine._check_retry_scope(parent, needs, lease, cancel=control.cancel_token)
         except (_Cancelled, OperationCancelled):
             raise stopped() from None
+        # The columns it plans with are checked like a metadata reply: a key
+        # the engine now holds is never carried into the new result.
+        self.ctx.check_metadata(columns)
 
         def within_budget() -> None:
             # The same budget as a first run's: the ledger the run plans over,
@@ -1536,6 +1645,7 @@ class _Driver:
             lookups_sent=sum(1 for _ in needs.relookup),
             geometry_codes=narrowed,
         )
+        plan = self.ctx._redacted_plan(plan)
         control.planned(plan)
         execution = _Execution(
             self,
@@ -1731,6 +1841,9 @@ class _Execution:
         self.segments = {k: list(v) for k, v in segments.items()}
         self.fragments = {k: list(v) for k, v in fragments.items()}
         self.features = {k: dict(v) for k, v in features.items()}
+        #: Identifiers given no boundary in this run, by target, and why: an
+        #: identifier refused once stays refused (see the reply checks).
+        self.refused_features: dict = {}
         self.notices = list(notices)
         self.holders = tuple(holders)
         self.chunks: dict = {}
@@ -1805,7 +1918,7 @@ class _Execution:
         self._progress()
 
     def _notice(self, issue: Issue) -> None:
-        issue = self.ctx.engine._redactor.redact_issue(issue)
+        issue = _redacted(issue, self.ctx.redact)
         self.notices.append(issue)
         self._emit(Notice, issue=issue)
 
@@ -1847,6 +1960,17 @@ class _Execution:
                     self._end(ws, "cancelled", reason="The run was cancelled before this work finished.")
         except BaseException as exc:  # noqa: BLE001 - keep what arrived
             self.interrupt(exc)
+        self._note_conflicts()
+
+    def _note_conflicts(self) -> None:
+        """One ``geometry.conflicting_feature`` notice per target whose
+        boundaries the conflict rule removed in this run, with the count."""
+        for target in sorted(self.refused_features):
+            n = sum(1 for reason in self.refused_features[target].values() if reason == C.CONFLICTING_SHAPES)
+            if n:
+                self._notice(_issue("geometry.conflicting_feature",
+                                    f"{n} identifier(s) of set {target} arrived with two different shapes; "
+                                    "their rows have no boundary.", value=str(n)))
 
     def interrupt(self, exc: BaseException) -> None:
         """Wind the work up after an internal error: the work in hand fails
@@ -1895,10 +2019,12 @@ class _Execution:
 
         def check(outcome: Any) -> Any:
             header, rows, http = self._answer(ws, p, outcome)
-            if self.ctx.echoed(header, rows):
-                return C.ReplyProblem("credential_echo", "The reply contained the API key; it was refused.")
-            if isinstance(outcome, Empty):
+            if http == 204:
+                # No content: no header to check (the one written here is the
+                # request's, for the bookkeeping of chunks).
                 return header, rows, http
+            if self.ctx.echoed([list(header)] + [list(r) for r in rows]):
+                return C.ReplyProblem("credential_echo", "The reply contained the API key; it was refused.")
             # Every table is checked, a header with no rows included, before
             # anything settles: only then is it an empty answer.
             checked = C.check_table(header, rows, expectation)
@@ -1964,7 +2090,9 @@ class _Execution:
         header = list(req.get if req.group is None else P.get_names(target, [c.name for c in self.columns[p.target]]))
         header += [n for n, _ in req.in_] + [req.for_[0]]
         if isinstance(outcome, Empty):
-            return header, [], outcome.status
+            return header, [], 204
+        if isinstance(outcome, EmptyTable):
+            return header, [], 200
         if isinstance(outcome, Rows):
             return list(outcome.header), [tuple(r) for r in outcome.rows], 200
         universe = self.ctx.case.universes[p.target]
@@ -2209,7 +2337,7 @@ class _Execution:
             pos = universe.position("GEO_ID")
             level = self.query.targets[p.target].level.name
             where = list(P._predicates(p.path)) + [(level, codes)]
-            geoids = [] if pos is None or isinstance(outcome, Empty) else [row[pos] for row in universe.select(where)]
+            geoids = [] if pos is None or isinstance(outcome, (Empty, EmptyTable)) else [row[pos] for row in universe.select(where)]
             if isinstance(outcome, MissingFeatures):
                 geoids = [g for g in geoids if g not in outcome.geoids]
             pairs = []
@@ -2218,25 +2346,28 @@ class _Execution:
                 if f is not None:
                     pairs.append((g, f.geojson))
                     if g in self.ctx.case.conflicting:  # the same identifier with another shape
-                        pairs.append((g, '{"type":"Point","coordinates":[0,0]}'))
-        if self.ctx.echoed([t for _, t in pairs if isinstance(t, str)], [g for g, _ in pairs if isinstance(g, str)]):
+                        pairs.append((g, OTHER_SHAPE))
+        http = 204 if isinstance(outcome, Empty) else 200
+        if http == 200 and self.ctx.echoed([[g, t] for g, t in pairs]):
             self.ctx.attempt(ws, "fatal", status=200, kind="credential_echo", started=started)
             self._end(ws, "failed", kind="credential_echo", reason="The reply contained the API key; it was refused.")
             return
-        # The boundary checks: an unusable or conflicting geometry gives its
-        # row no boundary.
-        found, _refused = C.check_features(pairs)
-        held = self.features.setdefault(p.target, {})
-        if len(set(held) | set(found)) > self.settings.budgets.features:
-            self.ctx.attempt(ws, "ok", status=200, rows=len(found), started=started)
+        # The boundary checks: an unusable geometry gives its row no
+        # boundary, and so does a second, different shape for an identifier,
+        # in this reply or an earlier one (one rule, in the checks).
+        held = self.features.get(p.target, {})
+        merged, refused = C.reconcile_features(held, self.refused_features.get(p.target), pairs)
+        n = len({g for g, _ in pairs if isinstance(g, str) and g in merged})
+        if len(merged) > self.settings.budgets.features:
+            self.ctx.attempt(ws, "ok", status=http, rows=n, started=started)
             self._end(ws, "limit_exceeded", reason="The run's budget of boundary features was reached.")
             return
-        for g, f in found.items():
-            held.setdefault(g, f)
+        self.features[p.target] = merged
+        self.refused_features[p.target] = refused
         nbytes = sum(len(t.encode("utf-8")) + len(g.encode("utf-8")) for g, t in pairs if isinstance(g, str) and isinstance(t, str))
         self.bytes_total += nbytes
-        self.ctx.attempt(ws, "ok" if found else "empty", status=200, rows=len(found), nbytes=nbytes, started=started)
-        self._end(ws, "answered" if found else "empty", rows=len(found))
+        self.ctx.attempt(ws, "ok" if n else "empty", status=http, rows=n, nbytes=nbytes, started=started)
+        self._end(ws, "answered" if n else "empty", rows=n)
 
     # -- the result ----------------------------------------------------------
 
@@ -2334,7 +2465,13 @@ class _Execution:
         return result
 
     def _build(self, started_at: Any, finished_at: Any, digest: Any, broken: dict, safe: bool = False) -> Any:
-        records = self._records()
+        # What is stored is redacted where it is stored, every text field of
+        # it: each work item's failure and each partition's reason, as well
+        # as the failures and notices below.
+        redact = self.ctx.redact
+        records = [r if r.failure is None else replace(r, failure=_redacted(r.failure, redact)) for r in self._records()]
+        self.partitions[:] = [p if p.reason is None else replace(p, reason=_redacted(p.reason, redact)) for p in self.partitions]
+        self.by_id = {p.id: p for p in self.partitions}
         segments = {pid: segs for pid, segs in self.segments.items() if pid not in broken}
         rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
         facts = self._geometry_facts(records, rows, segments)
@@ -2368,9 +2505,8 @@ class _Execution:
             t = self.query.targets[p.target]
             extra[pid] = FailureRecord(stage="data", kind="exception", reason=f"The rows check against the ledger failed: {message}.",
                                        product=t.product, level=t.level)
-        redactor = self.ctx.engine._redactor
-        failures = tuple(_redacted_failure(f, redactor) for f in failure_records(coverage, self.query, extra))
-        notices = [redactor.redact_issue(n) for n in notices]
+        failures = tuple(_redacted(f, redact) for f in failure_records(coverage, self.query, extra))
+        notices = [_redacted(n, redact) for n in notices]
         prov = self.provenance
         return StoredResult(
             run_id=self.control.run_id,
@@ -2401,14 +2537,6 @@ def _describe(exc: BaseException) -> str:
         return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
     except BaseException:  # noqa: BLE001 - an exception that cannot be shown
         return type(exc).__name__
-
-
-def _redacted_failure(record: FailureRecord, redactor: Redactor) -> FailureRecord:
-    reason = redactor.redact(record.reason)
-    params = tuple((k, redactor.redact(v)) for k, v in record.params)
-    if reason == record.reason and params == tuple(record.params):
-        return record
-    return replace(record, reason=reason, params=params)
 
 
 def _join_rows(replies: list, target: Any) -> Any:

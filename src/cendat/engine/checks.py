@@ -14,16 +14,34 @@ and the reason; a reply that fails a check is not used.
   each explicit parent, compared exactly (``schema_mismatch``); and where the
   level has a summary level, each ``GEO_ID`` begins with it, and where an
   identifier layout is supplied, the rest of it agrees with the row's own
-  codes (``level_mismatch``). A table with a header and no rows passes the
-  same checks and is then an empty answer.
-* :func:`check_lookup`: a lookup reply, the codes of one level: the level's
-  column present, no column other than ``NAME``, the parents and the level,
-  every parent code the one asked for, no null, empty or repeated code. Any
-  failure is ``malformed_reply``.
-* :func:`check_features`: boundaries as received, ``(geoid, GeoJSON text)``
-  pairs: a feature whose geometry is null, empty or not a usable geometry
-  gives its row no boundary; the same identifier twice with the same shape
-  is kept once, with two different shapes it gives its row no boundary.
+  codes (``level_mismatch``). A table with a header and no rows (an HTTP
+  200 table without data) passes the same checks and only then is an empty
+  answer; only HTTP 204 is empty without a header to check.
+* :func:`check_lookup`: a lookup reply, the codes of one level, checked
+  against the request that asked for them: exactly the columns the request
+  asks for (each name of its ``get``, such as ``NAME``, one column for each
+  parent it names, and the level's own column), none missing and no
+  other; every parent code one the request asked for; no null or empty
+  code; each row's whole key (every parent's code, then the level's) once,
+  so a code may repeat only under different parents, as under a wildcard
+  parent. It returns the distinct codes, sorted. A header with no rows is
+  checked the same way. Any failure is ``malformed_reply``.
+* :func:`check_features` and :func:`reconcile_features`: boundaries as
+  received, ``(geoid, GeoJSON text)`` pairs. A boundary, by the one rule in
+  :func:`cendat.contracts.result.boundary_rings` that
+  :class:`~cendat.contracts.Feature` also enforces, is a ``Polygon`` or a
+  ``MultiPolygon`` whose every ring has at least four positions and is
+  closed, every coordinate a finite number; anything else (null, a point,
+  a line, a collection, an empty or open ring, a non-finite or enormous
+  number, text that is not JSON) gives its row no boundary. The same
+  identifier twice with the same shape is kept once; with two different
+  shapes, in one reply or across the replies of one run, it gives its row
+  no boundary. That rule lives here only: an engine reconciles each reply
+  with what it already holds by :func:`reconcile_features`.
+
+**No check raises** for any input made of JSON values (text, numbers,
+``None``, lists, mappings, at any nesting): each returns its value or a
+:class:`ReplyProblem` (a reason, for a feature).
 
 **Which problems are re-sent.** A reply that is not a well-formed table
 (``malformed_reply``: a bad shape, a null or empty geography code, any
@@ -39,15 +57,16 @@ This module is internal to engines: front ends never call it.
 
 from __future__ import annotations
 
-import json
-import math
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Iterable, Optional
 
-from cendat.contracts import ALL, Feature
-from cendat.contracts.result import MAX_GEOJSON_CHARS, geojson_problem
+from cendat.contracts import ALL, Feature, Request
+from cendat.contracts.result import BOUNDARY_TYPES, MIN_RING_POSITIONS, boundary_bounds, parse_boundary
 
 __all__ = [
+    "BOUNDARY_TYPES",
+    "CONFLICTING_SHAPES",
+    "MIN_RING_POSITIONS",
     "RETRYABLE_KINDS",
     "Checked",
     "IdentifierLayout",
@@ -57,7 +76,10 @@ __all__ = [
     "check_lookup",
     "check_table",
     "feature_from_geojson",
+    "lookup_columns",
+    "reconcile_features",
 ]
+
 
 
 #: Problems that sending again may cure: the reply was not a well-formed
@@ -222,95 +244,130 @@ def check_table(header: Any, rows: Any, expected: ReplyExpectation) -> Any:
     return Checked(header, rows)
 
 
-def check_lookup(header: Any, rows: Any, level: str, path: Sequence) -> Any:
-    """The codes a lookup of ``level`` under ``path`` (explicit ``(name,
-    code)`` pairs) returned, sorted, or a :class:`ReplyProblem` with kind
-    ``malformed_reply``."""
+def lookup_columns(request: Request) -> tuple:
+    """The columns a reply to a lookup ``request`` must hold, in the order
+    the API writes them: each name of its ``get``, then each parent it
+    names, then the level it lists."""
+    if not isinstance(request, Request) or request.endpoint != "data" or request.for_ is None:
+        raise TypeError("a lookup is checked against its data Request")
+    return tuple(request.get) + tuple(n for n, _ in request.in_) + (request.for_[0],)
+
+
+def check_lookup(header: Any, rows: Any, request: Request) -> Any:
+    """The codes a lookup returned, sorted, or a :class:`ReplyProblem` with
+    kind ``malformed_reply``. The reply is checked against ``request``, the
+    lookup's own data request (see the module docstring): a header with no
+    rows is checked like any other before it is an empty list."""
+    wanted = lookup_columns(request)
+    level = request.for_[0]
     shaped = _shape(header, rows)
     if isinstance(shaped, ReplyProblem):
         return shaped
     header, rows = shaped
-    allowed = {"NAME", level} | {n for n, _ in path}
-    if level not in header:
-        return ReplyProblem("malformed_reply", f"The lookup's reply has no {level} column.")
-    extra = sorted(set(header) - allowed)
+    names = set(header)
+    lacking = [n for n in wanted if n not in names]
+    if lacking:
+        return ReplyProblem("malformed_reply", f"The lookup's reply lacks columns it asked for: {', '.join(lacking[:5])}.")
+    extra = sorted(names - set(wanted))
     if extra:
         return ReplyProblem("malformed_reply", f"The lookup's reply has columns that were not asked for: {', '.join(extra[:5])}.")
     problem = _repeats_agree(header, rows)
     if problem is not None:
         return ReplyProblem("malformed_reply", problem.reason)
-    k = header.index(level)
-    for name, code in path:
-        if name in header:
-            q = header.index(name)
-            if any(r[q] != code for r in rows):
+    for name, codes in request.in_:
+        q = header.index(name)
+        allowed = None if codes is ALL else set(codes)
+        for r in rows:
+            if r[q] is None or r[q] == "":
+                return ReplyProblem("malformed_reply", f"The lookup's reply holds a null or empty {name} code.")
+            if allowed is not None and r[q] not in allowed:
                 return ReplyProblem("malformed_reply", f"The lookup's reply holds a {name} code that was not asked for.")
+    k = header.index(level)
     codes = [r[k] for r in rows]
     if any(c is None or c == "" for c in codes):
         return ReplyProblem("malformed_reply", f"The lookup's reply holds a null or empty {level} code.")
-    if len(set(codes)) != len(codes):
-        return ReplyProblem("malformed_reply", f"The lookup's reply names a {level} code more than once.")
-    return tuple(sorted(codes))
+    # A row is named by its whole key, every parent and then the level: a
+    # code may repeat under different parents (a wildcard parent), never
+    # under the same ones.
+    places = [n for n, _ in request.in_] + [level]
+    keys = [tuple(r[header.index(n)] for n in places) for r in rows]
+    if len(set(keys)) != len(keys):
+        return ReplyProblem("malformed_reply", f"The lookup's reply names a {level} more than once under the same parents.")
+    return tuple(sorted(set(codes)))
 
 
-def _positions(obj: Any) -> Iterable:
-    """Every position (a list of numbers) of a parsed geometry."""
-    if obj.get("type") == "GeometryCollection":
-        for part in obj["geometries"]:
-            yield from _positions(part)
-        return
-    stack = [obj["coordinates"]]
-    while stack:
-        item = stack.pop()
-        if item and all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in item):
-            yield item
-        else:
-            stack.extend(item)
+# --------------------------------------------------------------------------
+# Boundaries
+# --------------------------------------------------------------------------
 
 
 def feature_from_geojson(geoid: Any, text: Any) -> Any:
     """A :class:`~cendat.contracts.Feature` from an identifier and GeoJSON
-    geometry text, with its bounds computed; or the reason it is not one
-    (a string)."""
+    geometry text, with its bounds computed; or the reason it is not a
+    boundary (a string), by the one rule for a boundary
+    (:func:`cendat.contracts.result.boundary_rings`). Never raises."""
     if not isinstance(geoid, str) or not geoid:
         return "the feature has no identifier"
-    if not isinstance(text, str) or not text:
-        return "the geometry is empty"
-    if len(text) > MAX_GEOJSON_CHARS:
-        return "the geometry is too large"
-    problem = geojson_problem(text)
-    if problem is not None:
-        return f"the geometry is not usable: {problem}"
-    xs, ys = [], []
-    for position in _positions(json.loads(text)):
-        xs.append(float(position[0]))
-        ys.append(float(position[1]))
-    if not xs or not all(math.isfinite(v) for v in xs + ys):
-        return "the geometry has no finite position"
-    return Feature(geoid=geoid, geojson=text, bounds=(min(xs), min(ys), max(xs), max(ys)))
+    rings = parse_boundary(text)
+    if isinstance(rings, str):
+        return f"the geometry is not usable: {rings}"
+    try:
+        return Feature(geoid=geoid, geojson=text, bounds=boundary_bounds(rings))
+    except (ValueError, TypeError) as exc:  # the contract's own rules, as a reason
+        return f"the geometry is not usable: {exc}"
 
 
-def check_features(items: Iterable) -> tuple:
-    """Boundaries as received, ``(geoid, GeoJSON text)`` pairs:
-    ``(features, refused)``. ``features`` maps an identifier to its
-    :class:`~cendat.contracts.Feature`; ``refused`` maps an identifier whose
-    row gets no boundary (an unusable geometry, or two different shapes) to
-    the reason."""
-    features: dict = {}
-    refused: dict = {}
-    for geoid, text in items:
-        key = geoid if isinstance(geoid, str) else repr(geoid)
-        if key in refused:
+#: The reason :func:`reconcile_features` gives for an identifier that
+#: arrived with two different shapes.
+CONFLICTING_SHAPES = "the same identifier arrived with two different shapes"
+
+
+def _feature_key(geoid: Any) -> str:
+    return geoid if isinstance(geoid, str) else f"<{type(geoid).__name__}>"
+
+
+def reconcile_features(held: Any, refused: Any, items: Any) -> tuple:
+    """Boundaries as received, ``(geoid, GeoJSON text)`` pairs, reconciled
+    with what is already held: ``(features, refused)``, new mappings (the
+    arguments are not changed). ``held`` maps an identifier to its
+    :class:`~cendat.contracts.Feature`, ``refused`` an identifier whose row
+    gets no boundary to the reason; either may be None.
+
+    The one rule for a shape (see the module docstring): an unusable
+    geometry refuses its identifier; a second, different shape for an
+    identifier, whether it came in this reply or an earlier one, refuses it;
+    an identifier once refused stays refused. An item that is not a pair is
+    skipped."""
+    features = dict(held or {})
+    out = dict(refused or {})
+    if not isinstance(items, (list, tuple)):
+        try:
+            items = list(items)
+        except Exception:  # noqa: BLE001 - not a list of pairs: nothing to take
+            return features, out
+    for item in items:
+        if not isinstance(item, (tuple, list)) or len(item) != 2:
+            continue
+        geoid, text = item
+        key = _feature_key(geoid)
+        if key in out:
             continue
         made = feature_from_geojson(geoid, text)
         if isinstance(made, str):
             features.pop(key, None)
-            refused[key] = made
+            out[key] = made
             continue
-        held = features.get(key)
-        if held is None:
+        have = features.get(key)
+        if have is None:
             features[key] = made
-        elif held.geojson != made.geojson:
+        elif have.geojson != made.geojson:
             del features[key]
-            refused[key] = "the same identifier arrived with two different shapes"
-    return features, refused
+            out[key] = CONFLICTING_SHAPES
+    return features, out
+
+
+def check_features(items: Iterable) -> tuple:
+    """Boundaries as received in one reply, ``(geoid, GeoJSON text)``
+    pairs: ``(features, refused)`` (:func:`reconcile_features` with nothing
+    held)."""
+    return reconcile_features(None, None, items)

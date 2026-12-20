@@ -14,11 +14,11 @@ front end sees is what it will see from the production engine.
 Write a scenario in a few lines with the builders::
 
     from cendat.engine import Credential
-    from cendat.testing import ReferenceEngine, Retryable, Scenario, county_case
+    from cendat.testing import TEST_KEY, ReferenceEngine, Retryable, Scenario, county_case
 
     case = county_case({"10": ["001", "003"], "44": ["001", "003"]})
     case.on("data", Retryable(), where={"state": "44"})   # one failed attempt
-    engine = ReferenceEngine(Scenario(case), Credential("0123456789abcdef"))
+    engine = ReferenceEngine(Scenario(case), Credential(TEST_KEY))
     run = engine.start(case.query)
     result = run.result()
 
@@ -58,6 +58,7 @@ from .scenario import (
     Case,
     Drop,
     Empty,
+    EmptyTable,
     Fatal,
     Features,
     Gate,
@@ -85,6 +86,7 @@ __all__ = [
     "Case",
     "Drop",
     "Empty",
+    "EmptyTable",
     "Fatal",
     "Fault",
     "FaultHandle",

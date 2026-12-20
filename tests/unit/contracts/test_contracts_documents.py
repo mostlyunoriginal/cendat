@@ -236,14 +236,18 @@ def test_a_time_too_large_for_a_float_is_refused_both_ways():
         read_part(read_attempt, doc, ())
 
 
-@pytest.mark.parametrize("geojson", ["null", '{"type": "Point"}', '{"type": "Point", "coordinates": [1]}', "{"])
-def test_a_feature_holds_a_usable_geometry(geojson):
+@pytest.mark.parametrize(
+    "geojson",
+    ["null", '{"type": "Point"}', '{"type": "Point", "coordinates": [1]}', "{", '{"type": "Point", "coordinates": [1, 2]}',
+     '{"type": "GeometryCollection", "geometries": [{"type": "Point", "coordinates": [1.5, 2]}]}',
+     '{"type": "Polygon", "coordinates": [[]]}', '{"type": "Polygon", "coordinates": [[[0, 0]]]}',
+     '{"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 1]]]}', '{"type": ["Polygon"], "coordinates": []}'],
+)
+def test_a_feature_holds_a_boundary(geojson):
     with pytest.raises(ValueError):
         Feature(geoid="1", geojson=geojson, bounds=(0, 0, 1, 1))
     good = '{"type": "MultiPolygon", "coordinates": [[[[0, 0], [1, 0], [1, 1], [0, 0]]]]}'
     assert Feature(geoid="1", geojson=good, bounds=(0, 0, 1, 1)).geometry()["type"] == "MultiPolygon"
-    collection = '{"type": "GeometryCollection", "geometries": [{"type": "Point", "coordinates": [1.5, 2]}]}'
-    assert Feature(geoid="2", geojson=collection, bounds=(0, 0, 1, 1)).geoid == "2"
 
 
 def test_options_are_required_and_a_whole_selection_round_trips():

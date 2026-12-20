@@ -643,7 +643,7 @@ def test_columns_geometry_and_fragments_are_checked():
     assert "owes boundaries but holds none" in _messages(owed)
     unowed = _stored([p], work, [seg], features={})
     assert "did not ask for" in _messages(unowed)
-    lacking = _stored([p], work, [seg], intents=GEO_INTENT, features={"g9": Feature(geoid="g9", geojson='{"type":"Point","coordinates":[0,0]}', bounds=(0, 0, 0, 0))})
+    lacking = _stored([p], work, [seg], intents=GEO_INTENT, features={"g9": Feature(geoid="g9", geojson='{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}', bounds=(0, 0, 1, 1))})
     assert "have no boundary" in _messages(lacking)
     frag = StoredFragment("w000001", "p000001", (Column(index=0, name="A"),), _seg("p000001", "w000001", [("1", "g", "10", "001")]))
     assert "not an unresolved leaf" in _messages(_stored([p], work, [seg], fragments=(frag,)))

@@ -129,9 +129,10 @@ def test_the_length_with_a_key_counts_exactly_what_the_key_adds_to_data_requests
     base = len(request_url(data))
     assert encoded_length(data, key_length=40) == base + len("&key=") + 40
     assert encoded_length(data, key_length=0) == base
+    assert encoded_length(data, key_length=32) == base + len("&key=") + 32
     meta = Request(endpoint="variables", product=ACS5)
     assert encoded_length(meta, key_length=40) == len(request_url(meta))
-    for bad in (-1, 129, 1.5, True, "40"):
+    for bad in (-1, 1, 16, 31, 129, 1.5, True, "40"):
         with pytest.raises(ValueError):
             encoded_length(data, key_length=bad)
     with pytest.raises(TypeError):
@@ -163,7 +164,7 @@ def test_the_length_with_a_key_counts_exactly_what_the_key_adds_to_data_requests
         (SendFacts(status=429), "retryable", "server_error"),
         (SendFacts(status=503), "retryable", "server_error"),
         (SendFacts(status=204), "empty", None),
-        (SendFacts(status=200, body="empty_table"), "empty", None),
+        (SendFacts(status=204, body="table"), "empty", None),
         (SendFacts(status=200, body="error_object"), "final", "error_object"),
         (SendFacts(status=200, body="table"), "table", None),
         (SendFacts(status=200, body="document", expects="document"), "document", None),

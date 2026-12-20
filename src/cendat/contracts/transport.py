@@ -49,21 +49,33 @@ order; the first row that matches decides:
 1     no reply: connection error, no-bytes timeout,       ``retryable``, ``connection_error``
       hard deadline
 2     the reply passed the ceiling on reply bytes         ``final``, ``reply_too_large``
-3     the reply holds the key (any form)                  ``final``, ``credential_echo``
-4     the API's invalid-key answer                        ``key_refused``, ``invalid_key``
+3     the reply holds a key the engine holds, by          ``final``, ``credential_echo``
+      :func:`cendat.engine.credential.reply_echoes`
+4    the API's invalid-key answer                        ``key_refused``, ``invalid_key``
 5     any other 3xx (redirects are never followed)        ``final``, ``redirect``
 6     a batched request that is too long for the          ``too_long`` (subdivide, do not resend)
       service: HTTP 414, or over :data:`OVER_LONG_URL`
       bytes and an HTML 400 or an HTTP 520
 7     HTTP 429, 500, 502, 503, 504, 520 to 524            ``retryable``, ``server_error``; the wait
                                                           the service asked for, capped
-8     HTTP 204, or a table with a header and no rows      ``empty``
+8     HTTP 204 (no content, so no header)                 ``empty``
 9     HTTP 200 whose body is the API's error object       ``final``, ``error_object``
-10    HTTP 200 with the expected JSON                     ``table`` or ``document``
-11    HTTP 200 that is not the expected JSON              ``retryable``, ``malformed_reply``
+10    HTTP 200 with the expected JSON: a table (a         ``table`` or ``document``
+      header and any number of rows, none included)
+      or a document
+11   HTTP 200 that is not the expected JSON              ``retryable``, ``malformed_reply``
 12    HTTP 400 or 404 whose body is the API's error text  ``final``, ``error_object``
 13    any other status                                    ``final``, ``unexpected_status``
 ====  ==================================================  =======================================
+
+**Empty answers.** Only HTTP 204 is ``empty``. An HTTP 200 table with a
+header and no data rows is a ``table`` reply with zero rows: the
+:class:`~.plan.Reply` carries its :class:`~.plan.ReplyTable`, and the
+executor checks the header exactly as it checks a table with rows
+(:mod:`cendat.engine.checks`) before it settles the work as empty. The
+attempt records the status (200 or 204), so the evidence for a confirmed
+empty answer says which it was: a checked table without rows, or no
+content.
 
 This module imports only the standard library and the contracts.
 """
@@ -95,8 +107,18 @@ KEY_PARAMETER = "key"
 OVER_LONG_URL = 2000
 #: The longest wait a service may impose before a retry, in seconds.
 MAX_RETRY_WAIT = 120.0
-#: The longest key a credential holds.
+#: The shortest and longest key a credential holds: the one home of these
+#: bounds (:class:`cendat.engine.Credential` and the planning inputs read
+#: them here). A Census key is 40 hexadecimal characters; no code, name or
+#: identifier the API uses is that long and that shape.
+MIN_KEY_LENGTH = 32
 MAX_KEY_LENGTH = 128
+
+
+def is_key_length(value: Any) -> bool:
+    """Whether ``value`` is a key length a plan can be sized for: 0 (no
+    key), or :data:`MIN_KEY_LENGTH` to :data:`MAX_KEY_LENGTH`."""
+    return isinstance(value, int) and not isinstance(value, bool) and (value == 0 or MIN_KEY_LENGTH <= value <= MAX_KEY_LENGTH)
 
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504, 520, 521, 522, 523, 524})
 
@@ -200,10 +222,7 @@ def encoded_length(request: Request, *, key_length: int) -> int:
     """The length in bytes of the request's complete URL once a key of
     ``key_length`` characters is appended (``0``: no key). Only a data
     request carries the key."""
-    _require(
-        isinstance(key_length, int) and not isinstance(key_length, bool) and 0 <= key_length <= MAX_KEY_LENGTH,
-        f"key_length is a whole number from 0 to {MAX_KEY_LENGTH}",
-    )
+    _require(is_key_length(key_length), f"key_length is 0 (no key) or a whole number from {MIN_KEY_LENGTH} to {MAX_KEY_LENGTH}")
     size = len(request_url(request).encode("ascii"))
     if request.keyed and key_length:
         size += len(f"&{KEY_PARAMETER}=") + key_length
@@ -225,8 +244,10 @@ class SendContext:
 
     * ``credential``: the key to attach to a data request, or ``None``; a
       credential object, never the key as text. It is used for data
-      requests to ``api.census.gov`` only, and every reply is searched for
-      it while it is in use.
+      requests to ``api.census.gov`` only. Every reply, of every kind, is
+      searched for every key the engine holds (this one, the engine's
+      current key, and the key of every run still alive), not only this
+      one, by :func:`cendat.engine.credential.reply_echoes`.
     * ``timeout``: seconds without receiving a byte before the send is
       abandoned (``connection_error``).
     * ``deadline``: the hard limit on one send, first byte to last, in
@@ -307,7 +328,7 @@ class Transport(Protocol):
 #: What went wrong before any reply arrived.
 SEND_ERRORS = ("connection", "timeout", "deadline", "too_large")
 #: What a reply's body was found to be.
-BODY_KINDS = ("table", "empty_table", "document", "error_object", "error_text", "html", "other")
+BODY_KINDS = ("table", "document", "error_object", "error_text", "html", "other")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -317,14 +338,15 @@ class SendFacts:
     ``error`` is set when no complete reply arrived: ``connection``,
     ``timeout`` (no bytes for ``timeout`` seconds), ``deadline`` or
     ``too_large`` (the body passed the ceiling). Otherwise ``status`` is the
-    HTTP status and ``body`` what the body was found to be: a table with
-    rows (``table``), a table with a header and no rows (``empty_table``),
-    a JSON document (``document``), the API's error object in JSON
+    HTTP status and ``body`` what the body was found to be: a table, a
+    header and any number of rows, none included (``table``), a JSON
+    document (``document``), the API's error object in JSON
     (``error_object``), the API's ``error:`` text (``error_text``), an HTML
     page (``html``) or anything else (``other``). ``expects`` says which a
     success must be. ``invalid_key`` is the API's invalid-key answer (a
     redirect to its error page, its error header, or the page itself);
-    ``echoed_key`` that the reply holds the key in any form.
+    ``echoed_key`` that the reply holds a key the engine holds, by
+    :func:`cendat.engine.credential.reply_echoes`.
     ``url_bytes`` and ``batched`` (the request asks for more than one code
     at its level) decide whether a failure means the URL was too long.
     ``retry_after`` is the wait the service asked for, in seconds.
@@ -402,7 +424,7 @@ def classify(facts: SendFacts) -> Classification:
         return Classification(outcome="too_long", kind="server_error" if status == 520 else "http_error")
     if status in _RETRY_STATUSES:
         return Classification(outcome="retryable", kind="server_error", retry_after=_wait(facts.retry_after))
-    if status == 204 or (status == 200 and facts.body == "empty_table"):
+    if status == 204:
         return Classification(outcome="empty")
     if status == 200:
         if facts.body == "error_object":
@@ -419,6 +441,8 @@ __all__ = [
     "API_ORIGIN",
     "Classification",
     "HOSTS",
+    "MAX_KEY_LENGTH",
+    "MIN_KEY_LENGTH",
     "OVER_LONG_URL",
     "SendContext",
     "SendFacts",
@@ -426,6 +450,7 @@ __all__ = [
     "Transport",
     "classify",
     "encoded_length",
+    "is_key_length",
     "request_params",
     "request_path",
     "request_url",

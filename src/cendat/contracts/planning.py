@@ -38,6 +38,7 @@ from . import errors as E
 from .ids import is_level_name
 from .plan import PlanPolicy, is_safe_name
 from .query import Group, Query
+from .transport import MAX_KEY_LENGTH, MIN_KEY_LENGTH, is_key_length
 
 #: Batching shapes: ``codes``, target codes under one explicit parent path
 #: (``for=county:001,003&in=state:10``); ``inner_parent``, a wildcard target
@@ -141,8 +142,8 @@ class PlanningInputs:
 
     def __post_init__(self) -> None:
         _require(isinstance(self.policy, PlanPolicy), "PlanningInputs.policy is a PlanPolicy")
-        _require(isinstance(self.key_length, int) and not isinstance(self.key_length, bool) and 0 <= self.key_length <= 128,
-                 "PlanningInputs.key_length is a whole number from 0 to 128")
+        _require(is_key_length(self.key_length),
+                 f"PlanningInputs.key_length is 0 (no key) or a whole number from {MIN_KEY_LENGTH} to {MAX_KEY_LENGTH}")
         targets = tuple(self.targets) if isinstance(self.targets, list) else self.targets
         _require(isinstance(targets, tuple) and all(isinstance(t, TargetInputs) for t in targets), "PlanningInputs.targets holds TargetInputs")
         _require([t.target for t in targets] == list(range(len(targets))), "PlanningInputs.targets has one entry per target, in order")

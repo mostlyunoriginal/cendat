@@ -317,7 +317,7 @@ def test_context_names_step_aside_repeatedly():
 
 
 def feature(geoid, x):
-    geojson = json.dumps({"type": "Point", "coordinates": [x, 1]})
+    geojson = json.dumps({"type": "Polygon", "coordinates": [[[x, 1], [x + 1, 1], [x + 1, 2], [x, 1]]]})
     return Feature(geoid=geoid, geojson=geojson, bounds=(x, 1, x + 1, 2))
 
 

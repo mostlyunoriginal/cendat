@@ -308,6 +308,23 @@ class ReferenceHarness:
             rows.extend([self.world.row(sent.product, level, place, header)] * self.world.copies(sent.product, place))
         return header, tuple(rows)
 
+    def _echo(self, sent: Sent) -> Rows:
+        """A well-formed reply to ``sent`` whose first text cell repeats the
+        key: the true table for a data request (a bare echo when it has no
+        row), a one-code list for a lookup."""
+        if sent.kind == "lookup":
+            header = tuple(sent.columns) + tuple(n for n, _ in sent.path) + (sent.level,)
+            row = tuple(f"Echo {TEST_KEY}" if h == "NAME" else "001" for h in sent.columns)
+            row += tuple("01" if c is ALL else c for _, c in sent.path) + ("001",)
+            return Rows(header, (row,))
+        header, rows = self._table(sent, ())
+        if not rows:  # nothing to put it in: a bare echo
+            return Rows(("NAME",), ((f"Echo {TEST_KEY}",),))
+        k = header.index("NAME") if "NAME" in header else 0
+        first = list(rows[0])
+        first[k] = f"Echo {TEST_KEY}"
+        return Rows(header, (tuple(first),) + tuple(rows[1:]))
+
     def _applies(self, fault: Fault, sent: Sent) -> bool:
         """A withholding fault never leaves a data reply empty: the API drops
         codes from a list, never every code (an empty reply is a confirmed
@@ -347,14 +364,21 @@ class ReferenceHarness:
         if behavior == "withhold":
             return MissingFeatures(fault.withhold) if sent.kind == "geometry" else Drop(fault.withhold)
         if behavior == "echo_key":
+            # A reply that is right in every way but one: a text in it
+            # repeats the key. Only the check for a key refuses it.
             if sent.kind == "geometry":
-                return Features(((TEST_KEY, '{"type":"Point","coordinates":[0,0]}'),))
-            return Rows(("NAME",), ((f"Echo {TEST_KEY}",),))
+                return Features(((TEST_KEY, '{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}'),))
+            return self._echo(sent)
         if sent.kind == "geometry":
             # Malformed or wrong: nothing usable comes back.
             return Features((("0000000US00", "not a geometry"),))
         if behavior == "malformed":
             return Rows(("NAME",), (("a", "b"),))
+        if behavior == "bare_header":
+            # A header without rows that lacks what was asked for.
+            if sent.kind == "lookup":
+                return Rows((sent.level,), ())
+            return Rows(tuple(sent.columns[1:]) + tuple(n for n, _ in sent.path) + (sent.level,), ())
         # wrong_columns: a well-formed table with a column not asked for.
         header = tuple(sent.columns) + ("BOGUS_COLUMN",) + tuple(n for n, _ in sent.path) + (sent.level,)
         return Rows(header, (tuple("1" for _ in header),))

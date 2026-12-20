@@ -39,7 +39,12 @@ answers instead of the truth:
                   remain, the send is answered truthfully and not counted
 ``malformed``     HTTP 200 whose body is not a well-formed table
 ``wrong_columns`` a well-formed table with a column that was not asked for
-``echo_key``      a reply containing the API key (:meth:`AcceptanceHarness.key_text`)
+``bare_header``   HTTP 200: a table with no rows whose header lacks a column
+                  the request asked for (a lookup's: only the level's
+                  column; a data request's: without its first column)
+``echo_key``      a reply containing the API key (:meth:`AcceptanceHarness.key_text`):
+                  the true table, or a well-formed lookup or boundary
+                  reply, with one text replaced by one holding the key
 ``refuse_key``    the API's invalid-key answer
 ``too_long``      what an over-long URL produces (HTTP 414)
 ``empty``         HTTP 204
@@ -78,9 +83,10 @@ TEST_KEY = "0123456789abcdef0123456789abcdef"
 
 REQUEST_KINDS = ("metadata", "lookup", "data", "geometry")
 FAULT_BEHAVIORS = ("fail", "fail_final", "withhold", "malformed", "wrong_columns", "echo_key", "refuse_key", "too_long",
-                   "empty", "stall")
+                   "empty", "stall", "bare_header")
 #: The behaviors after which the request has no usable answer.
-FAILING_BEHAVIORS = ("fail", "fail_final", "malformed", "wrong_columns", "echo_key", "refuse_key", "too_long", "stall")
+FAILING_BEHAVIORS = ("fail", "fail_final", "malformed", "wrong_columns", "echo_key", "refuse_key", "too_long", "stall",
+                     "bare_header")
 
 
 def _pairs(value: Any) -> tuple:

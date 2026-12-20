@@ -14,14 +14,15 @@ from cendat.engine.clock import Clock, VirtualClock
 KEY = "AbCdEf0123456789AbCdEf0123456789"
 
 
-@pytest.mark.parametrize("key", ["a" * 16, "Z9" * 64, KEY])
-def test_a_credential_accepts_16_to_128_letters_and_digits(key):
+@pytest.mark.parametrize("key", ["a" * 32, "Z9" * 64, KEY, "0123456789abcdef" * 2 + "01234567"])
+def test_a_credential_accepts_32_to_128_letters_and_digits(key):
     assert Credential(key).reveal() == key
 
 
 @pytest.mark.parametrize(
     "key",
-    ["", "a" * 15, "a" * 129, "abc def ghi jklmnop", "abcdefghijklmnop!", "abcdefghijklmnöp", "abcdefghijklmnop\n", None, 12345678901234567, b"abcdefghijklmnop"],
+    ["", "a" * 15, "a" * 16, "a" * 31, "1400000us44001000100", "a" * 129, "abc def ghi jklmnop" * 2, "abcdefghijklmnop!" * 2,
+     "abcdefghijklmnöp" * 2, "abcdefghijklmnop" * 2 + "\n", None, 12345678901234567, b"abcdefghijklmnop" * 2],
 )
 def test_anything_else_is_refused_at_once_without_repeating_it(key):
     with pytest.raises(CredentialError) as info:
@@ -218,7 +219,7 @@ def test_a_near_miss_is_not_a_match_and_redaction_is_linear_on_large_text():
 def test_a_credential_cannot_be_re_initialised_or_subclassed():
     c = Credential(KEY)
     with pytest.raises(TypeError):
-        c.__init__("Z" * 20)
+        c.__init__("Z" * 40)
     assert c.reveal() == KEY
     with pytest.raises(CredentialError):
         c.__init__("short")
@@ -276,7 +277,7 @@ def test_a_redactor_redacts_against_every_credential_it_holds():
     from cendat.engine.credential import Redactor
     from cendat.contracts import Issue
 
-    other_key = "Q" * 20
+    other_key = "Q" * 40
     r = Redactor()
     one, two = Credential(KEY), Credential(other_key)
     release_one = r.hold(one)

@@ -2,7 +2,7 @@
 
 import pytest
 
-from cendat.contracts import ALL
+from cendat.contracts import ALL, ProductRef, Request
 from cendat.engine.checks import (
     Checked,
     IdentifierLayout,
@@ -19,6 +19,13 @@ LAYOUT = IdentifierLayout("0500000US", ("state", "county"))
 EXPECT = ReplyExpectation(columns=HEADER, level="county", parents=("state",), asked=(("state", ("10",)), ("county", ("001", "003"))),
                           sumlev="050", layout=LAYOUT)
 SQUARE = '{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,1],[0,1],[0,0]]]}'
+ACS = ProductRef(dataset="acs/acs5", vintage=2023)
+
+
+def lookup(level="county", path=(("state", "44"),)):
+    """The request a lookup of ``level`` under ``path`` sends."""
+    return Request(endpoint="data", product=ACS, get=("NAME",), for_=(level, ALL),
+                   in_=tuple((n, ALL if c is ALL else (c,)) for n, c in path))
 
 
 def row(county="001", geoid=None, state="10", value="5"):
@@ -92,26 +99,33 @@ def test_a_layout_makes_identifiers_from_codes():
 
 
 def test_a_lookup_returns_its_codes_sorted():
-    assert check_lookup(("NAME", "county", "state"), [("b", "003", "44"), ("a", "001", "44")], "county", (("state", "44"),)) == ("001", "003")
-    assert check_lookup(("county",), [], "county", ()) == ()
+    assert check_lookup(("NAME", "county", "state"), [("b", "003", "44"), ("a", "001", "44")], lookup()) == ("001", "003")
+    assert check_lookup(("NAME", "state", "county"), [], lookup()) == ()
+    assert check_lookup(("NAME", "state"), [], lookup("state", ())) == ()
 
 
 @pytest.mark.parametrize(
     "header, rows",
     [
-        (("county",), [(None,)]),
-        (("county",), [("",)]),
-        (("county",), [("001",), ("001",)]),
-        (("state",), [("44",)]),
-        (("county", "B01001_001E"), [("001", "5")]),
-        (("county", "state"), [("001", "10")]),
-        (("county",), [("001", "x")]),
-        (("county", "county"), [("001", "003")]),
+        (("NAME", "state", "county"), [("a", "44", None)]),
+        (("NAME", "state", "county"), [("a", "44", "")]),
+        (("NAME", "state", "county"), [("a", "44", "001"), ("b", "44", "001")]),
+        (("NAME", "state"), [("a", "44")]),
+        (("NAME", "state", "county", "B01001_001E"), [("a", "44", "001", "5")]),
+        (("NAME", "county", "state"), [("a", "001", "10")]),
+        (("NAME", "state", "county"), [("a", "44", "001", "x")]),
+        (("NAME", "state", "county", "county"), [("a", "44", "001", "003")]),
+        (("NAME", "state", "county"), [("a", None, "001")]),
         ((), []),
+        # a header that lacks what was asked for, with or without rows
+        (("county",), [("001",)]),
+        (("county",), []),
+        (("NAME", "county"), []),
+        (("state", "county"), []),
     ],
 )
 def test_a_lookup_reply_that_fails_a_check_is_malformed_never_shorter(header, rows):
-    assert kind(check_lookup(header, rows, "county", (("state", "44"),))) == "malformed_reply"
+    assert kind(check_lookup(header, rows, lookup())) == "malformed_reply"
 
 
 def test_a_feature_needs_a_usable_geometry():
@@ -120,12 +134,13 @@ def test_a_feature_needs_a_usable_geometry():
     for bad in ("null", "", "{}", '{"type":"Polygon","coordinates":[]}', "not json", None):
         assert isinstance(feature_from_geojson("g", bad), str)
     assert isinstance(feature_from_geojson("", SQUARE), str)
+    # A collection is not a boundary, even one holding a polygon.
     collection = '{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[3,4]},%s]}' % SQUARE
-    assert feature_from_geojson("g", collection).bounds == (0.0, 0.0, 3.0, 4.0)
+    assert isinstance(feature_from_geojson("g", collection), str)
 
 
 def test_boundaries_as_received_are_checked_and_reconciled():
-    other = '{"type":"Point","coordinates":[9,9]}'
+    other = '{"type":"Polygon","coordinates":[[[9,9],[10,9],[10,10],[9,9]]]}'
     features, refused = check_features([
         ("a", SQUARE), ("a", SQUARE),  # identical twice: one is kept
         ("b", "null"),  # a null geometry is no boundary
@@ -139,6 +154,6 @@ def test_boundaries_as_received_are_checked_and_reconciled():
 
 def test_only_a_reply_that_is_not_a_well_formed_table_is_retryable():
     assert check_table(HEADER, [row()[:-1]], EXPECT).retryable
-    assert check_lookup(("county",), [(None,)], "county", ()).retryable
+    assert check_lookup(("NAME", "state", "county"), [("a", "44", None)], lookup()).retryable
     for wrong in (check_table(("bogus",), [], EXPECT), check_table(HEADER, [row("001", geoid="1400000US10001")], EXPECT)):
         assert not wrong.retryable

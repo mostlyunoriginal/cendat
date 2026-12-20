@@ -604,7 +604,7 @@ def test_a_boundary_that_contains_the_key_is_refused(make):
     case = county_case({"10": ["001", "003"]}, geometry=True)
     good = case.features[0]["0500000US10001"]
     case.features[0]["0500000US10001"] = Feature(geoid=good.geoid, bounds=good.bounds,
-                                                 geojson='{"type":"Point","coordinates":[0,0],"note":"%s"}' % TEST_KEY)
+                                                 geojson='{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]],"note":"%s"}' % TEST_KEY)
     r = ended(make(case).start(case.query)).result()
     (geo,) = [w for w in r.coverage.work if w.work.kind.startswith("geometry")]
     assert geo.state == "failed" and geo.failure.kind == "credential_echo"

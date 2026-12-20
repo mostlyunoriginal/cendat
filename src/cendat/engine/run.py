@@ -43,8 +43,8 @@ obligation met is ``COMPLETED`` even when a cancel arrived meanwhile (there
 was nothing left to cancel); a result with something unresolved is never
 ``COMPLETED``.
 
-**Errors.** A ``FAILED`` run keeps the class, issues (redacted) and plain
-attributes of its error, not the exception object: :meth:`Run.result`
+**Errors.** A ``FAILED`` run keeps the class, issues and plain attributes
+of its error, every text in them redacted at any depth, not the exception object: :meth:`Run.result`
 raises a fresh exception for each caller, so tracebacks never accumulate.
 :meth:`RunControl.abort` is the last resort of a run thread that could not
 finish normally: it cannot fail, and it always reaches a terminal state.
@@ -70,6 +70,7 @@ from cendat.contracts import (
 from cendat.contracts.events import PHASES
 
 from .clock import Clock
+from . import credential as _credential
 from .credential import CancelToken
 from .dispatch import EventDispatcher
 
@@ -113,7 +114,7 @@ class _ErrorInfo:
     def __init__(self, error: CendatError, redact: Callable[[Any], Any]) -> None:
         self.cls = type(error)
         self.issues = tuple(_redact_issue(i, redact) for i in error.issues)
-        self.state = {k: v for k, v in vars(error).items() if k != "issues"}
+        self.state = _redact_state({k: v for k, v in vars(error).items() if k != "issues"}, redact)
 
     def build(self) -> CendatError:
         """A fresh exception, equal in class, issues and attributes."""
@@ -125,10 +126,37 @@ class _ErrorInfo:
 
 
 def _redact_issue(issue: Issue, redact: Callable[[Any], Any]) -> Issue:
-    message, value = redact(issue.message), redact(issue.value)
-    if message == issue.message and value == issue.value:
-        return issue
-    return dataclasses.replace(issue, message=message, value=value)
+    """``issue`` with every text field redacted
+    (:func:`~cendat.engine.credential.redact_record`); an issue that cannot
+    be rebuilt without the key keeps its code and nothing else of what it
+    said."""
+    try:
+        return _credential.redact_record(issue, redact)
+    except ValueError:
+        return Issue(code=issue.code, message="A detail of this problem held the API key and was removed.")
+
+
+def redacted_plan(plan: Plan, redact: Callable[[Any], Any]) -> Plan:
+    """``plan`` with every text of its warnings redacted
+    (:func:`~cendat.engine.credential.redact_record`): the same object when
+    nothing changes. Only the warnings hold free text; the rest of a plan is
+    made of names and codes the query refusal has already checked. The
+    digest covers the warnings, so an engine redacts a plan where it makes
+    it and uses that one plan everywhere."""
+    warnings = tuple(_redact_issue(w, redact) for w in plan.warnings)
+    if all(a is b for a, b in zip(warnings, plan.warnings)):
+        return plan
+    return dataclasses.replace(plan, warnings=warnings)
+
+
+def _redact_state(state: dict, redact: Callable[[Any], Any]) -> dict:
+    out = {}
+    for name, value in state.items():
+        try:
+            out[name] = _credential.redact_record(value, redact)
+        except ValueError:
+            out[name] = None
+    return out
 
 
 class _Core:
@@ -247,8 +275,10 @@ class RunControl:
     """The engine's side of a run: it moves the state, sets the plan and the
     outcome, and emits events. Not for front ends.
 
-    ``redact`` rewrites text against the credentials in use; it is applied to
-    a failed run's issues and to what the dispatcher logs. With
+    ``redact`` rewrites text against the credentials in use; it is applied,
+    to every text field at any depth, to a failed run's issues and
+    attributes, to every event the run emits and to what the dispatcher
+    logs. With
     ``start_events=False`` the delivery thread is started later, by
     :meth:`start_events`, so that an engine can start it while it registers
     the run."""
@@ -355,6 +385,7 @@ class RunControl:
         """Fix the plan and move to ``PLANNED``, with ``PlanReady``."""
         if not isinstance(plan, Plan):
             raise TypeError("planned() takes a Plan")
+        plan = redacted_plan(plan, self._redact)
         with self._core.publish:
             self._check(RunState.PLANNED)
             event = self._event(

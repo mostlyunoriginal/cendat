@@ -217,9 +217,9 @@ def many_codes(n=120):
 
 def test_every_planned_request_fits_the_budget_with_the_actual_key(make):
     case = many_codes()
-    short = make(case, key="a" * 16).plan(case.query, settings=RunSettings(plan=PlanPolicy(url_budget=400)))
+    short = make(case, key="a" * 32).plan(case.query, settings=RunSettings(plan=PlanPolicy(url_budget=400)))
     long = make(case, key="b" * 128).plan(case.query, settings=RunSettings(plan=PlanPolicy(url_budget=400)))
-    for plan, length in ((short, 16), (long, 128)):
+    for plan, length in ((short, 32), (long, 128)):
         for w in plan.work:
             if w.request is not None and w.request.keyed:
                 assert encoded_length(w.request, key_length=length) <= 400

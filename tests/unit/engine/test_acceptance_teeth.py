@@ -20,7 +20,9 @@ from pathlib import Path
 import pytest
 
 from cendat import engine as engine_package
-from cendat.contracts import Progress, RunFinished, RunSettings
+from cendat.contracts import FailureRecord, Issue, Progress, RunFinished, RunSettings
+from cendat.engine import checks as checks_module
+from cendat.engine import credential as credential_module
 from cendat.engine import ledger as ledger_module
 from cendat.engine import run as run_module
 from cendat.engine import store as store_module
@@ -213,6 +215,40 @@ def asks_again_for_every_boundary_of_a_partition(mp):
     mp.setattr(reference._Driver, "_missing_boundaries", staticmethod(lambda *args: None))
 
 
+def settles_a_header_only_table_unchecked(mp):
+    """A table with a header and no rows is taken as an empty answer
+    without its header being checked."""
+    table, lookup = checks_module.check_table, checks_module.check_lookup
+
+    def wrong_table(header, rows, expected):
+        if isinstance(header, (list, tuple)) and isinstance(rows, (list, tuple)) and not rows:
+            return checks_module.Checked(tuple(header), ())
+        return table(header, rows, expected)
+
+    def wrong_lookup(header, rows, request):
+        if isinstance(rows, (list, tuple)) and not rows:
+            return ()
+        return lookup(header, rows, request)
+
+    mp.setattr(checks_module, "check_table", wrong_table)
+    mp.setattr(checks_module, "check_lookup", wrong_lookup)
+
+
+def checks_only_the_runs_own_key(mp):
+    mp.setattr(reference._Context, "keys", lambda self: () if self.credential is None else (self.credential,))
+
+
+def redacts_only_the_message(mp):
+    def wrong(value, redact):
+        if isinstance(value, Issue):
+            return dataclasses.replace(value, message=redact(value.message))
+        if isinstance(value, FailureRecord):
+            return dataclasses.replace(value, reason=redact(value.reason))
+        return value
+
+    mp.setattr(credential_module, "redact_record", wrong)
+
+
 WRONG_ENGINES = [
     (drops_a_returned_row, A.exercise_complete_cases, "rows"),
     (duplicates_a_row, A.exercise_complete_cases, "rows"),
@@ -230,6 +266,9 @@ WRONG_ENGINES = [
     (reverses_the_rows_of_each_reply, A.exercise_complete_cases, "row-order"),
     (interleaves_the_rows_of_two_replies, A.exercise_complete_cases, "row-order"),
     (asks_again_for_every_boundary_of_a_partition, A.exercise_geometry_retry_asks_only_for_missing, "retry-sends"),
+    (settles_a_header_only_table_unchecked, A.exercise_header_only_replies, "rows"),
+    (checks_only_the_runs_own_key, A.exercise_key_echoed_from_another_live_run, "key"),
+    (redacts_only_the_message, A.exercise_key_set_during_a_run, "key"),
 ]
 
 

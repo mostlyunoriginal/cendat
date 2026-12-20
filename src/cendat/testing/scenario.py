@@ -20,7 +20,8 @@ the engine can run. A case says:
   from the universe (:class:`Auto`).
 
 Outcomes are plain values: :class:`Auto`, :class:`Rows`, :class:`Drop`,
-:class:`Empty`, :class:`Retryable`, :class:`Fatal`, :class:`TooLong`,
+:class:`Empty`, :class:`EmptyTable`, :class:`Retryable`, :class:`Fatal`,
+:class:`TooLong`,
 :class:`Stall` (until cancelled or its :class:`Gate` is released),
 :class:`InternalError` and, for boundaries, :class:`MissingFeatures` and
 :class:`Features`. Tests
@@ -47,7 +48,9 @@ class Auto:
 
 @dataclass(frozen=True)
 class Rows:
-    """This exact table: a header and rows of text or ``None``."""
+    """This exact table, HTTP 200: a header and rows of text or ``None``.
+    With no rows it is a table without data, whose header is checked like
+    any other before anything settles as empty."""
 
     header: tuple
     rows: tuple
@@ -63,9 +66,15 @@ class Drop:
 
 @dataclass(frozen=True)
 class Empty:
-    """A confirmed empty answer (HTTP 204, or a header with no rows)."""
+    """No content: HTTP 204, no header, the only reply that is empty
+    without a header to check. (A table with a header and no rows is
+    :class:`EmptyTable`, or :class:`Rows` with no rows.)"""
 
-    status: int = 204
+
+@dataclass(frozen=True)
+class EmptyTable:
+    """HTTP 200: a table holding exactly the header the request asks for
+    and no rows. Checked like any table, then an empty answer."""
 
 
 @dataclass(frozen=True)
@@ -184,7 +193,7 @@ class Stall:
     then: Any = Auto()
 
 
-OUTCOMES = (Auto, Rows, Drop, Empty, Retryable, Fatal, TooLong, InternalError, MissingFeatures, Features, Stall)
+OUTCOMES = (Auto, Rows, Drop, Empty, EmptyTable, Retryable, Fatal, TooLong, InternalError, MissingFeatures, Features, Stall)
 
 
 # --------------------------------------------------------------------------

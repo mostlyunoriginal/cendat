@@ -33,6 +33,9 @@ QUERY_BAD_FILTER = "query.bad_filter"
 QUERY_EMPTY_SCOPE = "query.empty_scope"
 QUERY_NO_TARGETS = "query.no_targets"
 QUERY_TOO_LARGE = "query.too_large"
+#: The query holds the value of an API key the engine holds: it is refused
+#: before anything is sent, and the issue never repeats the value.
+QUERY_CONTAINS_KEY = "query.contains_key"
 
 # A saved document cannot be accepted.
 FILE_MALFORMED = "file.malformed"

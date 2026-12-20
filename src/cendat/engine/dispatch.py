@@ -44,6 +44,13 @@ and, after ``failure_limit`` failures, switched off for the run; a failure
 inside logging itself is ignored. Whatever happens, the delivery thread ends
 with :attr:`stopped` set and :attr:`stop_reason` saying why, so a caller can
 tell that delivery has stopped. No lock is held while the callback runs.
+
+**Redaction.** Every event passes through ``redact`` when it is emitted,
+before it is queued: every text field, at any depth (an issue's message,
+value, path, product and level; a plan's warnings; a run's issues), by
+:func:`cendat.engine.credential.redact_record`. A run id that holds a key
+is refused when the dispatcher is made, so every event can be rebuilt once
+redacted.
 """
 
 from __future__ import annotations
@@ -57,6 +64,8 @@ from collections import deque
 from typing import Any, Callable, Optional
 
 from cendat.contracts import Event, EventsDropped, Progress, RunFinished
+
+from . import credential as _credential
 
 logger = logging.getLogger("cendat.engine")
 
@@ -98,8 +107,9 @@ class EventDispatcher:
 
     With ``start=False`` the delivery thread is started by :meth:`start`
     (events emitted before are queued); one that is never started delivers
-    nothing, and :meth:`join` returns at once. ``redact`` rewrites what is
-    logged about a failing callback."""
+    nothing, and :meth:`join` returns at once. ``redact`` rewrites every
+    event emitted (see the module docstring) and what is logged about a
+    failing callback."""
 
     def __init__(
         self,
@@ -115,6 +125,8 @@ class EventDispatcher:
         redact: Optional[Callable[[Any], Any]] = None,
         start: bool = True,
     ) -> None:
+        if (redact or _identity)(run_id) != run_id:
+            raise ValueError("a run id never holds an API key")
         self.run_id = run_id
         self._callback = callback
         self._capacity = capacity
@@ -168,10 +180,21 @@ class EventDispatcher:
             self._started = True
         self._thread.start()
 
+    def _redacted(self, event: Event) -> Event:
+        """``event`` with every text field redacted. It can always be
+        rebuilt: its only checked texts are its run id (refused when made
+        if it holds a key; an engine's run ids are 16 hexadecimal digits,
+        shorter than any key), work ids, a digest's prefix and issues, and
+        an issue drops a part that cannot be rebuilt."""
+        if self._redact is _identity:
+            return event
+        return _credential.redact_record(event, self._redact)
+
     def emit(self, event: Event) -> None:
         """Queue ``event``. Never blocks on the callback."""
         if not isinstance(event, Event):
             raise TypeError("emit takes an Event")
+        event = self._redacted(event)
         with self._cond:
             if self._closed:
                 return

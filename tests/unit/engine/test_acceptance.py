@@ -38,6 +38,9 @@ SCENARIOS = [
     A.exercise_wrong_columns,
     A.exercise_key_refused_mid_run,
     A.exercise_key_echoed,
+    A.exercise_key_echoed_from_another_live_run,
+    A.exercise_key_set_during_a_run,
+    A.exercise_header_only_replies,
     A.exercise_join_fails_then_retry,
     A.exercise_budget_reached,
     # Concurrency, callbacks, closing.

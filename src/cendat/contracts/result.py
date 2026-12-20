@@ -292,67 +292,101 @@ def _bounds(value: Any, what: str) -> tuple:
 #: The longest geometry one feature holds, as text (a detailed county
 #: boundary takes a few megabytes).
 MAX_GEOJSON_CHARS = 16 * 1024 * 1024
-#: GeoJSON geometry types, and how deeply their coordinates nest (a
-#: position is depth 1).
-GEOMETRY_DEPTHS = {"Point": 1, "MultiPoint": 2, "LineString": 2, "MultiLineString": 3, "Polygon": 3, "MultiPolygon": 4}
-_MAX_COLLECTION_DEPTH = 8
+#: The geometry types a boundary may have.
+BOUNDARY_TYPES = ("Polygon", "MultiPolygon")
+#: A closed ring has at least this many positions (its first repeated last).
+MIN_RING_POSITIONS = 4
 
 
 def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not a finite number")
 
 
-def geojson_problem(text: str) -> Optional[str]:
-    """Why ``text`` is not a usable GeoJSON geometry, or None when it is: a
-    JSON object whose ``type`` is a geometry type, with ``coordinates``
-    nested to that type's depth and every position two or more finite
-    numbers (a ``GeometryCollection`` holds such geometries instead). The
-    check is linear in the text."""
+def _coordinate(value: Any) -> Optional[float]:
+    """A coordinate as a finite float, or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def boundary_rings(obj: Any) -> Any:
+    """The rings of a parsed boundary, each a list of ``(x, y, ...)``
+    tuples of finite floats; or, when ``obj`` is not a boundary, the reason
+    (a string). **The one rule for a boundary**, used by :class:`Feature`
+    and by every engine's reply checks: a ``Polygon`` or ``MultiPolygon``
+    whose every ring holds at least :data:`MIN_RING_POSITIONS` positions and
+    is closed, every coordinate a finite number. Every level is checked for
+    its type before it is used, so no JSON-shaped input raises."""
+    if not isinstance(obj, dict):
+        return "a geometry is a JSON object"
+    kind = obj.get("type")
+    if not isinstance(kind, str) or kind not in BOUNDARY_TYPES:
+        return "a boundary is a Polygon or a MultiPolygon"
+    coordinates = obj.get("coordinates")
+    polygons = [coordinates] if kind == "Polygon" else coordinates
+    if not isinstance(polygons, list) or not polygons:
+        return "a MultiPolygon holds at least one polygon"
+    rings = []
+    for polygon in polygons:
+        if not isinstance(polygon, list) or not polygon:
+            return "a polygon holds at least one ring"
+        for ring in polygon:
+            if not isinstance(ring, list) or len(ring) < MIN_RING_POSITIONS:
+                return f"a ring holds at least {MIN_RING_POSITIONS} positions"
+            points = []
+            for position in ring:
+                if not isinstance(position, list) or len(position) < 2:
+                    return "a position is two or more numbers"
+                values = tuple(_coordinate(v) for v in position)
+                if any(v is None for v in values):
+                    return "a coordinate is not a finite number"
+                points.append(values)
+            if points[0] != points[-1]:
+                return "a ring is not closed"
+            rings.append(points)
+    return rings
+
+
+def parse_boundary(text: Any) -> Any:
+    """GeoJSON text as the rings of a boundary (:func:`boundary_rings`), or
+    the reason it is not one. Never raises."""
+    if not isinstance(text, str) or not text:
+        return "the geometry is empty"
+    if len(text) > MAX_GEOJSON_CHARS:
+        return "the geometry is too large"
     try:
         obj = json.loads(text, parse_constant=_no_constant)
     except (ValueError, RecursionError):
         return "not well-formed JSON"
-    return _geometry_problem(obj, 0)
+    if obj is None:
+        return "the geometry is null"
+    return boundary_rings(obj)
 
 
-def _geometry_problem(obj: Any, depth: int) -> Optional[str]:
-    if not isinstance(obj, dict):
-        return "not a JSON object"
-    kind = obj.get("type")
-    if kind == "GeometryCollection":
-        parts = obj.get("geometries")
-        if not isinstance(parts, list) or not parts or depth >= _MAX_COLLECTION_DEPTH:
-            return "a GeometryCollection holds a non-empty list of geometries"
-        for part in parts:
-            problem = _geometry_problem(part, depth + 1)
-            if problem:
-                return problem
-        return None
-    if kind not in GEOMETRY_DEPTHS:
-        return f"type {describe_value(kind)} is not a geometry type"
-    coordinates = obj.get("coordinates")
-    if not isinstance(coordinates, list) or not coordinates:
-        return "a geometry has a non-empty list of coordinates"
-    stack = [(coordinates, GEOMETRY_DEPTHS[kind])]
-    while stack:
-        items, level = stack.pop()
-        if level == 1:
-            if len(items) < 2 or not all(
-                isinstance(v, (int, float)) and not isinstance(v, bool) and (isinstance(v, int) or math.isfinite(v)) for v in items
-            ):
-                return "a position is two or more finite numbers"
-            continue
-        for item in items:
-            if not isinstance(item, list):
-                return f"coordinates of a {kind} nest {GEOMETRY_DEPTHS[kind]} deep"
-            stack.append((item, level - 1))
-    return None
+def geojson_problem(text: Any) -> Optional[str]:
+    """Why ``text`` is not a boundary (:func:`boundary_rings`), or None when
+    it is. Never raises, for any input; linear in the text."""
+    rings = parse_boundary(text)
+    return rings if isinstance(rings, str) else None
+
+
+def boundary_bounds(rings: list) -> tuple:
+    """``(min x, min y, max x, max y)`` of the rings of a boundary."""
+    xs = [p[0] for ring in rings for p in ring]
+    ys = [p[1] for ring in rings for p in ring]
+    return (min(xs), min(ys), max(xs), max(ys))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Feature:
     """One boundary: its identifier, its geometry as GeoJSON text (EPSG:4326,
-    longitude then latitude) and its bounds."""
+    longitude then latitude) and its bounds. The geometry follows the one
+    rule for a boundary (:func:`boundary_rings`): anything else raises
+    ``ValueError``."""
 
     geoid: str
     geojson: str
@@ -362,7 +396,8 @@ class Feature:
         _require(is_utf8_text(self.geoid) and self.geoid != "", "Feature.geoid is non-empty text")
         _require(is_utf8_text(self.geojson) and self.geojson != "", "Feature.geojson is non-empty text")
         _require(len(self.geojson) <= MAX_GEOJSON_CHARS, f"Feature.geojson is at most {MAX_GEOJSON_CHARS:,} characters")
-        _require(geojson_problem(self.geojson) is None, f"Feature.geojson is a GeoJSON geometry: {geojson_problem(self.geojson)}")
+        problem = geojson_problem(self.geojson)
+        _require(problem is None, f"Feature.geojson is a boundary: {problem}")
         object.__setattr__(self, "bounds", _bounds(self.bounds, "Feature.bounds"))
 
     def geometry(self) -> Any:

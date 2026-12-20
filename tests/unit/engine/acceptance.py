@@ -46,6 +46,7 @@ multiset.
 from __future__ import annotations
 
 import collections
+import dataclasses
 import threading
 
 from cendat.contracts import (
@@ -677,6 +678,21 @@ def key_absent(result, key: str) -> None:
         expect(key not in n.message and key not in str(n.value), "key", "the key is in a notice")
 
 
+def key_nowhere(result, tracked, key: str) -> None:
+    """Nothing the run published or stored holds ``key``, in any text
+    field: its failures, those in its coverage, every partition's reason,
+    its notices and every event delivered."""
+    def holds(value) -> bool:
+        return key.lower() in repr(value).lower()
+
+    expect(not any(holds(dict(f)) for f in result.failures), "key", "the key is in a failure")
+    expect(not any(holds(w.failure) for w in result.coverage.work if w.failure is not None), "key",
+           "the key is in a failure in the coverage")
+    expect(not any(holds(pc.reason) for pc in result.coverage.partitions), "key", "the key is in a partition's reason")
+    expect(not any(holds(n) for n in result.notices), "key", "the key is in a notice")
+    expect(not any(holds(e) for e in tracked.recorder.snapshot()), "key", "the key is in an event")
+
+
 def recover(session, before, expected, folder, lift=(), *, which=RetrySelector(), settings=None):
     """Save and load ``before``, lift the faults, retry the loaded result and
     check the retry's sends and its result, which must be final."""
@@ -1165,6 +1181,76 @@ def exercise_key_echoed(h, tmp_path) -> None:
     expect([f["kind"] for f in first.failures] == ["credential_echo"], "missing", "the failure of an echo")
     key_absent(first, h.key_text())
     recover(s, first, ex, tmp_path / "echo", lift=[echo])
+
+
+def exercise_header_only_replies(h, tmp_path) -> None:
+    """A table with a header and no rows settles nothing until its header is
+    checked: a lookup's that lacks ``NAME`` and the parent fails the
+    lookup, a data reply's that lacks a column fails the request; lifted,
+    a retry completes."""
+    s = Session(h)
+    name = "tracts"
+    ex = h.expected(name)
+    bare = h.inject(Fault("lookup", "bare_header", path={"state": "44"}))
+    first, _ = run_case(s, name, settings=RunSettings(retries=0), withheld={0: ex.targets[0].places})
+    expect({f["kind"] for f in first.failures} == {"lookup_failed"}, "header-only", "a lookup's header without rows settled")
+    recover(s, first, ex, tmp_path / "bare-lookup", lift=[bare])
+    name = "counties"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    bare = h.inject(Fault("data", "bare_header", path={"state": "44"}))
+    first, _ = run_case(s, name, withheld={0: places(te, state="44")})
+    expect([f["kind"] for f in first.failures] == ["schema_mismatch"], "header-only", "a data header without rows settled")
+    recover(s, first, ex, tmp_path / "bare-data", lift=[bare])
+
+
+def exercise_key_echoed_from_another_live_run(h, tmp_path) -> None:
+    """While one run is held, the engine is given another key, and a second
+    run gets replies that repeat the first key: every key the engine holds
+    is looked for, not only the run's own."""
+    s = Session(h)
+    held_name, echo_name = "counties", "micro"
+    held_ex, echo_ex = h.expected(held_name), h.expected(echo_name)
+    stall = h.inject(Fault("data", "stall", product=held_ex.targets[0].product, path={"state": "10"}))
+    held = s.start(h.query(held_name))
+    expect(stall.wait_entered(WAIT), "boundary", "the first run never reached the stall")
+    h.engine.set_credential(Credential(OTHER_KEY))
+    h.inject(Fault("data", "echo_key", product=echo_ex.targets[0].product))
+    tracked = s.start(h.query(echo_name))
+    second = s.finish(tracked, alone=False)
+    key_absent(second, h.key_text())
+    expect({f["kind"] for f in second.failures} == {"credential_echo"}, "key", "a reply repeating another live run's key was kept")
+    check_result(second, echo_ex, withheld={0: echo_ex.targets[0].places})
+    stall.lift()
+    first = s.finish(held, alone=False)
+    check_result(first, held_ex, final=True)
+
+
+def exercise_key_set_during_a_run(h, tmp_path) -> None:
+    """A query whose variable is spelled like the key the engine is given
+    while the run is held: the replies then repeat a held key and are
+    refused, and no failure (in the list or in the coverage), reason,
+    notice or event holds the key. With the key replaced again, a retry
+    completes."""
+    s = Session(h)
+    base = h.query("counties")
+    target = base.targets[0]
+    names = tuple(target.measures.names) + (OTHER_KEY,)
+    query = dataclasses.replace(base, targets=(dataclasses.replace(target, measures=dataclasses.replace(target.measures, names=names)),))
+    name = "counties_keyed"
+    h.add_case(name, query)
+    ex = h.expected(name)
+    stall = h.inject(Fault("data", "stall", path={"state": "10"}, columns=(OTHER_KEY,)))
+    tracked = s.start(query)
+    expect(stall.wait_entered(WAIT), "boundary", "the run never reached the stall")
+    h.engine.set_credential(Credential(OTHER_KEY))
+    stall.lift()
+    first = s.finish(tracked)
+    key_nowhere(first, tracked, OTHER_KEY)
+    expect(first.failures and {f["kind"] for f in first.failures} == {"credential_echo"}, "missing",
+           "replies repeating a held key were kept")
+    h.engine.set_credential(Credential(h.key_text()))
+    recover(s, first, ex, tmp_path / "keyed")
 
 
 def exercise_join_fails_then_retry(h, tmp_path) -> None:

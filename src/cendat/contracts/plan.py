@@ -92,7 +92,8 @@ ENDPOINTS = (
 )
 #: What one send came to, as an engine must branch on it, in the order the
 #: transport decides it (see :func:`cendat.contracts.transport.classify`):
-#: a table, a metadata or boundary document, a confirmed empty answer, the
+#: a table (a header and any number of rows, none included), a metadata or
+#: boundary document, no content (HTTP 204, the only ``empty``), the
 #: API refusing the key, a request too long for the service (eligible for
 #: subdivision), a failure that trying again may cure (with any wait the
 #: service asked for), and a final failure.
@@ -588,7 +589,11 @@ class Reply:
     """What one send returned, an immutable value.
 
     ``outcome`` is one of :data:`REPLY_OUTCOMES`. A ``table`` reply holds
-    its :class:`ReplyTable`; a ``document`` reply its parsed JSON, made
+    its :class:`ReplyTable`, which may have a header and no rows (an HTTP
+    200 table without data: its header is checked before anything settles
+    as empty); an ``empty`` reply is HTTP 204 only, and holds nothing. A
+    ``table`` or ``document`` reply with a status has status 200. A
+    ``document`` reply holds its parsed JSON, made
     immutable (mappings become read-only, lists tuples); every failed
     outcome its :class:`FailureInfo`, whose ``retryable`` agrees with the
     outcome (true exactly for ``retryable``). ``key_refused`` is always kind
@@ -612,6 +617,9 @@ class Reply:
         _require((self.table is not None) == (self.outcome == "table"), "a reply has a table exactly when its outcome is 'table'")
         _require(self.table is None or isinstance(self.table, ReplyTable), "Reply.table is a ReplyTable")
         _require((self.document is not None) == (self.outcome == "document"), "a reply has a document exactly when its outcome is 'document'")
+        _require(self.outcome != "empty" or self.status == 204,
+                 "an 'empty' reply is HTTP 204; an HTTP 200 table with a header and no rows is a 'table' reply")
+        _require(self.outcome not in ("table", "document") or self.status in (None, 200), "a 'table' or 'document' reply is HTTP 200")
         failed = self.outcome in FAILED_OUTCOMES
         _require((self.failure is not None) == failed, "a reply has a failure exactly when its outcome is a failure")
         _require(self.failure is None or isinstance(self.failure, FailureInfo), "Reply.failure is a FailureInfo")
@@ -629,6 +637,12 @@ class Reply:
     def failed(self) -> bool:
         """Whether the send failed (any outcome that carries a failure)."""
         return self.outcome in FAILED_OUTCOMES
+
+    @property
+    def rows_empty(self) -> bool:
+        """Whether the reply holds no data: HTTP 204, or a table with a
+        header and no rows (whose header must still be checked)."""
+        return self.outcome == "empty" or (self.outcome == "table" and not self.table.rows)
 
 
 def _finite_nonneg(value: Any) -> bool:
