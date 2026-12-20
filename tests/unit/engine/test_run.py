@@ -163,7 +163,8 @@ def test_a_failed_run_raises_its_error_and_has_no_plan():
     c.finish(S.FAILED, error=err)
     with pytest.raises(SelectionError) as info:
         c.run.result()
-    assert info.value is err
+    # A fresh exception for each caller, equal to the one that refused the run.
+    assert info.value is not err and info.value.issues == err.issues
     with pytest.raises(RunStateError):
         c.run.plan()
 
@@ -250,3 +251,238 @@ def test_an_engine_internal_error_is_a_cendat_error():
     c.finish(S.FAILED, error=e)
     with pytest.raises(CendatError):
         c.run.result()
+
+
+# --------------------------------------------------------------------------
+# Publication, outcome and errors
+# --------------------------------------------------------------------------
+
+
+class _Coverage:
+    def __init__(self, summary):
+        self._summary = summary
+
+    def summary(self):
+        return self._summary
+
+
+class FakeResult:
+    """A result that says whether it is complete, with a coverage summary."""
+
+    def __init__(self, complete, summary=None):
+        self.complete = complete
+        self.coverage = _Coverage(summary)
+
+
+def _summary(complete):
+    from cendat.contracts import CoverageSummary
+
+    fields = {f: 0 for f in CoverageSummary.__dataclass_fields__}
+    fields["complete"] = complete
+    return CoverageSummary(**fields)
+
+
+def test_a_cancel_with_nothing_left_unsettled_ends_completed_and_run_finished_agrees():
+    got = []
+    c = control(got.append)
+    drive_to(c, S.EXECUTING)
+    result = FakeResult(True, _summary(True))
+    assert c.finish(S.CANCELLED, result=result) == S.COMPLETED
+    assert c.state == S.COMPLETED and c.run.result() is result
+    assert c.dispatcher.join(5)
+    assert got[-1].state == S.COMPLETED and got[-1].complete is True and got[-1].summary == _summary(True)
+
+
+@pytest.mark.parametrize("asked", [S.COMPLETED, S.INCOMPLETE, S.CANCELLED], ids=lambda s: s.name)
+def test_an_incomplete_result_is_never_completed_and_run_finished_says_so(asked):
+    got = []
+    c = control(got.append)
+    drive_to(c, S.EXECUTING)
+    reached = c.finish(asked, result=FakeResult(False, _summary(False)))
+    assert reached == (S.CANCELLED if asked == S.CANCELLED else S.INCOMPLETE)
+    assert c.dispatcher.join(5)
+    assert got[-1].complete is False and got[-1].summary == _summary(False) and got[-1].state == reached
+
+
+def test_run_finished_that_cannot_be_built_is_replaced_by_a_minimal_one():
+    got = []
+    c = control(got.append)
+    drive_to(c, S.EXECUTING)
+    c.finish(S.INCOMPLETE, result=FakeResult(False, "not a summary"))
+    assert c.state == S.INCOMPLETE and c.dispatcher.join(5)
+    assert isinstance(got[-1], RunFinished) and got[-1].summary is None and got[-1].complete is False
+
+
+def test_a_dispatcher_that_cannot_take_run_finished_is_stopped_and_the_run_still_ends():
+    got = []
+    c = control(got.append)
+    drive_to(c, S.EXECUTING)
+
+    def broken(event):
+        raise RuntimeError("queue broken")
+
+    c.dispatcher.emit = broken
+    c.finish(S.INCOMPLETE, result="R")
+    assert c.run.wait(0) and c.state == S.INCOMPLETE
+    assert c.dispatcher.join(5) and c.dispatcher.stopped and c.dispatcher.stop_reason == "error"
+
+
+class HeldEmit:
+    """Wraps a dispatcher's emit so that queuing one event class waits at a
+    gate: a test can act while that event is being published."""
+
+    def __init__(self, dispatcher, cls):
+        self.real = dispatcher.emit
+        self.cls = cls
+        self.entered = threading.Event()
+        self.go = threading.Event()
+        dispatcher.emit = self
+
+    def __call__(self, event):
+        if isinstance(event, self.cls):
+            self.entered.set()
+            assert self.go.wait(10)
+        self.real(event)
+
+
+def test_waiters_wake_only_once_run_finished_is_queued():
+    c = control(lambda e: None)
+    drive_to(c, S.EXECUTING)
+    held = HeldEmit(c.dispatcher, RunFinished)
+    woke = threading.Event()
+    waiter = threading.Thread(target=lambda: c.run.wait(10) and woke.set())
+    finisher = threading.Thread(target=lambda: c.finish(S.INCOMPLETE, result="R"))
+    waiter.start()
+    finisher.start()
+    assert held.entered.wait(5)
+    # The state and its event are one step: no waiter wakes in between.
+    assert not woke.wait(0.2)
+    held.go.set()
+    finisher.join(5)
+    waiter.join(5)
+    assert woke.is_set() and c.dispatcher.join(5)
+
+
+def test_concurrent_control_calls_never_lose_a_required_event():
+    got = []
+    c = control(got.append)
+    c.advance(S.RESOLVING)
+    held = HeldEmit(c.dispatcher, PlanReady)
+    outcome = []
+    planner = threading.Thread(target=lambda: c.planned(simple_plan()))
+    canceller = threading.Thread(target=lambda: outcome.append(c.finish(S.CANCELLED, result="R")))
+    planner.start()
+    assert held.entered.wait(5)
+    canceller.start()  # waits for the plan's publication to end
+    assert not canceller.join(0.2) and canceller.is_alive()
+    held.go.set()
+    planner.join(5)
+    canceller.join(5)
+    assert c.dispatcher.join(5) and outcome == [S.CANCELLED]
+    assert [type(e).__name__ for e in got] == ["PlanReady", "RunFinished"]
+    for _ in range(30):  # and freely interleaved, never a lost or late event
+        got = []
+        c = control(got.append)
+        c.advance(S.RESOLVING)
+        barrier = threading.Barrier(2)
+
+        def plan_it():
+            barrier.wait()
+            try:
+                c.planned(simple_plan())
+            except RunStateError:
+                pass
+
+        def cancel_it():
+            barrier.wait()
+            c.finish(S.CANCELLED, result="R")
+
+        threads = [threading.Thread(target=plan_it), threading.Thread(target=cancel_it)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        assert c.dispatcher.join(5)
+        kinds = [type(e).__name__ for e in got]
+        assert kinds[-1] == "RunFinished" and kinds.count("RunFinished") == 1
+        assert (c._core.plan is not None) == ("PlanReady" in kinds)
+
+
+def test_each_caller_gets_a_fresh_exception_and_tracebacks_do_not_grow():
+    from cendat.contracts import MetadataUnavailableError
+
+    c = control()
+    c.advance(S.RESOLVING)
+    err = MetadataUnavailableError(Issue(code="metadata.unavailable", message="down", retryable=True), partial={"x": 1})
+    c.finish(S.FAILED, error=err)
+    seen = []
+    for _ in range(3):
+        try:
+            c.run.result()
+        except MetadataUnavailableError as exc:
+            depth = 0
+            tb = exc.__traceback__
+            while tb is not None:
+                depth += 1
+                tb = tb.tb_next
+            seen.append((exc, depth))
+    assert len({id(e) for e, _ in seen}) == 3 and len({d for _, d in seen}) == 1
+    first = seen[0][0]
+    assert first.retryable and first.partial == {"x": 1} and first.issues == err.issues
+    assert first.__context__ is None and first.__cause__ is None
+
+
+def test_a_failed_runs_issues_are_redacted_in_the_error_and_in_run_finished():
+    from cendat.engine import Credential
+
+    key = "AbCdEf0123456789AbCdEf0123456789"
+    got = []
+    c = RunControl("r-00000000000000ab", object(), clock=VirtualClock(), on_event=got.append, retry=lambda r, **k: None,
+                   redact=Credential(key).redact)
+    c.finish(S.FAILED, error=CendatError(Issue(code="engine.internal", message=f"saw {key}", value=key)))
+    with pytest.raises(CendatError) as info:
+        c.run.result()
+    assert key not in str(info.value) and key not in (info.value.issues[0].value or "")
+    assert c.dispatcher.join(5)
+    assert key not in got[-1].issues[0].message
+
+
+@pytest.mark.parametrize("current", [S.PENDING, S.RESOLVING, S.PLANNED, S.EXECUTING], ids=lambda s: s.name)
+def test_abort_always_reaches_a_terminal_state_with_run_finished(current):
+    got = []
+    c = control(got.append)
+    drive_to(c, current)
+    err = CendatError(Issue(code="engine.internal", message="stopped"))
+    assert c.abort(err) is True
+    expected = S.INCOMPLETE if current == S.EXECUTING else S.FAILED
+    assert c.state == expected and c.run.wait(0)
+    with pytest.raises(CendatError) as info:
+        c.run.result()
+    assert info.value.codes == ("engine.internal",)
+    assert c.abort(err) is False
+    assert c.dispatcher.join(5)
+    assert isinstance(got[-1], RunFinished) and got[-1].state == expected and got[-1].complete is False
+
+
+def test_abort_survives_a_dispatcher_that_cannot_queue():
+    c = control(lambda e: None)
+    drive_to(c, S.EXECUTING)
+
+    def broken(event):
+        raise RuntimeError("queue broken")
+
+    c.dispatcher.emit = broken
+    assert c.abort(CendatError(Issue(code="engine.internal", message="x")))
+    assert c.state == S.INCOMPLETE and c.dispatcher.join(5) and c.dispatcher.stopped
+
+
+def test_events_can_start_later_and_a_never_started_dispatcher_does_not_block():
+    got = []
+    c = RunControl("r-00000000000000ac", object(), clock=VirtualClock(), on_event=got.append, retry=lambda r, **k: None,
+                   start_events=False)
+    c.begin("sha256:abc")
+    assert c.dispatcher.join(0) and got == []
+    c.start_events()
+    c.start_events()
+    c.finish(S.CANCELLED, result="R")
+    assert c.dispatcher.join(5) and [type(e).__name__ for e in got] == ["RunStarted", "RunFinished"]

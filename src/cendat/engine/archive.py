@@ -46,6 +46,7 @@ import secrets
 import shutil
 import stat
 import sys
+import threading
 from array import array
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +63,7 @@ from cendat.contracts import (
     Query,
     QueryError,
     QueryFileError,
+    RunStateError,
 )
 from cendat.contracts.errors import describe_value
 from cendat.contracts.ids import FRAGMENT_ID_RE
@@ -255,7 +257,11 @@ def _set_entry(i: int, rows_set: StoredSet, payload: Optional[dict], data_file: 
 def estimate_archive_bytes(result: StoredResult) -> int:
     """The size an archive of ``result`` would take, before anything is
     written: data files exactly, the manifest closely."""
-    result._check_open()
+    with result._reading():  # a concurrent close cannot release the rows mid-way
+        return _estimate(result)
+
+
+def _estimate(result: StoredResult) -> int:
     total = 0
     sets = []
     files = []
@@ -305,7 +311,11 @@ class _HashingFile:
 def save_result(result: StoredResult, folder: Any, *, overwrite: bool = False) -> ArchiveInfo:
     """Write ``result`` to ``folder`` (see the module docstring). An existing
     folder raises ``QueryError`` (``file.exists``) unless ``overwrite``."""
-    result._check_open()
+    with result._reading():  # a concurrent close cannot release the rows mid-way
+        return _save(result, folder, overwrite)
+
+
+def _save(result: StoredResult, folder: Any, overwrite: bool) -> ArchiveInfo:
     target = Path(os.fspath(folder)).absolute()
     parent = target.parent
     if not parent.is_dir():
@@ -488,6 +498,7 @@ class MappedFiles:
         self._maps: dict = {}
         self._views: list = []
         self._count = 0
+        self._lock = threading.Lock()
         self.closed = False
 
     def add(self, name: str, path: Path, size: int) -> memoryview:
@@ -514,17 +525,23 @@ class MappedFiles:
         return cast
 
     def acquire(self) -> None:
-        self._count += 1
+        with self._lock:
+            if self.closed:
+                raise RunStateError(Issue(code="run.bad_state", message="The files of this archive have been closed."))
+            self._count += 1
 
     def release(self) -> None:
-        self._count -= 1
-        if self._count <= 0:
+        with self._lock:
+            self._count -= 1
+            last = self._count <= 0
+        if last:
             self.close()
 
     def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
         for v in reversed(self._views):
             v.release()
         self._views.clear()

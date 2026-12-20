@@ -150,7 +150,13 @@ class Gate:
         remove = cancel.on_cancel(wake.set) if cancel is not None else (lambda: None)
         self._entered.set()
         try:
-            wake.wait(timeout)
+            # The flag is also read directly: a cancel whose callbacks are
+            # delayed (another callback blocks) still ends the wait.
+            waited = 0.0
+            while not wake.wait(0.05) and waited < timeout:
+                waited += 0.05
+                if cancel is not None and cancel.cancelled:
+                    break
         finally:
             remove()
             with self._lock:

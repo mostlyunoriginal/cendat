@@ -35,8 +35,16 @@ class Engine(abc.ABC):
     * :meth:`start` returns a :class:`~cendat.engine.Run` at once. It raises
       only for a malformed query, settings out of range, a missing key or a
       closed engine; everything found later ends the run ``FAILED``.
-    * :meth:`retry` starts a new run from a result's query and ledger.
+    * :meth:`retry` starts a new run from a result's query and ledger. It
+      takes a lease on the result's rows before it returns
+      (:func:`cendat.engine.store.lease_result`) and holds it until the new
+      run ends, so the caller may close the result meanwhile; a result that
+      offers no lease is refused (``retry.incompatible``).
     * :meth:`close` cancels the engine's runs and releases what it holds.
+
+    Every started run reaches exactly one terminal state, whatever goes
+    wrong inside the engine: ``FAILED`` before any data request was sent,
+    else a result with everything that arrived.
     """
 
     @property
@@ -83,11 +91,22 @@ class Engine(abc.ABC):
 
     @abc.abstractmethod
     def close(self, timeout: float = 5.0) -> tuple:
-        """Cancel the engine's runs, wait up to ``timeout`` seconds for every
-        thread the engine started (run threads and event delivery threads,
-        of runs that already ended too), and release what it holds. Returns
-        the names of the threads still alive when the timeout passed (they
-        are daemon threads); empty when every one has ended."""
+        """Cancel the engine's runs and previews, wait up to ``timeout``
+        seconds for every thread the engine started (run threads and event
+        delivery threads, of runs that already ended too) and every
+        :meth:`plan` call in progress, and release what it holds, credentials
+        included.
+
+        The deadline is fixed before anything else; cancel callbacks never
+        consume it. The calling thread is never waited for, so an event
+        callback may close the engine. Returns the names of what it gave up
+        on when the timeout passed: threads still alive (they are daemon
+        threads) and ``cendat-plan-<run id>`` for a :meth:`plan` call still
+        in progress; empty when everything has ended. Safe to repeat. After
+        it, :meth:`start`, :meth:`plan`, :meth:`retry` and
+        :meth:`set_credential` raise ``RunStateError`` (``run.bad_state``),
+        and a :meth:`plan` call it interrupted raises the same instead of
+        returning a plan."""
 
     def __enter__(self) -> "Engine":
         return self

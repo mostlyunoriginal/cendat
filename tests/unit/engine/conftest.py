@@ -1,7 +1,8 @@
 """Fixtures for the engine tests.
 
-Every test here is checked for threads it leaves running: a run thread or a
-delivery thread still alive shortly after the test is a failure.
+Every test here is checked for threads it leaves running: a run thread, a
+delivery thread or a cancel-callback thread still alive shortly after the
+test is a failure.
 """
 
 import threading
@@ -29,7 +30,7 @@ def harness():
 
 
 def _ours(thread):
-    return thread.name.startswith(("cendat-run-", "cendat-events-"))
+    return thread.name.startswith(("cendat-run-", "cendat-events-", "cendat-cancel-"))
 
 
 @pytest.fixture(autouse=True)

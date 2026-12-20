@@ -214,7 +214,10 @@ def test_a_callback_that_raises_is_logged_once_and_switched_off_after_ten(caplog
     assert d.failures == 10 and not d.active
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(errors) == 1 and errors[0].exc_info is not None
+    # The traceback is in the message, already redacted: never as exc_info,
+    # which a handler would format from the raw exception.
+    assert len(errors) == 1 and errors[0].exc_info is None
+    assert "Traceback" in errors[0].getMessage() and "RuntimeError: boom" in errors[0].getMessage()
     assert len(warnings) == 1 and "switched off" in warnings[0].getMessage()
     d.emit(attempt())  # harmless once switched off
 
@@ -257,3 +260,188 @@ def test_emit_takes_events_only():
     d = EventDispatcher(RUN, None)
     with pytest.raises(TypeError):
         d.emit("not an event")
+
+
+# --------------------------------------------------------------------------
+# Robust delivery, order and time
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("exc", [SystemExit(2), KeyboardInterrupt(), GeneratorExit(), ValueError("x")], ids=lambda e: type(e).__name__)
+def test_a_callback_raising_any_base_exception_never_stops_delivery(exc):
+    calls = []
+
+    def cb(e):
+        calls.append(e)
+        if len(calls) == 1:
+            raise exc
+
+    d = EventDispatcher(RUN, cb)
+    d.emit(attempt(1))
+    d.emit(attempt(2))
+    d.emit(finished())
+    assert d.join(5)
+    assert len(calls) == 3 and d.failures == 1 and d.stop_reason == "finished" and d.stopped
+
+
+def test_a_failure_inside_logging_never_stops_delivery():
+    class Raising(logging.Filter):
+        def filter(self, record):
+            raise RuntimeError("logging is broken")
+
+    log = logging.getLogger("cendat.engine")
+    f = Raising()
+    log.addFilter(f)
+    try:
+        calls = []
+
+        def bad(e):
+            calls.append(e)
+            raise RuntimeError("boom")
+
+        d = EventDispatcher(RUN, bad, failure_limit=2)
+        for n in range(1, 4):
+            d.emit(attempt(n))
+        d.emit(finished())
+        assert d.join(5)
+    finally:
+        log.removeFilter(f)
+    assert len(calls) == 2 and d.stop_reason == "switched_off" and not d.active
+
+
+def test_a_callback_exception_carrying_the_key_is_logged_redacted(caplog):
+    from cendat.engine import Credential
+
+    key = "AbCdEf0123456789AbCdEf0123456789"
+
+    def bad(e):
+        raise RuntimeError(f"oops {key} and {key.lower()}")
+
+    d = EventDispatcher(RUN, bad, redact=Credential(key).redact)
+    with caplog.at_level(logging.DEBUG, logger="cendat"):
+        d.emit(attempt())
+        d.emit(finished())
+        assert d.join(5)
+    text = "\n".join(r.getMessage() for r in caplog.records) + caplog.text
+    assert "[redacted]" in text and key.lower() not in text.lower()
+
+
+def test_callers_can_tell_why_delivery_stopped():
+    d = EventDispatcher(RUN, None)
+    assert d.stopped and d.stop_reason == "no_callback"
+    d = EventDispatcher(RUN, lambda e: None)
+    assert not d.stopped and d.stop_reason is None
+    d.emit(finished())
+    assert d.join(5) and d.stopped and d.stop_reason == "finished"
+    d = EventDispatcher(RUN, lambda e: None)
+    d.close()
+    assert d.join(5) and d.stop_reason == "closed"
+    d = EventDispatcher(RUN, lambda e: None, start=False)
+    d.emit(attempt())
+    d.close()
+    assert d.join(0) and d.stopped and d.stop_reason == "closed"
+    d.start()  # too late: nothing is delivered and no thread starts
+    assert not d.thread.is_alive()
+    cb = Gated()
+    d = EventDispatcher(RUN, cb)
+    d.emit(attempt(1))
+    assert cb.entered.wait(5)
+    d.emit(attempt(2))
+    d.shutdown("error")
+    cb.release.set()
+    assert d.join(5) and d.stop_reason == "error" and len(cb.events) == 1
+
+
+def test_at_never_decreases_across_delivered_events():
+    cb = Gated()
+    d = EventDispatcher(RUN, cb)
+    d.emit(ev(RunStarted, query_digest="sha256:00"))
+    assert cb.entered.wait(5)
+    d.emit(AttemptFinished(run_id=RUN, seq=1, at=5.0, work_id="w000001", attempt=1, outcome="ok"))
+    d.emit(AttemptFinished(run_id=RUN, seq=1, at=3.0, work_id="w000002", attempt=1, outcome="ok"))
+    d.emit(RunFinished(run_id=RUN, seq=1, at=4.0, state=RunState.COMPLETED, complete=True))
+    cb.release.set()
+    assert d.join(5)
+    ats = [e.at for e in cb.events]
+    assert ats == sorted(ats) and ats[-3:] == [5.0, 5.0, 5.0]
+
+
+def test_a_coalesced_event_takes_the_place_of_its_latest_emission():
+    cb = Gated()
+    d = EventDispatcher(RUN, cb)
+    d.emit(ev(RunStarted, query_digest="sha256:00"))
+    assert cb.entered.wait(5)
+    d.emit(Progress(run_id=RUN, seq=1, at=1.0, done=1, total=9, estimated=False))
+    d.emit(AttemptFinished(run_id=RUN, seq=1, at=2.0, work_id="w000001", attempt=1, outcome="ok"))
+    d.emit(Progress(run_id=RUN, seq=1, at=3.0, done=2, total=9, estimated=False))
+    d.emit(ev(ThrottleChanged, limit=4, reason="429"))
+    d.emit(finished())
+    cb.release.set()
+    assert d.join(5)
+    names = [type(e).__name__ for e in cb.events]
+    assert names == ["RunStarted", "AttemptFinished", "Progress", "ThrottleChanged", "RunFinished"]
+    assert [e.done for e in cb.events if isinstance(e, Progress)] == [2]
+    ats = [e.at for e in cb.events]
+    assert ats == sorted(ats)
+
+
+def test_a_paced_progress_never_holds_back_later_events():
+    now = [0.0]
+    got = []
+    delivered = threading.Event()
+
+    def cb(e):
+        got.append(e)
+        delivered.set()
+
+    d = EventDispatcher(RUN, cb, progress_interval=10.0, pace_clock=lambda: now[0])
+    d.emit(progress(1))
+    assert delivered.wait(5)
+    delivered.clear()
+    d.emit(progress(2))
+    d.emit(attempt(1))
+    assert delivered.wait(5)
+    deadline = time.monotonic() + 5
+    while not any(isinstance(e, AttemptFinished) for e in got) and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert [type(e).__name__ for e in got] == ["Progress", "AttemptFinished"]  # the progress is set aside
+    d.emit(progress(3))  # replaces what is set aside
+    d.emit(finished())
+    assert d.join(5)
+    assert [getattr(e, "done", type(e).__name__) for e in got] == [1, "AttemptFinished", 3, "RunFinished"]
+
+
+def test_capacity_bounds_only_droppable_events():
+    cb = Gated()
+    d = EventDispatcher(RUN, cb, capacity=2, notice_cap=3)
+    d.emit(ev(RunStarted, query_digest="sha256:00"))
+    assert cb.entered.wait(5)
+    for _ in range(5):
+        d.emit(ev(PhaseChanged, phase="executing"))
+    for n in range(1, 6):
+        d.emit(attempt(n))
+    for k in range(3):
+        d.emit(ev(Notice, issue=Issue(code="scope.code_returned_nothing", message=f"n{k}")))
+    d.emit(progress(1))
+    d.emit(finished())
+    cb.release.set()
+    assert d.join(5)
+    names = [type(e).__name__ for e in cb.events]
+    assert names.count("PhaseChanged") == 5 and names.count("Notice") == 3 and names.count("Progress") == 1
+    assert names.count("AttemptFinished") == 0  # the queue already held more than capacity
+    assert sum(e.count for e in cb.events if isinstance(e, EventsDropped)) == 5
+
+
+def test_superseded_coalesced_slots_do_not_pile_up():
+    cb = Gated()
+    d = EventDispatcher(RUN, cb)
+    d.emit(ev(RunStarted, query_digest="sha256:00"))
+    assert cb.entered.wait(5)
+    for k in range(5_000):
+        d.emit(progress(k % 100))
+        d.emit(ev(ThrottleChanged, limit=1 + k % 8, reason="429"))
+    assert len(d._queue) < 200
+    d.emit(finished())
+    cb.release.set()
+    assert d.join(5)
+    assert [type(e).__name__ for e in cb.events][-3:] == ["Progress", "ThrottleChanged", "RunFinished"]

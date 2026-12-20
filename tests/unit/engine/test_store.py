@@ -237,7 +237,7 @@ def test_effective_types_fall_back_to_text_and_say_how_many_cells():
 # --------------------------------------------------------------------------
 
 
-def result_of(sets, complete=True):
+def result_of(sets, complete=True, holders=()):
     intents = tuple(Intent(id=f"i{i + 1:04d}", target=i, clauses=(0,)) for i in range(len(sets)))
     parts = tuple(
         PartitionCoverage(partition=Partition(id=f"p{i + 1:06d}", target=i, clauses=(0,), path=(), codes=ALL),
@@ -255,7 +255,7 @@ def result_of(sets, complete=True):
         q = Query(targets=tuple(s.target for s in sets), scope=q.scope)
     return StoredResult(run_id="r-00000000000000aa", parent_run_id=None, query=q, plan_digest="sha256:00",
                         catalog_generation=1, started_at=now, finished_at=now, sets=tuple(sets),
-                        coverage=Coverage(intents=intents, partitions=parts, work=supporting_work(parts)))
+                        coverage=Coverage(intents=intents, partitions=parts, work=supporting_work(parts)), holders=holders)
 
 
 def other_set():
@@ -393,5 +393,178 @@ def test_a_closed_result_refuses_to_read_rows():
     assert r.closed
     r.close()
     for call in (lambda: r[0].page(0, 1), lambda: r.view(), lambda: r.save("/nowhere"), lambda: r.estimate_archive_bytes()):
+        with pytest.raises(RunStateError):
+            call()
+
+
+# --------------------------------------------------------------------------
+# Long integers
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text,is_int,value",
+    [
+        ("9" * 5000, False, None),
+        ("-" + "9" * 5000, False, None),
+        ("0" * 5000 + "7", True, 7),
+        ("+" + "0" * 5000 + "9223372036854775807", True, 2**63 - 1),
+        ("-" + "0" * 5000 + "9223372036854775808", True, -(2**63)),
+        ("0" * 5000 + "9223372036854775808", False, None),
+        ("0" * 5000, True, 0),
+        ("-" + "0" * 30, True, 0),
+        ("1" + "0" * 19, False, None),
+    ],
+    ids=["5000-digits", "negative-5000-digits", "zeros-then-7", "zeros-then-max", "zeros-then-min", "zeros-then-over",
+         "all-zeros", "negative-zeros", "20-digits"],
+)
+def test_integer_checks_never_depend_on_unbounded_conversion(text, is_int, value):
+    assert parses_int(text) is is_int
+    if is_int:
+        assert convert([text, None], "int") == [value, None]
+    col = encode_column([text] * 3 + [str(i) for i in range(300)])
+    assert col.cells(0, 1) == [text]  # raw text is kept exactly
+
+
+def test_a_declared_integer_measure_with_a_5000_digit_cell_falls_back_to_text():
+    huge = "9" * 5000
+    seg = Segment.from_rows([(huge, "0.5", "C", "0500000US10001", "C", "10", "001"), *rows("10", 2, start=2)], range(7),
+                            partition="p000001", work="w000001")
+    columns, fallbacks = effective_columns(COLUMNS, [seg])
+    assert columns[0].effective_type == "string" and fallbacks == (("POP", 1),)
+    long_zero = Segment.from_rows([("0" * 5000 + "12", "0.5", "C", "0500000US10001", "C", "10", "001")], range(7),
+                                  partition="p000001", work="w000001")
+    columns, fallbacks = effective_columns(COLUMNS, [long_zero])
+    assert columns[0].effective_type == "int" and fallbacks == ()
+    s = StoredSet(target=TARGET, columns=columns, segments=[long_zero])
+    assert s.column(0, typed=True) == (12,) and s.column(0) == ("0" * 5000 + "12",)
+
+
+# --------------------------------------------------------------------------
+# Reads, close and leases
+# --------------------------------------------------------------------------
+
+
+class Holder:
+    """Counts acquire and release, like the files of a loaded archive."""
+
+    def __init__(self):
+        self.count = 0
+        self.closed = False
+
+    def acquire(self):
+        self.count += 1
+
+    def release(self):
+        self.count -= 1
+        if self.count <= 0:
+            self.closed = True
+
+
+class BlockingColumn:
+    """A column whose reads wait at a gate, to hold a read in progress."""
+
+    kind = "text"
+
+    def __init__(self, inner):
+        import threading
+
+        self.inner = inner
+        self.entered = threading.Event()
+        self.release = threading.Event()
+
+    def __len__(self):
+        return len(self.inner)
+
+    def cells(self, a, b):
+        self.entered.set()
+        assert self.release.wait(10)
+        return self.inner.cells(a, b)
+
+    def type_errors(self, kind):
+        return 0
+
+
+def test_a_close_during_a_read_waits_for_the_read_before_releasing_storage():
+    import threading
+
+    base = Segment.from_rows(rows("10", 3), range(7), partition="p000001", work="w000001")
+    blocking = BlockingColumn(base.columns[0])
+    seg = Segment((blocking,) + base.columns[1:], 3, "p000001", "w000001")
+    holder = Holder()
+    r = result_of([make_set(segs=[seg])], holders=(holder,))
+    got = []
+    reader = threading.Thread(target=lambda: got.append(r[0].page(0, 3)))
+    reader.start()
+    assert blocking.entered.wait(5)
+    r.close()  # returns at once, for its caller
+    assert r.closed and not holder.closed
+    with pytest.raises(RunStateError):
+        r[0].column(1)
+    blocking.release.set()
+    reader.join(5)
+    assert len(got) == 1 and len(got[0]) == 3
+    assert holder.closed and r.holders == ()
+
+
+def test_a_lease_keeps_storage_valid_after_close_until_it_is_released():
+    from cendat.engine.store import ResultLease, lease_result
+
+    f_seg = Segment.from_rows([("9", "10", "001")], range(3), partition="p000001", work="w000003")
+    cols = (Column(index=0, name="B"), Column(index=1, name="state", role="geography"), Column(index=2, name="county", role="geography"))
+    frag = StoredFragment("w000003", "p000001", cols, f_seg)
+    s = StoredSet(target=TARGET, columns=COLUMNS, segments=make_set().segments, fragments=(frag,))
+    holder = Holder()
+    r = result_of([s], holders=(holder,))
+    lease = lease_result(r)
+    assert isinstance(lease, ResultLease) and lease.active and "active=True" in repr(lease) and lease.run_id == r.run_id
+    r.close()
+    assert not holder.closed
+    with pytest.raises(RunStateError):
+        r[0].page(0, 1)
+    with pytest.raises(RunStateError):
+        r[0].fragments[0].page(0, 1)
+    with pytest.raises(RunStateError):
+        lease_result(r)  # a closed result cannot be leased again
+    assert lease.segments_of("p000002")[0].n_rows == 4 and lease.columns(0) == COLUMNS
+    (held,) = lease.fragments()
+    assert lease.fragment_rows(held) == (["B", "state", "county"], [("9", "10", "001")])
+    assert lease.features(0) is None and lease.holders == (holder,)
+    lease.release()
+    lease.release()
+    assert holder.closed and not lease.active
+    with pytest.raises(RunStateError):
+        lease.segments_of("p000001")
+
+
+def test_a_result_that_offers_no_lease_is_refused_for_retry():
+    from cendat.engine.store import lease_result
+
+    class Imitation:
+        pass
+
+    with pytest.raises(RunStateError) as info:
+        lease_result(Imitation())
+    assert info.value.codes == ("retry.incompatible",)
+
+
+def test_a_shared_fragment_is_read_under_each_results_own_guard():
+    f_seg = Segment.from_rows([("9", "10", "001")], range(3), partition="p000001", work="w000003")
+    cols = (Column(index=0, name="B"), Column(index=1, name="state", role="geography"), Column(index=2, name="county", role="geography"))
+    frag = StoredFragment("w000003", "p000001", cols, f_seg)
+    parent = result_of([StoredSet(target=TARGET, columns=COLUMNS, segments=make_set().segments, fragments=(frag,))])
+    child = result_of([StoredSet(target=TARGET, columns=COLUMNS, segments=make_set().segments, fragments=parent[0].fragments)])
+    assert child[0].fragments[0] is not parent[0].fragments[0] and child[0].fragments[0].segment is f_seg
+    parent.close()
+    with pytest.raises(RunStateError):
+        parent[0].fragments[0].cells("B")
+    assert child[0].fragments[0].page(0, 1).rows == (("9", "10", "001"),)
+
+
+def test_saving_and_estimating_are_reads_too():
+    r = result_of([make_set()])
+    assert r.estimate_archive_bytes() > 0 and r.retained_bytes > 0
+    r.close()
+    for call in (lambda: r.retained_bytes, lambda: r.estimate_archive_bytes(), lambda: r.save("/nowhere")):
         with pytest.raises(RunStateError):
             call()

@@ -152,3 +152,172 @@ def test_the_virtual_clock_moves_only_when_told_or_slept_on():
     t = CancelToken()
     t.cancel()
     assert clock.sleep(5, t) is True and clock.monotonic() == 3.5
+
+
+# --------------------------------------------------------------------------
+# Encoded forms, redaction, and what the object protocol can reach
+# --------------------------------------------------------------------------
+
+
+def _percent(text, which=None, upper=True):
+    """``text`` with the characters at positions ``which`` (all when None)
+    percent-encoded."""
+    out = []
+    for i, ch in enumerate(text):
+        if which is None or i in which:
+            code = f"{ord(ch):02X}" if upper else f"{ord(ch):02x}"
+            out.append("%" + code)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        _percent(KEY),
+        _percent(KEY, upper=False),
+        _percent(KEY.lower()),
+        _percent(KEY.upper(), upper=False),
+        _percent(KEY, which={0, 3, 7, 31}),
+        _percent(KEY, which=set(range(0, 32, 2)), upper=False),
+        "".join(f"\\u{ord(c):04x}" for c in KEY),
+        "".join(f"\\u{ord(c):04X}" if i % 2 else c for i, c in enumerate(KEY)),
+        KEY.swapcase(),
+    ],
+    ids=["all-upper-hex", "all-lower-hex", "lower-key", "upper-key-lower-hex", "some", "every-other", "json", "json-mixed", "swapcase"],
+)
+def test_the_key_is_found_and_redacted_in_every_encoded_form(form):
+    c = Credential(KEY)
+    text = f"before {form} after"
+    assert c.occurs_in(text) and c.occurs_in(text.encode("ascii")) and c.occurs_in(memoryview(text.encode("ascii")))
+    out = c.redact(text)
+    assert out == "before [redacted] after"
+    assert not c.occurs_in(out)
+
+
+def test_a_near_miss_is_not_a_match_and_redaction_is_linear_on_large_text():
+    import time
+
+    c = Credential(KEY)
+    near = KEY[:-1] + ("0" if KEY[-1] != "0" else "1")
+    assert not c.occurs_in(near) and c.redact(near) == near
+    big = (KEY[:-1] + "%") * 60_000 + KEY  # every position almost matches
+    start = time.monotonic()
+    out = c.redact(big)
+    assert out.endswith("[redacted]") and out.count("[redacted]") == 1
+    assert time.monotonic() - start < 10.0  # linear: well under a second in practice
+
+
+def test_a_credential_cannot_be_re_initialised_or_subclassed():
+    c = Credential(KEY)
+    with pytest.raises(TypeError):
+        c.__init__("Z" * 20)
+    assert c.reveal() == KEY
+    with pytest.raises(CredentialError):
+        c.__init__("short")
+    assert c.reveal() == KEY
+    with pytest.raises(TypeError):
+        class Mine(Credential):  # noqa: F841
+            pass
+    blank = object.__new__(Credential)
+    with pytest.raises(TypeError):
+        blank.reveal()
+
+
+def test_no_part_of_the_object_protocol_hands_out_the_value():
+    c = Credential(KEY)
+    state = object.__getstate__(c)
+    assert KEY not in repr(state)
+    for call in (lambda: c.__reduce_ex__(2), lambda: object.__reduce_ex__(c, 2), lambda: object.__reduce_ex__(c, 0),
+                 lambda: copy.copy(c), lambda: c.__setstate__({}), lambda: vars(c)):
+        try:
+            got = call()
+        except TypeError:
+            continue
+        assert KEY not in repr(got)
+    for name in Credential.__slots__ + ("_Credential__key", "key", "_key", "__dict__"):
+        try:
+            got = getattr(c, name)
+        except AttributeError:
+            continue
+        assert KEY not in repr(got)
+    assert KEY not in repr(dir(c))
+    assert KEY not in f"{c.__class__!r} {c!s} {c!r:>50}"
+
+
+def test_same_as_compares_values_without_revealing_them():
+    a, b, other = Credential(KEY), Credential(KEY), Credential(KEY.lower())
+    assert a.same_as(b) and b.same_as(a) and a.same_as(a)
+    assert not a.same_as(other) and not a.same_as(KEY) and not a.same_as(None)
+    assert a != b  # equality stays identity
+
+
+def test_a_fingerprint_recognises_the_same_key_without_holding_it():
+    import hmac
+
+    salt = b"s" * 32
+    a, b, other = Credential(KEY), Credential(KEY), Credential(KEY.lower())
+    assert hmac.compare_digest(a.fingerprint(salt), b.fingerprint(salt))
+    assert not hmac.compare_digest(a.fingerprint(salt), other.fingerprint(salt))
+    assert a.fingerprint(salt) != a.fingerprint(b"t" * 32)
+    assert KEY.encode() not in a.fingerprint(salt)
+    with pytest.raises(ValueError):
+        a.fingerprint(b"short")
+
+
+def test_a_redactor_redacts_against_every_credential_it_holds():
+    from cendat.engine.credential import Redactor
+    from cendat.contracts import Issue
+
+    other_key = "Q" * 20
+    r = Redactor()
+    one, two = Credential(KEY), Credential(other_key)
+    release_one = r.hold(one)
+    release_one_again = r.hold(one)
+    release_two = r.hold(two)
+    assert r.hold(None)() is None and r.count == 2
+    text = f"{KEY} and {_percent(other_key)}"
+    assert r.redact(text) == "[redacted] and [redacted]" and r.occurs_in(text)
+    issue = Issue(code="engine.internal", message=f"bad {KEY}", value=KEY)
+    clean = r.redact_issue(issue)
+    assert KEY not in clean.message and KEY not in clean.value
+    plain = Issue(code="engine.internal", message="nothing secret")
+    assert r.redact_issue(plain) is plain
+    release_one()
+    release_one()  # a release is used once
+    assert r.count == 2
+    release_one_again()
+    release_two()
+    assert r.count == 0 and r.redact(text) == text and r.redact(None) is None
+    r.hold(one)
+    r.clear()
+    assert r.count == 0
+    with pytest.raises(TypeError):
+        r.hold(KEY)
+
+
+def test_a_cancel_callback_that_raises_anything_never_stops_the_others_or_the_flag():
+    t = CancelToken()
+    calls = []
+
+    def leave():
+        raise SystemExit(3)
+
+    t.on_cancel(leave)
+    t.on_cancel(lambda: calls.append("after"))
+    with pytest.raises(SystemExit):
+        t.cancel()
+    assert t.cancelled and calls == ["after"]
+
+
+def test_cancel_deferred_sets_the_flag_before_any_callback_runs():
+    t = CancelToken()
+    seen = []
+    t.on_cancel(lambda: seen.append(t.cancelled))
+    run = t.cancel_deferred()
+    assert t.cancelled and seen == []
+    run()
+    run()
+    assert seen == [True]
+    assert t.cancel_deferred()() is None

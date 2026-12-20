@@ -25,13 +25,46 @@ cancellation at every checkpoint, and retry of an incomplete result into a
 new result that shares the rows its parent had settled.
 
 Every request it would have sent is logged in :attr:`ReferenceEngine.sent`.
+
+**Lifecycle.** One engine lock orders launches, previews and ``close()``. A
+run is registered and its threads (run and event delivery) are started while
+the lock is held, so ``close()`` sees either no trace of a launch or a launch
+whose threads have started; a launch that finds the engine closed starts
+nothing. A preview (:meth:`ReferenceEngine.plan`) registers itself the same
+way, with a cancel token of its own that ``close()`` cancels; a plan
+finished after ``close()`` is refused. ``close()`` fixes its deadline first,
+sets every cancel flag at once, runs their callbacks on a helper thread so a
+blocking callback cannot consume the timeout, then waits for every run
+thread, preview and delivery thread except the calling one.
+
+**Run threads.** A run thread always reaches exactly one terminal state.
+Before execution, any error ends the run ``FAILED``. Once execution has
+begun, an error interrupting the work marks the work in hand as failed with
+kind ``exception`` and the rest ``not_attempted``, and the result is built
+from what arrived; a result that cannot be assembled is assembled again with
+every measure read as text, and, failing that, as an empty result whose
+targets are unresolved with ``exception``. Whatever still fails ends the run
+through :meth:`cendat.engine.RunControl.abort`.
+
+**The key.** Each run holds its credential in the engine's
+:class:`~cendat.engine.credential.Redactor` until its thread ends; every text
+the engine logs, or stores in a failure or a notice, is redacted against the
+credentials in use. A reply that contains the run's key is refused as the
+production transport refuses it: the work fails with ``credential_echo``,
+is not retried, and nothing of the reply is kept. Whether a retry's key was
+replaced is decided by comparing keyed fingerprints, so the engine keeps no
+old credential once the runs that used it have ended, nor after ``close()``.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import hmac
 import logging
+import secrets
 import threading
-from collections import deque
+import traceback
+from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
 from typing import Any, Optional, Sequence
 
@@ -76,15 +109,17 @@ from cendat.contracts.scope_merge import merge_scope
 from cendat.engine import ledger as L
 from cendat.engine.base import Engine, check_settings, check_what
 from cendat.engine.clock import Clock, VirtualClock
-from cendat.engine.credential import CancelToken, Credential
+from cendat.engine.credential import CancelToken, Credential, Redactor
 from cendat.engine.dispatch import EventDispatcher
 from cendat.engine.run import Run, RunControl
 from cendat.engine.store import (
+    ResultLease,
     Segment,
     StoredFragment,
     StoredResult,
     StoredSet,
     effective_columns,
+    lease_result,
 )
 
 from . import planner as P
@@ -111,6 +146,8 @@ logger = logging.getLogger("cendat.testing")
 
 MAX_SUBDIVIDE_DEPTH = 3
 MAX_RETRY_WAIT = 120.0
+#: How many finished runs' key fingerprints are remembered for retries.
+FINGERPRINTS_KEPT = 1024
 API_ORIGIN = "https://api.census.gov"
 TIGER_URL = "https://tigerweb.geo.census.gov/arcgis/rest/services"
 
@@ -256,9 +293,13 @@ class ReferenceEngine(Engine):
         self._lock = threading.Lock()
         self._closed = False
         self._runs: dict = {}
+        self._previews: dict = {}  # planning calls in progress, by run id
         self._threads: list = []  # every thread started, until it has ended
         self._plans: list = []
-        self._run_credentials: dict = {}
+        self._redactor = Redactor()
+        self._release_current = self._redactor.hold(credential)
+        self._salt = secrets.token_bytes(32)
+        self._fingerprints: OrderedDict = OrderedDict()  # run id -> key fingerprint (or None)
         self._in_flight = threading.BoundedSemaphore(settings.max_in_flight)
         self._dispatcher_options = dict(dispatcher_options or {})
         self.sent: list = []
@@ -281,11 +322,47 @@ class ReferenceEngine(Engine):
         if credential is not None and not isinstance(credential, Credential):
             raise TypeError("credential is a Credential or None")
         with self._lock:
+            if self._closed:
+                raise _closed_engine()
+            self._release_current()
             self._credential = credential
+            self._release_current = self._redactor.hold(credential)
+
+    @property
+    def redactor(self) -> Redactor:
+        """The credentials in use, for redacting text."""
+        return self._redactor
 
     def _check_open(self) -> None:
         if self._closed:
-            raise RunStateError(_issue("run.bad_state", "This engine has been closed."))
+            raise _closed_engine()
+
+    def _fingerprint(self, credential: Optional[Credential]) -> Optional[bytes]:
+        return None if credential is None else credential.fingerprint(self._salt)
+
+    def _key_replaced(self, run_id: str, credential: Optional[Credential]) -> bool:
+        """Whether ``credential`` differs from the key the run ``run_id``
+        used, by value; a run this engine does not remember counts as
+        replaced."""
+        with self._lock:
+            if run_id not in self._fingerprints:
+                return True
+            earlier = self._fingerprints[run_id]
+        now = self._fingerprint(credential)
+        if earlier is None or now is None:
+            return earlier is not now
+        return not hmac.compare_digest(earlier, now)
+
+    def _log_internal(self, message: str, exc: BaseException) -> None:
+        """Log an internal error with its traceback, redacted."""
+        try:
+            text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        except BaseException:  # noqa: BLE001
+            text = type(exc).__name__
+        try:
+            logger.error("%s\n%s", self._redactor.redact(message), self._redactor.redact(text))
+        except BaseException:  # noqa: BLE001 - logging never breaks a run
+            pass
 
     def _snapshot_credential(self) -> Optional[Credential]:
         with self._lock:
@@ -314,20 +391,43 @@ class ReferenceEngine(Engine):
         credential = self._snapshot_credential()
         case = self._case(query)
         run_id = new_run_id()
-        dispatcher = EventDispatcher(run_id, on_event, **self._dispatcher_options)
+        options = dict(self._dispatcher_options)
+        options.setdefault("redact", self._redactor.redact)
+        dispatcher = EventDispatcher(run_id, on_event, start=False, **options)
         emitter = _Emitter(run_id, dispatcher, self._clock)
+        preview = _Preview(run_id, CancelToken(), dispatcher)
+        unlink = cancel.on_cancel(preview.token.cancel) if cancel is not None else (lambda: None)
+        release_credential = lambda: None  # noqa: E731
+        with self._lock:
+            if self._closed:
+                unlink()
+                raise _closed_engine()
+            self._previews[run_id] = preview
+            release_credential = self._redactor.hold(credential)
+            # Delivery may outlive the call: what it logs stays redacted.
+            dispatcher.when_stopped(self._redactor.hold(credential))
+            dispatcher.start()
+            if dispatcher.thread is not None:
+                self._threads.append(dispatcher.thread)
         try:
             from cendat.contracts import PhaseChanged, PlanReady, RunStarted
 
             emitter.emit(RunStarted, query_digest=query.digest())
             emitter.emit(PhaseChanged, phase="resolving")
-            ctx = _Context(self, run_id, case, settings, credential, cancel or CancelToken(), emitter)
+            ctx = _Context(self, run_id, case, settings, credential, preview.token, emitter)
             try:
                 resolution = ctx.resolve()
             except _CancelledBeforePlan:
+                if self._closed:  # cancelled by close()
+                    raise _closed_engine() from None
                 raise OperationCancelled(_issue("operation.cancelled", "Planning was cancelled.")) from None
             emitter.emit(PhaseChanged, phase="planning")
             plan = ctx.initial_plan(resolution)
+            with self._lock:
+                if self._closed:  # a plan finished after close() is never returned
+                    raise _closed_engine()
+                self._plans.append((plan, resolution))
+                del self._plans[:-64]
             emitter.emit(
                 PlanReady,
                 intents=len(plan.intents),
@@ -337,13 +437,13 @@ class ReferenceEngine(Engine):
                 warnings=plan.warnings,
             )
         finally:
+            unlink()
+            release_credential()
             dispatcher.close()
-            if not dispatcher.join(5.0):
-                with self._lock:
-                    self._threads.append(dispatcher.thread)
-        with self._lock:
-            self._plans.append((plan, resolution))
-            del self._plans[:-64]
+            dispatcher.join(5.0)
+            with self._lock:
+                self._previews.pop(run_id, None)
+            preview.done.set()
         return plan
 
     def start(self, what: Any, *, settings: RunSettings = RunSettings(), on_event: Any = None) -> Run:
@@ -385,17 +485,22 @@ class ReferenceEngine(Engine):
                 )
             )
         credential = self._snapshot_credential()
-        with self._lock:
-            earlier = self._run_credentials.get(result.run_id, "unknown")
-        key_replaced = earlier == "unknown" or earlier is not credential
-        needs = None
-        if result.plan_digest is not None:
-            needs = L.retry_needs(result.coverage, which, key_replaced=key_replaced)
-        return self._launch(result.query, settings, on_event, credential, parent=result, needs=needs)
+        key_replaced = self._key_replaced(result.run_id, credential)
+        # The lease keeps the parent's rows valid from here until the retry
+        # ends, whatever the caller does with the parent meanwhile.
+        lease = lease_result(result)
+        try:
+            needs = None
+            if result.plan_digest is not None:
+                needs = L.retry_needs(result.coverage, which, key_replaced=key_replaced)
+            return self._launch(result.query, settings, on_event, credential, parent=result, needs=needs, lease=lease)
+        except BaseException:
+            lease.release()
+            raise
 
     def _launch(self, query: Any, settings: RunSettings, on_event: Any, credential: Optional[Credential], *,
                 plan: Optional[Plan] = None, resolution: Optional[_Resolution] = None, parent: Any = None,
-                needs: Any = None) -> Run:
+                needs: Any = None, lease: Optional[ResultLease] = None) -> Run:
         control = RunControl(
             new_run_id(),
             query,
@@ -404,37 +509,88 @@ class ReferenceEngine(Engine):
             retry=self.retry,
             parent_run_id=None if parent is None else parent.run_id,
             dispatcher_options=self._dispatcher_options,
+            redact=self._redactor.redact,
+            start_events=False,
         )
-        driver = _Driver(self, control, query, settings, credential, plan=plan, resolution=resolution, parent=parent, needs=needs)
+        driver = _Driver(self, control, query, settings, credential, plan=plan, resolution=resolution, parent=parent,
+                         needs=needs, lease=lease)
         thread = threading.Thread(target=driver.run, name=f"cendat-run-{control.run_id}", daemon=True)
+        # Registration and the start of both threads are one step under the
+        # engine lock: close() never sees a registered thread that has not
+        # started, and a launch that finds the engine closed starts nothing.
         with self._lock:
             if self._closed:
-                raise RunStateError(_issue("run.bad_state", "This engine has been closed."))
+                control.dispatcher.close()
+                raise _closed_engine()
             for run_id in [k for k, (c, t) in self._runs.items() if c.state.terminal and not t.is_alive()]:
                 del self._runs[run_id]
             self._threads = [t for t in self._threads if t.is_alive()]
+            driver.release_credential = self._redactor.hold(credential)
+            # Delivery may outlive the run thread: what it logs stays redacted.
+            control.dispatcher.when_stopped(self._redactor.hold(credential))
+            self._fingerprints[control.run_id] = self._fingerprint(credential)
+            while len(self._fingerprints) > FINGERPRINTS_KEPT:
+                self._fingerprints.popitem(last=False)
+            self._runs[control.run_id] = (control, thread)
+            try:
+                control.start_events()
+                thread.start()
+            except BaseException:
+                del self._runs[control.run_id]
+                driver.release_credential()
+                control.dispatcher.close()
+                raise
             self._threads.append(thread)
             if control.dispatcher.thread is not None:
                 self._threads.append(control.dispatcher.thread)
-            self._runs[control.run_id] = (control, thread)
-            self._run_credentials[control.run_id] = credential
-        thread.start()
         return control.run
 
     def close(self, timeout: float = 5.0) -> tuple:
+        """Cancel every run and preview, and wait up to ``timeout`` seconds
+        (a deadline fixed before anything else) for every thread the engine
+        started and every preview in progress. Returns the names of what it
+        gave up on: threads still alive, and ``cendat-plan-<run id>`` for a
+        preview still in progress. The calling thread is never waited for or
+        reported, so a callback may close the engine. Safe to repeat; after
+        it, ``start``, ``plan``, ``retry`` and ``set_credential`` raise
+        ``RunStateError``."""
+        clock = Clock()
+        deadline = clock.monotonic() + max(0.0, float(timeout))
         with self._lock:
             self._closed = True
             runs = list(self._runs.values())
+            previews = list(self._previews.values())
             threads = list(self._threads)
-        for control, _thread in runs:
-            control.cancel_token.cancel()
-        clock = Clock()
-        deadline = clock.monotonic() + timeout
+            self._release_current()
+            self._release_current = lambda: None
+            self._credential = None
+            self._fingerprints.clear()
+            self._plans.clear()
+        # Every flag is set at once; the callbacks run on a helper thread, so
+        # one that blocks cannot consume the timeout.
+        pending = [control.cancel_token.cancel_deferred() for control, _ in runs]
+        pending += [p.token.cancel_deferred() for p in previews]
+        helper = threading.Thread(target=_run_all, args=(pending,), name="cendat-cancel-callbacks", daemon=True)
+        helper.start()
+        me = threading.current_thread()
+
+        def remaining() -> float:
+            return max(0.0, deadline - clock.monotonic())
+
         # Run threads first: a run that ends emits RunFinished, which ends
         # its delivery thread once the callback has had it.
-        for thread in sorted(threads, key=lambda t: not t.name.startswith("cendat-run-")):
-            thread.join(max(0.0, deadline - clock.monotonic()))
-        left = tuple(t.name for t in threads if t.is_alive())
+        ordered = sorted(threads, key=lambda t: not t.name.startswith("cendat-run-"))
+        for thread in ordered:
+            if thread is not me and thread.name.startswith("cendat-run-"):
+                thread.join(remaining())
+        waited = [p for p in previews if p.dispatcher.thread is not me]
+        for p in waited:
+            p.done.wait(remaining())
+        for thread in ordered + [helper]:
+            if thread is not me:
+                thread.join(remaining())
+        left = tuple(t.name for t in ordered + [helper] if t is not me and t.is_alive())
+        left += tuple(f"cendat-plan-{p.run_id}" for p in waited if not p.done.is_set())
         if left:
             logger.warning("cendat: the engine closed but gave up waiting for %d thread(s): %s", len(left), ", ".join(left))
         return left
@@ -448,6 +604,31 @@ class ReferenceEngine(Engine):
     def _log(self, entry: SentRequest) -> None:
         with self._lock:
             self.sent.append(entry)
+
+
+class _Preview:
+    """A planning call in progress: its cancel token (cancelled by close()),
+    its event delivery, and whether it has returned."""
+
+    __slots__ = ("run_id", "token", "dispatcher", "done")
+
+    def __init__(self, run_id: str, token: CancelToken, dispatcher: EventDispatcher) -> None:
+        self.run_id = run_id
+        self.token = token
+        self.dispatcher = dispatcher
+        self.done = threading.Event()
+
+
+def _closed_engine() -> RunStateError:
+    return RunStateError(_issue("run.bad_state", "This engine has been closed."))
+
+
+def _run_all(functions: list) -> None:
+    for function in functions:
+        try:
+            function()
+        except BaseException:  # noqa: BLE001 - one cancel callback never stops the others
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -471,6 +652,27 @@ class _Context:
 
     def emit(self, cls: type, **fields: Any) -> None:
         self.emitter.emit(cls, **fields)
+
+    def redact(self, text: Any) -> Any:
+        """``text`` redacted against the credentials in use."""
+        return self.engine._redactor.redact(text)
+
+    def echoed(self, *texts: Any) -> bool:
+        """Whether the run's key is in any of ``texts`` (strings, or
+        sequences of rows of strings), in any form the transport looks for."""
+        if self.credential is None:
+            return False
+        parts: list = []
+        for t in texts:
+            if isinstance(t, str):
+                parts.append(t)
+            elif t is not None:
+                for item in t:
+                    if isinstance(item, str):
+                        parts.append(item)
+                    elif item is not None:
+                        parts.extend(c for c in item if isinstance(c, str))
+        return self.credential.occurs_in("\x00".join(parts))
 
     def checkpoint(self) -> None:
         if self.cancel.cancelled:
@@ -686,14 +888,19 @@ class _Context:
             status, outcome, started = self.send(ws, "lookup", target_index, path, None, request=ws.work.request)
         except _Cancelled:
             ws.state = "cancelled"
-            ws.failure = _failure(ws, "cancelled", "The run was cancelled during this lookup.")
+            ws.failure = _failure(ws, "cancelled", "The run was cancelled during this lookup.", redact=self.redact)
             return ws
         if status != "ok":
             ws.state = "failed"
             ws.failure = _failure(ws, "lookup_failed", f"The lookup failed: {getattr(outcome, 'kind', 'error')}.",
-                                  status=getattr(outcome, "status", None), retryable=True)
+                                  status=getattr(outcome, "status", None), retryable=True, redact=self.redact)
             return ws
         universe = self.case.universes[target_index]
+        if isinstance(outcome, Rows) and self.echoed(outcome.header, outcome.rows):
+            self.attempt(ws, "fatal", status=200, kind="credential_echo", started=started)
+            ws.state = "failed"
+            ws.failure = _failure(ws, "credential_echo", "The reply contained the API key; it was refused.", redact=self.redact)
+            return ws
         if isinstance(outcome, Empty):
             codes = []
         elif isinstance(outcome, Rows):
@@ -744,7 +951,11 @@ def _intents(query: Any) -> tuple:
     return intents_for(query)
 
 
-def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = None, retryable: bool = False) -> FailureRecord:
+def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = None, retryable: bool = False,
+             redact: Any = None) -> FailureRecord:
+    """The failure of a work item; its text redacted with ``redact``."""
+    if redact is not None:
+        reason = redact(reason)
     w = ws.work
     request = w.request
     url = None
@@ -777,11 +988,16 @@ def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = 
 
 
 class _Driver:
-    """Runs one run on its own thread, start to finish."""
+    """Runs one run on its own thread, start to finish.
+
+    :meth:`run` is the whole body of the thread. Whatever happens in it, the
+    run reaches exactly one terminal state before the thread ends (see the
+    module docstring); the lease on a retried parent is released, and the
+    run's credential dropped from the engine's redactor, on every path."""
 
     def __init__(self, engine: ReferenceEngine, control: RunControl, query: Any, settings: RunSettings,
                  credential: Optional[Credential], *, plan: Optional[Plan], resolution: Optional[_Resolution],
-                 parent: Any, needs: Any) -> None:
+                 parent: Any, needs: Any, lease: Optional[ResultLease] = None) -> None:
         self.engine = engine
         self.control = control
         self.query = query
@@ -791,10 +1007,25 @@ class _Driver:
         self.resolution = resolution
         self.parent = parent
         self.needs = needs
+        self.lease = lease
+        self.release_credential: Any = lambda: None
         self.started_at = engine.clock.now()
         self.ctx: Optional[_Context] = None
 
     def run(self) -> None:
+        try:
+            try:
+                self._body()
+            except BaseException as exc:  # noqa: BLE001 - a run never dies without a terminal state
+                self._last_resort(exc)
+        finally:
+            self._release_lease()
+            try:
+                self.release_credential()
+            except BaseException:  # noqa: BLE001
+                pass
+
+    def _body(self) -> None:
         control = self.control
         try:
             control.begin(self.query.digest())
@@ -807,10 +1038,46 @@ class _Driver:
         except _CancelledBeforePlan as stop:
             self._finish_cancelled_before_plan(stop)
         except CendatError as error:
-            self._finish_failed(error)
-        except Exception as exc:  # noqa: BLE001 - a run never dies without a terminal state
-            logger.exception("cendat: run %s stopped by an internal error", control.run_id)
-            self._finish_failed(CendatError(_issue("engine.internal", f"An internal error stopped the run before any data request: {type(exc).__name__}.")))
+            if control.state == RunState.EXECUTING or control.state.terminal:
+                raise
+            control.finish(RunState.FAILED, error=error)
+        except Exception as exc:  # noqa: BLE001 - refused before any data request
+            if control.state == RunState.EXECUTING or control.state.terminal:
+                raise
+            self.engine._log_internal(f"cendat: run {control.run_id} stopped by an internal error", exc)
+            control.finish(RunState.FAILED, error=_internal_error(exc))
+
+    def _last_resort(self, exc: BaseException) -> None:
+        """End the run, whatever state it is in and whatever else fails."""
+        control = self.control
+        try:
+            if not control.state.terminal:
+                self.engine._log_internal(f"cendat: run {control.run_id} stopped by an internal error", exc)
+        except BaseException:  # noqa: BLE001
+            pass
+        control.abort(_internal_error(exc))
+
+    def _release_lease(self) -> None:
+        if self.lease is not None:
+            try:
+                self.lease.release()
+            except BaseException:  # noqa: BLE001
+                pass
+
+    def _publish(self, state: RunState, result: Any) -> None:
+        """Reach the terminal state with ``result``. The lease on a parent ends
+        first (the result holds its own claim on the rows it shares), so a
+        caller who sees the run ended may close the parent at once."""
+        self._release_lease()
+        try:
+            self.control.finish(state, result=result)
+        except BaseException:
+            if not self.control.state.terminal:
+                try:
+                    result.close()
+                except BaseException:  # noqa: BLE001
+                    pass
+            raise
 
     # -- fresh runs ----------------------------------------------------------
 
@@ -843,19 +1110,19 @@ class _Driver:
 
     def _run_retry(self, case: Case) -> None:
         control = self.control
-        parent, needs = self.parent, self.needs
+        parent, needs, lease = self.parent, self.needs, self.lease
         carried = L.carry_settled(parent.coverage)
         intents = tuple(parent.coverage.intents)
-        columns = tuple(s.columns if s.columns is not None else case.columns[i] for i, s in enumerate(parent.sets))
-        segments = {pid: list(parent.segments_of(pid)) for pid in carried.settled}
+        columns = tuple(lease.columns(i) if lease.columns(i) is not None else case.columns[i] for i in range(len(parent.sets)))
+        segments = {pid: list(lease.segments_of(pid)) for pid in carried.settled}
         fragments: dict = {}
-        for s in parent.sets:
-            for f in s.fragments:
-                fragments.setdefault(f.partition, []).append(f)
+        for f in lease.fragments():
+            fragments.setdefault(f.partition, []).append(f)
         features: dict = {}
-        for i, s in enumerate(parent.sets):
-            if s.geometry is not None:
-                features[i] = {f.geoid: f for f in s.geometry.features()}
+        for i in range(len(parent.sets)):
+            held = lease.features(i)
+            if held is not None:
+                features[i] = held
         notices = []
         for pid, reason in needs.left:
             notices.append(_issue("retry.not_retryable", f"Partition {pid} is left as it is: trying again cannot change '{reason}'."))
@@ -932,7 +1199,7 @@ class _Driver:
             fragments=fragments,
             features=features,
             notices=notices,
-            holders=parent.holders,
+            holders=lease.holders,
         )
         self._execute(execution)
 
@@ -952,21 +1219,36 @@ class _Driver:
     # -- endings -------------------------------------------------------------
 
     def _execute(self, execution: "_Execution") -> None:
+        """Execute, then assemble and publish. Once ``EXECUTING``, nothing
+        that goes wrong is raised out of here before a result is published,
+        unless not even an empty result can be built."""
         control = self.control
         control.advance(RunState.EXECUTING)
-        control.phase("executing")
-        execution.run()
-        control.phase("finishing")
-        result, state = execution.assemble(self.started_at, self.engine.clock.now())
-        control.finish(state, result=result, summary=result.coverage.summary())
+        try:
+            control.phase("executing")
+            execution.run()
+            control.phase("finishing")
+        except BaseException as exc:  # noqa: BLE001 - keep what arrived
+            execution.interrupt(exc)
+        result, state = self._assemble(execution)
+        self._publish(state, result)
 
-    def _finish_failed(self, error: CendatError) -> None:
-        control = self.control
-        if control.state.terminal:
-            return
-        if control.state == RunState.EXECUTING:  # pragma: no cover - execution never raises
-            raise error
-        control.finish(RunState.FAILED, error=error)
+    def _assemble(self, execution: "_Execution") -> tuple:
+        """The result and its state: assembled normally; else again with
+        every measure read as text; else as an empty result whose targets
+        are unresolved with ``exception``."""
+        now = self.engine.clock.now
+        try:
+            return execution.assemble(self.started_at, now())
+        except BaseException as exc:  # noqa: BLE001
+            self.engine._log_internal(f"cendat: run {self.control.run_id} could not assemble its result; "
+                                      "assembling it again with every measure as text", exc)
+        try:
+            return execution.assemble(self.started_at, now(), safe=True)
+        except BaseException as exc:  # noqa: BLE001
+            self.engine._log_internal(f"cendat: run {self.control.run_id} could not assemble its result; "
+                                      "publishing an empty result", exc)
+        return execution.placeholder(self.started_at, now()), RunState.INCOMPLETE
 
     def _finish_cancelled_before_plan(self, stop: _CancelledBeforePlan) -> None:
         """A result for a run cancelled before its plan was fixed: a set per
@@ -981,9 +1263,9 @@ class _Driver:
             partitions = list(partitions)
             plan_free = _Execution(self, plan=None, intents=intents, columns=columns, partitions=partitions,
                                    prior=prior, segments=segments, fragments=fragments, features=features,
-                                   notices=notices, holders=self.parent.holders)
+                                   notices=notices, holders=self.lease.holders)
             result, _ = plan_free.assemble(self.started_at, self.engine.clock.now(), digest=None)
-            control.finish(RunState.CANCELLED, result=result, summary=result.coverage.summary())
+            self._publish(RunState.CANCELLED, result)
             return
         intents = _intents(query)
         partitions = []
@@ -999,13 +1281,19 @@ class _Driver:
             if ws.state is None:
                 ws.state = "cancelled"
             if ws.state in UNRESOLVED_WORK_STATES and ws.failure is None:
-                ws.failure = _failure(ws, ws.state, "The run was cancelled.")
+                ws.failure = _failure(ws, ws.state, "The run was cancelled.", redact=self.ctx.redact)
             prior.append(ws.record())
         columns = tuple(case.columns[i] if stop.columns_known else None for i in range(len(query.targets)))
         execution = _Execution(self, plan=None, intents=intents, columns=columns, partitions=partitions, prior=prior,
                                segments={}, fragments={}, features={}, notices=[])
         result, _ = execution.assemble(self.started_at, self.engine.clock.now(), digest=None, cancelled_lookups=True)
-        control.finish(RunState.CANCELLED, result=result, summary=result.coverage.summary())
+        self._publish(RunState.CANCELLED, result)
+
+
+def _internal_error(exc: BaseException) -> CendatError:
+    """The error of a run stopped by an internal error: the class of the
+    exception only, never its text."""
+    return CendatError(_issue("engine.internal", f"An internal error stopped the run: {type(exc).__name__}."))
 
 
 def _first_wildcard(p: Partition, names: Sequence[str]) -> Optional[tuple]:
@@ -1039,6 +1327,10 @@ class _Execution:
         self.driver = driver
         self.ctx = driver.ctx
         self.control = driver.control
+        self.lease = driver.lease
+        self.current: Optional[_WorkState] = None  # the work in hand
+        self.interrupted = False
+        self.quiet = False  # set when an event cannot be emitted while interrupted
         self.settings = driver.settings
         self.plan = plan
         self.query = driver.query
@@ -1094,10 +1386,23 @@ class _Execution:
     def _total(self) -> int:
         return len(self.states)
 
+    def _emit(self, cls: type, **fields: Any) -> None:
+        """Emit an event. While the run is being wound up after an internal
+        error, an event that cannot be emitted is skipped, and so are the
+        rest."""
+        if self.quiet:
+            return
+        try:
+            self.control.emit(cls, **fields)
+        except BaseException:
+            if not self.interrupted:
+                raise
+            self.quiet = True
+
     def _progress(self) -> None:
         estimated = any(ws.work.may_expand for ws in self.states.values() if not ws.finished)
-        self.control.emit(Progress, done=min(self.done, self._total()), total=self._total(), estimated=estimated,
-                          rows=self.rows_total, bytes=self.bytes_total, failures=self.failures)
+        self._emit(Progress, done=min(self.done, self._total()), total=self._total(), estimated=estimated,
+                   rows=self.rows_total, bytes=self.bytes_total, failures=self.failures)
 
     def _end(self, ws: _WorkState, state: str, *, kind: Optional[str] = None, reason: str = "", rows: Optional[int] = None,
              retryable: bool = False) -> None:
@@ -1105,15 +1410,17 @@ class _Execution:
         if rows is not None:
             ws.rows = rows
         if state in UNRESOLVED_WORK_STATES:
-            ws.failure = _failure(ws, kind or state, reason or f"The work ended {state}.", retryable=retryable)
+            ws.failure = _failure(ws, kind or state, reason or f"The work ended {state}.", retryable=retryable,
+                                  redact=self.ctx.redact)
             self.failures += 1
         self.done += 1
-        self.control.emit(WorkFinished, work_id=ws.work.id, state=state, rows=ws.rows)
+        self._emit(WorkFinished, work_id=ws.work.id, state=state, rows=ws.rows)
         self._progress()
 
     def _notice(self, issue: Issue) -> None:
+        issue = self.ctx.engine._redactor.redact_issue(issue)
         self.notices.append(issue)
-        self.control.emit(Notice, issue=issue)
+        self._emit(Notice, issue=issue)
 
     def _expansion_room(self, ws: _WorkState, kind: str, wanted: int) -> int:
         root = ws.work.id
@@ -1128,34 +1435,47 @@ class _Execution:
     # -- the loop ------------------------------------------------------------
 
     def run(self) -> None:
-        current: Optional[_WorkState] = None
+        """Do the work in plan order. A cancel ends what is unfinished as
+        cancelled; any other exception at all is an internal error
+        (:meth:`interrupt`)."""
         try:
             while self.queue:
-                current = self.queue.popleft()
-                if not current.finished:
-                    self._do(current)
-            current = None
+                self.current = self.queue.popleft()
+                if not self.current.finished:
+                    self._do(self.current)
+            self.current = None
             if self.geometry_queue:
                 self.control.phase("reconciling")
             while self.geometry_queue:
-                current = self.geometry_queue.popleft()
-                if not current.finished:
-                    self._geometry(current)
-            current = None
+                self.current = self.geometry_queue.popleft()
+                if not self.current.finished:
+                    self._geometry(self.current)
+            self.current = None
         except _Cancelled:
             self.cancelled = True
+            self.current = None
             for ws in self.states.values():
                 if not ws.finished:
                     self._end(ws, "cancelled", reason="The run was cancelled before this work finished.")
-        except _Internal as exc:
-            if current is not None and not current.finished:
-                current.attempts.append(
-                    Attempt(n=len(current.attempts) + 1, at=self.control.elapsed(), seconds=0.0, outcome="fatal", kind="exception")
-                )
-                self._end(current, "failed", kind="exception", reason=f"An internal error interrupted this work: {exc}.")
-            for ws in self.states.values():
-                if not ws.finished:
-                    self._end(ws, "not_attempted", reason="Not attempted: an internal error stopped the run.")
+        except BaseException as exc:  # noqa: BLE001 - keep what arrived
+            self.interrupt(exc)
+
+    def interrupt(self, exc: BaseException) -> None:
+        """Wind the work up after an internal error: the work in hand fails
+        with kind ``exception``, what was not started is ``not_attempted``,
+        and everything that arrived is kept."""
+        self.interrupted = True
+        if not isinstance(exc, _Internal):
+            self.ctx.engine._log_internal(f"cendat: run {self.control.run_id} interrupted by an internal error", exc)
+        current, self.current = self.current, None
+        if current is not None and not current.finished:
+            current.attempts.append(
+                Attempt(n=len(current.attempts) + 1, at=self.control.elapsed(), seconds=0.0, outcome="fatal", kind="exception")
+            )
+            self._end(current, "failed", kind="exception", reason=f"An internal error interrupted this work: {_describe(exc)}.")
+        for ws in self.states.values():
+            if not ws.finished:
+                self._end(ws, "not_attempted", reason="Not attempted: an internal error stopped the run.")
 
     def _budget_work(self, ws: _WorkState) -> bool:
         if self.sends >= self.settings.budgets.work:
@@ -1192,6 +1512,10 @@ class _Execution:
             self._subdivide(ws, p)
             return
         header, rows, http = self._answer(ws, p, outcome)
+        if self.ctx.echoed(header, rows):
+            self.ctx.attempt(ws, "fatal", status=http, kind="credential_echo", started=started)
+            self._end(ws, "failed", kind="credential_echo", reason="The reply contained the API key; it was refused.")
+            return
         if not rows:
             self.ctx.attempt(ws, "empty", status=http, rows=0, nbytes=0, started=started)
             self._end(ws, "empty", rows=0)
@@ -1334,7 +1658,7 @@ class _Execution:
                     self._end(cws, "limit_exceeded", reason="The planned limit on work added at run time was reached.")
         ws.children = [c.work.id for c in added]
         ws.rows = len(rows)
-        self.control.emit(WorkAdded, parent=w.id, work=tuple(ws.children))
+        self._emit(WorkAdded, parent=w.id, work=tuple(ws.children))
         self._end(ws, "expanded", rows=len(rows))
         for cws in reversed(added):
             if not cws.finished:
@@ -1370,7 +1694,7 @@ class _Execution:
             )
             added.append(self._add(cw))
         ws.children = [c.work.id for c in added]
-        self.control.emit(WorkAdded, parent=w.id, work=tuple(ws.children))
+        self._emit(WorkAdded, parent=w.id, work=tuple(ws.children))
         self._end(ws, "expanded")
         for cws in reversed(added):
             self.queue.appendleft(cws)
@@ -1389,8 +1713,9 @@ class _Execution:
         failed = [d for d in deps if d.state not in ("answered", "empty")]
         kept = [f for f in self.fragments.get(p.id, []) if f.id in w.fragments]
         for f in kept:
-            page = f.page(0, f.n_rows)
-            replies.append((f.work_id, [c.name for c in f.columns], [tuple(r) for r in page.rows]))
+            # Fragments a re-join names are the parent's: read under the lease.
+            names, rows = self.lease.fragment_rows(f) if self.lease is not None else f._contents()
+            replies.append((f.work_id, names, rows))
         if failed:
             self._keep_fragments(p, replies)
             self._end(ws, "cancelled" if any(d.state == "cancelled" for d in failed) else "not_attempted",
@@ -1445,6 +1770,10 @@ class _Execution:
             f = self.ctx.case.feature(p.target, g)
             if f is not None and g not in self.ctx.case.conflicting:
                 found[g] = f
+        if self.ctx.echoed([f.geojson for f in found.values()], list(found)):
+            self.ctx.attempt(ws, "fatal", status=200, kind="credential_echo", started=started)
+            self._end(ws, "failed", kind="credential_echo", reason="The reply contained the API key; it was refused.")
+            return
         held = self.features.setdefault(p.target, {})
         if len(set(held) | set(found)) > self.settings.budgets.features:
             self.ctx.attempt(ws, "ok", status=200, rows=len(found), started=started)
@@ -1495,31 +1824,56 @@ class _Execution:
             facts[leaf.id] = L.GeometryFacts(rows_without=len(missing), missing_geoids=tuple(x for x in missing if x is not None))
         return facts
 
-    def assemble(self, started_at: Any, finished_at: Any, *, digest: Any = "plan", cancelled_lookups: bool = False) -> tuple:
+    def assemble(self, started_at: Any, finished_at: Any, *, digest: Any = "plan", cancelled_lookups: bool = False,
+                 safe: bool = False) -> tuple:
         """The result, checked against its ledger before it is published
-        (:func:`cendat.engine.ledger.rows_problems`). A leaf whose stored
-        rows disagree with the ledger ends unresolved with an ``exception``
-        failure naming the check, and its rows are not published."""
-        result = self._build(started_at, finished_at, digest, {})
-        problems = L.rows_problems(result)
-        if problems:
-            leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
-            broken: dict = {}
-            for pid, message in problems:
-                for pc in leaves if pid is None else [pc for pc in leaves if pc.id == pid]:
-                    if pc.data == "answered":
-                        broken.setdefault(pc.id, message)
-            logger.error("cendat: run %s stored rows that disagree with its ledger: %s", self.control.run_id,
-                         "; ".join(m for _, m in problems[:5]))
+        (:func:`cendat.engine.ledger.rows_problems`), and its state. A leaf
+        whose stored rows disagree with the ledger ends unresolved with an
+        ``exception`` failure naming the check, and its rows are not
+        published. ``safe``: every measure is read as text, without checking
+        its cells (for a second attempt after the first failed).
+
+        A result with every obligation met is ``COMPLETED`` even if a cancel
+        arrived: nothing was left to cancel."""
+        result = self._build(started_at, finished_at, digest, {}, safe)
+        try:
+            problems = L.rows_problems(result)
+            if problems:
+                leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
+                broken: dict = {}
+                for pid, message in problems:
+                    for pc in leaves if pid is None else [pc for pc in leaves if pc.id == pid]:
+                        if pc.data == "answered":
+                            broken.setdefault(pc.id, message)
+                logger.error("cendat: run %s stored rows that disagree with its ledger: %s", self.control.run_id,
+                             self.ctx.redact("; ".join(m for _, m in problems[:5])))
+                result.close()
+                result = self._build(started_at, finished_at, digest, broken, safe)
+        except BaseException:
             result.close()
-            result = self._build(started_at, finished_at, digest, broken)
-        if self.cancelled or cancelled_lookups or digest is None:
+            raise
+        if cancelled_lookups or digest is None:
             state = RunState.CANCELLED
+        elif result.coverage.complete:
+            state = RunState.COMPLETED
         else:
-            state = RunState.COMPLETED if result.coverage.complete else RunState.INCOMPLETE
+            state = RunState.CANCELLED if self.cancelled else RunState.INCOMPLETE
         return result, state
 
-    def _build(self, started_at: Any, finished_at: Any, digest: Any, broken: dict) -> Any:
+    def placeholder(self, started_at: Any, finished_at: Any) -> Any:
+        """The last resort when no result can be assembled: one unresolved
+        partition per target, with reason ``exception``, and nothing else."""
+        partitions = [
+            Partition(id=partition_id(i + 1), target=i, clauses=intent.clauses, path=(), codes=ALL, state="unresolved",
+                      reason=_issue(failure_code("exception"), "An internal error stopped the run; what it fetched could not be kept."))
+            for i, intent in enumerate(self.intents)
+        ]
+        empty = _Execution(self.driver, plan=None, intents=self.intents, columns=self.columns, partitions=partitions,
+                           prior=[], segments={}, fragments={}, features={}, notices=[])
+        result, _ = empty.assemble(started_at, finished_at, digest=None, safe=True)
+        return result
+
+    def _build(self, started_at: Any, finished_at: Any, digest: Any, broken: dict, safe: bool = False) -> Any:
         records = self._records()
         segments = {pid: segs for pid, segs in self.segments.items() if pid not in broken}
         rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
@@ -1533,7 +1887,11 @@ class _Execution:
             own = [pc for pc in leaves if pc.partition.target == i]
             segs = [s for pc in own for s in segments.get(pc.id, ())]
             columns = self.columns[i]
-            if columns is not None:
+            if columns is not None and safe:
+                columns = tuple(dataclasses.replace(c, effective_type="string") for c in columns)
+                if any(c.role == "measure" and c.declared_type in ("int", "float") for c in columns):
+                    notices.append(_issue("type.fallback_text", f"Every measure of set {i} is read as text: an internal error stopped the check of their cells."))
+            elif columns is not None:
                 columns, fallbacks = effective_columns(tuple(columns), segs)
                 for name, bad in fallbacks:
                     notices.append(_issue("type.fallback_text", f"Column {name} is read as text: {bad} cell(s) are not numbers.", value=name))
@@ -1550,7 +1908,9 @@ class _Execution:
             t = self.query.targets[p.target]
             extra[pid] = FailureRecord(stage="data", kind="exception", reason=f"The rows check against the ledger failed: {message}.",
                                        product=t.product, level=t.level)
-        failures = _failures(coverage, records, self.query, extra)
+        redactor = self.ctx.engine._redactor
+        failures = tuple(_redacted_failure(f, redactor) for f in _failures(coverage, records, self.query, extra))
+        notices = [redactor.redact_issue(n) for n in notices]
         plan_digest = None if digest is None or self.plan is None else self.plan.digest()
         return StoredResult(
             run_id=self.control.run_id,
@@ -1568,6 +1928,26 @@ class _Execution:
             capability_version=self.driver.engine._scenario.capability_version,
             holders=self.holders,
         )
+
+
+def _describe(exc: BaseException) -> str:
+    """Short text for an exception: the injected message of an internal
+    error, else the class and message. Redacted where it is stored."""
+    try:
+        if isinstance(exc, _Internal):
+            return str(exc)
+        text = str(exc)
+        return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+    except BaseException:  # noqa: BLE001 - an exception that cannot be shown
+        return type(exc).__name__
+
+
+def _redacted_failure(record: FailureRecord, redactor: Redactor) -> FailureRecord:
+    reason = redactor.redact(record.reason)
+    params = tuple((k, redactor.redact(v)) for k, v in record.params)
+    if reason == record.reason and params == tuple(record.params):
+        return record
+    return replace(record, reason=reason, params=params)
 
 
 def _check(header: Sequence[str], rows: list, w: Work, target: Any) -> Optional[tuple]:

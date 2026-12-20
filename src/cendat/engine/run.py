@@ -22,13 +22,33 @@ Every other change raises :class:`~cendat.contracts.RunStateError` with
 is reached exactly once.
 
 The engine drives the state through a :class:`RunControl`; front ends hold
-only the :class:`Run`. Both are safe to use from any thread. One condition
-variable guards the state; it is never held while an event is emitted or a
-callback runs.
+only the :class:`Run`. Both are safe to use from any thread.
+
+**Publication.** A change of state and the event that announces it
+(``PlanReady``, ``RunFinished``) are one step: the control serializes them
+under one lock, so concurrent control calls cannot interleave, suppress a
+required event or leave a terminal state without its ``RunFinished``.
+Waiters wake only once the event is queued. The event is built before the
+state changes; a ``RunFinished`` that cannot be built is replaced by a
+minimal one, and if even that cannot be queued the delivery is stopped
+(:attr:`EventDispatcher.stopped`), never the transition. No lock is held
+while a callback runs.
+
+**Outcome.** ``RunFinished.complete`` and its summary are read from the
+result itself. A run that ends with every obligation met is ``COMPLETED``
+even when a cancel arrived meanwhile (there was nothing left to cancel); a
+result with something unresolved is never ``COMPLETED``.
+
+**Errors.** A ``FAILED`` run keeps the class, issues (redacted) and plain
+attributes of its error, not the exception object: :meth:`Run.result`
+raises a fresh exception for each caller, so tracebacks never accumulate.
+:meth:`RunControl.abort` is the last resort of a run thread that could not
+finish normally: it cannot fail, and it always reaches a terminal state.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 from typing import Any, Callable, Optional
 
@@ -76,6 +96,37 @@ def _bad_state(message: str) -> RunStateError:
     return RunStateError(Issue(code="run.bad_state", message=message))
 
 
+def _identity(text: Any) -> Any:
+    return text
+
+
+class _ErrorInfo:
+    """What is kept of a run's error: its class, its issues and its plain
+    attributes. Never the exception object, its traceback or its context."""
+
+    __slots__ = ("cls", "issues", "state")
+
+    def __init__(self, error: CendatError, redact: Callable[[Any], Any]) -> None:
+        self.cls = type(error)
+        self.issues = tuple(_redact_issue(i, redact) for i in error.issues)
+        self.state = {k: v for k, v in vars(error).items() if k != "issues"}
+
+    def build(self) -> CendatError:
+        """A fresh exception, equal in class, issues and attributes."""
+        exc = self.cls.__new__(self.cls)
+        Exception.__init__(exc, self.issues)
+        exc.__dict__.update(self.state)
+        exc.issues = self.issues
+        return exc
+
+
+def _redact_issue(issue: Issue, redact: Callable[[Any], Any]) -> Issue:
+    message, value = redact(issue.message), redact(issue.value)
+    if message == issue.message and value == issue.value:
+        return issue
+    return dataclasses.replace(issue, message=message, value=value)
+
+
 class _Core:
     """The shared state of one run."""
 
@@ -88,10 +139,12 @@ class _Core:
         self.dispatcher = dispatcher
         self.cancel = cancel
         self.cond = threading.Condition(threading.Lock())
+        # Serializes every change of state with the event announcing it.
+        self.publish = threading.RLock()
         self.state = RunState.PENDING
         self.plan: Optional[Plan] = None
         self.result: Any = None
-        self.error: Optional[CendatError] = None
+        self.error: Optional[_ErrorInfo] = None
         self.started = clock.monotonic()
 
 
@@ -148,25 +201,53 @@ class Run:
             return core.plan
 
     def result(self, timeout: Optional[float] = None) -> Any:
-        """The result, once the run has ended. A ``FAILED`` run raises the
-        error that refused it; ``TimeoutError`` when ``timeout`` passes
-        first. Does not wait for the callback to receive ``RunFinished``."""
+        """The result, once the run has ended; ``TimeoutError`` when
+        ``timeout`` passes first. Does not wait for the callback to receive
+        ``RunFinished``.
+
+        A ``FAILED`` run raises the error that refused it, a fresh exception
+        for each call. So does an ``INCOMPLETE`` run whose engine could not
+        build even a partial result (an internal error, ``engine.internal``)."""
         core = self._core
         with core.cond:
             if not core.cond.wait_for(lambda: core.state.terminal, timeout):
                 raise TimeoutError(f"run {core.run_id} has not ended")
-            if core.state == RunState.FAILED:
-                raise core.error
-            return core.result
+            result, error = core.result, core.error
+        if result is None and error is not None:
+            raise error.build()
+        return result
 
     def retry(self, **kwargs: Any) -> "Run":
         """``engine.retry(self.result(), **kwargs)``."""
         return self._retry(self.result(), **kwargs)
 
 
+def _completeness(result: Any) -> Optional[bool]:
+    """``result.complete`` when the result says, else None."""
+    try:
+        complete = getattr(result, "complete", None)
+    except Exception:  # noqa: BLE001 - a result that cannot say
+        return None
+    return complete if isinstance(complete, bool) else None
+
+
+def _summary_of(result: Any, fallback: Any) -> Any:
+    try:
+        coverage = getattr(result, "coverage", None)
+        return fallback if coverage is None else coverage.summary()
+    except Exception:  # noqa: BLE001 - the summary is informative only
+        return fallback
+
+
 class RunControl:
     """The engine's side of a run: it moves the state, sets the plan and the
-    outcome, and emits events. Not for front ends."""
+    outcome, and emits events. Not for front ends.
+
+    ``redact`` rewrites text against the credentials in use; it is applied to
+    a failed run's issues and to what the dispatcher logs. With
+    ``start_events=False`` the delivery thread is started later, by
+    :meth:`start_events`, so that an engine can start it while it registers
+    the run."""
 
     def __init__(
         self,
@@ -179,8 +260,13 @@ class RunControl:
         parent_run_id: Optional[str] = None,
         cancel: Optional[CancelToken] = None,
         dispatcher_options: Optional[dict] = None,
+        redact: Optional[Callable[[Any], Any]] = None,
+        start_events: bool = True,
     ) -> None:
-        dispatcher = EventDispatcher(run_id, on_event, **(dispatcher_options or {}))
+        self._redact = redact or _identity
+        options = dict(dispatcher_options or {})
+        options.setdefault("redact", self._redact)
+        dispatcher = EventDispatcher(run_id, on_event, start=start_events, **options)
         self._core = _Core(run_id, query, parent_run_id, clock, dispatcher, cancel or CancelToken())
         self.run = Run(self._core, retry)
 
@@ -214,9 +300,23 @@ class RunControl:
         """Seconds since the run started, by the run's clock."""
         return max(0.0, self._core.clock.monotonic() - self._core.started)
 
+    def start_events(self) -> None:
+        """Start delivering events (when made with ``start_events=False``)."""
+        self._core.dispatcher.start()
+
     # -- changing state ------------------------------------------------------
 
-    def _move(self, new: RunState, **updates: Any) -> None:
+    def _queue(self, event: Any) -> None:
+        """Queue an event as part of a transition. A dispatcher that cannot
+        take it is stopped; the transition goes on."""
+        try:
+            self._core.dispatcher.emit(event)
+        except BaseException:  # noqa: BLE001 - delivery can stop; the run cannot
+            self._core.dispatcher.shutdown("error")
+
+    def _move(self, new: RunState, event: Any = None, **updates: Any) -> None:
+        """Change the state, set ``updates`` and queue ``event``, as one step.
+        Called with the publication lock held."""
         core = self._core
         with core.cond:
             if not legal_transition(core.state, new):
@@ -224,7 +324,16 @@ class RunControl:
             for name, value in updates.items():
                 setattr(core, name, value)
             core.state = new
+            if event is not None:
+                self._queue(event)
             core.cond.notify_all()
+
+    def _check(self, new: RunState) -> RunState:
+        core = self._core
+        current = core.state
+        if not legal_transition(current, new):
+            raise _bad_state(f"Run {core.run_id} cannot move from {current.name} to {new.name}.")
+        return current
 
     def begin(self, query_digest: str) -> None:
         """Emit ``RunStarted``."""
@@ -235,21 +344,24 @@ class RunControl:
         ``PLANNED``)."""
         if new in (RunState.PLANNED,) or new.terminal:
             raise _bad_state(f"Use planned() or finish() to move to {new.name}.")
-        self._move(new)
+        with self._core.publish:
+            self._move(new)
 
     def planned(self, plan: Plan) -> None:
-        """Fix the plan and move to ``PLANNED``; emit ``PlanReady``."""
+        """Fix the plan and move to ``PLANNED``, with ``PlanReady``."""
         if not isinstance(plan, Plan):
             raise TypeError("planned() takes a Plan")
-        self._move(RunState.PLANNED, plan=plan)
-        self.emit(
-            PlanReady,
-            intents=len(plan.intents),
-            work=len(plan.work),
-            requests_exact=plan.estimates.requests_exact,
-            requests_estimated=plan.estimates.requests_estimated,
-            warnings=tuple(plan.warnings),
-        )
+        with self._core.publish:
+            self._check(RunState.PLANNED)
+            event = self._event(
+                PlanReady,
+                intents=len(plan.intents),
+                work=len(plan.work),
+                requests_exact=plan.estimates.requests_exact,
+                requests_estimated=plan.estimates.requests_estimated,
+                warnings=tuple(plan.warnings),
+            )
+            self._move(RunState.PLANNED, event, plan=plan)
 
     def phase(self, name: str) -> None:
         if name not in PHASES:
@@ -257,10 +369,17 @@ class RunControl:
         self.emit(PhaseChanged, phase=name)
 
     def finish(self, state: RunState, *, result: Any = None, error: Optional[CendatError] = None,
-               summary: Any = None) -> None:
-        """Reach the terminal ``state``, exactly once, then emit
-        ``RunFinished``. A ``FAILED`` run carries ``error`` and no result;
-        every other terminal state carries ``result``."""
+               summary: Any = None) -> RunState:
+        """Reach a terminal state, exactly once, with ``RunFinished``; returns
+        the state reached. A ``FAILED`` run carries ``error`` and no result;
+        every other terminal state carries ``result``.
+
+        From ``EXECUTING`` the result decides between ``COMPLETED`` and the
+        rest: a complete result ends ``COMPLETED`` (also when ``state`` is
+        ``CANCELLED``: nothing was left to cancel), and an incomplete one is
+        never ``COMPLETED``. ``RunFinished`` carries the result's own
+        ``complete`` and coverage summary (``summary`` is used only for a
+        result without coverage)."""
         if not state.terminal:
             raise _bad_state(f"{state.name} is not a terminal state.")
         if state == RunState.FAILED:
@@ -268,20 +387,78 @@ class RunControl:
                 raise ValueError("a failed run has an error and no result")
         elif result is None or error is not None:
             raise ValueError("a run that did not fail has a result and no error")
-        self._move(state, result=result, error=error)
-        complete = bool(state == RunState.COMPLETED)
-        self.emit(
-            RunFinished,
-            state=state,
-            complete=complete,
-            summary=summary,
-            issues=tuple(error.issues) if error is not None else (),
-        )
+        with self._core.publish:
+            current = self._check(state)
+            complete = False
+            info = None
+            issues: tuple = ()
+            if state == RunState.FAILED:
+                info = _ErrorInfo(error, self._redact)
+                issues = info.issues
+                summary = None
+            else:
+                said = _completeness(result)
+                if current == RunState.EXECUTING and said is not None:
+                    if said:
+                        state = RunState.COMPLETED
+                    elif state == RunState.COMPLETED:
+                        state = RunState.INCOMPLETE
+                complete = state == RunState.COMPLETED if said is None else bool(said and state == RunState.COMPLETED)
+                summary = _summary_of(result, summary)
+            event = self._finished_event(state, complete, summary, issues)
+            self._move(state, event, result=result, error=info)
+        return state
+
+    def abort(self, error: CendatError) -> bool:
+        """The last resort of a run thread that cannot finish normally: reach
+        a terminal state now, whatever else fails. Before ``EXECUTING`` the
+        run ends ``FAILED`` with ``error``; from ``EXECUTING`` it ends
+        ``INCOMPLETE`` without a result, and ``result()`` raises ``error``.
+        Returns whether this call ended the run (False when it had already
+        ended)."""
+        core = self._core
+        try:
+            info = _ErrorInfo(error, self._redact)
+        except BaseException:  # noqa: BLE001
+            info = _ErrorInfo(CendatError(Issue(code="engine.internal", message="An internal error stopped the run.")), _identity)
+        with core.publish:
+            with core.cond:
+                current = core.state
+                if current.terminal:
+                    return False
+                state = RunState.FAILED if current in _FAILABLE else RunState.INCOMPLETE
+                core.state = state
+                core.result = None
+                core.error = info
+                try:
+                    event = self._finished_event(state, False, None, info.issues if state == RunState.FAILED else ())
+                    if event is not None:
+                        self._queue(event)
+                except BaseException:  # noqa: BLE001
+                    core.dispatcher.shutdown("error")
+                core.cond.notify_all()
+        return True
+
+    def _finished_event(self, state: RunState, complete: bool, summary: Any, issues: tuple) -> Any:
+        """``RunFinished``, or a minimal one when the full one cannot be
+        built, or None (the delivery is then stopped)."""
+        try:
+            return self._event(RunFinished, state=state, complete=complete, summary=summary, issues=issues)
+        except Exception:  # noqa: BLE001 - publication never fails for want of an event
+            pass
+        try:
+            return self._event(RunFinished, state=state, complete=state == RunState.COMPLETED, summary=None,
+                               issues=issues if state == RunState.FAILED else ())
+        except Exception:  # noqa: BLE001
+            self._core.dispatcher.shutdown("error")
+            return None
 
     # -- events --------------------------------------------------------------
+
+    def _event(self, cls: type, **fields: Any) -> Any:
+        return cls(run_id=self._core.run_id, seq=1, at=self.elapsed(), **fields)
 
     def emit(self, cls: type, **fields: Any) -> None:
         """Build an event of ``cls`` for this run and queue it. ``seq`` is set
         when it is delivered."""
-        event = cls(run_id=self._core.run_id, seq=1, at=self.elapsed(), **fields)
-        self._core.dispatcher.emit(event)
+        self._core.dispatcher.emit(self._event(cls, **fields))

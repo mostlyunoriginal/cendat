@@ -3,28 +3,46 @@
 One :class:`EventDispatcher` per run, with one delivery thread that calls the
 callback in order, never concurrently, and never from the thread that
 produced the event. Producers call :meth:`EventDispatcher.emit`, which never
-blocks on the callback: the queue is bounded, and what happens when it is
-full depends on how each event class is delivered (its ``delivery``):
+blocks on the callback. What happens to an event depends on how its class
+is delivered (its ``delivery``):
 
 * ``"always"``: always queued. These events are few per run by design.
-* ``"droppable"``: queued while the queue holds fewer than ``capacity``
-  events; otherwise dropped and counted.
-* ``"coalesced"``: only the latest of its class waits in the queue; a newer
-  one replaces it in place. ``Progress`` is also paced to at most one
-  delivery per ``progress_interval`` seconds, except that the latest is
-  always delivered before ``RunFinished``. A coalesced event is never lost
-  for want of room, so the last ``Progress`` delivered is exact.
+* ``"droppable"``: queued while fewer than ``capacity`` events are waiting;
+  otherwise dropped and counted.
+* ``"coalesced"``: at most one event of the class waits. A newer one
+  replaces it, and takes the place in the order of its own emission (the
+  end of the queue): a coalesced event is always delivered after every event
+  emitted before it, with the latest content. ``Progress`` is also paced to
+  at most one delivery per ``progress_interval`` seconds: one that is not
+  due yet is set aside while later events are delivered past it, then
+  delivered as soon as it is due, once nothing else is waiting, or before
+  ``RunFinished``, whichever comes first. A coalesced event is never lost for
+  want of room, so the last ``Progress`` delivered is exact.
 * ``"capped"``: the first ``notice_cap`` are queued; the rest are counted.
 
-Before the next event is delivered after any were dropped or counted, an
-``EventsDropped`` event says how many. ``seq`` is assigned at delivery, so the
-callback sees 1, 2, 3 ... without gaps.
+**What ``capacity`` bounds.** Only droppable events: one is queued only
+while fewer than ``capacity`` events are waiting. Events delivered always,
+the one waiting event of each coalesced class and the capped notices are
+queued regardless, so at most ``capacity`` + ``notice_cap`` + (one per
+coalesced class) + (the always-delivered events of the run, which an engine
+keeps few) events wait at once.
 
-``RunFinished`` is the last event delivered: anything emitted after it is
-ignored, and the delivery thread ends once it has delivered it. A callback
-that raises is logged (the first time with its traceback) and, after
-``failure_limit`` failures, switched off for the run. No lock is held while
-the callback runs.
+**Order and time.** Events are delivered in the order they were queued,
+except as stated above for coalesced and paced events. Before the next event
+after any were dropped or counted, an ``EventsDropped`` event says how many.
+``seq`` is assigned at delivery, so the callback sees 1, 2, 3 ... without
+gaps; ``at`` never decreases across delivered events (an event whose own
+``at`` is earlier than one already delivered is delivered with the later
+time).
+
+**The end.** ``RunFinished`` is the last event delivered: anything emitted
+after it is ignored, and the delivery thread ends once it has delivered it.
+A callback that raises anything, ``BaseException`` included, is logged (the
+first time with its traceback, redacted against the credentials in use)
+and, after ``failure_limit`` failures, switched off for the run; a failure
+inside logging itself is ignored. Whatever happens, the delivery thread ends
+with :attr:`stopped` set and :attr:`stop_reason` saying why, so a caller can
+tell that delivery has stopped. No lock is held while the callback runs.
 """
 
 from __future__ import annotations
@@ -33,6 +51,7 @@ import dataclasses
 import logging
 import threading
 import time
+import traceback
 from collections import deque
 from typing import Any, Callable, Optional
 
@@ -44,10 +63,42 @@ CAPACITY = 10_000
 NOTICE_CAP = 100
 FAILURE_LIMIT = 10
 PROGRESS_INTERVAL = 0.1
+#: Superseded coalesced slots are swept out of the queue once there are this
+#: many and more of them than live entries.
+_SWEEP = 64
+
+#: Why delivery stopped.
+STOP_REASONS = ("finished", "closed", "switched_off", "error", "no_callback")
+
+
+def _identity(text: Any) -> Any:
+    return text
+
+
+def _quietly(fn: Callable[[], None]) -> None:
+    try:
+        fn()
+    except BaseException:  # noqa: BLE001 - a stop callback never breaks delivery
+        pass
+
+
+class _Slot:
+    """The place of a coalesced event in the queue."""
+
+    __slots__ = ("cls", "live")
+
+    def __init__(self, cls: type) -> None:
+        self.cls = cls
+        self.live = True
 
 
 class EventDispatcher:
-    """Queues a run's events and delivers them on one thread of its own."""
+    """Queues a run's events and delivers them on one thread of its own.
+
+    With ``start=False`` the delivery thread is started by :meth:`start`
+    (events emitted before are queued); one that is never started delivers
+    nothing, and :meth:`join` returns at once. ``redact`` rewrites what is
+    logged about a failing callback."""
 
     def __init__(
         self,
@@ -60,6 +111,8 @@ class EventDispatcher:
         progress_interval: float = PROGRESS_INTERVAL,
         pace_clock: Callable[[], float] = time.monotonic,
         name: Optional[str] = None,
+        redact: Optional[Callable[[Any], Any]] = None,
+        start: bool = True,
     ) -> None:
         self.run_id = run_id
         self._callback = callback
@@ -68,29 +121,51 @@ class EventDispatcher:
         self._failure_limit = failure_limit
         self._interval = progress_interval
         self._pace = pace_clock
+        self._redact = redact or _identity
         self._cond = threading.Condition(threading.Lock())
         self._queue: deque = deque()
-        self._latest: dict = {}  # coalesced class -> latest event waiting
+        self._waiting = 0  # live entries in the queue
+        self._stale = 0  # superseded coalesced slots still in the queue
+        self._latest: dict = {}  # coalesced class -> (slot, latest event)
+        self._held: Optional[Event] = None  # a Progress set aside until due
         self._dropped = 0
         self._notices = 0
         self._finishing = False  # RunFinished (or close) has been queued
         self._closed = False  # nothing more will be queued
         self._seq = 0
+        self._last_at = 0.0
         self._failures = 0
         self._disabled = callback is None
         self._next_progress = 0.0
+        self._stopped = threading.Event()
+        self._stop_reason: Optional[str] = None
+        self._on_stop: list = []
+        self._started = False
         # Counters, readable at any time (approximate while the run goes on).
         self.emitted = 0
         self.delivered = 0
         self.dropped_total = 0
         self._thread: Optional[threading.Thread] = None
-        if callback is not None:
+        if callback is None:
+            self._stop_reason = "no_callback"
+            self._stopped.set()
+        else:
             self._thread = threading.Thread(
                 target=self._deliver_loop, name=name or f"cendat-events-{run_id}", daemon=True
             )
-            self._thread.start()
+            if start:
+                self.start()
 
     # -- producer side -----------------------------------------------------
+
+    def start(self) -> None:
+        """Start the delivery thread. Safe to repeat; nothing without a
+        callback, or once delivery has been stopped."""
+        with self._cond:
+            if self._thread is None or self._started or self._stopped.is_set():
+                return
+            self._started = True
+        self._thread.start()
 
     def emit(self, event: Event) -> None:
         """Queue ``event``. Never blocks on the callback."""
@@ -106,29 +181,47 @@ class EventDispatcher:
                 return
             delivery = event.delivery
             if isinstance(event, RunFinished):
-                self._queue.append(event)
+                self._append(event)
                 self._closed = self._finishing = True
             elif delivery == "always":
-                self._queue.append(event)
+                self._append(event)
             elif delivery == "coalesced":
-                cls = type(event)
-                if cls not in self._latest:
-                    self._queue.append(cls)
-                self._latest[cls] = event
+                self._coalesce(event)
             elif delivery == "capped":
                 if self._notices < self._notice_cap:
                     self._notices += 1
-                    self._queue.append(event)
+                    self._append(event)
                 else:
                     self._dropped += 1
                     self.dropped_total += 1
             else:  # droppable
-                if len(self._queue) < self._capacity:
-                    self._queue.append(event)
+                if self._waiting < self._capacity:
+                    self._append(event)
                 else:
                     self._dropped += 1
                     self.dropped_total += 1
             self._cond.notify()
+
+    def _append(self, item: Any) -> None:
+        self._queue.append(item)
+        self._waiting += 1
+
+    def _coalesce(self, event: Event) -> None:
+        cls = type(event)
+        if cls is Progress and self._held is not None:
+            self._held = event  # still set aside; only its content changes
+            return
+        previous = self._latest.get(cls)
+        if previous is not None:
+            previous[0].live = False
+            self._waiting -= 1
+            self._stale += 1
+        slot = _Slot(cls)
+        self._latest[cls] = (slot, event)
+        self._append(slot)
+        if self._stale >= _SWEEP and self._stale > self._waiting:
+            self._queue = deque(x for x in self._queue if not isinstance(x, _Slot) or x.live)
+            self._stale = 0
 
     def close(self) -> None:
         """Queue nothing more; deliver what is queued, then end the thread.
@@ -136,11 +229,53 @@ class EventDispatcher:
         with self._cond:
             self._closed = self._finishing = True
             self._cond.notify()
+            unstarted = not self._started
+        if unstarted:
+            self._stop("closed")
+
+    def shutdown(self, reason: str = "closed") -> None:
+        """Stop delivering at once: queued events are discarded."""
+        with self._cond:
+            self._disabled = self._closed = self._finishing = True
+            self._clear()
+            self._cond.notify()
+            unstarted = not self._started
+        self._stop(reason, force=unstarted)
+
+    def _stop(self, reason: str, *, force: bool = True) -> None:
+        with self._cond:
+            if self._stop_reason is None:
+                self._stop_reason = reason
+            if force:
+                self._disabled = self._closed = True
+                self._clear()
+                callbacks, self._on_stop = self._on_stop, []
+        if force:
+            self._stopped.set()
+            for fn in callbacks:
+                _quietly(fn)
+
+    def when_stopped(self, fn: Callable[[], None]) -> None:
+        """Call ``fn`` once delivery has stopped (at once if it has): for
+        what must outlive every event delivered, such as the credentials the
+        log of a failing callback is redacted against."""
+        with self._cond:
+            if not self._stopped.is_set():
+                self._on_stop.append(fn)
+                return
+        _quietly(fn)
+
+    def _clear(self) -> None:
+        self._queue.clear()
+        self._latest.clear()
+        self._held = None
+        self._waiting = self._stale = 0
 
     def join(self, timeout: Optional[float] = None) -> bool:
-        """Wait for the delivery thread to end. Returns whether it has."""
+        """Wait for the delivery thread to end. Returns whether it has (at
+        once when it was never started)."""
         thread = self._thread
-        if thread is None:
+        if thread is None or not self._started:
             return True
         thread.join(timeout)
         return not thread.is_alive()
@@ -156,10 +291,29 @@ class EventDispatcher:
         return not self._disabled
 
     @property
+    def stopped(self) -> bool:
+        """Whether delivery has ended: nothing more will reach the callback."""
+        return self._stopped.is_set()
+
+    @property
+    def stop_reason(self) -> Optional[str]:
+        """Why delivery ended (one of :data:`STOP_REASONS`), or None while it
+        goes on."""
+        return self._stop_reason
+
+    @property
     def failures(self) -> int:
         return self._failures
 
     # -- delivery side -----------------------------------------------------
+
+    def _due(self) -> bool:
+        return self._finishing or self._pace() >= self._next_progress
+
+    def _released(self) -> Event:
+        event, self._held = self._held, None
+        self._next_progress = self._pace() + self._interval
+        return event
 
     def _next(self) -> Any:
         """The next event to deliver, or None when the stream has ended.
@@ -167,38 +321,54 @@ class EventDispatcher:
         while True:
             if self._disabled:
                 return None
+            if self._held is not None and self._due():
+                return self._released()
             if self._queue:
-                head = self._queue[0]
-                if isinstance(head, type):
-                    if head is Progress and not self._finishing:
-                        wait = self._next_progress - self._pace()
-                        if wait > 0:
-                            self._cond.wait(wait)
+                item = self._queue.popleft()
+                if isinstance(item, _Slot):
+                    if not item.live:
+                        self._stale -= 1
+                        continue
+                    self._waiting -= 1
+                    _, event = self._latest.pop(item.cls)
+                    if item.cls is Progress:
+                        if not self._due():
+                            self._held = event  # later events go past it
                             continue
-                    self._queue.popleft()
-                    event = self._latest.pop(head)
-                    if head is Progress:
                         self._next_progress = self._pace() + self._interval
-                else:
-                    self._queue.popleft()
-                    event = head
-                return event
+                    return event
+                self._waiting -= 1
+                return item
+            if self._held is not None:
+                if self._closed:
+                    return self._released()
+                self._cond.wait(max(0.0, self._next_progress - self._pace()))
+                continue
             if self._closed:
                 return None
             self._cond.wait()
 
     def _stamp(self, event: Event) -> Event:
         self._seq += 1
-        return dataclasses.replace(event, seq=self._seq)
+        at = max(event.at, self._last_at)
+        self._last_at = at
+        return dataclasses.replace(event, seq=self._seq, at=at)
 
     def _deliver_loop(self) -> None:
+        reason = "error"
+        try:
+            reason = self._loop()
+        except BaseException:  # noqa: BLE001 - delivery ends; the run goes on
+            reason = "error"
+        finally:
+            self._stop(reason)
+
+    def _loop(self) -> str:
         while True:
             with self._cond:
                 event = self._next()
                 if event is None:
-                    self._disabled = True
-                    self._closed = True
-                    return
+                    return self._stop_reason or ("switched_off" if self._failures >= self._failure_limit else "closed")
                 batch = []
                 if self._dropped:
                     batch.append(
@@ -206,15 +376,11 @@ class EventDispatcher:
                     )
                     self._dropped = 0
                 batch.append(self._stamp(event))
-            last = False
             for item in batch:
-                last = isinstance(item, RunFinished)
                 if not self._call(item):
-                    break
-            if last:
-                with self._cond:
-                    self._disabled = True
-                return
+                    return "switched_off"
+                if isinstance(item, RunFinished):
+                    return "finished"
 
     def _call(self, event: Event) -> bool:
         """Call the callback outside any lock. Returns False once it has been
@@ -223,19 +389,37 @@ class EventDispatcher:
             self._callback(event)
             self.delivered += 1
             return True
-        except Exception:  # noqa: BLE001 - a callback can never break a run
+        except BaseException as exc:  # noqa: BLE001 - a callback can never break a run
             self._failures += 1
-            if self._failures == 1:
-                logger.exception("cendat: the event callback of run %s raised; the run goes on", self.run_id)
-            if self._failures >= self._failure_limit:
+            first = self._failures == 1
+            off = self._failures >= self._failure_limit
+            self._report(exc, first, off)
+            del exc
+            if off:
+                with self._cond:
+                    self._disabled = True
+                    self._clear()
+                return False
+            return True
+
+    def _report(self, exc: BaseException, first: bool, off: bool) -> None:
+        """Log a callback's failure, redacted; a failure to log is ignored."""
+        try:
+            if first:
+                try:
+                    text = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+                except BaseException:  # noqa: BLE001 - an exception that cannot be shown
+                    text = type(exc).__name__
+                logger.error(
+                    "cendat: the event callback of run %s raised; the run goes on\n%s",
+                    self.run_id,
+                    self._redact(text),
+                )
+            if off:
                 logger.warning(
                     "cendat: the event callback of run %s raised %d times and is switched off",
                     self.run_id,
                     self._failures,
                 )
-                with self._cond:
-                    self._disabled = True
-                    self._queue.clear()
-                    self._latest.clear()
-                return False
-            return True
+        except BaseException:  # noqa: BLE001 - logging can never break delivery
+            pass

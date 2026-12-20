@@ -204,6 +204,40 @@ def test_a_retry_of_a_loaded_result_keeps_its_rows_readable_after_the_parent_clo
     assert holder.closed
 
 
+def test_closing_a_loaded_parent_while_its_retry_waits_does_not_break_the_retry(engine, tmp_path):
+    from cendat.testing import Gate, Stall
+
+    case = engine.cases[0]
+    result = run(engine, case)
+    result.save(tmp_path / "a")
+    loaded = load_result(tmp_path / "a")
+    holder = loaded.holders[0]
+    gate = Gate()
+    case.on("data", Stall(gate), where={"state": "44"})
+    retry = engine.retry(loaded, which=RetrySelector(what="data"))
+    assert gate.wait_entered(5)
+    loaded.close()  # takes effect for the caller at once...
+    with pytest.raises(RunStateError):
+        loaded[0].page(0, 1)
+    assert not holder.closed  # ...while the retry's lease keeps the files open
+    gate.release()
+    assert retry.wait(10) and retry.state.terminal and retry.state != RunState.CANCELLED
+    child = retry.result()
+    assert child[0].page(0, child[0].n_rows).rows and not loaded.holders
+    assert not holder.closed  # the child holds the files it shares
+    child.close()
+    assert holder.closed
+
+
+def test_a_closed_loaded_result_cannot_be_retried(engine, tmp_path):
+    result = run(engine, engine.cases[0])
+    result.save(tmp_path / "a")
+    loaded = load_result(tmp_path / "a")
+    loaded.close()
+    with pytest.raises(RunStateError):
+        engine.retry(loaded)
+
+
 def test_retrying_a_loaded_result_recompiles_from_the_query_and_the_ledger(engine, tmp_path):
     case = engine.cases[0]
     result = run(engine, case)

@@ -27,11 +27,14 @@ of the partitions its parent had already settled instead of copying them.
 
 from __future__ import annotations
 
+import abc
 import bisect
+import contextlib
 import itertools
 import math
 import re
 import sys
+import threading
 from array import array
 from typing import Any, Iterator, Optional, Sequence
 
@@ -77,11 +80,38 @@ def _bad(message: str, value: Any = None) -> QueryError:
 # --------------------------------------------------------------------------
 
 
+#: The most significant digits a 64-bit integer has.
+_INT64_DIGITS = 19
+
+
+def _bounded_int(text: str) -> Optional[int]:
+    """The value of ``text`` (an optional sign and digits) when it fits in 64
+    bits, else None. Leading zeros are skipped before converting, and at most
+    19 digits are ever converted, so a cell of any length is checked in
+    linear time and never meets Python's limit on integer conversion."""
+    sign = text[:1]
+    body = text[1:] if sign in ("+", "-") else text
+    digits = body.lstrip("0") or "0"
+    if len(digits) > _INT64_DIGITS:
+        return None
+    value = int(digits)
+    if sign == "-":
+        value = -value
+    return value if INT64_MIN <= value <= INT64_MAX else None
+
+
 def parses_int(text: str) -> bool:
     """Whether ``text`` is a whole number that fits in 64 bits."""
     if _INT_RE.fullmatch(text) is None:
         return False
-    return INT64_MIN <= int(text) <= INT64_MAX
+    return _bounded_int(text) is not None
+
+
+def _int_value(text: str) -> int:
+    value = _bounded_int(text) if _INT_RE.fullmatch(text) is not None else None
+    if value is None:
+        raise ValueError("not a 64-bit integer")
+    return value
 
 
 def parses_float(text: str) -> bool:
@@ -95,7 +125,7 @@ _PARSERS = {"int": parses_int, "float": parses_float}
 def convert(cells: list, kind: str) -> list:
     """Cells of an ``int`` or ``float`` column as numbers; text unchanged."""
     if kind == "int":
-        return [None if c is None else int(c) for c in cells]
+        return [None if c is None else _int_value(c) for c in cells]
     if kind == "float":
         return [None if c is None else float(c) for c in cells]
     return cells
@@ -230,6 +260,10 @@ class IntColumn:
 def _try_ints(cells: Sequence) -> Any:
     present = [c for c in cells if c is not None]
     if not present:
+        return None
+    # A canonical 64-bit integer has at most 20 characters (sign included);
+    # anything longer is text, and is never handed to int().
+    if any(len(c) > 20 for c in present):
         return None
     try:
         values = list(map(int, present))
@@ -420,11 +454,18 @@ def _batch_size(size: Any) -> int:
 # --------------------------------------------------------------------------
 
 
+def _reading_of(owner: Any) -> Any:
+    """The read guard of the result that owns a set or fragment (nothing for
+    one that no result owns yet)."""
+    return contextlib.nullcontext() if owner is None else owner._reading()
+
+
 class StoredFragment:
     """A chunk reply that arrived but could not be joined. Never part of
-    rows, views or exports."""
+    rows, views or exports. Once a result holds it, reading it is guarded
+    like every other read of that result."""
 
-    __slots__ = ("id", "work_id", "partition", "columns", "segment")
+    __slots__ = ("id", "work_id", "partition", "columns", "segment", "_owner")
 
     def __init__(self, work_id: str, partition: str, columns: tuple, segment: Segment, *, id: Optional[str] = None) -> None:
         self.id = fragment_id(work_id) if id is None else id
@@ -432,20 +473,44 @@ class StoredFragment:
         self.partition = partition
         self.columns = columns
         self.segment = segment
+        self._owner: Any = None
+
+    def _bind(self, owner: Any) -> "StoredFragment":
+        """This fragment as held by ``owner``: itself when no result holds it
+        yet, else a copy sharing the same rows (a retry's result shares its
+        parent's fragments, each read under its own result's guard)."""
+        if self._owner is None:
+            self._owner = owner
+            return self
+        if self._owner is owner:
+            return self
+        copy = StoredFragment(self.work_id, self.partition, self.columns, self.segment, id=self.id)
+        copy._owner = owner
+        return copy
 
     @property
     def n_rows(self) -> int:
         return self.segment.n_rows
 
     def page(self, start: int, stop: int) -> Page:
-        a, b = _clip(start, stop, self.n_rows)
-        cols = [self.segment.columns[j].cells(a, b) for j in range(len(self.columns))]
-        return Page(start=a, stop=b, columns=self.columns, rows=tuple(zip(*cols)) if cols else ((),) * (b - a))
+        with _reading_of(self._owner):
+            a, b = _clip(start, stop, self.n_rows)
+            cols = [self.segment.columns[j].cells(a, b) for j in range(len(self.columns))]
+            return Page(start=a, stop=b, columns=self.columns, rows=tuple(zip(*cols)) if cols else ((),) * (b - a))
 
     def cells(self, name: str) -> list:
         """Every cell of the column called ``name`` (first occurrence)."""
-        j = next(c.index for c in self.columns if c.name == name)
-        return self.segment.columns[j].cells(0, self.n_rows)
+        with _reading_of(self._owner):
+            j = next(c.index for c in self.columns if c.name == name)
+            return self.segment.columns[j].cells(0, self.n_rows)
+
+    def _contents(self) -> tuple:
+        """``(column names, rows)``, unguarded: for an engine that holds a
+        lease on the result the fragment belongs to (or built it itself)."""
+        n = self.n_rows
+        cols = [self.segment.columns[j].cells(0, n) for j in range(len(self.columns))]
+        rows = [tuple(r) for r in zip(*cols)] if cols else [()] * n
+        return [c.name for c in self.columns], rows
 
     def __repr__(self) -> str:
         return f"Fragment({self.id}, {self.work_id}, {self.partition}, rows={self.n_rows})"
@@ -514,14 +579,13 @@ class StoredSet:
         fragments: tuple = (),
         state: str = "data",
         features: Optional[dict] = None,
-        guard: Any = None,
     ) -> None:
         self.target = target
         self.columns = columns
         self._rows = _Rows(segments)
         self.fragments = tuple(fragments)
         self.state = state
-        self._guard = guard
+        self._owner: Any = None  # the result that holds this set, once one does
         self._geoid_column = None
         if columns is not None:
             self._geoid_column = next((c.index for c in columns if c.role == "geoid"), None)
@@ -539,9 +603,12 @@ class StoredSet:
     def __repr__(self) -> str:
         return f"ResultSet({self.target.product}, {self.target.level.name}, rows={self.n_rows}, state={self.state})"
 
+    def _read(self) -> Any:
+        """Guard one read: the owning result cannot release its storage
+        until the read ends, and a closed result refuses it."""
+        return _reading_of(self._owner)
+
     def _check(self) -> None:
-        if self._guard is not None:
-            self._guard()
         if self.columns is None:
             raise _bad("This result set's columns were never learned; it has no rows to read.")
 
@@ -554,42 +621,46 @@ class StoredSet:
         return self._geoid_cache
 
     def geoid(self, row: int) -> Optional[str]:
-        self._check()
-        row = _int_arg(row, "row")
-        if row >= self.n_rows:
-            raise _bad(f"Row {row} is out of range ({self.n_rows} rows).", row)
-        if self._geoid_column is None:
-            return None
-        seg, r = self._rows.locate(row)
-        return seg.columns[self._geoid_column].cells(r, r + 1)[0]
+        with self._read():
+            self._check()
+            row = _int_arg(row, "row")
+            if row >= self.n_rows:
+                raise _bad(f"Row {row} is out of range ({self.n_rows} rows).", row)
+            if self._geoid_column is None:
+                return None
+            seg, r = self._rows.locate(row)
+            return seg.columns[self._geoid_column].cells(r, r + 1)[0]
 
     def _kinds(self, chosen: list, typed: bool) -> list:
         return [self.columns[j].effective_type if typed else None for j in chosen]
 
     def page(self, start: int, stop: int, *, columns: Any = None, typed: bool = False) -> Page:
-        self._check()
-        a, b = _clip(start, stop, self.n_rows)
-        chosen = _select(self.columns, columns)
-        kinds = self._kinds(chosen, typed)
-        data: list = [[] for _ in chosen]
-        for seg, x, y in self._rows.spans(a, b):
-            for k, j in enumerate(chosen):
-                data[k].extend(_read(seg, j, x, y, kinds[k]))
-        rows = tuple(zip(*data)) if chosen else ((),) * (b - a)
-        return Page(start=a, stop=b, columns=tuple(self.columns[j] for j in chosen), rows=rows)
+        with self._read():
+            self._check()
+            a, b = _clip(start, stop, self.n_rows)
+            chosen = _select(self.columns, columns)
+            kinds = self._kinds(chosen, typed)
+            data: list = [[] for _ in chosen]
+            for seg, x, y in self._rows.spans(a, b):
+                for k, j in enumerate(chosen):
+                    data[k].extend(_read(seg, j, x, y, kinds[k]))
+            rows = tuple(zip(*data)) if chosen else ((),) * (b - a)
+            return Page(start=a, stop=b, columns=tuple(self.columns[j] for j in chosen), rows=rows)
 
     def column(self, which: Any, start: int = 0, stop: Optional[int] = None, *, typed: bool = False) -> tuple:
-        self._check()
-        j = _one_column(self.columns, which)
-        a, b = _clip(start, stop, self.n_rows)
-        kind = self.columns[j].effective_type if typed else None
-        out: list = []
-        for seg, x, y in self._rows.spans(a, b):
-            out.extend(_read(seg, j, x, y, kind))
-        return tuple(out)
+        with self._read():
+            self._check()
+            j = _one_column(self.columns, which)
+            a, b = _clip(start, stop, self.n_rows)
+            kind = self.columns[j].effective_type if typed else None
+            out: list = []
+            for seg, x, y in self._rows.spans(a, b):
+                out.extend(_read(seg, j, x, y, kind))
+            return tuple(out)
 
     def batches(self, size: int = 10_000, *, columns: Any = None, typed: bool = False) -> Iterator[Page]:
-        self._check()
+        with self._read():
+            self._check()
         size = _batch_size(size)
         _select(self.columns, columns)
         for start in range(0, self.n_rows, size):
@@ -702,9 +773,12 @@ class StoredView:
         return out
 
     def page(self, start: int, stop: int, *, columns: Any = None, typed: bool = False) -> Page:
-        for s in self._sets:
-            if s._guard is not None:
-                s._guard()
+        with contextlib.ExitStack() as guards:
+            for s in self._sets:
+                guards.enter_context(s._read())
+            return self._page(start, stop, columns, typed)
+
+    def _page(self, start: int, stop: int, columns: Any, typed: bool) -> Page:
         a, b = _clip(start, stop, self.n_rows)
         chosen = _select(self.columns, columns)
         data: list = [[] for _ in chosen]
@@ -780,13 +854,124 @@ def effective_columns(columns: tuple, segments: Sequence[Segment]) -> tuple:
 # --------------------------------------------------------------------------
 
 
-class StoredResult:
+def _closed_error(message: str = "This result has been closed; its rows can no longer be read.") -> RunStateError:
+    return RunStateError(Issue(code="run.bad_state", message=message))
+
+
+class ResultLease:
+    """A run's hold on the rows of a stored result it reuses (a retry and
+    its parent).
+
+    While a lease is held, the result's storage stays valid even if the
+    result is closed: :meth:`StoredResult.close` takes effect for its caller
+    at once (reads through the result raise), and the storage is released
+    when the last lease and the last read in progress have ended. A lease is
+    released once, by :meth:`release`; reading through a released lease
+    raises ``RunStateError``. This is the only way an engine reads a parent
+    result's storage.
+    """
+
+    def __init__(self, result: "StoredResult") -> None:
+        self._result = result
+        self._lock = threading.Lock()
+        self._active = True
+
+    def __repr__(self) -> str:
+        return f"ResultLease({self._result.run_id}, active={self._active})"
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def _check(self) -> "StoredResult":
+        if not self._active:
+            raise _closed_error("This lease on a result has been released.")
+        return self._result
+
+    @property
+    def run_id(self) -> str:
+        return self._result.run_id
+
+    def columns(self, i: int) -> Optional[tuple]:
+        """The columns of set ``i`` (None when never learned)."""
+        return self._check().sets[i].columns
+
+    def segments_of(self, partition: str) -> tuple:
+        """The stored segments of one leaf partition, in row order."""
+        return self._check()._segments_of(partition)
+
+    def fragments(self) -> tuple:
+        """Every fragment of the result, set by set."""
+        result = self._check()
+        return tuple(f for s in result.sets for f in s.fragments)
+
+    def fragment_rows(self, fragment: StoredFragment) -> tuple:
+        """``(column names, rows)`` of one of the result's fragments."""
+        result = self._check()
+        with result._reading(leased=True):
+            return fragment._contents()
+
+    def features(self, i: int) -> Optional[dict]:
+        """Set ``i``'s features by identifier, or None when it holds none."""
+        geometry = self._check().sets[i].geometry
+        if geometry is None:
+            return None
+        return {f.geoid: f for f in geometry.features()}
+
+    @property
+    def holders(self) -> tuple:
+        """What keeps the result's storage alive; a result that shares these
+        rows takes its own hold on each."""
+        return self._check().holders
+
+    def release(self) -> None:
+        """End the lease. Safe to repeat."""
+        with self._lock:
+            if not self._active:
+                return
+            self._active = False
+        self._result._end_use("_leases")
+
+
+class Leasable(abc.ABC):
+    """What an engine needs of a result in order to retry it: a lease on its
+    stored rows. :class:`StoredResult` is one."""
+
+    @abc.abstractmethod
+    def lease(self) -> ResultLease:
+        """A new lease on the result's rows; ``RunStateError`` once the
+        result has been closed."""
+
+
+def lease_result(result: Any) -> ResultLease:
+    """A lease on ``result``'s rows, for a retry. A result that does not
+    offer one is refused with ``RunStateError`` (``retry.incompatible``)."""
+    if not isinstance(result, Leasable):
+        raise RunStateError(
+            Issue(
+                code="retry.incompatible",
+                message="This result does not share its rows with the engine, so it cannot be retried; run its query again instead.",
+            )
+        )
+    lease = result.lease()
+    if not isinstance(lease, ResultLease):  # pragma: no cover - a broken Leasable
+        raise TypeError("lease() returns a ResultLease")
+    return lease
+
+
+class StoredResult(Leasable):
     """What a run returns: one set per target, with its coverage. Implements
     :class:`~cendat.contracts.Result`.
 
     ``policy_version`` and ``capability_version`` record what made it, so a
     retry by an incompatible engine can be refused. A result loaded from an
     archive reads its rows from the archive's files until :meth:`close`.
+
+    Reads and :meth:`close` are synchronized: a read in progress keeps the
+    storage valid until it returns, and a read that starts after ``close()``
+    raises ``RunStateError``. A retry holds a :class:`ResultLease` on its
+    parent from before ``retry()`` returns until it ends, so closing the
+    parent never breaks it.
     """
 
     def __init__(
@@ -820,10 +1005,15 @@ class StoredResult:
         self.notices = tuple(notices)
         self.policy_version = policy_version
         self.capability_version = capability_version
-        self._holders = list(holders)
-        self._closed = False
+        self._lock = threading.Lock()
+        self._closed = False  # closed for its callers
+        self._released = False  # its storage has been released
+        self._readers = 0
+        self._leases = 0
         for s in self.sets:
-            s._guard = self._check_open
+            s._owner = self
+            s.fragments = tuple(f._bind(self) for f in s.fragments)
+        self._holders = list(holders)
         for h in self._holders:
             h.acquire()
 
@@ -843,16 +1033,53 @@ class StoredResult:
 
     def _check_open(self) -> None:
         if self._closed:
-            raise RunStateError(Issue(code="run.bad_state", message="This result has been closed; its rows can no longer be read."))
+            raise _closed_error()
+
+    @contextlib.contextmanager
+    def _reading(self, *, leased: bool = False) -> Iterator[None]:
+        """Guard one read of the stored rows. ``leased``: the reader holds a
+        lease, so the caller's ``close()`` does not refuse it."""
+        with self._lock:
+            if self._released or (self._closed and not leased):
+                raise _closed_error()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            self._end_use("_readers")
+
+    def _end_use(self, counter: str) -> None:
+        with self._lock:
+            setattr(self, counter, getattr(self, counter) - 1)
+            holders = self._take_holders()
+        for h in holders:
+            h.release()
+
+    def _take_holders(self) -> list:
+        """Called with the lock held: the holders to release now, if the
+        result is closed and nothing reads or leases it any more."""
+        if self._closed and not self._released and self._readers == 0 and self._leases == 0:
+            self._released = True
+            holders, self._holders = self._holders, []
+            return holders
+        return []
+
+    def lease(self) -> ResultLease:
+        with self._lock:
+            if self._closed or self._released:
+                raise _closed_error("This result has been closed; it can no longer be retried.")
+            self._leases += 1
+        return ResultLease(self)
 
     def close(self) -> None:
-        """Release the files a loaded result reads from (and the files of any
-        result whose rows it shares). Reading rows afterwards raises
-        ``RunStateError``. Safe to repeat."""
-        if self._closed:
-            return
-        self._closed = True
-        holders, self._holders = self._holders, []
+        """Close the result for its callers: reading rows afterwards raises
+        ``RunStateError``. The files a loaded result reads from (and the
+        files of any result whose rows it shares) are released at once, or,
+        while a read is in progress or a retry holds a lease on it, when the
+        last of those ends. Safe to repeat and to call from any thread."""
+        with self._lock:
+            self._closed = True
+            holders = self._take_holders()
         for h in holders:
             h.release()
 
@@ -912,6 +1139,9 @@ class StoredResult:
 
     def segments_of(self, partition: str) -> tuple:
         """The stored segments of one leaf partition, in row order."""
+        return self._segments_of(partition)
+
+    def _segments_of(self, partition: str) -> tuple:
         for s in self.sets:
             found = tuple(seg for seg in s.segments if seg.partition == partition)
             if found:
@@ -923,18 +1153,21 @@ class StoredResult:
 
     @property
     def holders(self) -> tuple:
-        return tuple(self._holders)
+        """What keeps the storage alive, until it is released."""
+        with self._lock:
+            return tuple(self._holders)
 
     @property
     def retained_bytes(self) -> int:
-        seen: set = set()
-        total = 0
-        for s in self.sets:
-            for seg in s.segments:
-                if id(seg) not in seen:
-                    seen.add(id(seg))
-                    total += seg.nbytes
-        return total
+        with self._reading():
+            seen: set = set()
+            total = 0
+            for s in self.sets:
+                for seg in s.segments:
+                    if id(seg) not in seen:
+                        seen.add(id(seg))
+                        total += seg.nbytes
+            return total
 
     # -- saving --------------------------------------------------------------
 
