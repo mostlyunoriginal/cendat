@@ -26,7 +26,6 @@ from cendat.contracts import (
         ("X < .5", ColumnRef(name="X"), "<", Constant(value=0.5)),
         ("X < 5.", ColumnRef(name="X"), "<", Constant(value=5.0)),
         ("X == 0", ColumnRef(name="X"), "==", Constant(value=0)),
-        ("X == 000", ColumnRef(name="X"), "==", Constant(value=0)),
         ("NAME == 'Kent County, Delaware'", ColumnRef(name="NAME"), "==", Constant(value="Kent County, Delaware")),
         ('NAME == "it\'s"', ColumnRef(name="NAME"), "==", Constant(value="it's")),
         ("NAME == 'a\\'b\\\\c\\n'", ColumnRef(name="NAME"), "==", Constant(value="a'b\\c\n")),
@@ -84,6 +83,10 @@ def test_parse_condition(text, left, op, right):
         "10 in NAME",
         "AGEP not 5",
         "AGEP > 017",
+        "X == 000",
+        "X == 00",
+        "X == 0_0",
+        "X == 00.5",
         "AGEP > 1e999",
         "AGEP > 0x10",
         "AGEP > True",
@@ -134,7 +137,9 @@ def test_parse_where_joins_and_reports_every_problem():
 
 def test_tree_constructors_validate():
     with pytest.raises(QueryError):
-        ColumnRef(name="a b")
+        ColumnRef(name="")
+    with pytest.raises(QueryError):
+        ColumnRef(name="tab\there")
     with pytest.raises(QueryError):
         Ratio(numerator="A", denominator=ColumnRef(name="B"))
     with pytest.raises(QueryError):
@@ -358,7 +363,7 @@ def test_constant_kinds_survive_json():
         lambda d: d["conditions"][0].update(note="x"),
         lambda d: d["conditions"][0].pop("right"),
         lambda d: d["conditions"][0]["left"].update(kind="code"),
-        lambda d: d["conditions"][0]["left"].update(name="a b"),
+        lambda d: d["conditions"][0]["left"].update(name="line\nbreak"),
         lambda d: d["conditions"][0]["right"].update(value=True),
         lambda d: d["conditions"][0]["right"].update(value=None),
         lambda d: d["conditions"][0]["right"].update(value=[[1]]),

@@ -13,22 +13,24 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Iterator, Optional, Protocol, Sequence, runtime_checkable
 
-from .errors import FAILURE_KINDS
+from .errors import FAILURE_KINDS, QUERY_BAD_VALUE, Issue, QueryError, describe_value, is_utf8_text
 from .ids import WORK_ID_RE, LevelRef, ProductRef, mapping_view
 
 if TYPE_CHECKING:  # pragma: no cover
     from .coverage import Coverage
-    from .errors import Issue
     from .query import Query, Target
 
 #: ``context`` marks the columns a combined view adds before the data
 #: columns: ``product``, ``vintage``, ``sumlev`` and ``desc``.
 COLUMN_ROLES = ("geography", "measure", "name", "geoid", "context")
+#: The metadata a combined view's column can report disagreement on.
+CONFLICT_FIELDS = ("role", "label", "concept", "group", "declared_type", "attribute_of", "value_labels")
 DECLARED_TYPES = ("int", "float", "string")
 SET_STATES = ("data", "empty", "partial", "unresolved")
 FAILURE_STAGES = ("planning", "discovery", "data", "geometry")
@@ -61,13 +63,54 @@ def _is_int(value: Any) -> bool:
 def _labels(value: Any, what: str) -> tuple:
     if isinstance(value, Mapping):
         value = tuple(value.items())
-    value = tuple(sorted(tuple(p) for p in value))
+    value = tuple(tuple(p) for p in value)
     _require(
-        all(len(p) == 2 and all(isinstance(x, str) for x in p) for p in value),
+        all(len(p) == 2 and all(is_utf8_text(x) for x in p) for p in value),
         f"{what} holds (code, label) text pairs",
     )
+    value = tuple(sorted(value))
     _require(len({k for k, _ in value}) == len(value), f"{what} has duplicate codes")
     return value
+
+
+def _text_ok(value: Any, nullable: bool = True) -> bool:
+    return (nullable and value is None) or is_utf8_text(value)
+
+
+def _fits_record(value: Any, strings: Any, what: str) -> None:
+    """Refuse a record whose JSON could not be read back: over
+    :data:`MAX_RECORD_JSON_BYTES`. Measured exactly only when a cheap upper
+    bound (six bytes a character, as escaping can take) says it might be."""
+    rough = 0
+    count = 0
+    for text in strings:
+        rough += len(text)
+        count += 1
+    if 6 * rough + 32 * count + 4096 <= MAX_RECORD_JSON_BYTES:
+        return
+    from ._json import canonical_json
+
+    size = len(canonical_json(value.to_json()).encode("utf-8"))
+    _require(size <= MAX_RECORD_JSON_BYTES, f"{what} is larger than the {MAX_RECORD_JSON_BYTES:,} bytes a record may take")
+
+
+#: Codes of a numeric column read as numbers, for typed label lookup.
+_INT_CODE = re.compile(r"[-+]?[0-9]+")
+_FLOAT_CODE = re.compile(r"[-+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][-+]?[0-9]+)?")
+#: Longer codes are never read as numbers.
+_MAX_NUMERIC_CODE = 64
+
+
+def _code_number(code: str, kind: str) -> Any:
+    """The number a raw code means in a column of type ``kind``, or None."""
+    if len(code) > _MAX_NUMERIC_CODE:
+        return None
+    if kind == "int":
+        return int(code) if _INT_CODE.fullmatch(code) else None
+    if _FLOAT_CODE.fullmatch(code):
+        number = float(code)
+        return number if math.isfinite(number) else None
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -90,15 +133,21 @@ class Column:
     effective_type: str = "string"
     attribute_of: Optional[str] = None
     value_labels: tuple = ()
+    #: In a combined view, the metadata fields (``label``, ``concept``,
+    #: ``group``, ``declared_type``, ``attribute_of``, ``value_labels``,
+    #: ``role``) on which the stacked sets disagree. Such a field is left
+    #: empty in the view's column (``role`` keeps the first set's); each
+    #: set's own column is reachable through the view. Empty everywhere else.
+    conflicts: tuple = ()
+    _numeric: Any = field(default=None, init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         _require(_is_int(self.index) and self.index >= 0, "Column.index is a non-negative int")
-        _require(isinstance(self.name, str) and self.name != "", "Column.name is non-empty text")
+        _require(is_utf8_text(self.name) and self.name != "", "Column.name is non-empty text")
         _require(_is_int(self.occurrence) and self.occurrence >= 1, "Column.occurrence is 1 or more")
         _require(self.role in COLUMN_ROLES, f"Column.role is one of {COLUMN_ROLES}")
-        for field in ("label", "concept", "group", "attribute_of"):
-            value = getattr(self, field)
-            _require(value is None or isinstance(value, str), f"Column.{field} is text or None")
+        for name in ("label", "concept", "group", "attribute_of"):
+            _require(_text_ok(getattr(self, name)), f"Column.{name} is text or None")
         _require(self.declared_type is None or self.declared_type in DECLARED_TYPES, "Column.declared_type is int, float, string or None")
         _require(self.effective_type in DECLARED_TYPES, "Column.effective_type is int, float or string")
         _require(
@@ -106,13 +155,65 @@ class Column:
             "geography codes, NAME and GEO_ID are always text",
         )
         object.__setattr__(self, "value_labels", _labels(self.value_labels, "Column.value_labels"))
+        conflicts = tuple(self.conflicts) if isinstance(self.conflicts, list) else self.conflicts
+        _require(
+            isinstance(conflicts, tuple) and all(c in CONFLICT_FIELDS for c in conflicts) and len(set(conflicts)) == len(conflicts),
+            f"Column.conflicts names fields among {CONFLICT_FIELDS}",
+        )
+        object.__setattr__(self, "conflicts", tuple(sorted(conflicts, key=CONFLICT_FIELDS.index)))
+        _fits_record(
+            self,
+            [self.name, *(v for v in (self.label, self.concept, self.group, self.attribute_of) if v), *(x for p in self.value_labels for x in p)],
+            "Column",
+        )
 
     @property
     def labels(self):
+        """The value labels by raw code, as text."""
         return mapping_view(self.value_labels)
 
+    def label_for(self, value: Any) -> Optional[str]:
+        """The label of a cell's value, raw or typed.
+
+        Text is looked up exactly, by raw code. A number (not a bool) is
+        looked up numerically when the column's effective type is ``int``
+        or ``float``: ``0`` finds the label stored under ``"00"``. When
+        several raw codes mean the same number (``"0"`` and ``"00"``), their
+        label is returned if they agree; if they disagree, the lookup raises
+        ``QueryError`` (``query.bad_value``) naming the codes, and the label
+        is read by raw code from :attr:`labels` instead. A number in a text
+        column, and a value with no label, give ``None``.
+        """
+        if isinstance(value, str):
+            return self.labels.get(value)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        if self.effective_type not in ("int", "float"):
+            return None
+        if self._numeric is None:
+            table: dict = {}
+            for code, label in self.value_labels:
+                number = _code_number(code, self.effective_type)
+                if number is not None:
+                    table.setdefault(number, []).append((code, label))
+            object.__setattr__(self, "_numeric", table)
+        found = self._numeric.get(value)
+        if not found:
+            return None
+        labels = {label for _, label in found}
+        if len(labels) > 1:
+            codes = ", ".join(repr(c) for c, _ in found)
+            raise QueryError(
+                Issue(
+                    code=QUERY_BAD_VALUE,
+                    message=f"Codes {codes} of column {self.name!r} all mean {value!r} and have different labels; look the label up by code.",
+                    value=describe_value(value),
+                )
+            )
+        return found[0][1]
+
     def to_json(self) -> dict:
-        return {
+        out = {
             "index": self.index,
             "name": self.name,
             "occurrence": self.occurrence,
@@ -125,6 +226,9 @@ class Column:
             "attribute_of": self.attribute_of,
             "value_labels": [list(p) for p in self.value_labels],
         }
+        if self.conflicts:  # written only when set: only a view's columns have them
+            out["conflicts"] = list(self.conflicts)
+        return out
 
     @classmethod
     def from_json(cls, data: Any) -> "Column":
@@ -175,6 +279,66 @@ def _bounds(value: Any, what: str) -> tuple:
     return value
 
 
+#: The longest geometry one feature holds, as text (a detailed county
+#: boundary takes a few megabytes).
+MAX_GEOJSON_CHARS = 16 * 1024 * 1024
+#: GeoJSON geometry types, and how deeply their coordinates nest (a
+#: position is depth 1).
+GEOMETRY_DEPTHS = {"Point": 1, "MultiPoint": 2, "LineString": 2, "MultiLineString": 3, "Polygon": 3, "MultiPolygon": 4}
+_MAX_COLLECTION_DEPTH = 8
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not a finite number")
+
+
+def geojson_problem(text: str) -> Optional[str]:
+    """Why ``text`` is not a usable GeoJSON geometry, or None when it is: a
+    JSON object whose ``type`` is a geometry type, with ``coordinates``
+    nested to that type's depth and every position two or more finite
+    numbers (a ``GeometryCollection`` holds such geometries instead). The
+    check is linear in the text."""
+    try:
+        obj = json.loads(text, parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        return "not well-formed JSON"
+    return _geometry_problem(obj, 0)
+
+
+def _geometry_problem(obj: Any, depth: int) -> Optional[str]:
+    if not isinstance(obj, dict):
+        return "not a JSON object"
+    kind = obj.get("type")
+    if kind == "GeometryCollection":
+        parts = obj.get("geometries")
+        if not isinstance(parts, list) or not parts or depth >= _MAX_COLLECTION_DEPTH:
+            return "a GeometryCollection holds a non-empty list of geometries"
+        for part in parts:
+            problem = _geometry_problem(part, depth + 1)
+            if problem:
+                return problem
+        return None
+    if kind not in GEOMETRY_DEPTHS:
+        return f"type {describe_value(kind)} is not a geometry type"
+    coordinates = obj.get("coordinates")
+    if not isinstance(coordinates, list) or not coordinates:
+        return "a geometry has a non-empty list of coordinates"
+    stack = [(coordinates, GEOMETRY_DEPTHS[kind])]
+    while stack:
+        items, level = stack.pop()
+        if level == 1:
+            if len(items) < 2 or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and (isinstance(v, int) or math.isfinite(v)) for v in items
+            ):
+                return "a position is two or more finite numbers"
+            continue
+        for item in items:
+            if not isinstance(item, list):
+                return f"coordinates of a {kind} nest {GEOMETRY_DEPTHS[kind]} deep"
+            stack.append((item, level - 1))
+    return None
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Feature:
     """One boundary: its identifier, its geometry as GeoJSON text (EPSG:4326,
@@ -185,8 +349,10 @@ class Feature:
     bounds: tuple
 
     def __post_init__(self) -> None:
-        _require(isinstance(self.geoid, str) and self.geoid != "", "Feature.geoid is non-empty text")
-        _require(isinstance(self.geojson, str) and self.geojson != "", "Feature.geojson is non-empty text")
+        _require(is_utf8_text(self.geoid) and self.geoid != "", "Feature.geoid is non-empty text")
+        _require(is_utf8_text(self.geojson) and self.geojson != "", "Feature.geojson is non-empty text")
+        _require(len(self.geojson) <= MAX_GEOJSON_CHARS, f"Feature.geojson is at most {MAX_GEOJSON_CHARS:,} characters")
+        _require(geojson_problem(self.geojson) is None, f"Feature.geojson is a GeoJSON geometry: {geojson_problem(self.geojson)}")
         object.__setattr__(self, "bounds", _bounds(self.bounds, "Feature.bounds"))
 
     def geometry(self) -> Any:
@@ -221,15 +387,15 @@ class FailureRecord(Mapping):
     def __post_init__(self) -> None:
         _require(self.stage in FAILURE_STAGES, f"FailureRecord.stage is one of {FAILURE_STAGES}")
         _require(self.kind in FAILURE_KINDS, "FailureRecord.kind is a known failure kind")
-        _require(isinstance(self.reason, str), "FailureRecord.reason is text")
+        _require(is_utf8_text(self.reason), "FailureRecord.reason is text")
         if self.url is not None:
-            _require(isinstance(self.url, str), "FailureRecord.url is text")
+            _require(is_utf8_text(self.url), "FailureRecord.url is text")
             _require("?" not in self.url and "#" not in self.url, "FailureRecord.url has no query string")
         params = self.params
         if isinstance(params, Mapping):
             params = tuple(params.items())
         params = tuple(sorted(tuple(p) for p in params))
-        _require(all(len(p) == 2 and all(isinstance(x, str) for x in p) for p in params), "FailureRecord.params holds (name, text) pairs")
+        _require(all(len(p) == 2 and all(is_utf8_text(x) for x in p) for p in params), "FailureRecord.params holds (name, text) pairs")
         _require(len({k for k, _ in params}) == len(params), "FailureRecord.params names each parameter once")
         _require(all(k.strip().lower() != "key" for k, _ in params), "FailureRecord.params never holds a key")
         _require(self.status is None or _is_int(self.status), "FailureRecord.status is an int or None")
@@ -239,6 +405,7 @@ class FailureRecord(Mapping):
         _require(_is_int(self.attempts) and self.attempts >= 0, "FailureRecord.attempts is a non-negative int")
         _require(isinstance(self.retryable, bool), "FailureRecord.retryable is a bool")
         object.__setattr__(self, "params", params)
+        _fits_record(self, [self.reason, self.url or "", *(x for p in params for x in p)], "FailureRecord")
 
     def __getitem__(self, key: str) -> Any:
         if key == "product":
@@ -292,7 +459,19 @@ class FailureRecord(Mapping):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ArchiveInfo:
-    """What an archive's manifest says, and its measured size on disk."""
+    """What an archive's manifest says, and what was measured on disk.
+
+    Read from the manifest and **not verified** (no checksum is computed):
+    ``schema``, ``query``, ``created_at``, ``n_rows``, ``n_features``,
+    ``complete`` and ``declared_bytes`` (the manifest's size plus the
+    lengths its inventory declares). Measured on disk: ``bytes_on_disk``
+    (the manifest and the inventory's files only, whatever else the folder
+    holds), and the comparison of the inventory with the folder:
+    ``missing_files`` (listed, absent or not a plain file), ``resized_files``
+    (listed, with another length), ``unlisted_files`` (present, not listed;
+    a folder counts as one entry) and ``inventory_matches`` (none of the
+    three). ``load_result`` verifies everything.
+    """
 
     path: str
     schema: int
@@ -305,6 +484,11 @@ class ArchiveInfo:
     #: Temporary or set-aside folders a save left beside the archive (an
     #: interrupted save); ``load_result`` ignores them.
     leftovers: tuple = ()
+    declared_bytes: int = 0
+    inventory_matches: bool = True
+    missing_files: tuple = ()
+    resized_files: tuple = ()
+    unlisted_files: tuple = ()
 
     def __post_init__(self) -> None:
         from .query import Query
@@ -316,20 +500,40 @@ class ArchiveInfo:
             isinstance(self.created_at, datetime) and self.created_at.utcoffset() == timedelta(0),
             "ArchiveInfo.created_at is a UTC datetime",
         )
-        for field in ("n_rows", "n_features", "bytes_on_disk"):
-            _require(_is_int(getattr(self, field)) and getattr(self, field) >= 0, f"ArchiveInfo.{field} is a non-negative int")
+        for name in ("n_rows", "n_features", "bytes_on_disk", "declared_bytes"):
+            _require(_is_int(getattr(self, name)) and getattr(self, name) >= 0, f"ArchiveInfo.{name} is a non-negative int")
         _require(isinstance(self.complete, bool), "ArchiveInfo.complete is a bool")
-        leftovers = tuple(self.leftovers) if isinstance(self.leftovers, list) else self.leftovers
-        _require(isinstance(leftovers, tuple) and all(isinstance(x, str) for x in leftovers), "ArchiveInfo.leftovers holds paths")
-        object.__setattr__(self, "leftovers", leftovers)
+        _require(isinstance(self.inventory_matches, bool), "ArchiveInfo.inventory_matches is a bool")
+        for name in ("leftovers", "missing_files", "resized_files", "unlisted_files"):
+            paths = tuple(getattr(self, name)) if isinstance(getattr(self, name), list) else getattr(self, name)
+            _require(isinstance(paths, tuple) and all(isinstance(x, str) for x in paths), f"ArchiveInfo.{name} holds paths")
+            object.__setattr__(self, name, paths)
+        _require(
+            self.inventory_matches == (not (self.missing_files or self.resized_files or self.unlisted_files)),
+            "ArchiveInfo.inventory_matches is true exactly when no file is missing, resized or unlisted",
+        )
 
 
 # --------------------------------------------------------------------------
 # Reading JSON
 # --------------------------------------------------------------------------
 
-#: The largest single column or failure document ``from_json`` reads.
-_RECORD_JSON_BYTES = 4_000_000
+#: The largest single column or failure document ``from_json`` reads; the
+#: constructors refuse a record whose JSON would be larger.
+MAX_RECORD_JSON_BYTES = 16 * 1024 * 1024
+_RECORD_JSON_BYTES = MAX_RECORD_JSON_BYTES
+
+
+#: The fields a column document must have (``conflicts`` is written only
+#: when set, so it may be left out).
+COLUMN_FIELDS = (
+    "index", "name", "occurrence", "role", "label", "concept", "group",
+    "declared_type", "effective_type", "attribute_of", "value_labels",
+)  # fmt: skip
+#: The fields a failure document must have.
+FAILURE_FIELDS = (
+    "stage", "kind", "reason", "url", "params", "status", "product", "level", "work_id", "attempts", "retryable",
+)  # fmt: skip
 
 
 def _read_pairs(r: Any, value: Any, path: tuple) -> Any:
@@ -350,8 +554,7 @@ def read_column(r: Any, value: Any, path: tuple) -> Any:
     :class:`~._json.Reader`."""
     from ._json import BAD
 
-    fields = ("label", "concept", "group", "declared_type", "attribute_of", "value_labels", "occurrence", "role", "effective_type")
-    o = r.obj(value, path, ("index", "name"), fields)
+    o = r.obj(value, path, COLUMN_FIELDS, ("conflicts",))
     if o is BAD:
         return BAD
     return r.build(
@@ -359,15 +562,16 @@ def read_column(r: Any, value: Any, path: tuple) -> Any:
         Column,
         index=r.integer(o["index"], path + ("index",)),
         name=r.text(o["name"], path + ("name",)),
-        occurrence=r.integer(o.get("occurrence", 1), path + ("occurrence",)),
-        role=r.text(o.get("role", "measure"), path + ("role",)),
-        label=r.text(o.get("label"), path + ("label",), nullable=True),
-        concept=r.text(o.get("concept"), path + ("concept",), nullable=True),
-        group=r.text(o.get("group"), path + ("group",), nullable=True),
-        declared_type=r.text(o.get("declared_type"), path + ("declared_type",), nullable=True),
-        effective_type=r.text(o.get("effective_type", "string"), path + ("effective_type",)),
-        attribute_of=r.text(o.get("attribute_of"), path + ("attribute_of",), nullable=True),
-        value_labels=_read_pairs(r, o.get("value_labels", []), path + ("value_labels",)),
+        occurrence=r.integer(o["occurrence"], path + ("occurrence",)),
+        role=r.text(o["role"], path + ("role",)),
+        label=r.text(o["label"], path + ("label",), nullable=True),
+        concept=r.text(o["concept"], path + ("concept",), nullable=True),
+        group=r.text(o["group"], path + ("group",), nullable=True),
+        declared_type=r.text(o["declared_type"], path + ("declared_type",), nullable=True),
+        effective_type=r.text(o["effective_type"], path + ("effective_type",)),
+        attribute_of=r.text(o["attribute_of"], path + ("attribute_of",), nullable=True),
+        value_labels=_read_pairs(r, o["value_labels"], path + ("value_labels",)),
+        conflicts=r.array(o.get("conflicts", []), path + ("conflicts",), r.text),
     )
 
 
@@ -377,26 +581,25 @@ def read_failure(r: Any, value: Any, path: tuple) -> Any:
     from ._json import BAD
     from .query import read_level, read_product
 
-    fields = ("url", "params", "status", "product", "level", "work_id", "attempts", "retryable")
-    o = r.obj(value, path, ("stage", "kind", "reason"), fields)
+    o = r.obj(value, path, FAILURE_FIELDS)
     if o is BAD:
         return BAD
-    product = o.get("product")
-    level = o.get("level")
+    product = o["product"]
+    level = o["level"]
     return r.build(
         path,
         FailureRecord,
         stage=r.text(o["stage"], path + ("stage",)),
         kind=r.text(o["kind"], path + ("kind",)),
         reason=r.text(o["reason"], path + ("reason",)),
-        url=r.text(o.get("url"), path + ("url",), nullable=True),
-        params=_read_pairs(r, o.get("params", []), path + ("params",)),
-        status=r.integer(o.get("status"), path + ("status",), nullable=True),
+        url=r.text(o["url"], path + ("url",), nullable=True),
+        params=_read_pairs(r, o["params"], path + ("params",)),
+        status=r.integer(o["status"], path + ("status",), nullable=True),
         product=None if product is None else read_product(r, product, path + ("product",)),
         level=None if level is None else read_level(r, level, path + ("level",)),
-        work_id=r.text(o.get("work_id"), path + ("work_id",), nullable=True),
-        attempts=r.integer(o.get("attempts", 0), path + ("attempts",)),
-        retryable=r.boolean(o.get("retryable", False), path + ("retryable",)),
+        work_id=r.text(o["work_id"], path + ("work_id",), nullable=True),
+        attempts=r.integer(o["attempts"], path + ("attempts",)),
+        retryable=r.boolean(o["retryable"], path + ("retryable",)),
     )
 
 
@@ -463,6 +666,17 @@ class TableView(Protocol):
         """``(set index, row index within the set)``."""
         ...
 
+    def column_sources(self, which: Any) -> tuple:
+        """For a data column of the view, ``(set index, that set's own
+        column or None)`` per stacked set: None where the set lacks the
+        column, so its cells there are absent, not null."""
+        ...
+
+    def present(self, which: Any, start: int, stop: Optional[int] = None) -> tuple:
+        """Per row, whether the row's set has the column: a ``None`` cell
+        where this is False is an absent column, not a null value."""
+        ...
+
 
 @runtime_checkable
 class ResultSet(Protocol):
@@ -474,6 +688,10 @@ class ResultSet(Protocol):
     fragments: tuple
     state: str
     geometry: Optional[GeometrySet]
+    #: False only when the set's columns were never learned (``columns`` is
+    #: None and reading raises); a learned schema with no rows is True with
+    #: ``n_rows == 0``.
+    schema_learned: bool
 
     def geoid(self, row: int) -> Optional[str]: ...
 

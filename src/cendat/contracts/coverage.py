@@ -64,7 +64,15 @@ def _opt_nonneg_int(value: Any) -> bool:
 
 
 def _nonneg_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+    """A finite, non-negative number that a float can hold (as JSON reads
+    it back): a whole number too large for a float is refused."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        number = float(value)
+    except OverflowError:
+        return False
+    return number >= 0 and math.isfinite(number)
 
 
 def _tuple(value: Any, what: str) -> tuple:
@@ -589,8 +597,7 @@ def _dependency_cycles(work: tuple) -> list:
 
 
 def read_attempt(r: Reader, value: Any, path: tuple) -> Any:
-    fields = ("status", "kind", "rows", "bytes", "wait_before_next")
-    o = r.obj(value, path, ("n", "at", "seconds", "outcome"), fields)
+    o = r.obj(value, path, ("n", "at", "seconds", "outcome", "status", "kind", "rows", "bytes", "wait_before_next"))
     if o is BAD:
         return BAD
     return r.build(
@@ -600,27 +607,27 @@ def read_attempt(r: Reader, value: Any, path: tuple) -> Any:
         at=r.number(o["at"], path + ("at",)),
         seconds=r.number(o["seconds"], path + ("seconds",)),
         outcome=r.text(o["outcome"], path + ("outcome",)),
-        status=r.integer(o.get("status"), path + ("status",), nullable=True),
-        kind=r.text(o.get("kind"), path + ("kind",), nullable=True),
-        rows=r.integer(o.get("rows"), path + ("rows",), nullable=True),
-        bytes=r.integer(o.get("bytes"), path + ("bytes",), nullable=True),
-        wait_before_next=r.number(o.get("wait_before_next"), path + ("wait_before_next",), nullable=True),
+        status=r.integer(o["status"], path + ("status",), nullable=True),
+        kind=r.text(o["kind"], path + ("kind",), nullable=True),
+        rows=r.integer(o["rows"], path + ("rows",), nullable=True),
+        bytes=r.integer(o["bytes"], path + ("bytes",), nullable=True),
+        wait_before_next=r.number(o["wait_before_next"], path + ("wait_before_next",), nullable=True),
     )
 
 
 def read_work_record(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("work", "state"), ("attempts", "rows", "children", "failure", "found", "run"))
+    o = r.obj(value, path, ("work", "state", "attempts", "rows", "children", "failure"), ("found", "run"))
     if o is BAD:
         return BAD
-    failure = o.get("failure")
+    failure = o["failure"]
     return r.build(
         path,
         WorkRecord,
         work=_read_work(r, o["work"], path + ("work",)),
         state=r.text(o["state"], path + ("state",)),
-        attempts=r.array(o.get("attempts", []), path + ("attempts",), lambda v, p: read_attempt(r, v, p)),
-        rows=r.integer(o.get("rows"), path + ("rows",), nullable=True),
-        children=r.array(o.get("children", []), path + ("children",), r.text),
+        attempts=r.array(o["attempts"], path + ("attempts",), lambda v, p: read_attempt(r, v, p)),
+        rows=r.integer(o["rows"], path + ("rows",), nullable=True),
+        children=r.array(o["children"], path + ("children",), r.text),
         failure=None if failure is None else read_failure(r, failure, path + ("failure",)),
         found=r.array(o.get("found", []), path + ("found",), r.text),
         run=r.text(o.get("run"), path + ("run",), nullable=True),
@@ -628,8 +635,8 @@ def read_work_record(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def read_partition_coverage(r: Reader, value: Any, path: tuple) -> Any:
-    fields = ("columns_unresolved", "geometry", "reason", "rows", "rows_without_geometry", "missing_geoids", "work")
-    o = r.obj(value, path, ("partition", "data"), fields)
+    fields = ("partition", "data", "columns_unresolved", "geometry", "reason", "rows", "rows_without_geometry", "missing_geoids", "work")
+    o = r.obj(value, path, fields)
     if o is BAD:
         return BAD
     return r.build(
@@ -637,20 +644,20 @@ def read_partition_coverage(r: Reader, value: Any, path: tuple) -> Any:
         PartitionCoverage,
         partition=_read_partition(r, o["partition"], path + ("partition",)),
         data=r.text(o["data"], path + ("data",)),
-        columns_unresolved=r.array(o.get("columns_unresolved", []), path + ("columns_unresolved",), r.text),
-        geometry=r.text(o.get("geometry", "not_owed"), path + ("geometry",)),
-        reason=r.text(o.get("reason"), path + ("reason",), nullable=True),
-        rows=r.integer(o.get("rows", 0), path + ("rows",)),
-        rows_without_geometry=r.integer(o.get("rows_without_geometry", 0), path + ("rows_without_geometry",)),
-        missing_geoids=r.array(o.get("missing_geoids", []), path + ("missing_geoids",), r.text),
-        work=r.array(o.get("work", []), path + ("work",), r.text),
+        columns_unresolved=r.array(o["columns_unresolved"], path + ("columns_unresolved",), r.text),
+        geometry=r.text(o["geometry"], path + ("geometry",)),
+        reason=r.text(o["reason"], path + ("reason",), nullable=True),
+        rows=r.integer(o["rows"], path + ("rows",)),
+        rows_without_geometry=r.integer(o["rows_without_geometry"], path + ("rows_without_geometry",)),
+        missing_geoids=r.array(o["missing_geoids"], path + ("missing_geoids",), r.text),
+        work=r.array(o["work"], path + ("work",), r.text),
     )
 
 
 def read_coverage(r: Reader, value: Any, path: tuple) -> Any:
     """Read a :class:`Coverage` from parsed, untrusted JSON with a
     :class:`~._json.Reader`."""
-    o = r.obj(value, path, ("intents", "partitions"), ("work",))
+    o = r.obj(value, path, ("intents", "partitions", "work"))
     if o is BAD:
         return BAD
     return r.build(
@@ -658,7 +665,7 @@ def read_coverage(r: Reader, value: Any, path: tuple) -> Any:
         Coverage,
         intents=r.array(o["intents"], path + ("intents",), lambda v, p: _read_intent(r, v, p)),
         partitions=r.array(o["partitions"], path + ("partitions",), lambda v, p: read_partition_coverage(r, v, p)),
-        work=r.array(o.get("work", []), path + ("work",), lambda v, p: read_work_record(r, v, p)),
+        work=r.array(o["work"], path + ("work",), lambda v, p: read_work_record(r, v, p)),
     )
 
 

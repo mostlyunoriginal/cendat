@@ -16,8 +16,11 @@ from typing import Any, Iterable, Optional
 from . import errors as E
 from ._json import BAD, Reader, check_schema, digest_of, load_document
 from .ids import MAX_VINTAGE, MIN_VINTAGE, LevelRef, ProductRef
+from .ids import is_name
 from .query import (
     MAX_JSON_BYTES,
+    MAX_NAMES,
+    MAX_TARGETS,
     Clause,
     Group,
     Options,
@@ -28,6 +31,9 @@ from .query import (
     read_level,
     read_options,
     read_product,
+    check_json_size,
+    is_whole,
+    scope_limit_problems,
 )
 
 SELECTION_SCHEMA = 1
@@ -68,8 +74,8 @@ class Selection:
 
     def __post_init__(self) -> None:
         problems = E.Problems()
-        if self.schema != SELECTION_SCHEMA or isinstance(self.schema, bool):
-            problems.add(E.QUERY_BAD_VALUE, f"This version writes selection schema {SELECTION_SCHEMA}.", path=("schema",), value=self.schema)
+        if not is_whole(self.schema) or self.schema != SELECTION_SCHEMA:
+            problems.add(E.QUERY_BAD_VALUE, f"This version writes selection schema {SELECTION_SCHEMA}, a whole number.", path=("schema",), value=self.schema)
 
         years = _seq(self.years)
         for i, year in enumerate(years):
@@ -102,6 +108,24 @@ class Selection:
         levels = pairs("levels", LevelRef, "levels")
         groups = pairs("groups", str, "groups")
         variables = pairs("variables", str, "variables")
+        for name, entries in (("groups", groups), ("variables", variables)):
+            for i, pair in enumerate(entries):
+                if isinstance(pair, tuple) and len(pair) == 2 and isinstance(pair[1], str) and not is_name(pair[1]):
+                    problems.add(
+                        E.QUERY_BAD_NAME,
+                        "A variable or group name is 1 to 64 letters, digits and underscores.",
+                        path=(name, i),
+                        field=name,
+                        value=pair[1],
+                    )
+        if len(groups) + len(variables) > MAX_NAMES:
+            problems.add(
+                E.QUERY_TOO_LARGE,
+                f"A selection names at most {MAX_NAMES:,} variables and groups in all.",
+                path=("variables",),
+                field="variables",
+                value=len(groups) + len(variables),
+            )
         if self.request is not None and self.request not in REQUEST_MODES:
             problems.add(E.QUERY_BAD_VALUE, "Selection.request is 'variables', 'groups' or None.", path=("request",), value=self.request)
         scope = self.scope
@@ -112,6 +136,7 @@ class Selection:
             for i, clause in enumerate(scope):
                 if not isinstance(clause, Clause):
                     problems.add(E.QUERY_BAD_SCOPE, "A selection's scope holds Clause values.", path=("within", i), field="within", value=clause)
+            scope_limit_problems(scope, problems)
         if not isinstance(self.options, Options):
             problems.add(E.QUERY_BAD_VALUE, "Selection.options is an Options value.", path=("options",), field="options", value=self.options)
         problems.raise_if_any()
@@ -146,6 +171,7 @@ class Selection:
         object.__setattr__(self, "groups", groups)
         object.__setattr__(self, "variables", variables)
         object.__setattr__(self, "scope", scope)
+        check_json_size(self.to_json(), "selection")
 
     # Pure operations ------------------------------------------------------
 
@@ -208,6 +234,21 @@ class Selection:
             problems.add(E.SELECTION_NO_SCOPE, "No scope is given: pass 'within', or 'us' for the whole nation.", field="within", path=("within",))
         return problems.issues
 
+    def count_targets(self) -> int:
+        """How many targets :meth:`compile` would make, counted without
+        making them: for each product, its levels times its measures."""
+        n_levels: dict = {}
+        for p, _ in self.levels:
+            n_levels[p] = n_levels.get(p, 0) + 1
+        n_measures: dict = {}
+        if self.request == "variables":
+            for p, _ in self.variables:
+                n_measures[p] = 1
+        elif self.request == "groups":
+            for p, _ in self.groups:
+                n_measures[p] = n_measures.get(p, 0) + 1
+        return sum(n_levels.get(p, 0) * n_measures.get(p, 0) for p in self.products)
+
     def _measures_for(self, ref: ProductRef) -> tuple:
         if self.request == "variables":
             names = tuple(n for p, n in self.variables if p == ref)
@@ -227,6 +268,17 @@ class Selection:
         issues = self.gaps(scope_t)
         if issues:
             raise E.SelectionError(issues)
+        n = self.count_targets()
+        if n > MAX_TARGETS:
+            raise E.QueryError(
+                E.Issue(
+                    code=E.QUERY_TOO_LARGE,
+                    message=f"This selection would make {n:,} targets; a query has at most {MAX_TARGETS}.",
+                    field="targets",
+                    path=("targets",),
+                    value=str(n),
+                )
+            )
         targets = []
         for ref in self.products:
             measures = self._measures_for(ref)
@@ -265,8 +317,7 @@ class Selection:
         o = r.obj(
             document,
             (),
-            ("schema",),
-            ("years", "products", "levels", "groups", "variables", "request", "scope", "options"),
+            ("schema", "years", "products", "levels", "groups", "variables", "request", "scope", "options"),
         )
         if o is BAD:
             return r.finish(BAD)
@@ -282,19 +333,19 @@ class Selection:
 
             return read
 
-        scope = o.get("scope")
+        scope = o["scope"]
         value = r.build(
             (),
             cls,
             schema=r.integer(o["schema"], ("schema",)),
-            years=r.array(o.get("years", []), ("years",), r.integer),
-            products=r.array(o.get("products", []), ("products",), lambda v, p: read_product(r, v, p)),
-            levels=r.array(o.get("levels", []), ("levels",), entry("level")),
-            groups=r.array(o.get("groups", []), ("groups",), entry("name")),
-            variables=r.array(o.get("variables", []), ("variables",), entry("name")),
-            request=r.text(o.get("request"), ("request",), nullable=True),
+            years=r.array(o["years"], ("years",), r.integer),
+            products=r.array(o["products"], ("products",), lambda v, p: read_product(r, v, p)),
+            levels=r.array(o["levels"], ("levels",), entry("level")),
+            groups=r.array(o["groups"], ("groups",), entry("name")),
+            variables=r.array(o["variables"], ("variables",), entry("name")),
+            request=r.text(o["request"], ("request",), nullable=True),
             scope=None if scope is None else r.array(scope, ("scope",), lambda v, p: read_clause(r, v, p)),
-            options=read_options(r, o.get("options", {}), ("options",)),
+            options=read_options(r, o["options"], ("options",)),
         )
         return r.finish(value)
 
@@ -330,18 +381,23 @@ def selection_from_query(query: Query) -> Selection:
             first = variables.setdefault(t.product, t.measures.names)
             if first != t.measures.names:
                 raise _not_editable(f"two levels of {t.product} ask for different variables")
-    selection = Selection(
-        products=tuple(products),
-        levels=tuple(levels),
-        groups=tuple(groups),
-        variables=tuple((p, n) for p, names in variables.items() for n in names),
-        request=mode,
-        scope=query.scope,
-        options=query.options,
-    )
+    try:
+        selection = Selection(
+            products=tuple(products),
+            levels=tuple(levels),
+            groups=tuple(groups),
+            variables=tuple((p, n) for p, names in variables.items() for n in names),
+            request=mode,
+            scope=query.scope,
+            options=query.options,
+        )
+    except E.CendatError:
+        raise _not_editable("it cannot be written as a selection") from None
+    if selection.count_targets() != len(query.targets):
+        raise _not_editable("its targets are not the combinations a selection produces")
     try:
         rebuilt = selection.compile()
-    except E.SelectionError:  # pragma: no cover - a query always has these parts
+    except E.CendatError:  # pragma: no cover - counted above, so compile succeeds
         raise _not_editable("it cannot be rebuilt from a selection") from None
     if rebuilt.targets != query.targets:
         raise _not_editable("its targets are not in the order, or not the combinations, a selection produces")
@@ -349,10 +405,14 @@ def selection_from_query(query: Query) -> Selection:
 
 
 def is_editable(query: Query) -> bool:
-    """Whether ``query`` can be expressed as a :class:`Selection`."""
+    """Whether ``query`` can be expressed as a :class:`Selection`. Never
+    raises for a query: anything that stops the selection being rebuilt
+    answers ``False``."""
+    if not isinstance(query, Query):
+        return False
     try:
         selection_from_query(query)
-    except E.SelectionError:
+    except E.CendatError:
         return False
     return True
 

@@ -14,6 +14,7 @@ import bisect
 import hashlib
 import json
 import math
+import re
 from collections.abc import Mapping
 from typing import Any, Callable, Optional
 
@@ -82,35 +83,131 @@ def _finite_float(text: str) -> float:
     return number
 
 
+#: How deeply a mapping given to :func:`load_document` may nest.
+MAX_DEPTH = 500
+#: The longest whole number a mapping may hold: about 4,000 digits, below
+#: the length at which Python refuses to read one from JSON text.
+MAX_INT_BITS = 13_000
+_SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _copy_mapping(data: Mapping, limit_bytes: int, what: str) -> dict:
+    """A plain copy of a mapping of plain JSON values, measured as it is
+    walked: the size counted is at least the compact JSON text's, and the
+    walk stops as soon as it passes ``limit_bytes``, so a large mapping is
+    refused without being serialised first."""
+    size = 0
+
+    def grow(n: int) -> None:
+        nonlocal size
+        size += n
+        if size > limit_bytes:
+            raise _file_error(f"The {what} is larger than {limit_bytes:,} bytes.", code=E.QUERY_TOO_LARGE)
+
+    def text(value: str) -> str:
+        grow(len(value) + 2)  # a lower bound; exact for plain ASCII
+        if not E.is_utf8_text(value):
+            raise _file_error(f"The {what} holds text that is not valid Unicode.")
+        return value
+
+    def plain(value: Any) -> str:
+        return f"The {what} holds a value that is not plain, finite JSON."
+
+    def scalar(value: Any) -> Any:
+        if value is None or isinstance(value, bool):
+            grow(5)
+            return value
+        if isinstance(value, str):
+            return text(value)
+        if isinstance(value, int):
+            if value.bit_length() > MAX_INT_BITS:  # JSON text this long is refused too
+                raise _file_error(f"The {what} holds a whole number too long to read.")
+            grow(len(str(value)))
+            return int(value)
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise _file_error("JSON numbers must be finite.", value=repr(value))
+            grow(len(repr(value)))
+            return float(value)
+        raise _file_error(plain(value), value=type(value).__name__)
+
+    root: dict = {}
+    # (source, destination, depth): each container is copied without recursion.
+    stack: list = [(data, root, 0)]
+    while stack:
+        source, out, depth = stack.pop()
+        if depth > MAX_DEPTH:
+            raise _file_error(f"The {what} is nested too deeply.")
+        if isinstance(out, dict):
+            grow(2)
+            for key, value in source.items():
+                if not isinstance(key, str):
+                    raise _file_error(plain(key), value=type(key).__name__)
+                text(key)
+                grow(2)
+                out[key] = _place(value, stack, depth, scalar)
+        else:
+            grow(2)
+            for value in source:
+                out.append(_place(value, stack, depth, scalar))
+    return root
+
+
+def _place(value: Any, stack: list, depth: int, scalar: Callable) -> Any:
+    if isinstance(value, Mapping):
+        out: Any = {}
+    elif isinstance(value, (list, tuple)):
+        out = []
+    else:
+        return scalar(value)
+    stack.append((value, out, depth + 1))
+    return out
+
+
+def _lone_surrogates(value: Any) -> bool:
+    """Whether a parsed JSON value holds a string with a lone surrogate."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, str):
+            if _SURROGATE.search(v) and not E.is_utf8_text(v):
+                return True
+        elif isinstance(v, dict):
+            stack.extend(v.keys())
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+    return False
+
+
 def load_document(data: Any, *, limit_bytes: int, what: str) -> dict:
     """Parse untrusted JSON (text, bytes, or a mapping) into a ``dict``.
 
     Raises :class:`~.errors.QueryFileError` for anything that is not a single
-    well-formed JSON object within ``limit_bytes``.
+    well-formed JSON object within ``limit_bytes``, or that holds text which
+    is not valid Unicode (an escaped lone surrogate). A mapping is copied
+    and measured as it is walked, never serialised first.
     """
     if isinstance(data, Mapping):
-        try:
-            data = json.dumps(data, allow_nan=False, ensure_ascii=False)
-        except (TypeError, ValueError, RecursionError) as exc:
-            raise _file_error(
-                f"The {what} holds a value that is not plain, finite JSON.",
-                value=type(exc).__name__,
-            ) from None
-    if isinstance(data, (bytes, bytearray)):
+        return _copy_mapping(data, limit_bytes, what)
+    if isinstance(data, (bytes, bytearray, memoryview)):
         if len(data) > limit_bytes:
             raise _file_error(
                 f"The {what} is larger than {limit_bytes:,} bytes.", code=E.QUERY_TOO_LARGE
             )
         try:
-            data = bytes(data).decode("utf-8")
+            data = str(data, "utf-8")
         except UnicodeDecodeError:
             raise _file_error(f"The {what} is not UTF-8 text.") from None
     if not isinstance(data, str):
         raise _file_error(f"A {what} is JSON text, bytes or a mapping.", value=type(data).__name__)
-    if len(data) > limit_bytes or len(data.encode("utf-8", "surrogatepass")) > limit_bytes:
+    if len(data) > limit_bytes or (not data.isascii() and len(data.encode("utf-8", "surrogatepass")) > limit_bytes):
         raise _file_error(
             f"The {what} is larger than {limit_bytes:,} bytes.", code=E.QUERY_TOO_LARGE
         )
+    if not E.is_utf8_text(data):
+        raise _file_error(f"The {what} holds text that is not valid Unicode.")
     try:
         value = json.loads(
             data,
@@ -126,6 +223,8 @@ def load_document(data: Any, *, limit_bytes: int, what: str) -> dict:
         raise _file_error(f"The {what} is not well-formed JSON.", value=str(exc)) from None
     if not isinstance(value, dict):
         raise _file_error(f"A {what} is a JSON object.")
+    if _SURROGATE_ESCAPE.search(data) and _lone_surrogates(value):
+        raise _file_error(f"The {what} holds text that is not valid Unicode.")
     return value
 
 
@@ -214,7 +313,10 @@ class Reader:
             return None
         if not isinstance(value, (int, float)) or isinstance(value, bool):
             return self.fail(path, "Expected a number.", value=value)
-        return float(value)
+        try:
+            return float(value)
+        except OverflowError:
+            return self.fail(path, "Expected a finite number.", value=value)
 
     def boolean(self, value: Any, path: tuple) -> Any:
         if not isinstance(value, bool):

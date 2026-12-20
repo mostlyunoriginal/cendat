@@ -927,7 +927,7 @@ def _read_asserted(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_intent(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("id", "target", "clauses"), ("geometry",))
+    o = r.obj(value, path, ("id", "target", "clauses", "geometry"))
     if o is BAD:
         return BAD
     return r.build(
@@ -936,15 +936,15 @@ def _read_intent(r: Reader, value: Any, path: tuple) -> Any:
         id=r.text(o["id"], path + ("id",)),
         target=r.integer(o["target"], path + ("target",)),
         clauses=r.array(o["clauses"], path + ("clauses",), r.integer),
-        geometry=r.boolean(o.get("geometry", False), path + ("geometry",)),
+        geometry=r.boolean(o["geometry"], path + ("geometry",)),
     )
 
 
 def _read_partition(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("id", "target", "clauses", "path", "codes"), ("asserted", "split_from", "state", "reason", "found_by", "excluding"))
+    o = r.obj(value, path, ("id", "target", "clauses", "path", "codes", "asserted", "split_from", "state", "reason"), ("found_by", "excluding"))
     if o is BAD:
         return BAD
-    reason = o.get("reason")
+    reason = o["reason"]
     return r.build(
         path,
         Partition,
@@ -953,9 +953,9 @@ def _read_partition(r: Reader, value: Any, path: tuple) -> Any:
         clauses=r.array(o["clauses"], path + ("clauses",), r.integer),
         path=_read_path(r, o["path"], path + ("path",)),
         codes=r.codes_or_all(o["codes"], path + ("codes",)),
-        asserted=_read_asserted(r, o.get("asserted", []), path + ("asserted",)),
-        split_from=r.text(o.get("split_from"), path + ("split_from",), nullable=True),
-        state=r.text(o.get("state", "resolved"), path + ("state",)),
+        asserted=_read_asserted(r, o["asserted"], path + ("asserted",)),
+        split_from=r.text(o["split_from"], path + ("split_from",), nullable=True),
+        state=r.text(o["state"], path + ("state",)),
         reason=None if reason is None else read_issue(r, reason, path + ("reason",)),
         found_by=r.text(o.get("found_by"), path + ("found_by",), nullable=True),
         excluding=_read_asserted(r, o.get("excluding", []), path + ("excluding",)),
@@ -971,7 +971,7 @@ def _read_predicate(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_tiger(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, (), ("service", "layer", "filters", "order_by", "offset", "page_size"))
+    o = r.obj(value, path, ("service", "layer", "filters", "order_by", "offset", "page_size"))
     if o is BAD:
         return BAD
 
@@ -985,49 +985,49 @@ def _read_tiger(r: Reader, value: Any, path: tuple) -> Any:
     return r.build(
         path,
         TigerQuery,
-        service=r.text(o.get("service"), path + ("service",), nullable=True),
-        layer=r.integer(o.get("layer"), path + ("layer",), nullable=True),
-        filters=r.array(o.get("filters", []), path + ("filters",), filt),
-        order_by=r.text(o.get("order_by"), path + ("order_by",), nullable=True),
-        offset=r.integer(o.get("offset", 0), path + ("offset",)),
-        page_size=r.integer(o.get("page_size"), path + ("page_size",), nullable=True),
+        service=r.text(o["service"], path + ("service",), nullable=True),
+        layer=r.integer(o["layer"], path + ("layer",), nullable=True),
+        filters=r.array(o["filters"], path + ("filters",), filt),
+        order_by=r.text(o["order_by"], path + ("order_by",), nullable=True),
+        offset=r.integer(o["offset"], path + ("offset",)),
+        page_size=r.integer(o["page_size"], path + ("page_size",), nullable=True),
     )
 
 
 def _read_request(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("endpoint",), ("product", "group", "get", "for", "in", "tiger"))
+    o = r.obj(value, path, ("endpoint", "product", "group", "get", "for", "in", "tiger"))
     if o is BAD:
         return BAD
-    product = o.get("product")
-    for_ = o.get("for")
-    tiger = o.get("tiger")
+    product = o["product"]
+    for_ = o["for"]
+    tiger = o["tiger"]
     return r.build(
         path,
         Request,
         endpoint=r.text(o["endpoint"], path + ("endpoint",)),
         product=None if product is None else read_product(r, product, path + ("product",)),
-        group=r.text(o.get("group"), path + ("group",), nullable=True),
-        get=r.array(o.get("get", []), path + ("get",), r.text),
+        group=r.text(o["group"], path + ("group",), nullable=True),
+        get=r.array(o["get"], path + ("get",), r.text),
         for_=None if for_ is None else _read_predicate(r, for_, path + ("for",)),
-        in_=r.array(o.get("in", []), path + ("in",), lambda v, p: _read_predicate(r, v, p)),
+        in_=r.array(o["in"], path + ("in",), lambda v, p: _read_predicate(r, v, p)),
         tiger=None if tiger is None else _read_tiger(r, tiger, path + ("tiger",)),
     )
 
 
 def _read_expectation(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, (), ("columns", "level", "path", "codes", "asserted"))
+    o = r.obj(value, path, ("columns", "level", "path", "codes", "asserted"))
     if o is BAD:
         return BAD
-    level = o.get("level")
-    codes = o.get("codes")
+    level = o["level"]
+    codes = o["codes"]
     return r.build(
         path,
         Expectation,
-        columns=r.array(o.get("columns", []), path + ("columns",), r.text),
+        columns=r.array(o["columns"], path + ("columns",), r.text),
         level=None if level is None else read_level(r, level, path + ("level",)),
-        path=_read_path(r, o.get("path", []), path + ("path",)),
+        path=_read_path(r, o["path"], path + ("path",)),
         codes=None if codes is None else r.codes_or_all(codes, path + ("codes",)),
-        asserted=_read_asserted(r, o.get("asserted", []), path + ("asserted",)),
+        asserted=_read_asserted(r, o["asserted"], path + ("asserted",)),
     )
 
 
@@ -1039,55 +1039,51 @@ def _read_expansion(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_work(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("id", "kind", "partitions"), ("parent", "depends_on", "request", "expects", "may_expand", "fragments"))
+    o = r.obj(value, path, ("id", "kind", "partitions", "parent", "depends_on", "request", "expects", "may_expand"), ("fragments",))
     if o is BAD:
         return BAD
-    request = o.get("request")
+    request = o["request"]
     return r.build(
         path,
         Work,
         id=r.text(o["id"], path + ("id",)),
         kind=r.text(o["kind"], path + ("kind",)),
         partitions=r.array(o["partitions"], path + ("partitions",), r.text),
-        parent=r.text(o.get("parent"), path + ("parent",), nullable=True),
-        depends_on=r.array(o.get("depends_on", []), path + ("depends_on",), r.text),
+        parent=r.text(o["parent"], path + ("parent",), nullable=True),
+        depends_on=r.array(o["depends_on"], path + ("depends_on",), r.text),
         request=None if request is None else _read_request(r, request, path + ("request",)),
-        expects=_read_expectation(r, o.get("expects", {}), path + ("expects",)),
-        may_expand=r.array(o.get("may_expand", []), path + ("may_expand",), lambda v, p: _read_expansion(r, v, p)),
+        expects=_read_expectation(r, o["expects"], path + ("expects",)),
+        may_expand=r.array(o["may_expand"], path + ("may_expand",), lambda v, p: _read_expansion(r, v, p)),
         fragments=r.array(o.get("fragments", []), path + ("fragments",), r.text),
     )
 
 
 def _read_policy(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, (), ("version", "url_budget", "max_columns", "batch_inner_parent", "page_size"))
+    o = r.obj(value, path, ("version", "url_budget", "max_columns", "batch_inner_parent", "page_size"))
     if o is BAD:
         return BAD
-    default = PlanPolicy()
-    pairs = o.get("batch_inner_parent")
     return r.build(
         path,
         PlanPolicy,
-        version=r.integer(o.get("version", default.version), path + ("version",)),
-        url_budget=r.integer(o.get("url_budget", default.url_budget), path + ("url_budget",)),
-        max_columns=r.integer(o.get("max_columns", default.max_columns), path + ("max_columns",)),
-        batch_inner_parent=default.batch_inner_parent
-        if pairs is None
-        else r.array(pairs, path + ("batch_inner_parent",), lambda v, p: r.array(v, p, r.text)),
-        page_size=r.integer(o.get("page_size", default.page_size), path + ("page_size",)),
+        version=r.integer(o["version"], path + ("version",)),
+        url_budget=r.integer(o["url_budget"], path + ("url_budget",)),
+        max_columns=r.integer(o["max_columns"], path + ("max_columns",)),
+        batch_inner_parent=r.array(o["batch_inner_parent"], path + ("batch_inner_parent",), lambda v, p: r.array(v, p, r.text)),
+        page_size=r.integer(o["page_size"], path + ("page_size",)),
     )
 
 
 def _read_estimates(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, (), ("requests_exact", "requests_estimated", "features", "bytes"))
+    o = r.obj(value, path, ("requests_exact", "requests_estimated", "features", "bytes"))
     if o is BAD:
         return BAD
     return r.build(
         path,
         PlanEstimates,
-        requests_exact=r.integer(o.get("requests_exact", 0), path + ("requests_exact",)),
-        requests_estimated=r.integer(o.get("requests_estimated", 0), path + ("requests_estimated",)),
-        features=r.integer(o.get("features"), path + ("features",), nullable=True),
-        bytes=r.integer(o.get("bytes"), path + ("bytes",), nullable=True),
+        requests_exact=r.integer(o["requests_exact"], path + ("requests_exact",)),
+        requests_estimated=r.integer(o["requests_estimated"], path + ("requests_estimated",)),
+        features=r.integer(o["features"], path + ("features",), nullable=True),
+        bytes=r.integer(o["bytes"], path + ("bytes",), nullable=True),
     )
 
 
@@ -1095,9 +1091,11 @@ def _read_plan(r: Reader, value: Any) -> Any:
     o = r.obj(
         value,
         (),
-        ("schema", "query", "query_digest", "catalog_generation", "intents", "columns", "partitions", "work"),
-        ("policy", "capability_version", "warnings", "estimates", "lookups_sent"),
-    )
+        (
+            "schema", "query", "query_digest", "catalog_generation", "policy", "capability_version", "intents",
+            "columns", "partitions", "work", "warnings", "estimates", "lookups_sent",
+        ),
+    )  # fmt: skip
     if o is BAD:
         return BAD
     return r.build(
@@ -1107,14 +1105,14 @@ def _read_plan(r: Reader, value: Any) -> Any:
         query=read_query(r, o["query"], ("query",)),
         query_digest=r.text(o["query_digest"], ("query_digest",)),
         catalog_generation=r.integer(o["catalog_generation"], ("catalog_generation",)),
-        policy=_read_policy(r, o.get("policy", {}), ("policy",)),
-        capability_version=r.integer(o.get("capability_version", 0), ("capability_version",)),
+        policy=_read_policy(r, o["policy"], ("policy",)),
+        capability_version=r.integer(o["capability_version"], ("capability_version",)),
         intents=r.array(o["intents"], ("intents",), lambda v, p: _read_intent(r, v, p)),
         columns=r.array(o["columns"], ("columns",), lambda v, p: r.array(v, p, r.text)),
         partitions=r.array(o["partitions"], ("partitions",), lambda v, p: _read_partition(r, v, p)),
         work=r.array(o["work"], ("work",), lambda v, p: _read_work(r, v, p)),
-        warnings=r.array(o.get("warnings", []), ("warnings",), lambda v, p: read_issue(r, v, p)),
-        estimates=_read_estimates(r, o.get("estimates", {}), ("estimates",)),
-        lookups_sent=r.integer(o.get("lookups_sent", 0), ("lookups_sent",)),
+        warnings=r.array(o["warnings"], ("warnings",), lambda v, p: read_issue(r, v, p)),
+        estimates=_read_estimates(r, o["estimates"], ("estimates",)),
+        lookups_sent=r.integer(o["lookups_sent"], ("lookups_sent",)),
     )
 

@@ -152,10 +152,10 @@ def test_compile_reports_every_gap():
     assert [i.product for i in info.value.issues[:3]] == [ACS5, ACS1, ACS1]
 
 
-def test_compiled_query_validates_names():
-    s = base().with_variables([(ACS5, "bad name"), (ACS1, "B1")]).with_scope(SCOPE)
-    with pytest.raises(QueryError):
-        s.compile()
+def test_a_selection_refuses_bad_names_before_compiling():
+    with pytest.raises(QueryError) as info:
+        base().with_variables([(ACS5, "bad name"), (ACS1, "B1")])
+    assert codes_of(info.value) == ["query.bad_name"]
 
 
 # Back from a query ----------------------------------------------------
@@ -216,7 +216,7 @@ def test_selection_json_round_trip():
         (lambda d: d.update(extra=1), "file.unknown_field"),
         (lambda d: d.update(schema=9), "file.newer_schema"),
         (lambda d: d["levels"][0].update(note=1), "file.unknown_field"),
-        (lambda d: d["levels"].append({"product": {"dataset": "x", "vintage": 2020}, "level": {"name": "state"}}), "selection.product_not_selected"),
+        (lambda d: d["levels"].append({"product": {"dataset": "x", "vintage": 2020}, "level": {"name": "state", "sumlev": None, "requires": []}}), "selection.product_not_selected"),
         (lambda d: d.update(request="all"), "query.bad_value"),
         (lambda d: d.update(years=["2023"]), "file.malformed"),
         (lambda d: d["groups"].append({"product": {"dataset": "acs/acs5", "vintage": 2023}}), "file.missing_field"),

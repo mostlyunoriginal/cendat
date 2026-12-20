@@ -96,7 +96,9 @@ def test_columns_and_failure_records_round_trip():
     col = Column(index=3, name="AGEP", occurrence=2, role="measure", label="Age", concept="c", group="g",
                  declared_type="int", effective_type="int", attribute_of="X", value_labels={"00": "Under 1"})
     assert Column.from_json(col.to_json()) == col
-    assert Column.from_json({"index": 0, "name": "NAME"}) == Column(index=0, name="NAME")
+    with pytest.raises(QueryFileError) as info:  # every field a column writes is required on reading
+        Column.from_json({"index": 0, "name": "NAME"})
+    assert set(info.value.codes) == {"file.missing_field"}
     failure = coverage().work[1].failure
     assert FailureRecord.from_json(failure.to_json()) == failure
     minimal = FailureRecord(stage="geometry", kind="incomplete_geometry", reason="r")

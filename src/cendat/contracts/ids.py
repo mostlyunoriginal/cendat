@@ -34,7 +34,6 @@ MAX_VINTAGE = 2199
 MAX_DATASET_SEGMENTS = 6
 MAX_LEVEL_NAME = 200
 
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def is_code(value: Any) -> bool:
@@ -52,12 +51,14 @@ def is_level_name(value: Any) -> bool:
 
     Level names are the product's own text (``"county"``, ``"state (or
     part)"``): 1 to 200 printable characters without surrounding spaces.
+    Printable is Python's ``str.isprintable``: no control, format, separator
+    (other than the ASCII space), surrogate or unassigned character.
     """
     return (
         isinstance(value, str)
         and 0 < len(value) <= MAX_LEVEL_NAME
         and value == value.strip()
-        and not _CONTROL_RE.search(value)
+        and value.isprintable()
     )
 
 

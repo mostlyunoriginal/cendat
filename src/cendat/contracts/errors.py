@@ -195,6 +195,14 @@ ISSUE_FIELDS = frozenset(
 
 #: The longest ``Issue.value``; longer values are shortened to this length.
 VALUE_LIMIT = 80
+#: The longest ``Issue.message``: an issue always fits in the 1 MB an issue
+#: document may take.
+MESSAGE_LIMIT = 10_000
+#: The most parts an ``Issue.path`` has, and the longest text part.
+PATH_LIMIT = 32
+PATH_PART_LIMIT = 200
+#: The most issues one error lists; the rest are counted in a last issue.
+MAX_ISSUES = 100
 
 
 # --------------------------------------------------------------------------
@@ -207,8 +215,12 @@ class Issue:
     """One problem, with where it is and whether trying again can help.
 
     ``value`` is shortened to :data:`VALUE_LIMIT` characters (the last one
-    becomes an ellipsis). ``path`` locates the problem inside ``field``, for
-    example ``("within", 1, "county", 3)``.
+    becomes an ellipsis), ``message`` to :data:`MESSAGE_LIMIT`, each text
+    part of ``path`` to :data:`PATH_PART_LIMIT` and ``path`` to
+    :data:`PATH_LIMIT` parts; a lone surrogate in any text is written as a
+    backslash escape. So an issue is always small and can always be saved,
+    and what is read back is what was written. ``path`` locates the problem
+    inside ``field``, for example ``("within", 1, "county", 3)``.
     """
 
     code: str
@@ -228,6 +240,7 @@ class Issue:
             raise ValueError(f"unknown issue code {self.code!r}")
         if not isinstance(self.message, str) or not self.message.strip():
             raise ValueError("an issue needs a non-empty message")
+        object.__setattr__(self, "message", _shorten(safe_text(self.message), MESSAGE_LIMIT))
         if self.field is not None and self.field not in ISSUE_FIELDS:
             raise ValueError(f"unknown issue field {self.field!r}")
         path = self.path
@@ -238,6 +251,9 @@ class Issue:
             for p in path
         ):
             raise ValueError("an issue path is a tuple of strings and integers")
+        path = tuple(_shorten(safe_text(p), PATH_PART_LIMIT) if isinstance(p, str) else p for p in path)
+        if len(path) > PATH_LIMIT:
+            path = path[: PATH_LIMIT - 1] + ("\u2026",)
         object.__setattr__(self, "path", path)
         if self.product is not None and not isinstance(self.product, ProductRef):
             raise ValueError("Issue.product must be a ProductRef or None")
@@ -246,8 +262,7 @@ class Issue:
         if self.value is not None:
             if not isinstance(self.value, str):
                 raise ValueError("Issue.value must be text or None")
-            if len(self.value) > VALUE_LIMIT:
-                object.__setattr__(self, "value", self.value[: VALUE_LIMIT - 1] + "\u2026")
+            object.__setattr__(self, "value", _shorten(safe_text(self.value), VALUE_LIMIT))
         if not isinstance(self.retryable, bool):
             raise ValueError("Issue.retryable must be a bool")
         if self.status is not None and (
@@ -284,11 +299,41 @@ class Issue:
 
 
 def describe_value(value: Any) -> str:
-    """A short text form of an offending value, for ``Issue.value``."""
-    text = value if isinstance(value, str) else repr(value)
+    """A short text form of an offending value, for ``Issue.value``. Text that
+    cannot be written as UTF-8 (a lone surrogate) is shown escaped, so an
+    issue can always be saved."""
+    try:
+        text = value if isinstance(value, str) else repr(value)
+    except Exception:  # a value whose repr fails is still described
+        text = f"<{type(value).__name__}>"
     if len(text) > VALUE_LIMIT:
         text = text[: VALUE_LIMIT - 1] + "\u2026"
-    return text
+    return safe_text(text)
+
+
+def _shorten(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "\u2026"
+
+
+def safe_text(text: str) -> str:
+    """``text`` with any lone surrogate written as a backslash escape."""
+    if is_utf8_text(text):
+        return text
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
+def is_utf8_text(text: Any) -> bool:
+    """Whether ``text`` is a ``str`` that can be written as UTF-8 (it holds
+    no lone surrogate)."""
+    if not isinstance(text, str):
+        return False
+    if text.isascii():
+        return True
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 # --------------------------------------------------------------------------
@@ -397,19 +442,39 @@ class TransportPolicyError(CendatError):
 # --------------------------------------------------------------------------
 
 
+_omitted_tail = "more problem(s) were found and not listed."
+
+
+def omitted_count(issue: Issue) -> int:
+    """For the last issue of an error that left some out, how many it left
+    out; 0 for any other issue."""
+    if issue.message.startswith("And ") and issue.message.endswith(_omitted_tail) and issue.value and issue.value.isdigit():
+        return int(issue.value)
+    return 0
+
+
 class Problems:
     """Collects issues while a value is checked, then raises them all at once.
 
     Not a contract value: a short-lived helper used inside constructors.
+
+    Keeps the first :data:`MAX_ISSUES` issues and counts the rest; the
+    issues it raises end with one more issue that says how many were left
+    out (with the code of the first one left out).
     """
 
-    __slots__ = ("_issues", "field")
+    __slots__ = ("_issues", "field", "_omitted", "_omitted_code")
 
     def __init__(self, field: Optional[str] = None) -> None:
         self._issues: list = []
         self.field = field
+        self._omitted = 0
+        self._omitted_code: Optional[str] = None
 
     def add(self, code: str, message: str, *, path: tuple = (), value: Any = None, **kw: Any) -> None:
+        if len(self._issues) >= MAX_ISSUES:
+            self._omit(code)
+            return
         kw.setdefault("field", self.field)
         self._issues.append(
             Issue(
@@ -421,20 +486,47 @@ class Problems:
             )
         )
 
+    def _omit(self, code: str) -> None:
+        if self._omitted_code is None:
+            self._omitted_code = code
+        self._omitted += 1
+
     def extend(self, issues: Iterable[Issue], prefix: tuple = ()) -> None:
         for issue in issues:
+            count = omitted_count(issue)
+            if count:  # an inner collection's count of what it left out
+                if self._omitted_code is None:
+                    self._omitted_code = issue.code
+                self._omitted += count
+                continue
+            if len(self._issues) >= MAX_ISSUES:
+                self._omit(issue.code)
+                continue
             self._issues.append(issue.with_prefix(*prefix) if prefix else issue)
 
     @property
+    def omitted(self) -> int:
+        """How many issues were counted but not kept."""
+        return self._omitted
+
+    @property
     def issues(self) -> tuple:
-        return tuple(self._issues)
+        if not self._omitted:
+            return tuple(self._issues)
+        last = Issue(
+            code=self._omitted_code or QUERY_BAD_VALUE,
+            message=f"And {self._omitted:,} {_omitted_tail}",
+            field=self.field,
+            value=str(self._omitted),
+        )
+        return tuple(self._issues) + (last,)
 
     def __bool__(self) -> bool:
-        return bool(self._issues)
+        return bool(self._issues) or bool(self._omitted)
 
     def __len__(self) -> int:
-        return len(self._issues)
+        return len(self._issues) + self._omitted
 
     def raise_if_any(self, error: type = QueryError) -> None:
-        if self._issues:
-            raise error(tuple(self._issues))
+        if self:
+            raise error(self.issues)

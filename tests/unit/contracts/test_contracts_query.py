@@ -394,13 +394,22 @@ def test_wildcard_and_list_holding_star_are_distinct_in_json():
     assert codes_of(info.value) == ["query.bad_scope"]
 
 
-def test_from_json_accepts_omitted_defaults():
+@pytest.mark.parametrize(
+    "drop",
+    [
+        lambda d: d.pop("options"),
+        lambda d: d["options"].pop("geometry"),
+        lambda d: d["targets"][0]["level"].pop("sumlev"),
+        lambda d: d["targets"][0]["level"].pop("requires"),
+        lambda d: d["scope"][0].pop("levels"),
+    ],
+)
+def test_from_json_requires_every_field_it_writes(drop):
     doc = query().to_json()
-    del doc["options"]
-    del doc["targets"][0]["level"]["sumlev"]
-    del doc["scope"][0]["levels"]
-    q = Query.from_json(doc)
-    assert q.options == Options() and q.targets[0].level.sumlev is None
+    drop(doc)
+    with pytest.raises(QueryFileError) as info:
+        Query.from_json(doc)
+    assert codes_of(info.value) == ["file.missing_field"]
 
 
 @pytest.mark.parametrize(

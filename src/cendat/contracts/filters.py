@@ -11,11 +11,36 @@ literal is a number (underscores allowed between digits), a quoted string, or
 a list or tuple of those. Text is parsed by hand; nothing is evaluated as
 code.
 
+**Column names.** A name of letters, digits and underscores is written bare
+(``AGEP``, ``2020_POP``), unless it would read as something else: a number
+(``123``, ``1_000``, ``1e5``) or an operator word (``in``, ``not``). Any
+other name, and those, is written between backticks, with a backtick or a
+backslash inside escaped by a backslash; for example (shown here between
+double quotes)  "`county subdivision` == '001'",
+"`metropolitan statistical area/micropolitan statistical area` in ['1']",
+"`123` > 5" and "`in` != 'x'". Backticks cannot be confused with a text
+literal, which is always in single or double quotes. ``str()`` of a
+condition uses the quoted form exactly when a name needs it, so every
+condition the tree can hold is written as text that parses back to it.
+
+**Numbers.** A whole number has at most :data:`MAX_LITERAL_DIGITS` digits and
+never starts with 0 unless it is 0 (``00``, ``0_0``, ``017`` and ``00.5`` are
+refused, with a hint to quote codes). A number that does not fit is refused
+with ``query.bad_filter``; it never raises anything else.
+
+**Limits.** At most :data:`MAX_CONDITIONS` conditions in a filter,
+:data:`MAX_LIST_ITEMS` values in a list, :data:`MAX_CONDITION_LENGTH`
+characters in one condition and :data:`MAX_WHERE_LENGTH` in all. Membership in
+a list is tested through a set.
+
 Evaluation rules: a null never satisfies a condition (``!=`` and ``not in``
 included); a ratio whose denominator is zero or null is false; comparing text
 with a number raises :class:`~.errors.ConversionError`. ``in`` is membership
 when its right side is a list, and "is contained in the text" when its right
-side is a text column.
+side is a text column. Every column a filter names is looked up before any
+condition is evaluated, so a missing column is reported whatever the other
+conditions say. :meth:`Filter.bind` checks a filter against column names and
+types before any row is read.
 """
 
 from __future__ import annotations
@@ -24,7 +49,7 @@ import math
 import operator
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Optional, Union
 
 from . import errors as E
@@ -47,7 +72,19 @@ _NUMBER_RE = re.compile(
 )
 _WORD_CHAR = re.compile(r"[A-Za-z0-9_]")
 _ESCAPES = {"\\": "\\", "'": "'", '"': '"', "n": "\n", "t": "\t", "r": "\r"}
+_NOT_IN = re.compile(r"\s+in(?![A-Za-z0-9_])")
+#: Words that cannot be a bare column name.
+KEYWORDS = ("in", "not")
 MAX_CONDITION_LENGTH = 10_000
+#: All the conditions of one ``where``, together.
+MAX_WHERE_LENGTH = 100_000
+MAX_CONDITIONS = 1_000
+MAX_LIST_ITEMS = 10_000
+#: The most digits a whole-number literal has.
+MAX_LITERAL_DIGITS = 100
+_LITERAL_BOUND = 10**MAX_LITERAL_DIGITS
+#: The longest column name.
+MAX_COLUMN_NAME = 200
 #: The schema number a filter document is written with.
 FILTER_SCHEMA = 1
 #: Migrations of older filter documents: ``{version: function(document) -> document}``.
@@ -73,7 +110,30 @@ def _is_number(value: Any) -> bool:
 
 
 def _is_scalar(value: Any) -> bool:
-    return isinstance(value, str) or (_is_number(value) and math.isfinite(value))
+    """Text that can be written as UTF-8, a whole number of at most
+    :data:`MAX_LITERAL_DIGITS` digits, or a finite float."""
+    if isinstance(value, str):
+        return E.is_utf8_text(value)
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return -_LITERAL_BOUND < value < _LITERAL_BOUND
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def is_bare_column(name: str) -> bool:
+    """Whether ``name`` can be written without backticks."""
+    return (
+        _COLUMN_RE.fullmatch(name) is not None
+        and name not in KEYWORDS
+        and _NUMBER_RE.fullmatch(name) is None
+    )
+
+
+def _render_column(name: str) -> str:
+    if is_bare_column(name):
+        return name
+    return "`" + name.replace("\\", "\\\\").replace("`", "\\`") + "`"
 
 
 def _render(value: Any) -> str:
@@ -92,16 +152,19 @@ def _render(value: Any) -> str:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ColumnRef:
-    """A column, by name."""
+    """A column, by name: 1 to :data:`MAX_COLUMN_NAME` printable characters
+    (spaces and slashes included, as in ``county subdivision``)."""
 
     name: str
 
     def __post_init__(self) -> None:
-        if not isinstance(self.name, str) or not _COLUMN_RE.fullmatch(self.name):
-            raise _bad("A column in a condition is named by letters, digits and underscores.", self.name)
+        name = self.name
+        if not isinstance(name, str) or not 0 < len(name) <= MAX_COLUMN_NAME or not name.isprintable():
+            raise _bad(f"A column in a condition is named by 1 to {MAX_COLUMN_NAME} printable characters.", name)
 
     def __str__(self) -> str:
-        return self.name
+        """The name, in backticks when it is not a plain identifier."""
+        return _render_column(self.name)
 
     def columns(self) -> tuple:
         return (self.name,)
@@ -133,19 +196,32 @@ class Ratio:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Constant:
-    """A literal: a finite number, text, or a tuple of those."""
+    """A literal: a finite number, text, or a tuple of at most
+    :data:`MAX_LIST_ITEMS` of those."""
 
     value: Any
+    _members: Any = field(default=None, init=False, repr=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         value = self.value
         if isinstance(value, list):
             value = tuple(value)
         if isinstance(value, tuple):
+            if len(value) > MAX_LIST_ITEMS:
+                raise _bad(f"A list in a condition holds at most {MAX_LIST_ITEMS:,} values.", len(value))
             if not all(_is_scalar(v) for v in value):
-                raise _bad("A list in a condition holds numbers and quoted text only.", value)
+                raise _bad(
+                    f"A list in a condition holds numbers (whole numbers of at most {MAX_LITERAL_DIGITS} digits) and quoted text only.",
+                    value,
+                )
+            has_text = any(isinstance(v, str) for v in value)
+            has_number = any(not isinstance(v, str) for v in value)
+            object.__setattr__(self, "_members", (frozenset(value), has_text, has_number))
         elif not _is_scalar(value):
-            raise _bad("A literal is a finite number, quoted text, or a list of those.", value)
+            raise _bad(
+                f"A literal is a finite number (a whole number has at most {MAX_LITERAL_DIGITS} digits), quoted text, or a list of those.",
+                value,
+            )
         object.__setattr__(self, "value", value)
 
     @property
@@ -199,7 +275,7 @@ class Condition:
 
     def __str__(self) -> str:
         """The condition as text that :func:`parse_condition` reads back to an
-        equal condition."""
+        equal condition (column names in backticks where they need them)."""
         return f"{self.left} {self.op} {self.right}"
 
     def to_json(self) -> dict:
@@ -268,7 +344,7 @@ class Condition:
                 raise _mismatch(f"column {self.right.name!r} is a number, not text to search in", self)
             found = literal in value
             return found if self.op == "in" else not found
-        return _apply(self.op, literal, value, self, literal_left=True)
+        return _apply(self.op, literal, value, self)
 
 
 def _mismatch(reason: str, condition: Condition) -> E.ConversionError:
@@ -300,11 +376,12 @@ def _same_kind(a: Any, b: Any) -> bool:
     return isinstance(a, str) == isinstance(b, str)
 
 
-def _apply(op: str, left: Any, right: Any, condition: Condition, literal_left: bool = False) -> bool:
+def _apply(op: str, left: Any, right: Any, condition: Condition) -> bool:
     if op in ("in", "not in"):
-        if not all(_same_kind(left, v) for v in right):
+        members, has_text, has_number = condition.right._members
+        if has_number if isinstance(left, str) else has_text:
             raise _mismatch("a value is compared with a list holding the other kind (text or number)", condition)
-        found = left in right
+        found = left in members
         return found if op == "in" else not found
     if not _same_kind(left, right):
         raise _mismatch("text is compared with a number", condition)
@@ -324,6 +401,8 @@ class Filter:
             conditions = (conditions,)
         if not isinstance(conditions, (tuple, list)) or not all(isinstance(c, Condition) for c in conditions):
             raise _bad("A filter holds Condition values.")
+        if len(conditions) > MAX_CONDITIONS:
+            raise _bad(f"A filter holds at most {MAX_CONDITIONS:,} conditions.", len(conditions))
         object.__setattr__(self, "conditions", tuple(conditions))
         object.__setattr__(self, "logic", _logic(self.logic))
 
@@ -339,10 +418,45 @@ class Filter:
             condition.check_types(types)
 
     def evaluate(self, row: Mapping) -> bool:
-        """Whether ``row`` passes. No conditions pass every row."""
+        """Whether ``row`` passes. No conditions pass every row. Every
+        column named is looked up first, so a missing one raises
+        ``ConversionError`` even where another condition decides the row."""
+        for c in self.conditions:
+            for name in c.columns():
+                _cell(row, name, c)
         if self.logic == "all":
             return all(c.evaluate(row) for c in self.conditions)
         return any(c.evaluate(row) for c in self.conditions) if self.conditions else True
+
+    def bind(self, types: Mapping) -> "BoundFilter":
+        """This filter checked against a table's columns before any row is
+        read: ``types`` maps each column name to ``"int"``, ``"float"`` or
+        ``"string"`` (its effective type). Raises ``ConversionError`` with
+        every problem: a column the table lacks (``convert.failed``) and
+        every comparison of text with a number (``convert.type_mismatch``)."""
+        if not isinstance(types, Mapping) or not all(isinstance(k, str) and v in ("int", "float", "string") for k, v in types.items()):
+            raise E.QueryError(
+                E.Issue(
+                    code=E.QUERY_BAD_VALUE,
+                    field="where",
+                    message="A filter is bound to a mapping of column name to 'int', 'float' or 'string'.",
+                    value=E.describe_value(types),
+                )
+            )
+        problems = E.Problems("where")
+        for i, c in enumerate(self.conditions):
+            missing = [n for n in c.columns() if n not in types]
+            for name in missing:
+                problems.add(E.CONVERT_FAILED, f"Cannot evaluate {c}: the table has no column {name!r}.", path=("where", i), value=name)
+            if missing:
+                continue
+            try:
+                c.check_types(types)
+            except E.ConversionError as exc:
+                problems.extend(exc.issues, prefix=("where", i))
+        problems.raise_if_any(E.ConversionError)
+        names = self.columns()
+        return BoundFilter(filter=self, columns=names, types=tuple(types[n] for n in names))
 
     def to_json(self) -> dict:
         """The filter as plain JSON types; every node carries its ``kind``."""
@@ -375,15 +489,52 @@ class Filter:
         return r.finish(value)
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class BoundFilter:
+    """A :class:`Filter` checked against a table's columns (see
+    :meth:`Filter.bind`). :meth:`evaluate` takes a row's values in the order
+    of :attr:`columns`; with values of the bound types, as a typed read
+    gives them (``None``, or a number for ``int`` and ``float``, text for
+    ``string``), evaluation never meets a missing column or a type
+    mismatch."""
+
+    filter: Filter
+    columns: tuple
+    types: tuple
+
+    def evaluate(self, values: Sequence) -> bool:
+        """Whether a row passes; ``values[k]`` is column ``columns[k]``. A
+        value that does not have its bound type raises ``ConversionError``
+        (``convert.type_mismatch``): the row is not one the binding was
+        made for."""
+        if len(values) != len(self.columns):
+            raise ValueError(f"a bound filter reads {len(self.columns)} value(s) per row, not {len(values)}")
+        row = {}
+        for name, kind, value in zip(self.columns, self.types, values):
+            if value is not None and (isinstance(value, str) != (kind == "string") or not (isinstance(value, str) or _is_number(value))):
+                raise E.ConversionError(
+                    E.Issue(
+                        code=E.CONVERT_TYPE_MISMATCH,
+                        field="where",
+                        message=f"Column {name!r} was bound as {kind}, but a row holds {type(value).__name__}.",
+                        value=name,
+                    )
+                )
+            row[name] = value
+        return self.filter.evaluate(row)
+
+
 def _read_scalar(r: Reader, value: Any, path: tuple) -> Any:
-    if isinstance(value, str) or (_is_number(value) and math.isfinite(value)):
+    if _is_scalar(value):
         return value
-    return r.fail(path, "A literal is a finite number or text.", value=value)
+    return r.fail(path, f"A literal is a finite number (a whole number of at most {MAX_LITERAL_DIGITS} digits) or text.", value=value)
 
 
 def _read_node(r: Reader, value: Any, path: tuple) -> Any:
-    if not isinstance(value, dict) or "kind" not in value:
+    if not isinstance(value, dict):
         return r.fail(path, "A node is an object with a 'kind'.")
+    if "kind" not in value:
+        return r.fail(path + ("kind",), "Missing field 'kind'.", E.FILE_MISSING_FIELD, "kind")
     kind = value["kind"]
     if kind == "column":
         o = r.obj(value, path, ("kind", "name"))
@@ -457,6 +608,10 @@ class _Tokens:
                 value, i = self._string(text, i)
                 out.append(("str", value))
                 continue
+            if ch == "`":
+                name, i = self._quoted_column(text, i)
+                out.append(("word", name))
+                continue
             m = _NUMBER_RE.match(text, i)
             if m and not (m.end() < n and _WORD_CHAR.match(text, m.end())):
                 out.append(("num", _number(m.group())))
@@ -469,7 +624,7 @@ class _Tokens:
                 if word == "in":
                     out.append(("op", "in"))
                 elif word == "not":
-                    m2 = re.compile(r"\s+in(?![A-Za-z0-9_])").match(text, i)
+                    m2 = _NOT_IN.match(text, i)
                     if not m2:
                         raise _bad("'not' is only used as 'not in'.", text)
                     out.append(("op", "not in"))
@@ -514,6 +669,24 @@ class _Tokens:
             i += 1
         raise _bad("Quoted text in a condition is not closed.", text)
 
+    @staticmethod
+    def _quoted_column(text: str, i: int) -> tuple:
+        i += 1
+        parts = []
+        while i < len(text):
+            ch = text[i]
+            if ch == "`":
+                return "".join(parts), i + 1
+            if ch == "\\":
+                if i + 1 >= len(text) or text[i + 1] not in "`\\":
+                    raise _bad("A column name in backticks may escape only a backtick and a backslash.", text)
+                parts.append(text[i + 1])
+                i += 2
+                continue
+            parts.append(ch)
+            i += 1
+        raise _bad("A column name in backticks is not closed.", text)
+
     def peek(self) -> Optional[tuple]:
         return self.items[self.i] if self.i < len(self.items) else None
 
@@ -529,9 +702,12 @@ class _Tokens:
 
 def _number(text: str) -> Union[int, float]:
     plain = text.replace("_", "")
-    if re.fullmatch(r"[0-9]+", plain):
-        if len(plain) > 1 and plain[0] == "0" and plain.strip("0"):
-            raise _bad("A whole number cannot start with 0; to compare codes, quote them, such as '001'.", text)
+    whole = re.match(r"[0-9]*", plain).group()
+    if len(whole) > 1 and whole[0] == "0":
+        raise _bad("A number cannot start with 0 unless it is 0; to compare codes, quote them, such as '001'.", text)
+    if len(whole) == len(plain):
+        if len(plain) > MAX_LITERAL_DIGITS:
+            raise _bad(f"A whole number in a condition has at most {MAX_LITERAL_DIGITS} digits.", text)
         return int(plain)
     value = float(plain)
     if not math.isfinite(value):
@@ -601,7 +777,7 @@ def parse_condition(text: str) -> Condition:
     if not isinstance(text, str):
         raise _bad("A condition is text.", text)
     if len(text) > MAX_CONDITION_LENGTH:
-        raise _bad(f"A condition is at most {MAX_CONDITION_LENGTH:,} characters.", text)
+        raise _bad(f"A condition is at most {MAX_CONDITION_LENGTH:,} characters.", len(text))
     tokens = _Tokens(text)
     left = _operand(tokens, text)
     op = tokens.take()
@@ -622,6 +798,11 @@ def parse_where(where: Union[str, Sequence], logic: Any = "all") -> Filter:
         where = (where,)
     if not isinstance(where, Sequence):
         raise _bad("where is a condition or a list of conditions.", where)
+    if len(where) > MAX_CONDITIONS:
+        raise _bad(f"A filter holds at most {MAX_CONDITIONS:,} conditions.", len(where))
+    total = sum(len(t) for t in where if isinstance(t, str))
+    if total > MAX_WHERE_LENGTH:
+        raise _bad(f"The conditions of a filter are at most {MAX_WHERE_LENGTH:,} characters in all.", total)
     problems = E.Problems()
     conditions = []
     for i, text in enumerate(where):

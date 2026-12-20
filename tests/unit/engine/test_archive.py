@@ -122,8 +122,12 @@ def test_an_existing_folder_is_replaced_only_when_asked(engine, tmp_path):
     assert info.value.codes == ("file.exists",)
     (tmp_path / "a" / "stale.txt").write_text("old")
     second = run(engine, engine.cases[1])
+    with pytest.raises(QueryFileError) as refused:  # not only what an archive holds: left untouched
+        second.save(tmp_path / "a", overwrite=True)
+    assert refused.value.codes == ("file.exists",) and (tmp_path / "a" / "stale.txt").exists()
+    assert archive_info(tmp_path / "a").query == result.query
+    (tmp_path / "a" / "stale.txt").unlink()
     second.save(tmp_path / "a", overwrite=True)
-    assert not (tmp_path / "a" / "stale.txt").exists()
     assert archive_info(tmp_path / "a").query == second.query
     assert sorted(os.listdir(tmp_path)) == ["a"]
     (tmp_path / "f").write_text("a file")
@@ -323,7 +327,7 @@ def test_a_newer_schema_is_told_apart(saved):
         (lambda m: m.update(schema="1"), "file.malformed"),
         (lambda m: m.update(created_at="yesterday"), "file.malformed"),
         (lambda m: m.update(files=[{"path": "../../etc/passwd", "bytes": 1, "sha256": "0" * 64}]), "file.malformed"),
-        (lambda m: m.update(files=[{"path": "sets/0000.bin"}]), "file.malformed"),
+        (lambda m: m.update(files=[{"path": "sets/0000.bin"}]), "file.missing_field"),
         (lambda m: m.update(files=m["files"] + m["files"][:1]), "file.malformed"),
         (lambda m: m["files"][0].update(sha256="xyz"), "file.malformed"),
         (lambda m: m["files"][0].update(bytes=-1), "file.malformed"),

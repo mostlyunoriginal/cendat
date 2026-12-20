@@ -4,6 +4,7 @@ behavior that now prevents it."""
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import inspect
 import json
 
@@ -449,6 +450,20 @@ def test_an_archive_whose_rows_disagree_with_its_ledger_is_refused(engine, tmp_p
     doc = json.loads(path.read_text(encoding="utf-8"))
     removed = doc["sets"][0]["segments"].pop()
     doc["sets"][0]["n_rows"] -= removed["n_rows"]
+    doc["n_rows"] -= removed["n_rows"]  # every count and byte consistent, so only the ledger can tell
+    end = 8
+    for seg in doc["sets"][0]["segments"]:
+        for col in seg["columns"]:
+            for buf in col.values():
+                if isinstance(buf, dict):
+                    size = buf["length"] if "length" in buf else buf["count"] * {"B": 1, "H": 2, "I": 4, "Q": 8, "i": 4, "q": 8}[buf["type"]]
+                    end = max(end, buf["offset"] + size)
+    data_path = tmp_path / "a" / doc["sets"][0]["file"]
+    data = data_path.read_bytes()[:end]
+    data_path.write_bytes(data)
+    for entry in doc["files"]:
+        if entry["path"] == doc["sets"][0]["file"]:
+            entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
     path.write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(QueryFileError) as info:
         load_result(tmp_path / "a")

@@ -406,11 +406,26 @@ def _int_arg(value: Any, what: str) -> int:
 
 
 def _clip(start: Any, stop: Any, n: int) -> tuple:
+    """Rows ``start`` to ``stop`` clipped to the ``n`` that exist. With no
+    stop, everything from ``start`` on: empty when ``start`` is at or past
+    the end. A negative index, or a start after an explicit stop, raises."""
     start = _int_arg(start, "start")
-    stop = n if stop is None else _int_arg(stop, "stop")
+    if stop is None:
+        return min(start, n), n
+    stop = _int_arg(stop, "stop")
     if start > stop:
         raise _bad("start cannot be after stop.", f"{start} > {stop}")
     return min(start, n), min(stop, n)
+
+
+def _columns_arg(columns: Any) -> Any:
+    """``columns`` as given to a reader, made reusable: None, or a tuple
+    (one name or index becomes a tuple of one). Any iterable is read once."""
+    if columns is None or isinstance(columns, (str, int)):
+        return columns
+    if isinstance(columns, (bytes, bytearray)) or not hasattr(columns, "__iter__"):
+        raise _bad("columns is a column, or an iterable of columns by index or name.", columns)
+    return tuple(columns)
 
 
 def _select(columns: tuple, which: Any) -> list:
@@ -658,13 +673,25 @@ class StoredSet:
                 out.extend(_read(seg, j, x, y, kind))
             return tuple(out)
 
+    @property
+    def schema_learned(self) -> bool:
+        """False only when the columns were never learned (``columns`` is
+        None and every read raises); a learned schema with no rows is True
+        with ``n_rows == 0``."""
+        return self.columns is not None
+
     def batches(self, size: int = 10_000, *, columns: Any = None, typed: bool = False) -> Iterator[Page]:
         with self._read():
             self._check()
         size = _batch_size(size)
+        columns = _columns_arg(columns)
         _select(self.columns, columns)
         for start in range(0, self.n_rows, size):
             yield self.page(start, start + size, columns=columns, typed=typed)
+
+
+#: The column metadata a view compares across the sets it stacks.
+_METADATA = ("role", "label", "concept", "group", "declared_type", "attribute_of", "value_labels")
 
 
 def _context_names(data_names: set) -> list:
@@ -687,7 +714,16 @@ class StoredView:
     and ``desc`` (renamed with ``_ctx`` if a data column already has the
     name), then the union of the sets' columns by name and occurrence, in
     first-seen order. A column whose effective type differs between sets is
-    text here; a set that lacks a column has nulls in it.
+    text here; a set that lacks a column reads as ``None`` in it.
+
+    Telling things apart: a ``None`` cell is a genuine null where
+    :meth:`present` is True and an absent column where it is False; a set
+    whose schema was never learned contributes no rows and is listed in
+    :attr:`unlearned_sets`; a set with a schema and no rows contributes no
+    rows and is not. Where the stacked sets disagree about a column's
+    metadata (label, concept, group, declared type, attribute, value
+    labels, role), the view's column names the fields in ``conflicts`` and
+    leaves them empty; :meth:`column_sources` gives each set's own column.
     """
 
     def __init__(self, sets: Sequence[StoredSet], indices: Sequence[int]) -> None:
@@ -696,6 +732,7 @@ class StoredView:
         keys: list = []
         first: dict = {}
         types: dict = {}
+        conflicts: dict = {}
         for s in self._sets:
             for c in s.columns or ():
                 key = (c.name, c.occurrence)
@@ -703,8 +740,11 @@ class StoredView:
                     keys.append(key)
                     first[key] = c
                     types[key] = {c.effective_type}
+                    conflicts[key] = set()
                 else:
                     types[key].add(c.effective_type)
+                    f = first[key]
+                    conflicts[key].update(name for name in _METADATA if getattr(c, name) != getattr(f, name))
         names = _context_names({k[0] for k in keys})
         cols = [
             Column(index=0, name=names[0], role="context", effective_type="string"),
@@ -715,22 +755,29 @@ class StoredView:
         for key in keys:
             c = first[key]
             effective = c.effective_type if len(types[key]) == 1 else "string"
+            differ = conflicts[key]
+
+            def kept(name: str, empty: Any = None) -> Any:
+                return empty if name in differ else getattr(c, name)
+
             cols.append(
                 Column(
                     index=len(cols),
                     name=c.name,
                     occurrence=c.occurrence,
                     role=c.role,
-                    label=c.label,
-                    concept=c.concept,
-                    group=c.group,
-                    declared_type=c.declared_type,
+                    label=kept("label"),
+                    concept=kept("concept"),
+                    group=kept("group"),
+                    declared_type=kept("declared_type"),
                     effective_type=effective,
-                    attribute_of=c.attribute_of,
-                    value_labels=c.value_labels,
+                    attribute_of=kept("attribute_of"),
+                    value_labels=kept("value_labels", ()),
+                    conflicts=tuple(differ),
                 )
             )
         self.columns = tuple(cols)
+        self.unlearned_sets = tuple(i for i, s in zip(self._indices, self._sets) if s.columns is None)
         # For each set, where each view column is found in it (None: absent).
         self._maps = []
         self._context = []
@@ -797,11 +844,42 @@ class StoredView:
 
     def column(self, which: Any, start: int = 0, stop: Optional[int] = None, *, typed: bool = False) -> tuple:
         j = _one_column(self.columns, which)
-        page = self.page(start, self.n_rows if stop is None else stop, columns=[j], typed=typed)
+        page = self.page(start, stop, columns=[j], typed=typed)
         return tuple(r[0] for r in page.rows)
+
+    def column_sources(self, which: Any) -> tuple:
+        """For a data column: ``(set index, that set's own column or None)``
+        per stacked set, None where the set lacks the column. A context
+        column is every set's own: ``(set index, None)`` throughout."""
+        j = _one_column(self.columns, which)
+        if j < 4:
+            return tuple((i, None) for i in self._indices)
+        out = []
+        for i, s, m in zip(self._indices, self._sets, self._maps):
+            src = m[j - 4]
+            out.append((i, None if src is None else s.columns[src]))
+        return tuple(out)
+
+    def present(self, which: Any, start: int = 0, stop: Optional[int] = None) -> tuple:
+        """Per row from ``start`` to ``stop`` (clipped as :meth:`page`
+        clips), whether the row's set has the column: a ``None`` cell where
+        this is False is an absent column, not a null."""
+        j = _one_column(self.columns, which)
+        a, b = _clip(start, stop, self.n_rows)
+        out: list = []
+        k = bisect.bisect_right(self._starts, a) - 1 if a < self.n_rows else len(self._sets)
+        row = a
+        while row < b and k < len(self._sets):
+            y = min(b, self._starts[k + 1])
+            has = j < 4 or self._maps[k][j - 4] is not None
+            out.extend([has] * (y - row))
+            row = y
+            k += 1
+        return tuple(out)
 
     def batches(self, size: int = 10_000, *, columns: Any = None, typed: bool = False) -> Iterator[Page]:
         size = _batch_size(size)
+        columns = _columns_arg(columns)
         _select(self.columns, columns)
         for start in range(0, self.n_rows, size):
             yield self.page(start, start + size, columns=columns, typed=typed)

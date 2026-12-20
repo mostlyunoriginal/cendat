@@ -485,13 +485,20 @@ def test_plan_from_json_rejects_untrusted_input(mutate, code):
     assert code in [i.code for i in info.value.issues]
 
 
-def test_plan_from_json_defaults_and_limit(monkeypatch):
+def test_plan_from_json_requires_what_it_writes_and_limits_size(monkeypatch):
     doc = simple_plan().to_json()
+    assert Plan.from_json(doc) == simple_plan()
     for key in ("policy", "capability_version", "warnings", "estimates", "lookups_sent"):
-        doc.pop(key)
-    doc["work"][0].pop("expects")
-    plan = Plan.from_json(doc)
-    assert plan.policy == PlanPolicy() and plan.estimates == PlanEstimates()
+        short = simple_plan().to_json()
+        short.pop(key)
+        with pytest.raises(QueryFileError) as info:
+            Plan.from_json(short)
+        assert info.value.codes == ("file.missing_field",)
+    short = simple_plan().to_json()
+    short["work"][0].pop("expects")
+    with pytest.raises(QueryFileError) as info:
+        Plan.from_json(short)
+    assert info.value.codes == ("file.missing_field",)
     monkeypatch.setattr(P, "MAX_PLAN_JSON_BYTES", 100)
     with pytest.raises(QueryFileError) as info:
         Plan.from_json(json.dumps(doc))

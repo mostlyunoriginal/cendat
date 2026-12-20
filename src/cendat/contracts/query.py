@@ -354,6 +354,48 @@ class Options:
 
 
 # --------------------------------------------------------------------------
+# Limits shared by every document that holds a scope or names
+# --------------------------------------------------------------------------
+
+
+def is_whole(value: Any) -> bool:
+    """A whole number that is not a bool (so ``1.0`` and ``True`` are not)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def scope_limit_problems(scope: Sequence, problems: E.Problems) -> None:
+    """Add a problem for each limit a scope passes: more than
+    :data:`MAX_CLAUSES` clauses, or a clause with more than
+    :data:`MAX_CODES_PER_CLAUSE` codes. A query and a selection share these."""
+    for i, clause in enumerate(scope):
+        if isinstance(clause, Clause) and clause.n_codes > MAX_CODES_PER_CLAUSE:
+            problems.add(
+                E.QUERY_TOO_LARGE,
+                f"A clause holds at most {MAX_CODES_PER_CLAUSE:,} codes.",
+                path=("within", i),
+                field="within",
+                value=clause.n_codes,
+            )
+    if len(scope) > MAX_CLAUSES:
+        problems.add(E.QUERY_TOO_LARGE, f"A scope has at most {MAX_CLAUSES:,} clauses.", path=("within",), field="within", value=len(scope))
+
+
+def check_json_size(document: dict, what: str) -> None:
+    """Raise ``QueryError`` (``query.too_large``) when ``document``'s
+    canonical JSON is over :data:`MAX_JSON_BYTES`, the most a query or a
+    selection document may take when it is read back."""
+    size = len(canonical_json(document).encode("utf-8"))
+    if size > MAX_JSON_BYTES:
+        raise E.QueryError(
+            E.Issue(
+                code=E.QUERY_TOO_LARGE,
+                message=f"A {what}'s JSON is at most {MAX_JSON_BYTES:,} bytes.",
+                value=str(size),
+            )
+        )
+
+
+# --------------------------------------------------------------------------
 # Query
 # --------------------------------------------------------------------------
 
@@ -373,8 +415,8 @@ class Query:
 
     def __post_init__(self) -> None:
         problems = E.Problems()
-        if self.schema != QUERY_SCHEMA or isinstance(self.schema, bool):
-            problems.add(E.QUERY_BAD_VALUE, f"This version writes query schema {QUERY_SCHEMA}.", path=("schema",), value=self.schema)
+        if not is_whole(self.schema) or self.schema != QUERY_SCHEMA:
+            problems.add(E.QUERY_BAD_VALUE, f"This version writes query schema {QUERY_SCHEMA}, a whole number.", path=("schema",), value=self.schema)
         targets = self.targets
         if isinstance(targets, Target):
             targets = (targets,)
@@ -406,16 +448,7 @@ class Query:
         for i, clause in enumerate(scope):
             if not isinstance(clause, Clause):
                 problems.add(E.QUERY_BAD_SCOPE, "A query's scope holds Clause values.", path=("within", i), field="within", value=clause)
-            elif clause.n_codes > MAX_CODES_PER_CLAUSE:
-                problems.add(
-                    E.QUERY_TOO_LARGE,
-                    f"A clause holds at most {MAX_CODES_PER_CLAUSE:,} codes.",
-                    path=("within", i),
-                    field="within",
-                    value=clause.n_codes,
-                )
-        if len(scope) > MAX_CLAUSES:
-            problems.add(E.QUERY_TOO_LARGE, f"A scope has at most {MAX_CLAUSES:,} clauses.", path=("within",), field="within", value=len(scope))
+        scope_limit_problems(scope, problems)
 
         if not isinstance(self.options, Options):
             problems.add(E.QUERY_BAD_VALUE, "A query's options are an Options value.", path=("options",), field="options", value=self.options)
@@ -430,15 +463,7 @@ class Query:
         problems.raise_if_any()
         object.__setattr__(self, "targets", targets)
         object.__setattr__(self, "scope", tuple(scope))
-        size = len(canonical_json(self.to_json()).encode("utf-8"))
-        if size > MAX_JSON_BYTES:
-            raise E.QueryError(
-                E.Issue(
-                    code=E.QUERY_TOO_LARGE,
-                    message=f"A query's JSON is at most {MAX_JSON_BYTES:,} bytes.",
-                    value=str(size),
-                )
-            )
+        check_json_size(self.to_json(), "query")
 
     # JSON ---------------------------------------------------------------
 
@@ -639,20 +664,20 @@ def read_product(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def read_level(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("name",), ("sumlev", "requires"))
+    o = r.obj(value, path, ("name", "sumlev", "requires"))
     if o is BAD:
         return BAD
     return r.build(
         path,
         LevelRef,
         name=r.text(o["name"], path + ("name",)),
-        sumlev=r.text(o.get("sumlev"), path + ("sumlev",), nullable=True),
-        requires=r.array(o.get("requires", []), path + ("requires",), r.text),
+        sumlev=r.text(o["sumlev"], path + ("sumlev",), nullable=True),
+        requires=r.array(o["requires"], path + ("requires",), r.text),
     )
 
 
 def read_issue(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("code", "message"), ("field", "path", "product", "level", "value", "retryable", "status"))
+    o = r.obj(value, path, ("code", "message", "field", "path", "product", "level", "value", "retryable", "status"))
     if o is BAD:
         return BAD
 
@@ -668,19 +693,21 @@ def read_issue(r: Reader, value: Any, path: tuple) -> Any:
         E.Issue,
         code=r.text(o["code"], path + ("code",)),
         message=r.text(o["message"], path + ("message",)),
-        field=r.text(o.get("field"), path + ("field",), nullable=True),
-        path=r.array(o.get("path", []), path + ("path",), path_item),
+        field=r.text(o["field"], path + ("field",), nullable=True),
+        path=r.array(o["path"], path + ("path",), path_item),
         product=None if product is None else read_product(r, product, path + ("product",)),
         level=None if level is None else read_level(r, level, path + ("level",)),
-        value=r.text(o.get("value"), path + ("value",), nullable=True),
-        retryable=r.boolean(o.get("retryable", False), path + ("retryable",)),
-        status=r.integer(o.get("status"), path + ("status",), nullable=True),
+        value=r.text(o["value"], path + ("value",), nullable=True),
+        retryable=r.boolean(o["retryable"], path + ("retryable",)),
+        status=r.integer(o["status"], path + ("status",), nullable=True),
     )
 
 
 def read_measures(r: Reader, value: Any, path: tuple) -> Any:
-    if not isinstance(value, dict) or "kind" not in value:
+    if not isinstance(value, dict):
         return r.fail(path, "Measures are an object with 'kind': 'variables' or 'group'.")
+    if "kind" not in value:
+        return r.fail(path + ("kind",), "Missing field 'kind'.", E.FILE_MISSING_FIELD, "kind")
     kind = value["kind"]
     if kind == "variables":
         o = r.obj(value, path, ("kind", "names"))
@@ -709,7 +736,7 @@ def read_target(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def read_clause(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("where",), ("levels",))
+    o = r.obj(value, path, ("where", "levels"))
     if o is BAD:
         return BAD
     where = o["where"]
@@ -723,7 +750,7 @@ def read_clause(r: Reader, value: Any, path: tuple) -> Any:
         pairs.append((key, decoded))
     if not pairs:
         pairs = ()  # an empty object is the nation, as written by to_json
-    levels = o.get("levels")
+    levels = o["levels"]
     return r.build(
         path,
         Clause,
@@ -733,18 +760,18 @@ def read_clause(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def read_options(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, (), ("names", "geoids", "attributes", "geometry"))
+    o = r.obj(value, path, ("names", "geoids", "attributes", "geometry"))
     if o is BAD:
         return BAD
     return r.build(
         path,
         Options,
-        **{k: r.boolean(o.get(k, False), path + (k,)) for k in ("names", "geoids", "attributes", "geometry")},
+        **{k: r.boolean(o[k], path + (k,)) for k in ("names", "geoids", "attributes", "geometry")},
     )
 
 
 def read_query(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("schema", "targets", "scope"), ("options",))
+    o = r.obj(value, path, ("schema", "targets", "scope", "options"))
     if o is BAD:
         return BAD
     schema = r.integer(o["schema"], path + ("schema",))
@@ -756,6 +783,24 @@ def read_query(r: Reader, value: Any, path: tuple) -> Any:
         schema=schema,
         targets=r.array(o["targets"], path + ("targets",), lambda v, p: read_target(r, v, p)),
         scope=r.array(o["scope"], path + ("scope",), lambda v, p: read_clause(r, v, p)),
-        options=read_options(r, o.get("options", {}), path + ("options",)),
+        options=read_options(r, o["options"], path + ("options",)),
     )
 
+
+def read_part(read: Any, value: Any, path: tuple) -> Any:
+    """Read one part of an untrusted, already parsed document (a query, a
+    column, a failure, an issue, a coverage record) with its reader
+    function, such as :func:`read_query`. Raises
+    :class:`~.errors.QueryFileError` with every problem, its path under
+    ``path``."""
+    reader = Reader()
+    return reader.finish(read(reader, value, path))
+
+
+def read_query_part(value: Any, path: tuple) -> "Query":
+    """A query held inside another untrusted document: its schema checked
+    (and migrated) as :meth:`Query.from_json` does, then read."""
+    if not isinstance(value, dict):
+        raise E.QueryFileError(E.Issue(code=E.FILE_MALFORMED, message="A query is a JSON object.", field="file", path=path))
+    value = check_schema(value, current=QUERY_SCHEMA, migrations=QUERY_MIGRATIONS, what="query")
+    return read_part(read_query, value, path)
