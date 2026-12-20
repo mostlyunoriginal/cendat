@@ -1,0 +1,4 @@
+# Saved results are checked byte for byte against their manifest, so the
+# reference archives must reach every working tree unchanged: no line-ending
+# conversion on checkout.
+tests/unit/engine/fixtures/archives/** -text
