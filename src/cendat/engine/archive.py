@@ -1,10 +1,15 @@
 """Saving a result to a folder and loading it again.
 
+:func:`load_result` and :func:`archive_info` are public (exported by
+:mod:`cendat.engine`); a front end saves through ``Result.save``. The rest
+of this module is internal to engines.
+
 An archive is a folder::
 
     manifest.json        what the result is: the query, run identifiers and
                          times, the planner-policy and capability-map
-                         versions, the coverage (ledger, work records and
+                         versions (and the planner policy itself when it
+                         is not its version's default), the coverage (ledger, work records and
                          attempts), failures, notices, each set's columns,
                          segments and fragments, counts, and an inventory of
                          the data files with their lengths and SHA-256 sums
@@ -67,6 +72,7 @@ from cendat.contracts import (
     ArchiveInfo,
     Feature,
     Issue,
+    PlanPolicy,
     QueryError,
     QueryFileError,
     RunStateError,
@@ -75,6 +81,7 @@ from cendat.contracts import (
 from cendat.contracts.coverage import read_coverage
 from cendat.contracts.errors import describe_value
 from cendat.contracts.ids import FRAGMENT_ID_RE, PARTITION_ID_RE, RUN_ID_RE, WORK_ID_RE
+from cendat.contracts.plan import read_policy
 from cendat.contracts.query import MAX_TARGETS, read_issue, read_part, read_query_part
 from cendat.contracts.result import MAX_GEOJSON_CHARS, read_column, read_failure
 
@@ -137,6 +144,9 @@ _TOP = (
     "plan_digest", "catalog_generation", "policy_version", "capability_version", "coverage",
     "failures", "notices", "sets", "n_rows", "n_features", "complete", "files",
 )  # fmt: skip
+#: Written only when set: the planner policy, when it is not the default
+#: policy of its version.
+_TOP_OPTIONAL = ("policy",)
 _CHUNK = 1 << 20
 
 # Opening without following links, relative to a folder's handle.
@@ -308,6 +318,7 @@ def _manifest(result: StoredResult, sets: list, files: list, created_at: datetim
         "catalog_generation": result.catalog_generation,
         "policy_version": result.policy_version,
         "capability_version": result.capability_version,
+        **({"policy": result.policy.to_json()} if result.policy != PlanPolicy(version=result.policy_version) else {}),
         "coverage": result.coverage.to_json(),
         "failures": [f.to_json() for f in result.failures],
         "notices": [n.to_json() for n in result.notices],
@@ -750,7 +761,7 @@ def _read_manifest(folder: _Folder) -> tuple:
         )
     if document.get("kind") != ARCHIVE_KIND:
         raise _malformed("This folder does not hold a cendat result archive.", ("kind",), document.get("kind"))
-    return _fields(document, (), _TOP), len(data)
+    return _fields(document, (), _TOP, _TOP_OPTIONAL), len(data)
 
 
 def _query(document: dict) -> Any:
@@ -1194,6 +1205,9 @@ def _load(folder: _Folder, mapped: bool) -> StoredResult:
     catalog_generation = _count(document["catalog_generation"], "catalog_generation")
     policy_version = _count(document["policy_version"], "policy_version")
     capability_version = _count(document["capability_version"], "capability_version")
+    policy = PlanPolicy(version=policy_version) if "policy" not in document else read_part(read_policy, document["policy"], ("policy",))
+    if policy.version != policy_version:
+        raise _damaged("The archive's planner policy does not have its policy version.")
     if not isinstance(document["complete"], bool):
         raise _malformed("complete is true or false.", ("complete",), document["complete"])
     if document["complete"] != coverage.complete:
@@ -1266,6 +1280,7 @@ def _load(folder: _Folder, mapped: bool) -> StoredResult:
             notices=notices,
             policy_version=policy_version,
             capability_version=capability_version,
+            policy=policy,
             holders=(files,),
         )
         problems = rows_problems(result)

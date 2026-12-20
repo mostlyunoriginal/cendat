@@ -1,4 +1,8 @@
-"""A reference engine for tests and for front-end development.
+"""A reference engine and scenario builders, for tests and for front-end
+development. **Not a stable API**: anything here may change without notice,
+and nothing here is importable from :mod:`cendat.engine` or :mod:`cendat`;
+the production API never depends on it. Its synthetic credential,
+:data:`TEST_KEY`, is a constant of this package for tests only.
 
 :class:`ReferenceEngine` implements :class:`cendat.engine.Engine` over a
 :class:`Scenario` instead of the network: catalog records, and for each
@@ -19,7 +23,7 @@ Write a scenario in a few lines with the builders::
     result = run.result()
 
 Waits never sleep: the engine's clock is a
-:class:`~cendat.engine.VirtualClock` unless another is given, and a
+:class:`~cendat.engine.clock.VirtualClock` unless another is given, and a
 :class:`Stall` waits at a :class:`Gate` that the test releases.
 """
 
@@ -48,6 +52,7 @@ from .scenario import (
     Drop,
     Empty,
     Fatal,
+    Features,
     Gate,
     InternalError,
     LookupBranch,
@@ -73,6 +78,7 @@ __all__ = [
     "Drop",
     "Empty",
     "Fatal",
+    "Features",
     "Gate",
     "InternalError",
     "LookupBranch",

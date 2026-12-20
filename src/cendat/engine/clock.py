@@ -1,4 +1,5 @@
-"""Time, as the engine sees it.
+"""Time, as the engine sees it. Internal to engines (and to tests that
+drive one).
 
 Everything in the engine that reads the time or waits goes through a
 :class:`Clock`, so tests can substitute one that never sleeps. A wait is

@@ -8,7 +8,8 @@ import threading
 import pytest
 
 from cendat.contracts import CredentialError
-from cendat.engine import CancelToken, Clock, Credential, VirtualClock
+from cendat.engine import CancelToken, Credential
+from cendat.engine.clock import Clock, VirtualClock
 
 KEY = "AbCdEf0123456789AbCdEf0123456789"
 

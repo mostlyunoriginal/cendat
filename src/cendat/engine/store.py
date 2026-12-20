@@ -1,6 +1,11 @@
 """Result storage: how rows are held, and the readers that implement the
 contract's result interfaces.
 
+Internal to engines: segments, encoders, the stored-result classes and
+leases may change without notice. Front ends read results through the
+interfaces of :mod:`cendat.contracts` (re-exported by
+:mod:`cendat.engine`).
+
 Rows are stored by column, one :class:`Segment` per reply (or join) and leaf
 partition. Each column of a segment is encoded on its own, choosing the
 smallest of three layouts (measured by ``benchmarks/storage_layouts.py``):
@@ -44,11 +49,14 @@ from cendat.contracts import (
     IncompleteResultError,
     Issue,
     Page,
+    PlanPolicy,
     QueryError,
+    RetryEligibility,
     RunStateError,
     fragment_id,
 )
 from cendat.contracts.errors import describe_value
+from cendat.contracts.retry import retry_eligibility
 
 NULL32 = 1 << 31
 NULL64 = 1 << 63
@@ -1069,6 +1077,7 @@ class StoredResult(Leasable):
         policy_version: int = 1,
         capability_version: int = 0,
         holders: tuple = (),
+        policy: Any = None,
     ) -> None:
         self.run_id = run_id
         self.parent_run_id = parent_run_id
@@ -1083,6 +1092,11 @@ class StoredResult(Leasable):
         self.notices = tuple(notices)
         self.policy_version = policy_version
         self.capability_version = capability_version
+        #: The planner policy the result's plan was made by (a retry keeps
+        #: it unless given another); its version is ``policy_version``.
+        self.policy = policy if policy is not None else PlanPolicy(version=policy_version)
+        if self.policy.version != policy_version:
+            raise ValueError("a result's policy has the result's policy version")
         self._lock = threading.Lock()
         self._closed = False  # closed for its callers
         self._released = False  # its storage has been released
@@ -1166,6 +1180,13 @@ class StoredResult(Leasable):
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+    def retry_eligibility(self) -> RetryEligibility:
+        """Whether a retry can help, for each unresolved partition and for
+        the result as a whole (:func:`cendat.contracts.retry_eligibility`):
+        ``yes``, ``after_new_key`` or ``no`` with the reason. An engine's
+        retry acts on this same answer."""
+        return retry_eligibility(self.coverage)
 
     def raise_for_incomplete(self, *, geometry: bool = True) -> "StoredResult":
         """Return the result, or raise ``IncompleteResultError`` (with the

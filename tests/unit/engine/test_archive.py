@@ -390,7 +390,7 @@ def test_text_and_integer_buffers_are_checked(engine, tmp_path):
     rows = engine.start(engine.cases[0].query)  # keep the engine busy with something real
     rows.result(timeout=10)
     from cendat.contracts import ALL, Attempt, Column, Expectation, Partition, WorkRecord, Work, intents_for
-    from cendat.engine import Segment, StoredResult, StoredSet
+    from cendat.engine.store import Segment, StoredResult, StoredSet
     from cendat.testing import planner as P
 
     big = [str(10**6 + i * 7) for i in range(300)]

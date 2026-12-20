@@ -59,6 +59,8 @@ class AcceptanceHarness(Protocol):
         ...
 
 
+#: The synthetic API key of the testing package: valid in form, never a real
+#: key, and used only by tests and by the reference harness.
 TEST_KEY = "0123456789abcdef0123456789abcdef"
 
 

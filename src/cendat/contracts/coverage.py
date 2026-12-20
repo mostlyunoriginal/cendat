@@ -303,7 +303,13 @@ class TargetCoverage:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class CoverageSummary:
-    """The totals a report or a status bar shows."""
+    """The totals a report or a status bar shows.
+
+    ``outstanding`` counts the partitions still unresolved now, in data or
+    geometry: what a retry is about. ``work_unresolved`` is history: every
+    work item on record, in this run or an earlier one it continues, that
+    ended unresolved, including those a later attempt recovered.
+    """
 
     partitions: int
     answered: int
@@ -318,6 +324,7 @@ class CoverageSummary:
     work_unresolved: int
     complete: bool
     data_complete: bool
+    outstanding: int = 0
 
 
 def _counts(partitions: Sequence[PartitionCoverage]) -> dict:
@@ -409,6 +416,7 @@ class Coverage:
             work_unresolved=sum(w.state in UNRESOLVED_WORK_STATES for w in self.work),
             complete=self.complete,
             data_complete=self.data_complete,
+            outstanding=sum(p.is_leaf and p.unresolved for p in self.partitions),
             **_counts(self.partitions),
         )
 

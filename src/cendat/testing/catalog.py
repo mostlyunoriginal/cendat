@@ -14,6 +14,7 @@ from cendat.contracts import (
     GroupSchema,
     Issue,
     Listing,
+    OperationCancelled,
     ProductRef,
     QueryError,
     SelectionError,
@@ -34,6 +35,15 @@ class ScenarioCatalog:
         self._scenario = scenario
         self._lock = threading.Lock()
         self._generation = 1
+        #: A :class:`~cendat.testing.Gate` every call waits at, when set: a
+        #: slow catalog. A call whose ``cancel`` is cancelled meanwhile raises
+        #: ``OperationCancelled``.
+        self.gate: Any = None
+
+    def _wait(self, cancel: Any) -> None:
+        gate = self.gate
+        if gate is not None and not gate.enter(cancel):
+            raise OperationCancelled(Issue(code="operation.cancelled", message="The catalog call was cancelled."))
 
     @property
     def generation(self) -> int:
@@ -52,18 +62,22 @@ class ScenarioCatalog:
             raise SelectionError(Issue(code="selection.unknown_product", message=f"{product} is not in the catalog.", field="products", product=product))
 
     def levels(self, product: ProductRef, *, cancel: Any = None) -> tuple:
+        self._wait(cancel)
         self._product(product)
         return tuple(r for r in self._scenario.levels if r.product == product)
 
     def groups(self, product: ProductRef, *, cancel: Any = None) -> tuple:
+        self._wait(cancel)
         self._product(product)
         return tuple(sorted((r for r in self._scenario.groups if r.product == product), key=lambda r: r.name))
 
     def variables(self, product: ProductRef, *, cancel: Any = None) -> tuple:
+        self._wait(cancel)
         self._product(product)
         return tuple(sorted((r for r in self._scenario.variables if r.product == product), key=lambda r: r.name))
 
     def group_schema(self, product: ProductRef, group: str, *, cancel: Any = None) -> GroupSchema:
+        self._wait(cancel)
         self._product(product)
         members = tuple(r for r in self.variables(product) if group in r.groups)
         if not members:

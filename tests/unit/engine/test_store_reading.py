@@ -5,7 +5,7 @@ from, and telling absent columns, nulls and unlearned schemas apart."""
 import pytest
 
 from cendat.contracts import Column, QueryError, Target, Variables
-from cendat.engine import Segment, StoredSet
+from cendat.engine.store import Segment, StoredSet
 
 from .helpers import ACS5, COUNTY
 from .test_store import make_set, result_of

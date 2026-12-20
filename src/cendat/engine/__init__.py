@@ -1,60 +1,88 @@
-"""The engine: what front ends hold while a query runs, and its results.
+"""The engine: what a front end holds while a query runs, and its results.
 
-* :class:`Engine`: the interface every engine implements (the reference
-  engine in :mod:`cendat.testing`, and the production engine).
-* :class:`Run`: the handle of one run, with its state machine;
-  :class:`RunControl` is the engine's side of it.
-* :class:`EventDispatcher`: delivers a run's events to its callback.
+What a front end needs, and nothing else:
+
+* :class:`Engine`: the interface every engine implements (the production
+  engine, and the reference engine in :mod:`cendat.testing`);
+  :data:`EventCallback` is the type of its ``on_event``.
+* :class:`Run` and :class:`RunState`: the handle of one run and its states.
 * :class:`Credential` and :class:`CancelToken`.
-* :mod:`cendat.engine.ledger`: operations on the ledger of partitions.
-* :class:`StoredResult` and its readers; :func:`load_result` and
-  :func:`archive_info` for saved results.
+* :func:`load_result` and :func:`archive_info` for saved results.
+* The settings and the result interfaces, re-exported from
+  :mod:`cendat.contracts`: :class:`EngineSettings`, :class:`RunSettings`,
+  :class:`Budgets`, :class:`PlanPolicy`, :class:`RetrySelector`;
+  :class:`Result`, :class:`ResultSet`, :class:`TableView`,
+  :class:`GeometrySet`, :class:`Fragment`, :class:`Column`, :class:`Page`,
+  :class:`Feature`, :class:`FailureRecord`, :class:`ArchiveInfo`; and the
+  retry answer, :func:`retry_eligibility` with :class:`RetryEligibility`
+  and :class:`PartitionRetry`.
+
+**Internal to engines.** The modules below are for implementing an engine,
+not for front ends; they are importable from their own modules, are not
+re-exported here, and may change without notice: the run control
+(:mod:`cendat.engine.run`), the event dispatcher
+(:mod:`cendat.engine.dispatch`), the clock (:mod:`cendat.engine.clock`),
+the ledger operations (:mod:`cendat.engine.ledger`), the reply checks
+(:mod:`cendat.engine.checks`), the storage (:mod:`cendat.engine.store`) and
+the archive's writer (:mod:`cendat.engine.archive`).
 
 This package imports only the standard library and :mod:`cendat.contracts`.
 """
 
 from __future__ import annotations
 
-from . import ledger
-from .archive import archive_info, estimate_archive_bytes, load_result, save_result
-from .base import Engine, EventCallback
-from .clock import Clock, VirtualClock
-from .credential import CancelToken, Credential
-from .dispatch import EventDispatcher
-from .run import Run, RunControl, legal_transition
-from .store import (
-    Segment,
-    StoredFragment,
-    StoredGeometry,
-    StoredResult,
-    StoredSet,
-    StoredView,
-    effective_columns,
-    encode_column,
+from cendat.contracts import (
+    ArchiveInfo,
+    Budgets,
+    Column,
+    EngineSettings,
+    FailureRecord,
+    Feature,
+    Fragment,
+    GeometrySet,
+    Page,
+    PartitionRetry,
+    PlanPolicy,
+    Result,
+    ResultSet,
+    RetryEligibility,
+    RetrySelector,
+    RunSettings,
+    RunState,
+    TableView,
+    retry_eligibility,
 )
 
+from .archive import archive_info, load_result
+from .base import Engine, EventCallback
+from .credential import CancelToken, Credential
+from .run import Run
+
 __all__ = [
+    "ArchiveInfo",
+    "Budgets",
     "CancelToken",
-    "Clock",
+    "Column",
     "Credential",
     "Engine",
+    "EngineSettings",
     "EventCallback",
-    "EventDispatcher",
+    "FailureRecord",
+    "Feature",
+    "Fragment",
+    "GeometrySet",
+    "Page",
+    "PartitionRetry",
+    "PlanPolicy",
+    "Result",
+    "ResultSet",
+    "RetryEligibility",
+    "RetrySelector",
     "Run",
-    "RunControl",
-    "Segment",
-    "StoredFragment",
-    "StoredGeometry",
-    "StoredResult",
-    "StoredSet",
-    "StoredView",
-    "VirtualClock",
+    "RunSettings",
+    "RunState",
+    "TableView",
     "archive_info",
-    "effective_columns",
-    "encode_column",
-    "estimate_archive_bytes",
-    "ledger",
-    "legal_transition",
     "load_result",
-    "save_result",
+    "retry_eligibility",
 ]

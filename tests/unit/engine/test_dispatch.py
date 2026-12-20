@@ -20,7 +20,7 @@ from cendat.contracts import (
     ThrottleChanged,
     WorkFinished,
 )
-from cendat.engine import EventDispatcher
+from cendat.engine.dispatch import EventDispatcher
 
 RUN = "r-0123456789abcdef"
 

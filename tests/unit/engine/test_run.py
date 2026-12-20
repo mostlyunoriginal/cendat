@@ -16,7 +16,8 @@ from cendat.contracts import (
     RunStateError,
     SelectionError,
 )
-from cendat.engine import RunControl, VirtualClock, legal_transition
+from cendat.engine.clock import VirtualClock
+from cendat.engine.run import RunControl, legal_transition
 
 from .helpers import simple_plan
 

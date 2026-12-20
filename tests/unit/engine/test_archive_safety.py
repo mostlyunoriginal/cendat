@@ -17,7 +17,8 @@ import pytest
 from cendat.contracts import ALL, Attempt, Column, Expectation, Partition, QueryFileError, Work, WorkRecord, intents_for
 from cendat.contracts.query import MAX_TARGETS
 from cendat.contracts.result import MAX_GEOJSON_CHARS
-from cendat.engine import Segment, StoredResult, StoredSet, archive_info, ledger, load_result
+from cendat.engine import archive_info, ledger, load_result
+from cendat.engine.store import Segment, StoredResult, StoredSet
 from cendat.engine import archive as A
 from cendat.engine.store import DICT_MAX
 from cendat.testing import Fatal, MissingFeatures, ReferenceEngine, Scenario, county_case, wide_case

@@ -1,4 +1,5 @@
-"""Operations on the ledger of partitions, as pure functions.
+"""Operations on the ledger of partitions, as pure functions. Internal to
+engines: front ends read a result's coverage and its retry answer instead.
 
 The ledger is every partition of every target: the ones the resolver made
 and the children made by splitting them at run time. Together, the leaves of
@@ -45,6 +46,8 @@ from cendat.contracts import (
 from cendat.contracts.coverage import MISSING_GEOIDS_CAP
 from cendat.contracts.ids import code_sort_key
 from cendat.contracts.ledger_rules import deciding_work, outermost, pad, run_order
+from cendat.contracts.retry import NOT_RETRYABLE as _NOT_RETRYABLE
+from cendat.contracts.retry import retry_eligibility
 from cendat.contracts.patterns import (
     PatternIndex,
     is_pattern,
@@ -56,9 +59,10 @@ from cendat.contracts.patterns import (
 DATA_KINDS = ("data", "confirm", "join")
 GEOMETRY_KINDS = ("geometry_count", "geometry_page", "geometry_join")
 
-#: Reasons that trying again cannot change: the branch cannot be listed, the
-#: boundaries are not available, or the key was refused (unless replaced).
-NOT_RETRYABLE = ("parent_not_listable", "scope.parent_not_listable", "geometry_unsupported", "geometry.unsupported")
+#: Reasons that trying again cannot change: the branch cannot be listed, or
+#: the boundaries are not available (a refused key is decided by
+#: :func:`~cendat.contracts.retry.retry_eligibility`).
+NOT_RETRYABLE = _NOT_RETRYABLE
 
 
 # --------------------------------------------------------------------------
@@ -366,13 +370,17 @@ def split_refined(partition: Partition, lookup: WorkRecord) -> tuple:
 class GeometryFacts:
     """What reconciling one leaf's rows with boundaries found.
 
-    ``kind`` is set when the boundaries could not be fetched at all (the
-    failure kind, ``cancelled`` or ``not_attempted``); then every row lacks
-    geometry. Otherwise ``rows_without`` rows lack a usable feature and
-    ``missing_geoids`` names some of them.
+    ``rows_without`` rows lack a usable feature and ``missing_geoids`` names
+    them (capped where the coverage keeps them). The count is decided by the
+    rows and every feature the result holds, whatever fetched it: features
+    carried from an earlier result count. ``kind`` is set when the latest
+    boundary work for the leaf did not answer (the failure kind,
+    ``cancelled`` or ``not_attempted``): it is the reason of an unresolved
+    outcome. With ``kind`` set and ``rows_without`` left out (None), every
+    row lacks geometry; without ``kind``, None means none does.
     """
 
-    rows_without: int = 0
+    rows_without: Optional[int] = None
     missing_geoids: tuple = ()
     kind: Optional[str] = None
 
@@ -549,13 +557,15 @@ def derive_partitions(
             facts = geometry.get(p.id)
             if facts is None:
                 facts = GeometryFacts(kind="not_attempted")
-            if facts.kind is not None:
-                geo, without, missing, reason = "unresolved", n, (), facts.kind
-            elif facts.rows_without == 0:
-                geo, without, missing = "answered", 0, ()
+            if facts.rows_without is None:
+                without = n if facts.kind is not None else 0
             else:
                 without = min(n, facts.rows_without)
-                geo, missing, reason = "unresolved", tuple(facts.missing_geoids)[: min(MISSING_GEOIDS_CAP, without)], "incomplete_geometry"
+            if without == 0:
+                geo, missing = "answered", ()
+            else:
+                missing = tuple(facts.missing_geoids)[: min(MISSING_GEOIDS_CAP, without)]
+                geo, reason = "unresolved", facts.kind or "incomplete_geometry"
         out.append(
             PartitionCoverage(
                 partition=p,
@@ -701,9 +711,10 @@ def retry_needs(coverage: Coverage, selector: RetrySelector = RetrySelector(), *
     """What a retry of a result with this coverage must do for ``selector``.
 
     Partitions already answered or confirmed empty are never requested
-    again. Unresolved leaves whose reason trying again cannot change
-    (:data:`NOT_RETRYABLE`, and ``invalid_key`` unless the key has been
-    replaced since) are ``left``. ``selector.what`` narrows the kind of
+    again. Unresolved leaves that trying again cannot help, by
+    :func:`~cendat.contracts.retry.retry_eligibility` (``no``, and
+    ``after_new_key`` unless the key has been replaced since), are
+    ``left``, with the reason. ``selector.what`` narrows the kind of
     obligation retried: ``"data"`` retries unresolved data (boundaries for
     the rows it recovers are still owed), ``"geometry"`` only boundaries of
     rows already held, ``"all"`` both.
@@ -711,7 +722,7 @@ def retry_needs(coverage: Coverage, selector: RetrySelector = RetrySelector(), *
     if not isinstance(selector, RetrySelector):
         raise TypeError("retry_needs takes a RetrySelector")
     chosen = _selector_leaves(coverage, selector)
-    stuck = set(NOT_RETRYABLE) | (set() if key_replaced else {"invalid_key"})
+    answers = {p.partition: p for p in retry_eligibility(coverage).partitions}
     data, relookup, rejoin, geometry, left, excluded, carried = [], [], [], [], [], [], []
     for pc in coverage.partitions:
         if not pc.is_leaf:
@@ -723,8 +734,9 @@ def retry_needs(coverage: Coverage, selector: RetrySelector = RetrySelector(), *
         if chosen is not None and pc.id not in chosen:
             excluded.append(pc.id)
             continue
-        if pc.reason in stuck:
-            left.append((pc.id, pc.reason))
+        answer = answers[pc.id]
+        if answer.answer == "no" or (answer.answer == "after_new_key" and not key_replaced):
+            left.append((pc.id, answer.reason))
             continue
         if pc.data == "unresolved":
             if selector.what in ("all", "data"):

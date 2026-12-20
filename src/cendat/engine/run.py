@@ -1,5 +1,8 @@
 """The run handle and the state machine behind it.
 
+Front ends hold a :class:`Run` (exported by :mod:`cendat.engine`);
+:class:`RunControl` and :func:`legal_transition` are internal to engines.
+
 A :class:`Run` is what ``Engine.start`` and ``Engine.retry`` return at once.
 Its state moves ``PENDING -> RESOLVING -> PLANNED -> EXECUTING`` and ends in
 exactly one terminal state:
@@ -35,9 +38,10 @@ minimal one, and if even that cannot be queued the delivery is stopped
 while a callback runs.
 
 **Outcome.** ``RunFinished.complete`` and its summary are read from the
-result itself. A run that ends with every obligation met is ``COMPLETED``
-even when a cancel arrived meanwhile (there was nothing left to cancel); a
-result with something unresolved is never ``COMPLETED``.
+result itself, in every terminal state. A run that ends with every
+obligation met is ``COMPLETED`` even when a cancel arrived meanwhile (there
+was nothing left to cancel); a result with something unresolved is never
+``COMPLETED``.
 
 **Errors.** A ``FAILED`` run keeps the class, issues (redacted) and plain
 attributes of its error, not the exception object: :meth:`Run.result`
@@ -403,7 +407,8 @@ class RunControl:
                         state = RunState.COMPLETED
                     elif state == RunState.COMPLETED:
                         state = RunState.INCOMPLETE
-                complete = state == RunState.COMPLETED if said is None else bool(said and state == RunState.COMPLETED)
+                # The event says what the result says, in every state.
+                complete = state == RunState.COMPLETED if said is None else said
                 summary = _summary_of(result, summary)
             event = self._finished_event(state, complete, summary, issues)
             self._move(state, event, result=result, error=info)

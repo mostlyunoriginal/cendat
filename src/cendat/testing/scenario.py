@@ -13,7 +13,8 @@ the engine can run. A case says:
   code found; :class:`Unlistable`, a branch that cannot be listed);
 * each target's **columns** and its **universe**: the rows that exist, from
   which every data request, lookup and confirmation is answered;
-* each target's **features** (boundaries), keyed by ``GEO_ID``;
+* each target's **features** (boundaries), keyed by ``GEO_ID``, and its
+  identifier **layout** where its ``GEO_ID`` values follow one;
 * **scripts**: for requests that match a rule, the outcomes of their next
   attempts, in order, consumed across runs. Anything unscripted is answered
   from the universe (:class:`Auto`).
@@ -21,7 +22,8 @@ the engine can run. A case says:
 Outcomes are plain values: :class:`Auto`, :class:`Rows`, :class:`Drop`,
 :class:`Empty`, :class:`Retryable`, :class:`Fatal`, :class:`TooLong`,
 :class:`Stall` (until cancelled or its :class:`Gate` is released),
-:class:`InternalError` and, for boundaries, :class:`MissingFeatures`. Tests
+:class:`InternalError` and, for boundaries, :class:`MissingFeatures` and
+:class:`Features`. Tests
 coordinate with a run through gates, never by sleeping.
 """
 
@@ -104,6 +106,15 @@ class MissingFeatures:
     geoids: tuple
 
 
+@dataclass(frozen=True)
+class Features:
+    """Answer a boundary request with exactly these features, as received:
+    ``(geoid, GeoJSON geometry text)`` pairs, checked like any reply (a
+    ``"null"`` geometry is no boundary)."""
+
+    items: tuple
+
+
 class Gate:
     """A point where a run waits until the test releases it or the run is
     cancelled. :meth:`wait_entered` lets a test act at exactly that point."""
@@ -173,7 +184,7 @@ class Stall:
     then: Any = Auto()
 
 
-OUTCOMES = (Auto, Rows, Drop, Empty, Retryable, Fatal, TooLong, InternalError, MissingFeatures, Stall)
+OUTCOMES = (Auto, Rows, Drop, Empty, Retryable, Fatal, TooLong, InternalError, MissingFeatures, Features, Stall)
 
 
 # --------------------------------------------------------------------------
@@ -375,6 +386,7 @@ class Case:
         levels: Optional[Sequence[Sequence[str]]] = None,
         features: Optional[Sequence[Optional[dict]]] = None,
         conflicting: Sequence[str] = (),
+        layouts: Optional[Sequence[Any]] = None,
         name: str = "case",
     ) -> None:
         self.query = query
@@ -385,10 +397,15 @@ class Case:
         self.universes = tuple(universes)
         self.features = tuple(features) if features is not None else (None,) * len(query.targets)
         self.conflicting = frozenset(conflicting)
+        #: Each target's identifier layout (an
+        #: :class:`~cendat.engine.checks.IdentifierLayout`) or None: where one
+        #: is given, a reply's ``GEO_ID`` must agree with its own codes.
+        self.layouts = tuple(layouts) if layouts is not None else (None,) * len(query.targets)
         self.rules: list = []
         self._lock = threading.Lock()
-        if not (len(self.columns) == len(self.universes) == len(self.features) == len(self.levels) == len(query.targets)):
-            raise ValueError("a case has columns, a universe, features and levels for every target")
+        if not (len(self.columns) == len(self.universes) == len(self.features) == len(self.levels) == len(self.layouts)
+                == len(query.targets)):
+            raise ValueError("a case has columns, a universe, features, levels and layouts for every target")
 
     def __repr__(self) -> str:
         return f"Case({self.name!r}, targets={len(self.query.targets)}, branches={len(self.branches)})"

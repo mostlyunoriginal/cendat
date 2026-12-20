@@ -1073,6 +1073,12 @@ def _read_policy(r: Reader, value: Any, path: tuple) -> Any:
     )
 
 
+def read_policy(r: Reader, value: Any, path: tuple) -> Any:
+    """Read a :class:`PlanPolicy` from parsed, untrusted JSON with a
+    :class:`~._json.Reader`."""
+    return _read_policy(r, value, path)
+
+
 def _read_estimates(r: Reader, value: Any, path: tuple) -> Any:
     o = r.obj(value, path, ("requests_exact", "requests_estimated", "features", "bytes"))
     if o is BAD:

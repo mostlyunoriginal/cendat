@@ -249,7 +249,8 @@ def test_a_retry_under_wider_columns_is_decided_by_its_own_unchunked_request(eng
     e = engine(case)
     first = e.start(case.query, settings=RunSettings(plan=PlanPolicy(max_columns=2))).result(timeout=10)
     assert not first.complete and first.coverage.partitions[0].columns_unresolved
-    second = e.retry(first, settings=RunSettings()).result(timeout=10)
+    # The wider column limit is given explicitly: a retry otherwise keeps its parent's.
+    second = e.retry(first, settings=RunSettings(plan=PlanPolicy())).result(timeout=10)
     conserved(second, first)
     assert second.complete and second[0].n_rows == 2
     # The newer run asked once, unchunked; the older run's join no longer decides.
@@ -413,7 +414,7 @@ def test_a_result_whose_rows_disagree_with_its_ledger_is_published_incomplete(en
 
 
 def test_stored_rows_are_checked_against_the_ledger():
-    from cendat.engine import Segment, StoredResult, StoredSet
+    from cendat.engine.store import Segment, StoredResult, StoredSet
     from cendat.testing.builders import set_columns
 
     case = county_case({"10": ["001", "003"]}, codes={"10": ["001", "003"]}, names=False, geoids=False)

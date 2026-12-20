@@ -75,6 +75,7 @@ from .patterns import (
     pattern_intersection,
     patterns_disjoint,
 )
+from .retry import RETRY_ANSWERS, PartitionRetry, RetryEligibility, query_columns, retry_eligibility, retry_scope_problems
 from .scope_merge import LookupCall, ScopeMerge, merge_scope, scope_count
 from .filters import (
     ColumnRef,
@@ -200,6 +201,7 @@ __all__ = [
     "Page",
     "Partition",
     "PartitionCoverage",
+    "PartitionRetry",
     "PatternIndex",
     "PhaseChanged",
     "Plan",
@@ -219,7 +221,9 @@ __all__ = [
     "Request",
     "ResolvedQuery",
     "Result",
+    "RETRY_ANSWERS",
     "ResultSet",
+    "RetryEligibility",
     "RetryScheduled",
     "RetrySelector",
     "RunFinished",
@@ -277,6 +281,9 @@ __all__ = [
     "pattern_contains",
     "pattern_intersection",
     "patterns_disjoint",
+    "query_columns",
+    "retry_eligibility",
+    "retry_scope_problems",
     "scope_count",
     "scope_from_within",
     "selection_from_query",

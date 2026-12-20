@@ -397,18 +397,21 @@ def test_carry_settled_keeps_the_ledger_and_every_attempt():
 
 
 def test_retry_needs_for_all():
-    needs = L.retry_needs(ledger_with_everything(), RetrySelector(), key_replaced=False)
-    assert needs.data == ("p000003.2", "p000004", "p000006")
+    needs = L.retry_needs(ledger_with_everything(), RetrySelector(), key_replaced=True)
+    assert needs.data == ("p000003.2", "p000004", "p000006", "p000007")
     assert needs.relookup == ("p000006",)
     assert needs.geometry == ("p000008",)
-    assert dict(needs.left) == {"p000005": "scope.parent_not_listable", "p000007": "invalid_key"}
+    assert dict(needs.left) == {"p000005": "scope.parent_not_listable"}
     assert set(needs.carried) == {"p000001", "p000002", "p000003.1", "p000008"}
     assert not needs.empty
 
 
-def test_a_replaced_key_makes_an_invalid_key_worth_retrying():
-    needs = L.retry_needs(ledger_with_everything(), RetrySelector(), key_replaced=True)
-    assert "p000007" in needs.data
+def test_a_key_refused_in_the_latest_run_stops_the_whole_retry_until_it_is_replaced():
+    needs = L.retry_needs(ledger_with_everything(), RetrySelector(), key_replaced=False)
+    assert needs.data == () and needs.geometry == () and needs.empty
+    left = dict(needs.left)
+    assert left.pop("p000005") == "scope.parent_not_listable"
+    assert set(left) == {"p000003.2", "p000004", "p000006", "p000007", "p000008"} and set(left.values()) == {"invalid_key"}
 
 
 def test_a_parent_not_listable_is_left_however_asked():
@@ -563,7 +566,7 @@ def test_a_lookup_that_finds_nothing_on_retry_settles_the_branch_empty_without_c
 
 def _stored(partitions, work, segments, *, intents=INTENT, columns=None, features=None, fragments=(), rows=None):
     from cendat.contracts import Column, Query, Target, Variables, scope_from_within
-    from cendat.engine import StoredResult, StoredSet
+    from cendat.engine.store import StoredResult, StoredSet
 
     from .helpers import COUNTY
 
@@ -586,7 +589,7 @@ def _stored(partitions, work, segments, *, intents=INTENT, columns=None, feature
 
 
 def _seg(pid, wid, rows):
-    from cendat.engine import Segment
+    from cendat.engine.store import Segment
 
     return Segment.from_rows(rows, range(4), partition=pid, work=wid)
 
@@ -628,7 +631,7 @@ def test_rows_where_the_ledger_has_none():
 def test_columns_geometry_and_fragments_are_checked():
     from cendat.contracts import Column, Feature
 
-    from cendat.engine import StoredFragment
+    from cendat.engine.store import StoredFragment
 
     p = part("p000001")
     seg = _seg("p000001", "w000001", [("1", "g1", "10", "001")])
@@ -647,7 +650,7 @@ def test_columns_geometry_and_fragments_are_checked():
     failed = [record("w000001", ["p000001"], "failed")]
     alien = StoredFragment("w000007", "p000001", (Column(index=0, name="A"),), _seg("p000001", "w000007", [("1", "g", "10", "001")]))
     assert "did not serve p000001" in _messages(_stored([p], failed, [], fragments=(alien,)))
-    from cendat.engine import StoredResult, StoredSet
+    from cendat.engine.store import StoredResult, StoredSet
 
     good = _stored([p], work, [seg])
     blind = StoredResult(run_id=good.run_id, parent_run_id=None, query=good.query, plan_digest=None, catalog_generation=1,

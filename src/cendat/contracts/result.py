@@ -383,6 +383,11 @@ class FailureRecord(Mapping):
     work_id: Optional[str] = None
     attempts: int = 0
     retryable: bool = False
+    #: Where the work's own kind summarizes (a lookup that failed is
+    #: ``lookup_failed``, a confirmation ``code_unconfirmed``, work not
+    #: attempted ``not_attempted``), the kind of the failure that caused it,
+    #: such as ``invalid_key`` when the API refused the key; None otherwise.
+    cause: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require(self.stage in FAILURE_STAGES, f"FailureRecord.stage is one of {FAILURE_STAGES}")
@@ -404,6 +409,7 @@ class FailureRecord(Mapping):
         _require(self.work_id is None or (isinstance(self.work_id, str) and WORK_ID_RE.fullmatch(self.work_id) is not None), "FailureRecord.work_id is a work id or None")
         _require(_is_int(self.attempts) and self.attempts >= 0, "FailureRecord.attempts is a non-negative int")
         _require(isinstance(self.retryable, bool), "FailureRecord.retryable is a bool")
+        _require(self.cause is None or self.cause in FAILURE_KINDS, "FailureRecord.cause is a failure kind or None")
         object.__setattr__(self, "params", params)
         _fits_record(self, [self.reason, self.url or "", *(x for p in params for x in p)], "FailureRecord")
 
@@ -445,6 +451,7 @@ class FailureRecord(Mapping):
             "work_id": self.work_id,
             "attempts": self.attempts,
             "retryable": self.retryable,
+            **({"cause": self.cause} if self.cause is not None else {}),  # written only when set
         }
 
     @classmethod
@@ -530,10 +537,12 @@ COLUMN_FIELDS = (
     "index", "name", "occurrence", "role", "label", "concept", "group",
     "declared_type", "effective_type", "attribute_of", "value_labels",
 )  # fmt: skip
-#: The fields a failure document must have.
+#: The fields a failure document must have (``cause`` is written only when
+#: set, so it may be left out).
 FAILURE_FIELDS = (
     "stage", "kind", "reason", "url", "params", "status", "product", "level", "work_id", "attempts", "retryable",
 )  # fmt: skip
+FAILURE_OPTIONAL_FIELDS = ("cause",)
 
 
 def _read_pairs(r: Any, value: Any, path: tuple) -> Any:
@@ -581,7 +590,7 @@ def read_failure(r: Any, value: Any, path: tuple) -> Any:
     from ._json import BAD
     from .query import read_level, read_product
 
-    o = r.obj(value, path, FAILURE_FIELDS)
+    o = r.obj(value, path, FAILURE_FIELDS, FAILURE_OPTIONAL_FIELDS)
     if o is BAD:
         return BAD
     product = o["product"]
@@ -600,6 +609,7 @@ def read_failure(r: Any, value: Any, path: tuple) -> Any:
         work_id=r.text(o["work_id"], path + ("work_id",), nullable=True),
         attempts=r.integer(o["attempts"], path + ("attempts",)),
         retryable=r.boolean(o["retryable"], path + ("retryable",)),
+        cause=r.text(o.get("cause"), path + ("cause",), nullable=True),
     )
 
 
@@ -726,6 +736,11 @@ class Result(Protocol):
     column_names: tuple
 
     def raise_for_incomplete(self, *, geometry: bool = True) -> "Result": ...
+
+    def retry_eligibility(self) -> Any:
+        """Whether a retry can help, for each unresolved partition and for
+        the whole result (a :class:`~.retry.RetryEligibility`)."""
+        ...
 
     def __len__(self) -> int: ...
 

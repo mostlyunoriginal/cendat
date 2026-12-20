@@ -20,7 +20,8 @@ from cendat.contracts import (
     RunState,
     RunStateError,
 )
-from cendat.engine import CancelToken, Credential, RunControl, ledger
+from cendat.engine import CancelToken, Credential, ledger
+from cendat.engine.run import RunControl
 from cendat.engine.store import StoredResult
 from cendat.testing import (
     TEST_KEY,
@@ -380,7 +381,8 @@ def test_a_closed_result_or_one_without_a_lease_is_refused_for_retry(make):
 
     members = ("run_id", "parent_run_id", "query", "plan_digest", "catalog_generation", "started_at", "finished_at",
                "sets", "coverage", "policy_version", "capability_version", "complete", "data_complete", "failures",
-               "notices", "column_names", "raise_for_incomplete", "view", "save", "estimate_archive_bytes", "close")
+               "notices", "column_names", "raise_for_incomplete", "retry_eligibility", "view", "save", "estimate_archive_bytes",
+               "close")
     for name in members:
         setattr(Imitation, name, property(lambda self, n=name: getattr(parent, n)))
 
@@ -706,7 +708,7 @@ def test_a_run_thread_that_cannot_start_is_unregistered_and_its_events_end(make,
 
 
 def test_a_progress_set_aside_is_delivered_when_the_stream_closes():
-    from cendat.engine import EventDispatcher
+    from cendat.engine.dispatch import EventDispatcher
 
     got = []
     d = EventDispatcher("r-0123456789abcdef", got.append, progress_interval=10.0, pace_clock=lambda: 0.0)

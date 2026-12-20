@@ -12,9 +12,9 @@ from cendat.testing import Fatal, ReferenceEngine, Retryable, Scenario, county_c
 
 #: Object fields written only when they are set, and so optional on reading:
 #: a work record's ``found`` and ``run``, a partition's ``found_by`` and
-#: ``excluding``, a work item's ``fragments`` and a view column's
-#: ``conflicts``. No other field of any document may be left out.
-OPTIONAL = {"found", "run", "found_by", "excluding", "fragments", "conflicts"}
+#: ``excluding``, a work item's ``fragments``, a view column's ``conflicts``
+#: and a failure's ``cause``. No other field of any document may be left out.
+OPTIONAL = {"found", "run", "found_by", "excluding", "fragments", "conflicts", "cause"}
 
 
 @pytest.fixture(scope="module")
@@ -30,9 +30,11 @@ def documents():
     again = county_case({"10": ["001", "003"]}, name="again")
     again.on("data", Retryable(), Retryable(), Retryable(), Retryable())
     tracts = tract_case()
-    e = ReferenceEngine(Scenario(case, wide, again, tracts), Credential(TEST_KEY))
+    refused = tract_case("45", name="refused")
+    refused.on("lookup", Fatal(kind="invalid_key", status=302))
+    e = ReferenceEngine(Scenario(case, wide, again, tracts, refused), Credential(TEST_KEY))
     try:
-        results = [e.start(c.query).result(timeout=10) for c in (case, wide, again, tracts)]
+        results = [e.start(c.query).result(timeout=10) for c in (case, wide, again, tracts, refused)]
         results.append(e.retry(results[2]).result(timeout=10))
         results.append(e.retry(results[1]).result(timeout=10))  # joins the kept fragments
         plan = e.plan(case.query)
@@ -98,7 +100,7 @@ def test_every_written_field_is_required_and_only_the_listed_ones_are_optional(d
                 assert "file.missing_field" in info.value.codes, (cls.__name__, path, key)
                 checked += 1
     assert checked > 150
-    assert seen_optional >= {"found", "run", "fragments", "conflicts"}
+    assert seen_optional >= {"found", "run", "fragments", "conflicts", "cause"}
 
 
 def test_optional_fields_are_written_only_when_set(documents):

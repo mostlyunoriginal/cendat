@@ -84,16 +84,34 @@ class Budgets:
         problems.raise_if_any()
 
 
+#: The planner policy a run uses when its settings name none.
+DEFAULT_PLAN_POLICY = PlanPolicy()
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RunSettings:
-    """Settings of one run."""
+    """Settings of one run.
+
+    ``max_workers``, ``retries``, ``timeout``, ``deadline`` and ``budgets``
+    are run settings: a retry uses the ones it is given. ``plan`` shapes the
+    requests (how codes are batched, how columns are chunked): a fresh run
+    uses it, and a retry keeps the policy its parent was planned by unless
+    ``plan`` was given explicitly (:attr:`plan_given`), even as a value equal
+    to the default.
+    """
 
     max_workers: int = 25
     retries: int = 3
     timeout: float = 30.0
     deadline: float = 300.0
     budgets: Budgets = Budgets()
-    plan: PlanPolicy = PlanPolicy()
+    plan: PlanPolicy = DEFAULT_PLAN_POLICY
+
+    @property
+    def plan_given(self) -> bool:
+        """Whether ``plan`` was passed explicitly rather than left to its
+        default."""
+        return self.plan is not DEFAULT_PLAN_POLICY
 
     def __post_init__(self) -> None:
         problems = E.Problems("settings")

@@ -24,7 +24,7 @@ from cendat.contracts import (
     Target,
     Variables,
 )
-from cendat.engine import Segment, StoredFragment, StoredResult, StoredSet, effective_columns, encode_column
+from cendat.engine.store import Segment, StoredFragment, StoredResult, StoredSet, effective_columns, encode_column
 from cendat.engine.store import DictColumn, IntColumn, TextColumn, convert, parses_float, parses_int
 
 from .helpers import ACS5, COUNTY, query, supporting_work

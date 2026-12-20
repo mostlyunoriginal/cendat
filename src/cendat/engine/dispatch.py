@@ -1,4 +1,5 @@
-"""Delivering a run's events to its callback.
+"""Delivering a run's events to its callback. Internal to engines: front
+ends receive events through ``on_event`` and never use this module.
 
 One :class:`EventDispatcher` per run, with one delivery thread that calls the
 callback in order, never concurrently, and never from the thread that

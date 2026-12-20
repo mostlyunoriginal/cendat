@@ -31,7 +31,8 @@ from cendat.contracts import (
     WorkAdded,
     assert_conserved,
 )
-from cendat.engine import CancelToken, Credential, Engine, VirtualClock, ledger
+from cendat.engine import CancelToken, Credential, Engine, ledger
+from cendat.engine.clock import VirtualClock
 from cendat.testing import (
     TEST_KEY,
     Drop,
@@ -251,7 +252,9 @@ def test_an_invalid_key_stops_keyed_requests(make):
     # Retrying with the same key leaves the refused branch alone...
     again = conserved(run.retry().result(timeout=5), r)
     assert any(n.code == "retry.not_retryable" and "invalid_key" in n.message for n in again.notices)
-    assert again[0].n_rows == 2
+    # ...and the siblings the refusal stopped too: with the same key, nothing is sent.
+    assert again[0].n_rows == 0 and not [s for s in e.sent if s.run_id == again.run_id]
+    assert again.retry_eligibility().answer == "after_new_key"
     # ...and a replaced key lets it be retried.
     e.set_credential(Credential("Z" * 32))
     third = conserved(e.retry(again).result(timeout=5), r)
@@ -267,17 +270,19 @@ def test_reply_checks(make):
     }
     for kind, outcome in cases.items():
         case = county_case({"10": ["001"]})
-        case.on("data", outcome, outcome)
-        case.query  # noqa: B018
+        # A malformed reply is sent again within the budget (one send and
+        # three retries); a well-formed but wrong one is final at once.
+        case.on("data", *[outcome] * 4)
         e = make(case)
         _, r = finish(e, case.query)
         assert r.failures[0]["kind"] == kind, kind
+        assert r.failures[0]["attempts"] == (4 if kind == "malformed_reply" else 1), kind
     wrong_code = county_case({"10": ["001"]})
     wrong_code.on("data", Rows(header, (("1", "2", "n", "0500000US44001", "44", "001"),)))
     _, r = finish(make(wrong_code), wrong_code.query)
     assert r.failures[0]["kind"] == "schema_mismatch"
     short = county_case({"10": ["001"]})
-    short.on("data", Rows(header, (("1",),)))
+    short.on("data", *[Rows(header, (("1",),))] * 4)
     _, r = finish(make(short), short.query)
     assert r.failures[0]["kind"] == "malformed_reply"
     repeated = county_case({"10": ["001"]}, variables=("B01001_001E",), geoids=False)
@@ -945,7 +950,8 @@ def test_cancel_during_a_retry_lookup(make):
     assert gate.wait_entered(5)
     retry.cancel()
     again = conserved(retry.result(timeout=5), r)
-    assert retry.state == RunState.CANCELLED and again.plan_digest is None
+    # Cancelled while listing again: the parent's ledger and plan provenance are kept.
+    assert retry.state == RunState.CANCELLED and again.plan_digest == r.plan_digest
     assert again.coverage.unresolved()[0].reason == "cancelled"
 
 

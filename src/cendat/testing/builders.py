@@ -42,6 +42,8 @@ from cendat.contracts import (
     Variables,
 )
 
+from cendat.engine.checks import IdentifierLayout
+
 from .scenario import Case, Scenario, SyntheticUniverse, TableUniverse
 
 ACS5_2023 = ProductRef(dataset="acs/acs5", vintage=2023)
@@ -127,6 +129,7 @@ def county_case(
         levels=(("state",),),
         universes=(TableUniverse(universe_names, rows),),
         features=(features if geometry else None,),
+        layouts=(IdentifierLayout("0500000US", ("state", "county")),),
         name=name,
     )
 
@@ -188,7 +191,9 @@ def large_case(rows_per_vintage: int = 50_000, *, n_measures: int = 10, vintages
         )
 
     universes = tuple(universe(v) for v in vintages)
-    return Case(query, columns=(columns,) * len(targets), levels=(("county",),) * len(targets), universes=universes, name=name)
+    layout = IdentifierLayout("1400000US", ("state", "county", "tract"))
+    return Case(query, columns=(columns,) * len(targets), levels=(("county",),) * len(targets), universes=universes,
+                layouts=(layout,) * len(targets), name=name)
 
 
 # --------------------------------------------------------------------------

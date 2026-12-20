@@ -107,3 +107,58 @@ def test_only_the_public_surface_of_the_contracts_is_imported(path):
             for alias in node.names:
                 if alias.name.startswith("cendat.contracts"):
                     assert not any(part.startswith("_") for part in alias.name.split(".")), f"{path.name} imports {alias.name}"
+
+
+#: What a front end needs, and nothing else.
+EXPORTED = {
+    "ArchiveInfo", "Budgets", "CancelToken", "Column", "Credential", "Engine", "EngineSettings", "EventCallback",
+    "FailureRecord", "Feature", "Fragment", "GeometrySet", "Page", "PartitionRetry", "PlanPolicy", "Result", "ResultSet",
+    "RetryEligibility", "RetrySelector", "Run", "RunSettings", "RunState", "TableView", "archive_info", "load_result",
+    "retry_eligibility",
+}  # fmt: skip
+
+
+def test_the_engine_exports_exactly_what_a_front_end_needs():
+    assert set(engine.__all__) == EXPORTED and len(engine.__all__) == len(EXPORTED)
+
+
+@pytest.mark.parametrize(
+    "module, names",
+    [
+        ("cendat.engine.store", ("Segment", "StoredFragment", "StoredGeometry", "StoredResult", "StoredSet", "StoredView",
+                                 "effective_columns", "encode_column", "ResultLease", "lease_result")),
+        ("cendat.engine.run", ("RunControl", "legal_transition")),
+        ("cendat.engine.dispatch", ("EventDispatcher",)),
+        ("cendat.engine.clock", ("Clock", "VirtualClock")),
+        ("cendat.engine.archive", ("save_result", "estimate_archive_bytes")),
+        ("cendat.engine.checks", ("check_table", "check_lookup", "check_features")),
+        ("cendat.engine.ledger", ("split_explicit", "retry_needs", "rows_problems")),
+    ],
+)
+def test_internals_stay_in_their_modules_and_say_so(module, names):
+    import importlib
+
+    mod = importlib.import_module(module)
+    for name in names:
+        assert hasattr(mod, name), f"{module}.{name}"
+        assert not (hasattr(engine, name) and getattr(engine, name) is getattr(mod, name)), f"cendat.engine re-exports {name}"
+    assert "nternal to engines" in " ".join(mod.__doc__.split())
+
+
+def test_nothing_of_the_testing_package_is_reachable_from_the_engine_or_the_package():
+    import cendat
+
+    for owner in (engine, cendat):
+        for name in testing.__all__:
+            value = getattr(testing, name)
+            assert not any(getattr(owner, n, None) is value for n in dir(owner) if not n.startswith("__")), (owner.__name__, name)
+    assert "Not a stable API" in testing.__doc__
+
+
+def test_the_synthetic_key_is_a_constant_of_the_testing_package_only():
+    from cendat.testing import harness
+
+    assert testing.TEST_KEY is harness.TEST_KEY
+    src = Path(engine.__file__).resolve().parents[1]
+    holders = [p for p in src.rglob("*.py") if testing.TEST_KEY in p.read_text(encoding="utf-8")]
+    assert [p.relative_to(src).as_posix() for p in holders] == ["testing/harness.py"]
