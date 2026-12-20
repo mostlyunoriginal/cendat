@@ -26,6 +26,14 @@ new result that shares the rows its parent had settled.
 
 Every request it would have sent is logged in :attr:`ReferenceEngine.sent`.
 
+**The wire.** Each attempt takes a place under the engine's shared limit
+(``EngineSettings.max_in_flight``) and is counted on the engine's
+:class:`Wire` until it returns. A send held by a stall whose run is
+cancelled does not return at once: the run ends, but the send keeps its
+place, and stays on the wire, until its gate is released (its reply comes,
+and is discarded) or its run's ``RunSettings.deadline`` passes on the
+engine's clock, so the shared limit is never exceeded.
+
 **Replies** go through the checks every engine makes
 (:mod:`cendat.engine.checks`): data and confirmation tables (a header with
 no rows included, before it settles as empty), lookups (a wrong column, a
@@ -50,8 +58,10 @@ partition it would request must lie inside a clause of the query and every
 column be one the query asks for (the catalog gives a group's members);
 otherwise the run ends ``FAILED`` with ``retry.incompatible``, nothing
 sent. A refused key in the parent's latest run stops the whole retry until
-the key is replaced. Budgets apply as to
-a first run. A cancel keeps the chunks that arrived as fragments, and a
+the key is replaced. Boundaries still owed to rows
+already held are asked for only for those rows' codes when every parent
+of the partition is explicit (else for the whole partition). Budgets apply
+as to a first run. A cancel keeps the chunks that arrived as fragments, and a
 cancel while listing again keeps the parent's ledger, history and
 provenance.
 
@@ -136,6 +146,7 @@ from cendat.contracts import (
     work_id,
 )
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES
+from cendat.contracts import is_name
 from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
 from cendat.contracts.ledger_rules import outermost, run_order
 from cendat.contracts.scope_merge import merge_scope
@@ -217,6 +228,60 @@ class SentRequest:
     codes: Any
     get: tuple
     partitions: tuple
+
+
+class Wire:
+    """The sends of one or more engines that are on the wire: sent and not
+    yet returned. A send held by a :class:`~cendat.testing.Stall` whose run
+    is cancelled stays on the wire, and keeps its place under its engine's
+    shared limit (``EngineSettings.max_in_flight``), until its gate is
+    released (the reply comes) or its deadline passes on its engine's
+    clock; :meth:`reap` gives back the places of those that have. Engines
+    that share a ``Wire`` are counted together."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._now = 0
+        self._peak = 0
+        self._lingering: list = []  # (gate, clock, deadline, release)
+
+    def enter(self) -> None:
+        with self._lock:
+            self._now += 1
+            self._peak = max(self._peak, self._now)
+
+    def exit(self) -> None:
+        with self._lock:
+            self._now -= 1
+
+    def linger(self, gate: Any, clock: Clock, deadline: float, release: Any) -> None:
+        """Keep a cancelled send on the wire until ``gate`` is released or
+        ``clock`` reaches ``deadline``; then call ``release`` (which gives
+        back its place under the limit)."""
+        with self._lock:
+            self._lingering.append((gate, clock, deadline, release))
+
+    def reap(self) -> None:
+        """End the lingering sends whose reply came or whose deadline
+        passed."""
+        with self._lock:
+            done = [x for x in self._lingering if x[0].released or x[1].monotonic() >= x[2]]
+            self._lingering = [x for x in self._lingering if x not in done]
+            self._now -= len(done)
+        for _, _, _, release in done:
+            release()
+
+    def in_flight(self) -> int:
+        self.reap()
+        with self._lock:
+            return self._now
+
+    def peak(self, *, reset: bool = False) -> int:
+        with self._lock:
+            peak = self._peak
+            if reset:
+                self._peak = self._now
+            return peak
 
 
 @dataclass(frozen=True)
@@ -338,12 +403,14 @@ class ReferenceEngine(Engine):
 
     ``clock`` defaults to a :class:`~cendat.engine.clock.VirtualClock`;
     ``dispatcher_options`` are passed to every run's
-    :class:`~cendat.engine.dispatch.EventDispatcher` (capacity, pacing).
+    :class:`~cendat.engine.dispatch.EventDispatcher` (capacity, pacing);
+    ``wire`` counts the sends on the wire (:class:`Wire`), shared with other
+    engines when given.
     """
 
     def __init__(self, scenario: Scenario, credential: Optional[Credential] = None, *,
                  settings: EngineSettings = EngineSettings(), clock: Optional[Clock] = None,
-                 dispatcher_options: Optional[dict] = None) -> None:
+                 dispatcher_options: Optional[dict] = None, wire: Optional[Wire] = None) -> None:
         if credential is not None and not isinstance(credential, Credential):
             raise TypeError("credential is a Credential or None")
         if not isinstance(settings, EngineSettings):
@@ -364,6 +431,9 @@ class ReferenceEngine(Engine):
         self._salt = secrets.token_bytes(32)
         self._fingerprints: OrderedDict = OrderedDict()  # run id -> key fingerprint (or None)
         self._in_flight = threading.BoundedSemaphore(settings.max_in_flight)
+        #: The sends on the wire (see :class:`Wire`); shared with other
+        #: engines when given.
+        self.wire = wire if wire is not None else Wire()
         self._dispatcher_options = dict(dispatcher_options or {})
         self.sent: list = []
 
@@ -811,7 +881,13 @@ class _Context:
 
     def _acquire(self) -> None:
         sem = self.engine._in_flight
-        while not sem.acquire(timeout=0.05):
+        wire = self.engine.wire
+        while True:
+            # A cancelled send whose reply came, or whose deadline passed,
+            # gives its place back first.
+            wire.reap()
+            if sem.acquire(timeout=0.05):
+                return
             self.checkpoint()
 
     def attempt(self, ws: Optional[_WorkState], outcome: str, *, status: Optional[int] = None, kind: Optional[str] = None,
@@ -851,26 +927,38 @@ class _Context:
             n += 1
             self.checkpoint()
             self._acquire()
+            held = True  # the send's place under the shared limit
             try:
                 self.checkpoint()
-                outcome = self.case.next_outcome(kind, target, path, codes, chunk)
-                started = self.clock.monotonic()
-                if ws is not None:
-                    self.engine._log(
-                        SentRequest(self.run_id, ws.work.id, ws.work.kind, target, path, codes,
-                                    tuple(request.get) if request is not None else (), tuple(ws.work.partitions))
-                    )
-                while isinstance(outcome, Stall):
-                    if not outcome.gate.enter(self.cancel):
-                        self.attempt(ws, "cancelled", started=started)
-                        raise _Cancelled()
-                    outcome = outcome.then
+                wire = self.engine.wire
+                wire.enter()
+                on_wire = True
+                try:
+                    outcome = self.case.next_outcome(kind, target, path, codes, chunk, request=request)
+                    started = self.clock.monotonic()
+                    if ws is not None:
+                        self.engine._log(
+                            SentRequest(self.run_id, ws.work.id, ws.work.kind, target, path, codes,
+                                        tuple(request.get) if request is not None else (), tuple(ws.work.partitions))
+                        )
+                    while isinstance(outcome, Stall):
+                        if not outcome.gate.enter(self.cancel):
+                            self.attempt(ws, "cancelled", started=started)
+                            # The run stops now, but the send is on the wire:
+                            # it keeps its place under the shared limit until
+                            # its reply comes or its deadline passes, so the
+                            # limit is never exceeded.
+                            wire.linger(outcome.gate, self.clock, started + self.settings.deadline,
+                                        self.engine._in_flight.release)
+                            held = on_wire = False
+                            raise _Cancelled()
+                        outcome = outcome.then
+                finally:
+                    if on_wire:
+                        wire.exit()
             finally:
-                # A cancelled stall gives its place under the shared limit
-                # back at once. A production engine must not: a send already
-                # on the wire keeps its place until it returns or reaches its
-                # deadline, so the limit is never exceeded.
-                self.engine._in_flight.release()
+                if held:
+                    self.engine._in_flight.release()
             if isinstance(outcome, InternalError):
                 raise _Internal(outcome.message)
             if isinstance(outcome, Retryable):
@@ -1390,6 +1478,13 @@ class _Driver:
         wanted = set(needs.geometry) | {pid for pid in data if by_id[pid].target in owed}
         geometry = [p.id for p in L.leaves(partitions) if p.id in wanted]
         held = {pid: [f.id for f in frags] for pid, frags in fragments.items()}
+        # Boundaries still owed to rows already held are asked for only for
+        # those rows, where the request can name their codes.
+        narrowed = {}
+        for pid in needs.geometry:
+            codes = self._missing_boundaries(case, by_id[pid], lease, features)
+            if codes is not None:
+                narrowed[pid] = codes
         plan = P.make_plan(
             query=self.query,
             intents=intents,
@@ -1404,6 +1499,7 @@ class _Driver:
             rejoin={pid: (_coverage_of(parent, pid).columns_unresolved, tuple(held.get(pid, ()))) for pid in rejoin},
             held_fragments={f for ids in held.values() for f in ids},
             lookups_sent=sum(1 for _ in needs.relookup),
+            geometry_codes=narrowed,
         )
         control.planned(plan)
         execution = _Execution(
@@ -1420,6 +1516,35 @@ class _Driver:
             holders=lease.holders,
         )
         self._execute(execution)
+
+    @staticmethod
+    def _missing_boundaries(case: Case, p: Partition, lease: ResultLease, features: dict) -> Optional[tuple]:
+        """The codes, at the target level, of the partition's held rows that
+        lack a boundary: the smallest boundary request that covers them. None
+        when no such request can be made (a parent left a wildcard, a level
+        a filter cannot name, a row without an identifier) or nothing is
+        missing; the whole partition is then asked for."""
+        target = case.query.targets[p.target]
+        if len(p.path) != len(target.level.requires) or any(c is ALL for _, c in p.path):
+            return None
+        if not is_name(target.level.name.upper()):
+            return None
+        columns = lease.columns(p.target) or ()
+        gcol = next((c.index for c in columns if c.role == "geoid"), None)
+        lcol = next((c.index for c in columns if c.role == "geography" and c.name == target.level.name), None)
+        if gcol is None or lcol is None:
+            return None
+        held = features.get(p.target) or {}
+        codes = set()
+        for seg in lease.segments_of(p.id):
+            ids = seg.columns[gcol].cells(0, seg.n_rows)
+            own = seg.columns[lcol].cells(0, seg.n_rows)
+            for geoid, code in zip(ids, own):
+                if geoid is None or code is None:
+                    return None
+                if geoid not in held:
+                    codes.add(code)
+        return tuple(sorted(codes)) or None
 
     @staticmethod
     def _requestable(case: Case, p: Partition) -> bool:
@@ -2032,7 +2157,10 @@ class _Execution:
     def _geometry(self, ws: _WorkState) -> None:
         w = ws.work
         p = self.by_id[w.partitions[0]]
-        status, outcome, started = self.ctx.send(ws, "geometry", p.target, p.path, p.codes, None, request=w.request)
+        # The codes the request names: the partition's, or fewer for a retry
+        # asking only for the boundaries still missing.
+        codes = w.expects.codes
+        status, outcome, started = self.ctx.send(ws, "geometry", p.target, p.path, codes, None, request=w.request)
         if status != "ok":
             self._end(ws, "failed", kind="geometry_unavailable", reason="The boundaries could not be fetched.",
                       retryable=isinstance(outcome, Retryable))
@@ -2043,7 +2171,7 @@ class _Execution:
             universe = self.ctx.case.universes[p.target]
             pos = universe.position("GEO_ID")
             level = self.query.targets[p.target].level.name
-            where = list(P._predicates(p.path)) + [(level, p.codes)]
+            where = list(P._predicates(p.path)) + [(level, codes)]
             geoids = [] if pos is None or isinstance(outcome, Empty) else [row[pos] for row in universe.select(where)]
             if isinstance(outcome, MissingFeatures):
                 geoids = [g for g in geoids if g not in outcome.geoids]

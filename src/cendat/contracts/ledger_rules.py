@@ -352,6 +352,44 @@ def _refinement_problems(pv: _View, views: list, names: tuple, lookups: Mapping,
     return out
 
 
+def listing_leaves_nothing(partition: Partition, record: Any, *, names: Sequence[str]) -> bool:
+    """Whether ``record`` is a lookup made for ``partition`` that listed its
+    first wildcard parent position under its explicit path above it and left
+    nothing of it: every code it found is carved out of the partition there
+    entirely, and no assertion of the partition names a code it did not
+    find. On the lookup's authority the partition is then empty: the
+    refinement it allows has no children. This settles a branch the engine
+    had to list although its shape could be asked for (the API would not
+    take that wildcard). A lookup that found nothing at all settles only a
+    partition made at run time by a split: a root partition may have
+    absorbed a narrower branch's lookup while the scope was merged, and that
+    lookup's answer is not about the whole of it. ``names`` are the target's
+    parent level names."""
+    w = getattr(record, "work", None)
+    if w is None or w.kind != "lookup" or partition.id not in w.partitions:
+        return False
+    if record.state == "empty" or (record.state == "answered" and not record.found):
+        if partition.split_from is None:
+            return False
+    elif record.state != "answered":
+        return False
+    names = tuple(names)
+    pv = _View(partition, len(names) + 1)
+    first = pv.bases[0]
+    k = next((i for i, v in enumerate(first[:-1]) if v is ALL), None)
+    if k is None:
+        return False
+    request = w.request
+    expected_path = tuple((names[i], first[i]) for i in range(k))
+    if request is None or request.for_ != (names[k], ALL) or tuple(w.expects.path) != expected_path:
+        return False
+    found = set(record.found) if record.state == "answered" else set()
+    for f in found:
+        if any(not pv.index.any_superset(b[:k] + (f,) + b[k + 1:]) for b in pv.bases):
+            return False
+    return not any(a[k] is not ALL and a[k] not in found and not pv.index.any_superset(a) for a in pv.asserted)
+
+
 # --------------------------------------------------------------------------
 # Which work decides a leaf
 # --------------------------------------------------------------------------

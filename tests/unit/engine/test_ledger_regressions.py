@@ -3,6 +3,7 @@ behavior that now prevents it."""
 
 from __future__ import annotations
 
+import collections
 import dataclasses
 import hashlib
 import inspect
@@ -570,3 +571,136 @@ def test_a_requestable_partition_that_absorbed_an_empty_branch_is_not_settled_by
     looked = dataclasses.replace(looked, state="empty", found=(), attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="empty"),))
     cov = L.build_coverage(INTENT, [p], [looked])
     assert cov.partitions[0].data == "unresolved" and cov.partitions[0].reason == "not_attempted"
+
+
+# --------------------------------------------------------------------------
+# A branch whose listing leaves nothing of it
+# --------------------------------------------------------------------------
+
+
+def _tract_lookup(wid, pid, found, run=RUN1):
+    request = Request(endpoint="data", product=ACS5, get=("NAME",), for_=("county", ALL), in_=(("state", ("10",)),))
+    work = Work(id=wid, kind="lookup", partitions=(pid,), request=request,
+                expects=Expectation(columns=("NAME", "state", "county"), path=S10))
+    return WorkRecord(work=work, state="answered", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="ok"),),
+                      rows=len(found), found=tuple(found), run=run)
+
+
+def _tract_data(wid, p, run=RUN1):
+    request = Request(endpoint="data", product=ACS5, get=("A",), for_=("tract", p.codes),
+                      in_=tuple((n, ALL if c is ALL else (c,)) for n, c in p.path))
+    work = Work(id=wid, kind="data", partitions=(p.id,), request=request, expects=Expectation(path=p.path, codes=p.codes))
+    return WorkRecord(work=work, state="answered", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="ok"),), rows=1, run=run)
+
+
+def test_a_requestable_branch_whose_listing_finds_only_codes_carved_out_of_it_is_empty():
+    """A tract branch under one state, with every county a wildcard, carves
+    out the counties another clause names; the API cannot take a wildcard
+    county for tracts, so the engine lists the state's counties. When every
+    county found is carved out already, nothing of the branch is left: the
+    lookup settles it as empty, as for a branch still waiting for a lookup."""
+    one = part("p000001", path=S10 + (("county", "001"),))
+    three = part("p000002", path=S10 + (("county", "003"),))
+    rest = part("p000003", path=S10 + (("county", ALL),), excluding=(("10", "001", ALL), ("10", "003", ALL)))
+    lookup = _tract_lookup("w000003", rest.id, ("001", "003"))
+    work = (_tract_data("w000001", one), _tract_data("w000002", three), lookup)
+    assert rest.state == "resolved" and L.split_refined(rest, lookup) == ()
+    assert L.decide_leaves([one, three, rest], work)[rest.id].data == "empty"
+    coverage = L.build_coverage((Intent(id="i0001", target=0, clauses=(0,)),), [one, three, rest], work,
+                                rows={one.id: 1, three.id: 1})
+    assert {pc.id: pc.data for pc in coverage.partitions} == {one.id: "answered", three.id: "answered", rest.id: "empty"}
+    assert coverage.complete
+
+
+def test_a_requestable_branch_is_not_settled_by_a_lookup_that_does_not_list_it():
+    """Only a lookup that lists the branch's own first wildcard, under its own
+    path, can leave nothing of it."""
+    rest = part("p000003", path=S10 + (("county", ALL),), excluding=(("10", "001", ALL),))
+    other = _tract_lookup("w000001", rest.id, ("001",))
+    elsewhere = dataclasses.replace(other, work=dataclasses.replace(other.work, expects=Expectation(path=(("state", "44"),))))
+    decision = L.decide_leaves([rest], (elsewhere,))[rest.id]
+    assert decision.data == "unresolved"
+    with pytest.raises(ValueError, match="no work on record found it empty"):
+        Coverage(intents=(Intent(id="i0001", target=0, clauses=(0,)),),
+                 partitions=(PartitionCoverage(partition=rest, data="empty"),), work=(elsewhere,))
+
+
+def test_a_retry_that_lists_a_branch_and_finds_it_carved_out_completes():
+    """End to end: tracts of every state, beside narrower clauses; the first
+    listing of the states fails, so the broad branch is unresolved; a retry
+    lists the states and each state's counties, and a state whose counties
+    are all carved out already ends empty instead of being listed again by
+    every later retry."""
+    from cendat.contracts import Options, Query, Target, Variables
+    from cendat.testing import Fault, ReferenceHarness
+
+    harness = ReferenceHarness()
+    try:
+        tract = harness.query("tracts").targets[0]
+        scope = (Clause(where={"state": "44", "county": ["001", "009"]}), Clause(where={"state": "*", "county": "*"}),
+                 Clause(where={"state": ["10", "72", "99"]}))
+        q = Query(targets=(Target(product=tract.product, level=tract.level, measures=Variables(names=("B01001_001E",))),),
+                  scope=scope, options=Options(geoids=True))
+        harness.add_case("carved", q)
+        harness.inject(Fault("lookup", "fail_final", path={"state": "44"}, times=1))
+        first = harness.engine.start(q).result(timeout=10)
+        assert not first.complete
+        again = harness.engine.retry(first).result(timeout=10)
+        assert again.complete, [(pc.id, pc.reason) for pc in again.coverage.unresolved()]
+        expected = harness.expected("carved").targets[0]
+        assert collections.Counter(again[0].page(0, again[0].n_rows).rows) == collections.Counter(expected.rows)
+    finally:
+        harness.close()
+
+
+def test_a_branch_made_at_run_time_whose_listing_finds_nothing_is_empty():
+    """A state that a clause named and the listing of states did not find
+    becomes a branch of its own, owed a confirmation; for tracts that is a
+    listing of its counties. When that listing finds nothing the branch is
+    empty, although its shape could be asked for: no lookup of the first
+    resolution can have been absorbed into a branch made at run time."""
+    every = Partition(id="p000001", target=0, clauses=(0, 1), path=(("state", ALL), ("county", ALL)), codes=ALL,
+                      asserted=(("99", ALL, ALL),), state="unresolved",
+                      reason=Issue(code="failure.lookup_failed", message="The codes of a parent level could not be listed."))
+    states = WorkRecord(
+        work=Work(id="w000001", kind="lookup", partitions=(every.id,),
+                  request=Request(endpoint="data", product=ACS5, get=("NAME",), for_=("state", ALL)),
+                  expects=Expectation(columns=("NAME", "state"), path=())),
+        state="answered", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="ok"),), rows=1, found=("10",), run=RUN1)
+    ten, ninety_nine = L.split_refined(every, states)
+    assert ninety_nine.path == (("state", "99"), ("county", ALL)) and ninety_nine.state == "resolved"
+    nothing = _tract_lookup("w000002", ninety_nine.id, ())
+    nothing = dataclasses.replace(
+        nothing, state="empty", found=(), rows=0, attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="empty"),),
+        work=dataclasses.replace(nothing.work, request=dataclasses.replace(nothing.work.request, in_=(("state", ("99",)),)),
+                                 expects=Expectation(columns=("NAME", "state", "county"), path=(("state", "99"),))))
+    counties = _tract_lookup("w000003", ten.id, ("001",))
+    (one,) = L.split_refined(ten, counties)
+    work = (states, nothing, counties, _tract_data("w000004", one))
+    partitions = [every, ten, ninety_nine, one]
+    assert L.decide_leaves(partitions, work)[ninety_nine.id].data == "empty"
+    coverage = L.build_coverage((Intent(id="i0001", target=0, clauses=(0, 1)),), partitions, work, rows={one.id: 1})
+    assert coverage.complete
+
+
+def test_a_retry_whose_listing_finds_a_named_state_empty_completes():
+    from cendat.contracts import Options, Query, Target, Variables
+    from cendat.testing import Fault, ReferenceHarness
+
+    harness = ReferenceHarness()
+    try:
+        tract = harness.query("tracts").targets[0]
+        scope = (Clause(where={"state": ["44", "72", "99"], "county": "*"}), Clause(where={"county": "*"}))
+        q = Query(targets=(Target(product=tract.product, level=tract.level, measures=Variables(names=("B01001_001E",))),),
+                  scope=scope, options=Options(geoids=True))
+        harness.add_case("unfound", q)
+        failing = harness.inject(Fault("lookup", "fail"))
+        first = harness.engine.start(q, settings=RunSettings(retries=0)).result(timeout=10)
+        assert not first.complete
+        failing.lift()
+        again = harness.engine.retry(first).result(timeout=10)
+        assert again.complete, [(pc.id, pc.reason) for pc in again.coverage.unresolved()]
+        expected = harness.expected("unfound").targets[0]
+        assert collections.Counter(again[0].page(0, again[0].n_rows).rows) == collections.Counter(expected.rows)
+    finally:
+        harness.close()

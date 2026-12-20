@@ -198,16 +198,21 @@ def test_the_key_is_found_and_redacted_in_every_encoded_form(form):
 
 
 def test_a_near_miss_is_not_a_match_and_redaction_is_linear_on_large_text():
-    import time
+    from .helpers import GROWTH_LIMIT, growth
 
     c = Credential(KEY)
     near = KEY[:-1] + ("0" if KEY[-1] != "0" else "1")
     assert not c.occurs_in(near) and c.redact(near) == near
     big = (KEY[:-1] + "%") * 60_000 + KEY  # every position almost matches
-    start = time.monotonic()
     out = c.redact(big)
     assert out.endswith("[redacted]") and out.count("[redacted]") == 1
-    assert time.monotonic() - start < 10.0  # linear: well under a second in practice
+
+    def prepare(n):
+        text = (KEY[:-1] + "%") * n + KEY
+        return lambda: c.redact(text)
+
+    ratio, small, large = growth(prepare)
+    assert ratio < GROWTH_LIMIT, f"four times the text took {ratio:.1f} times as long ({small:.3f} s, {large:.3f} s)"
 
 
 def test_a_credential_cannot_be_re_initialised_or_subclassed():

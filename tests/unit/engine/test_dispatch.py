@@ -54,7 +54,7 @@ class Gated:
         self.threads.add(threading.get_ident())
         if not self.entered.is_set():
             self.entered.set()
-            assert self.release.wait(5)
+            assert self.release.wait(60)
         self.events.append(event)
 
 
@@ -95,13 +95,20 @@ def test_a_producer_never_blocks_on_a_slow_callback_and_drops_are_counted():
     cb = Gated()
     d = EventDispatcher(RUN, cb, capacity=50)
     d.emit(ev(RunStarted, query_digest="sha256:00"))
-    assert cb.entered.wait(5)
-    start = time.monotonic()
-    for n in range(1, 20_001):
-        d.emit(attempt(n))
-    d.emit(ev(PhaseChanged, phase="executing"))
-    d.emit(finished())
-    assert time.monotonic() - start < 5.0  # far less in practice; the callback is still blocked throughout
+    assert cb.entered.wait(60)
+
+    def produce():
+        for n in range(1, 20_001):
+            d.emit(attempt(n))
+        d.emit(ev(PhaseChanged, phase="executing"))
+        d.emit(finished())
+
+    producer = threading.Thread(target=produce, name="test-producer")
+    producer.start()
+    producer.join(60)  # a guard against a hang only
+    # Every emit returned while the callback was still held on the first
+    # event: the producer never waited for it.
+    assert not producer.is_alive() and not cb.release.is_set() and cb.events == []
     cb.release.set()
     assert d.join(5)
     kinds = [type(e).__name__ for e in cb.events]
@@ -155,7 +162,7 @@ def test_progress_is_paced_to_the_interval_but_never_lost():
     got = []
     d = EventDispatcher(RUN, got.append, progress_interval=10.0, pace_clock=lambda: now[0])
     d.emit(progress(1))
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 60  # a guard against a hang only
     while not got and time.monotonic() < deadline:
         time.sleep(0.001)
     d.emit(progress(2))
@@ -171,7 +178,7 @@ def test_progress_is_released_when_its_interval_passes():
     got = []
     d = EventDispatcher(RUN, got.append, progress_interval=0.02)
     d.emit(progress(1))
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 60  # a guard against a hang only
     while not got and time.monotonic() < deadline:
         time.sleep(0.001)
     d.emit(progress(2))
@@ -401,7 +408,7 @@ def test_a_paced_progress_never_holds_back_later_events():
     d.emit(progress(2))
     d.emit(attempt(1))
     assert delivered.wait(5)
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 60  # a guard against a hang only
     while not any(isinstance(e, AttemptFinished) for e in got) and time.monotonic() < deadline:
         time.sleep(0.001)
     assert [type(e).__name__ for e in got] == ["Progress", "AttemptFinished"]  # the progress is set aside

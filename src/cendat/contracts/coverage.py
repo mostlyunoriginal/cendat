@@ -28,6 +28,7 @@ from .ledger_rules import (
     assert_conserved,
     check_conservation,
     deciding_work,
+    listing_leaves_nothing,
     run_order,
     split_graph,
     split_problems,
@@ -519,7 +520,7 @@ def _structure_problems(intents: tuple, partitions: tuple, work: tuple) -> list:
                     f"partition {pid}: the reply of {decider.work.id} can settle only one of its children without work of "
                     f"their own, not {', '.join(sorted(idle))}"
                 )
-    problems.extend(_outcome_problems(by_target_intent, partitions, work, children, serving, looked, deciders))
+    problems.extend(_outcome_problems(by_target_intent, partitions, work, children, serving, looked, deciders, names_of))
     return problems
 
 
@@ -528,7 +529,7 @@ _SETTLES = {"answered": ("answered", "expanded"), "empty": ("empty",)}
 
 
 def _outcome_problems(intents: Mapping, partitions: tuple, work: tuple, children: Mapping,
-                      serving: Mapping, looked: set, deciders: Mapping) -> list:
+                      serving: Mapping, looked: set, deciders: Mapping, names_of: Optional[Mapping] = None) -> list:
     """Each leaf's outcome against the work that decides it, and its
     geometry against its intent. One pass over the leaves."""
     out: list = []
@@ -548,7 +549,14 @@ def _outcome_problems(intents: Mapping, partitions: tuple, work: tuple, children
             settled = d is not None and d.state in _SETTLES[pc.data]
             if d is None and not settled:
                 lk = lookups.get(p.id)
-                if pc.data == "empty" and lk is not None and lk.state in ("empty", "answered") and p.state != "resolved":
+                names = (names_of or {}).get(p.target)
+                if pc.data == "empty" and lk is not None and lk.state in ("empty", "answered") and (
+                    p.state != "resolved"
+                    or (isinstance(names, tuple) and listing_leaves_nothing(p, lk, names=names))
+                ):
+                    # A branch waiting for a lookup is settled by it; a branch
+                    # that could be asked for is, when its listing left
+                    # nothing of it (see listing_leaves_nothing).
                     settled = True
                 elif pc.data == "answered" and p.split_from is not None:
                     pdec = decider(p.split_from)

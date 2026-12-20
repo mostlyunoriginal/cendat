@@ -37,7 +37,7 @@ def _ours(thread):
 def no_threads_left():
     before = {t.ident for t in threading.enumerate()}
     yield
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 30.0  # a guard: threads end in milliseconds
     while True:
         left = [t for t in threading.enumerate() if t.ident not in before and t.is_alive() and _ours(t)]
         if not left or time.monotonic() > deadline:

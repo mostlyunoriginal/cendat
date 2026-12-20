@@ -180,10 +180,14 @@ def data_work(next_id: int, partition: Partition, target: Target, columns: Seque
     return out
 
 
-def geometry_work(next_id: int, partition: Partition, target: Target, page_size: int) -> Work:
+def geometry_work(next_id: int, partition: Partition, target: Target, page_size: int, codes: Any = None) -> Work:
+    """A boundary request for the partition; ``codes`` narrows it to those
+    codes at the target level (a retry asking only for the boundaries still
+    missing), else it asks for the partition's own codes."""
+    codes = partition.codes if codes is None else codes
     filters = tuple((name.upper(), (code,)) for name, code in partition.path if code is not ALL and is_name(name.upper()))
-    if partition.codes is not ALL and is_name(target.level.name.upper()):
-        filters += ((target.level.name.upper(), tuple(partition.codes)),)
+    if codes is not ALL and is_name(target.level.name.upper()):
+        filters += ((target.level.name.upper(), tuple(codes)),)
     return Work(
         id=work_id(next_id),
         kind="geometry_page",
@@ -192,7 +196,7 @@ def geometry_work(next_id: int, partition: Partition, target: Target, page_size:
             endpoint="tiger_query",
             tiger=TigerQuery(service=GEOMETRY_SERVICE, layer=0, filters=filters, order_by="GEOID", page_size=page_size),
         ),
-        expects=Expectation(level=target.level, path=partition.path, codes=partition.codes),
+        expects=Expectation(level=target.level, path=partition.path, codes=codes),
     )
 
 
@@ -222,11 +226,14 @@ def make_plan(
     held_fragments: Any = (),
     lookups_sent: int = 0,
     warnings: tuple = (),
+    geometry_codes: Optional[dict] = None,
 ) -> Plan:
     """The plan: data work for the partitions in ``data`` (in ledger order),
     then boundary work for those in ``geometry``. ``rejoin`` maps a
     partition to ``(columns still missing, ids of its kept fragments)``; a
-    join naming a fragment not in ``held_fragments`` is a ``ValueError``."""
+    join naming a fragment not in ``held_fragments`` is a ``ValueError``.
+    ``geometry_codes`` maps a partition to the codes its boundary request
+    is narrowed to."""
     from cendat.engine import ledger as L
 
     rejoin = rejoin or {}
@@ -253,9 +260,10 @@ def make_plan(
             items = data_work(n, leaf, target, columns[p.target], policy.max_columns, only=only, fragments=kept)
             work.extend(items)
             n += len(items)
+    narrowed = geometry_codes or {}
     for pid in geometry:
         for leaf in leaves_of.get(pid, (by_id[pid],)):
-            work.append(geometry_work(n, leaf, query.targets[leaf.target], policy.page_size))
+            work.append(geometry_work(n, leaf, query.targets[leaf.target], policy.page_size, narrowed.get(leaf.id)))
             n += 1
     if added:
         partitions = L.ledger_order(tuple(partitions) + tuple(added))

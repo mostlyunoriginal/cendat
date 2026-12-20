@@ -22,6 +22,12 @@ Write a scenario in a few lines with the builders::
     run = engine.start(case.query)
     result = run.result()
 
+**Acceptance.** :mod:`cendat.testing.harness` is the interface the
+acceptance exercise runs against (an :class:`AcceptanceHarness`);
+:mod:`cendat.testing.world` the engine-neutral world and expected answers;
+:class:`ReferenceHarness` implements the interface for the reference
+engine.
+
 Waits never sleep: the engine's clock is a
 :class:`~cendat.engine.clock.VirtualClock` unless another is given, and a
 :class:`Stall` waits at a :class:`Gate` that the test releases.
@@ -44,8 +50,9 @@ from .builders import (
     wide_case,
 )
 from .catalog import ScenarioCatalog
-from .engine import ReferenceEngine, SentRequest
-from .harness import TEST_KEY, AcceptanceHarness, ReferenceHarness
+from .engine import ReferenceEngine, SentRequest, Wire
+from .harness import TEST_KEY, AcceptanceHarness, Fault, FaultHandle, Sent
+from .reference_harness import ReferenceHarness
 from .scenario import (
     Auto,
     Case,
@@ -67,6 +74,7 @@ from .scenario import (
     TooLong,
     Unlistable,
 )
+from .world import World
 
 __all__ = [
     "ACS5_2022",
@@ -78,6 +86,8 @@ __all__ = [
     "Drop",
     "Empty",
     "Fatal",
+    "Fault",
+    "FaultHandle",
     "Features",
     "Gate",
     "InternalError",
@@ -91,6 +101,7 @@ __all__ = [
     "STATE",
     "Scenario",
     "ScenarioCatalog",
+    "Sent",
     "SentRequest",
     "Stall",
     "SyntheticUniverse",
@@ -99,6 +110,8 @@ __all__ = [
     "TableUniverse",
     "TooLong",
     "Unlistable",
+    "Wire",
+    "World",
     "county_case",
     "large_case",
     "recorded_cases",

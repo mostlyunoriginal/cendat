@@ -1,0 +1,1458 @@
+"""The acceptance exercise: its checks and its scenarios.
+
+Written only against :mod:`cendat.contracts`, the public names of
+:mod:`cendat.engine` and the harness interface
+(:mod:`cendat.testing.harness`); a test enforces it. The tests in
+``test_acceptance.py`` and ``test_acceptance_generated.py`` run these
+scenarios against the ``harness`` fixture; to run them against another
+engine, override that fixture with that engine's harness.
+
+**Expected answers come from outside the engine.** Every scenario compares
+what an engine returns with ``harness.expected(name)``: the places each
+target asks for, enumerated; the rows as a multiset; the columns in order;
+the identifiers that have boundaries. Nothing here derives what was asked
+from a result's own ledger.
+
+**What every result is checked for** (:func:`check_result`):
+
+* coverage: every place the query asks for is in exactly one leaf
+  partition's extent, and no other place is in any;
+* rows: the rows of the places whose data is settled are exactly the
+  expected rows of those places, repeats included; no other row is held;
+* columns: the expected names, in order;
+* boundaries: every boundary held is a true one; the rows lacking one are
+  those the coverage counts;
+* completeness: ``complete`` exactly when nothing is unresolved, with no
+  failures; at the end of a scenario, exactly when the world allows it;
+* row order (a complete result): each leaf's rows one block, the blocks in
+  ledger order, each block in the order of the reply that answered it;
+  and one query run twice gives the same order;
+* missing (for an incomplete result, where the scenario says): the places
+  left unresolved are exactly the places the faults withheld.
+
+**Events** (:func:`check_events`) of every run, in full, once it has ended.
+
+**Retries** (:func:`check_retry_sends`): every request a retry sends asks
+only for what was outstanding, and nothing outstanding is left unasked.
+
+A failed check raises :class:`AcceptanceFailure` naming the check.
+
+**Row identity** (``TableView.row_id``) is stable within a result and across
+saving and loading; it is not promised across a retry, whose rows may come
+in another order, so a retry is compared with the expected answer as a
+multiset.
+"""
+
+from __future__ import annotations
+
+import collections
+import threading
+
+from cendat.contracts import (
+    ALL,
+    AttemptFinished,
+    CendatError,
+    EventsDropped,
+    IncompleteResultError,
+    OperationCancelled,
+    PhaseChanged,
+    Plan,
+    PlanReady,
+    Progress,
+    Result,
+    RetryScheduled,
+    RunFinished,
+    RunStarted,
+    RunStateError,
+    TableView,
+    WorkAdded,
+    WorkFinished,
+)
+from cendat.engine import (
+    Budgets,
+    CancelToken,
+    Credential,
+    EngineSettings,
+    PlanPolicy,
+    RetrySelector,
+    RunSettings,
+    RunState,
+    archive_info,
+    load_result,
+    retry_eligibility,
+)
+from cendat.testing.harness import Fault
+
+PHASES = ("resolving", "planning", "executing", "reconciling", "finishing")
+WORK_EVENTS = (WorkAdded, AttemptFinished, RetryScheduled, WorkFinished)
+#: The outer limit on a wait for something that must happen.
+WAIT = 30.0
+#: How long a cancelled run may take to end.
+CANCEL_SECONDS = 5.0
+#: How long the exercise watches for something that must not happen.
+QUIET = 0.5
+#: A second synthetic key, for a retry after the first was refused.
+OTHER_KEY = "fedcba9876543210fedcba9876543210"
+
+
+class AcceptanceFailure(AssertionError):
+    """A check of the exercise failed; :attr:`check` names it."""
+
+    def __init__(self, check: str, detail: str) -> None:
+        super().__init__(f"[{check}] {detail}")
+        self.check = check
+
+
+def expect(condition, check: str, detail: str) -> None:
+    if not condition:
+        raise AcceptanceFailure(check, detail)
+
+
+# --------------------------------------------------------------------------
+# Runs and their events
+# --------------------------------------------------------------------------
+
+
+class Recorder:
+    """Collects a run's events, and lets the exercise wait for one."""
+
+    def __init__(self) -> None:
+        self.events: list = []
+        self._cond = threading.Condition()
+
+    def __call__(self, event) -> None:
+        with self._cond:
+            self.events.append(event)
+            self._cond.notify_all()
+
+    def wait_for(self, predicate, timeout: float = WAIT) -> bool:
+        with self._cond:
+            return self._cond.wait_for(lambda: any(predicate(e) for e in self.events), timeout)
+
+    def snapshot(self) -> list:
+        with self._cond:
+            return list(self.events)
+
+
+class Tracked:
+    """A run, its recorded events and the sends made while it ran."""
+
+    def __init__(self, run, recorder: Recorder, mark: int) -> None:
+        self.run = run
+        self.recorder = recorder
+        self.mark = mark
+        self.sends: tuple = ()
+
+    @property
+    def id(self) -> str:
+        return self.run.id
+
+
+class Session:
+    """Starts every run of a scenario with a recorder, and checks each run's
+    events when it ends."""
+
+    def __init__(self, harness) -> None:
+        self.h = harness
+        self.ended: list = []  # runs whose streams were checked
+        self.results: list = []
+        self.mark = len(harness.sends())
+        _SESSIONS.append(self)
+
+    def sends(self) -> tuple:
+        """Every send made since the session began."""
+        return tuple(self.h.sends()[self.mark:])
+
+    def _tee(self, recorder: Recorder, on_event):
+        if on_event is None:
+            return recorder
+
+        def both(event) -> None:
+            recorder(event)
+            on_event(event)
+
+        return both
+
+    def start(self, what, *, engine=None, settings=None, on_event=None) -> Tracked:
+        engine = engine or self.h.engine
+        recorder = Recorder()
+        mark = len(self.h.sends())
+        run = engine.start(what, settings=settings or RunSettings(), on_event=self._tee(recorder, on_event))
+        return Tracked(run, recorder, mark)
+
+    def retry(self, result, *, engine=None, which=RetrySelector(), settings=None) -> Tracked:
+        engine = engine or self.h.engine
+        recorder = Recorder()
+        mark = len(self.h.sends())
+        run = engine.retry(result, which=which, settings=settings, on_event=recorder)
+        return Tracked(run, recorder, mark)
+
+    def finish(self, tracked: Tracked, *, timeout: float = WAIT, events: bool = True, result_needed: bool = True,
+               alone: bool = True):
+        """The run's result (None for a failed run, unless ``result_needed``),
+        once its events have been delivered and checked. The streams of the
+        runs that ended earlier are looked at again: nothing may have come
+        after their ``RunFinished`` meanwhile. A run that ran ``alone`` has
+        exactly as many attempts on record as it made sends."""
+        expect(tracked.run.wait(timeout), "terminal", f"run {tracked.id} did not end within {timeout} s")
+        tracked.sends = tuple(self.h.sends()[tracked.mark:])
+        try:
+            result = tracked.run.result(timeout=WAIT)
+        except CendatError:
+            result = None
+        if events:
+            expect(tracked.recorder.wait_for(lambda e: isinstance(e, RunFinished), WAIT), "events",
+                   f"run {tracked.id}: RunFinished was not delivered")
+            check_events(tracked, result)
+            for earlier in self.ended:
+                late = earlier.recorder.snapshot()
+                expect(sum(isinstance(e, RunFinished) for e in late) == 1 and isinstance(late[-1], RunFinished), "events",
+                       f"run {earlier.id}: an event after RunFinished")
+            self.ended.append(tracked)
+        expect(result is not None or not result_needed, "terminal",
+               f"run {tracked.id} ended {tracked.run.state.name} without a result")
+        if result is not None:
+            self.results.append(result)
+            _ORIGIN[id(result)] = self
+        if alone and result is not None:
+            attempts = sum(len(r.attempts) for r in result.coverage.work if r.run == tracked.id)
+            sent = sum(1 for x in tracked.sends if x.kind != "metadata")
+            expect(attempts == sent, "attempts", f"run {tracked.id}: {attempts} attempts on record, {sent} sends")
+        return result
+
+
+#: Every session of the scenarios that have run and not been closed.
+_SESSIONS: list = []
+#: The session whose run returned a result, by the result's id (the result
+#: is kept alive by its session until the session is closed).
+_ORIGIN: dict = {}
+
+
+def close_sessions() -> None:
+    """Close every result the scenarios' runs returned (a result that shares
+    rows with a loaded one keeps its files open until it is closed)."""
+    _ORIGIN.clear()
+    while _SESSIONS:
+        for result in _SESSIONS.pop().results:
+            try:
+                result.close()
+            except Exception:  # noqa: BLE001 - closing is best effort here
+                pass
+
+
+def cancel_at(session: Session, tracked: Tracked, stall, condition=None):
+    """Cancel the run once ``stall`` holds one of its sends (and, if given,
+    once an event meets ``condition``): the result, CANCELLED."""
+    expect(stall.wait_entered(WAIT), "boundary", f"run {tracked.id} never reached the boundary")
+    if condition is not None:
+        expect(tracked.recorder.wait_for(condition, WAIT), "boundary", f"run {tracked.id}: the boundary's event never came")
+    tracked.run.cancel()
+    expect(tracked.run.wait(CANCEL_SECONDS), "cancel", f"run {tracked.id} did not end within {CANCEL_SECONDS} s of a cancel")
+    result = session.finish(tracked)
+    expect(tracked.run.state == RunState.CANCELLED, "cancel", f"run {tracked.id} ended {tracked.run.state.name}")
+    return result
+
+
+def check_events(tracked: Tracked, result) -> None:
+    """The whole event stream of an ended run (see the module docstring)."""
+    events = tracked.recorder.snapshot()
+    run = tracked.run
+    who = f"run {run.id}"
+    expect(events and isinstance(events[0], RunStarted), "events", f"{who}: the stream does not start with RunStarted")
+    expect([e.seq for e in events] == list(range(1, len(events) + 1)), "events", f"{who}: seq is not 1, 2, 3 ...")
+    expect(all(e.run_id == run.id for e in events), "events", f"{who}: an event of another run")
+    expect(all(a.at <= b.at for a, b in zip(events, events[1:])), "events", f"{who}: 'at' decreases")
+    finished = [i for i, e in enumerate(events) if isinstance(e, RunFinished)]
+    expect(len(finished) == 1, "events", f"{who}: {len(finished)} RunFinished events")
+    expect(finished[0] == len(events) - 1, "events", f"{who}: an event after RunFinished")
+    phases = [PHASES.index(e.phase) for e in events if isinstance(e, PhaseChanged)]
+    expect(all(a < b for a, b in zip(phases, phases[1:])), "events", f"{who}: phases out of order: {phases}")
+    ready = [i for i, e in enumerate(events) if isinstance(e, PlanReady)]
+    expect(len(ready) <= 1, "events", f"{who}: more than one PlanReady")
+    if result is not None:
+        lookups = {r.work.id for r in result.coverage.work if r.work.kind == "lookup"}
+        for i, e in enumerate(events):
+            if isinstance(e, WORK_EVENTS):
+                wid = e.parent if isinstance(e, WorkAdded) else e.work_id
+                if wid not in lookups:
+                    expect(ready and i > ready[0], "events", f"{who}: {type(e).__name__} of {wid} before PlanReady")
+    final = events[-1]
+    if not any(isinstance(e, EventsDropped) for e in events):
+        for i, e in enumerate(events):
+            if isinstance(e, RetryScheduled):
+                again = any(isinstance(x, AttemptFinished) and x.work_id == e.work_id and x.attempt > e.attempt
+                            for x in events[i + 1:])
+                expect(again or final.state == RunState.CANCELLED, "events",
+                       f"{who}: retry of {e.work_id} scheduled and never attempted")
+    expect(final.state == run.state, "events", f"{who}: RunFinished says {final.state.name}, the run {run.state.name}")
+    if result is None:
+        expect(final.state == RunState.FAILED and final.issues, "events", f"{who}: no result, yet not a failed run")
+        return
+    expect(final.complete == result.complete, "events", f"{who}: RunFinished.complete differs from the result's")
+    expect(final.summary == result.coverage.summary(), "events", f"{who}: RunFinished.summary differs from the result's")
+    progress = [e for e in events if isinstance(e, Progress)]
+    if progress:
+        last = progress[-1]
+        expect(last.done == last.total, "events", f"{who}: the last Progress is {last.done} of {last.total}")
+        rows = sum(s.n_rows for s in result.sets)
+        expect(last.rows == rows, "events", f"{who}: the last Progress has {last.rows} rows, the result {rows}")
+
+
+def check_preview_events(recorder: Recorder) -> None:
+    expect(recorder.wait_for(lambda e: isinstance(e, PlanReady), WAIT), "events", "a preview delivered no PlanReady")
+    events = recorder.snapshot()
+    expect(isinstance(events[0], RunStarted), "events", "a preview's events do not start with RunStarted")
+    expect([e.seq for e in events] == list(range(1, len(events) + 1)), "events", "a preview's seq is not 1, 2, 3 ...")
+    expect(isinstance(events[-1], PlanReady) and not any(isinstance(e, RunFinished) for e in events), "events",
+           "a preview's events do not end with PlanReady")
+
+
+# --------------------------------------------------------------------------
+# Places
+# --------------------------------------------------------------------------
+
+
+def _pattern_has(pattern, place) -> bool:
+    pattern = tuple(pattern)
+    width = len(place)
+    if len(pattern) < width:
+        pattern = pattern[:-1] + (ALL,) * (width - len(pattern)) + pattern[-1:]
+    return all(v is ALL or v == x for v, x in zip(pattern, place))
+
+
+def partition_has(partition, place) -> bool:
+    """Whether a place lies in a partition's extent: its own pattern, less
+    what was carved out of it."""
+    values = tuple(code for _, code in partition.path)
+    bases = [values + (ALL,)] if partition.codes is ALL else [values + (c,) for c in partition.codes]
+    return any(_pattern_has(b, place) for b in bases) and not any(_pattern_has(e, place) for e in partition.excluding)
+
+
+def leaves(result, te) -> list:
+    return [pc for pc in result.coverage.partitions if pc.is_leaf and pc.partition.target == te.target]
+
+
+def leaf_map(result, te) -> dict:
+    """Each place the query asks for, and the one leaf that holds it; also
+    checks that no other place is in a leaf. A result cancelled before its
+    plan was fixed stands for a target's whole intent with unresolved
+    placeholders, which must cover every place asked for."""
+    own = leaves(result, te)
+    out = {}
+    unplanned = result.plan_digest is None
+    for place in te.universe:
+        hits = [pc for pc in own if partition_has(pc.partition, place)]
+        if unplanned:
+            if place in te.places:
+                expect(hits and all(pc.data == "unresolved" for pc in hits), "coverage",
+                       f"target {te.target}: {place} is not covered before the plan")
+                out[place] = hits[0]
+            continue
+        wanted = 1 if place in te.places else 0
+        expect(len(hits) == wanted, "coverage",
+               f"target {te.target}: {place} is in {len(hits)} leaves ({[pc.id for pc in hits]}), not {wanted}")
+        if hits:
+            out[place] = hits[0]
+    return out
+
+
+def row_place(row, te) -> tuple:
+    return tuple(row[te.columns.index(n)] for n in te.hierarchy)
+
+
+def send_places(sent, te) -> set:
+    """The places of a target that a send asks about."""
+    if sent.product != te.product or sent.level not in te.hierarchy:
+        return set()
+    if sent.kind in ("data", "geometry") and sent.level != te.level:
+        return set()
+    k = te.hierarchy.index(sent.level)
+    out = set()
+    for place in te.universe:
+        values = dict(zip(te.hierarchy, place))
+        if any(c is not ALL and values.get(n) != c for n, c in sent.path):
+            continue
+        if sent.codes is not None and sent.codes is not ALL and place[k] not in sent.codes:
+            continue
+        out.add(place)
+    return out
+
+
+def faulted_places(sends, te, behaviors) -> set:
+    out = set()
+    for s in sends:
+        if s.fault in behaviors:
+            out |= send_places(s, te)
+    return out & te.places
+
+
+def places(te, **where) -> set:
+    """The places asked for whose codes are as given."""
+    return {p for p in te.places if all(dict(zip(te.hierarchy, p))[k] == v for k, v in where.items())}
+
+
+def settled(result, te) -> set:
+    return {p for p, pc in leaf_map(result, te).items() if pc.data in ("answered", "empty")}
+
+
+# --------------------------------------------------------------------------
+# Results
+# --------------------------------------------------------------------------
+
+
+def check_result(result, expected, *, final: bool = False, withheld=None) -> None:
+    """A result against the expected answer (see the module docstring).
+    ``withheld``: for each target index, the places the faults withheld; the
+    places left unresolved must be exactly those."""
+    expect(isinstance(result, Result), "result", f"not a result: {result!r}")
+    expect(len(result.sets) == len(expected.targets), "result", "a set per target")
+    unresolved = False
+    for te in expected.targets:
+        s = result.sets[te.target]
+        expect(s.target == expected.query.targets[te.target], "result", f"set {te.target} answers another target")
+        where = leaf_map(result, te)
+        done = {p for p, pc in where.items() if pc.data in ("answered", "empty")}
+        unresolved = unresolved or any(pc.unresolved for pc in leaves(result, te))
+        if s.columns is None:
+            expect(s.n_rows == 0, "rows", f"set {te.target} holds rows without columns")
+        else:
+            names = tuple(c.name for c in s.columns)
+            expect(names == te.columns, "columns", f"set {te.target}: columns {names}, expected {te.columns}")
+            got = collections.Counter(s.page(0, s.n_rows).rows)
+            want = collections.Counter(r for r in te.rows if row_place(r, te) in done)
+            if got != want:
+                extra = sorted((got - want).elements(), key=repr)[:3]
+                lacking = sorted((want - got).elements(), key=repr)[:3]
+                raise AcceptanceFailure("rows", f"set {te.target}: rows not expected {extra}; rows lacking {lacking}")
+        check_boundaries(result, te)
+        if withheld is not None:
+            missing = {p for p, pc in where.items() if pc.data == "unresolved"}
+            wanted = set(withheld.get(te.target, ()))
+            expect(missing == wanted, "missing",
+                   f"set {te.target}: unresolved {sorted(missing - wanted)[:4]} not withheld; "
+                   f"withheld {sorted(wanted - missing)[:4]} not unresolved")
+    expect(result.complete == (not unresolved), "complete", f"complete is {result.complete} with unresolved={unresolved}")
+    session = _ORIGIN.get(id(result))
+    if result.complete and session is not None:
+        check_row_order(result, expected, session.sends())
+    if result.complete:
+        expect(result.failures == (), "complete", "a complete result with failures")
+    if final:
+        expect(result.data_complete, "complete", f"the data is not complete: {[f['kind'] for f in result.failures]}")
+        expect(result.complete == expected.complete_possible, "complete",
+               f"complete is {result.complete}; the world allows {expected.complete_possible}")
+
+
+def _subsequence(short, long) -> bool:
+    it = iter(long)
+    return all(any(x == y for y in it) for x in short)
+
+
+def check_row_order(result, expected, sends) -> None:
+    """Rows are in ledger order, then in reply order: every leaf's rows are
+    one block; the blocks follow the ledger; within a block the rows are in
+    the order of a reply that answered them (a subsequence of it, since a
+    reply may also hold rows of carved-out or missing codes)."""
+    for te in expected.targets:
+        s = result.sets[te.target]
+        if s.columns is None or s.n_rows == 0:
+            continue
+        names = [c.name for c in s.columns]
+        pos = [names.index(n) for n in te.hierarchy]
+        where = leaf_map(result, te)
+        order = {pc.id: k for k, pc in enumerate(leaves(result, te))}
+        blocks: list = []
+        for row in s.page(0, s.n_rows).rows:
+            place = tuple(row[q] for q in pos)
+            leaf = where[place].id
+            if blocks and blocks[-1][0] == leaf:
+                blocks[-1][1].append(place)
+            else:
+                blocks.append((leaf, [place]))
+        ids = [b[0] for b in blocks]
+        expect(len(ids) == len(set(ids)), "row-order", f"set {te.target}: the rows of a partition are not one block ({ids[:6]})")
+        expect(ids == sorted(ids, key=order.__getitem__), "row-order", f"set {te.target}: partitions out of ledger order {ids[:6]}")
+        replies: dict = {}
+        for sent in sends:
+            if sent.reply is None or sent.product != te.product or sent.level != te.level:
+                continue
+            header, rows = sent.reply
+            if not all(n in header for n in te.hierarchy):
+                continue
+            at = [list(header).index(n) for n in te.hierarchy]
+            got = [tuple(r[q] for q in at) for r in rows]
+            for place in set(got):
+                replies.setdefault(place, []).append(got)
+        for leaf, block in blocks:
+            expect(any(_subsequence(block, got) for got in replies.get(block[0], ())), "row-order",
+                   f"set {te.target}: the rows of {leaf} are not in the order of any reply ({block[:4]})")
+
+
+def check_same_order(a, b) -> None:
+    """Two results of one query hold the same rows in the same order."""
+    for x, y in zip(a.sets, b.sets):
+        same = x.columns is None and y.columns is None or (
+            x.n_rows == y.n_rows and x.page(0, x.n_rows).rows == y.page(0, y.n_rows).rows)
+        expect(same, "row-order", "one query run twice gave its rows in different orders")
+
+
+def check_boundaries(result, te) -> None:
+    s = result.sets[te.target]
+    if not te.geometry or s.columns is None:
+        expect(s.geometry is None or not te.geometry, "boundaries", f"set {te.target} holds boundaries not asked for")
+        return
+    g = s.geometry
+    expect(g is not None, "boundaries", f"set {te.target} owes boundaries and holds none")
+    for f in g.features():
+        expect(f.geoid in te.geoids, "boundaries", f"set {te.target}: a boundary for {f.geoid}, which has none")
+    lacking = 0
+    for row in range(s.n_rows):
+        geoid = s.geoid(row)
+        if geoid is None or g.feature(geoid) is None:
+            lacking += 1
+    counted = result.coverage.for_target(te.target).rows_without_geometry
+    expect(lacking == counted, "boundaries", f"set {te.target}: {lacking} rows lack a boundary, coverage says {counted}")
+
+
+def lacking_boundaries(result, te) -> set:
+    """The places of rows held that have no boundary."""
+    s = result.sets[te.target]
+    if not te.geometry or s.columns is None or s.geometry is None:
+        return set()
+    pos = [[c.name for c in s.columns].index(n) for n in te.hierarchy]
+    out = set()
+    for row, cells in enumerate(s.page(0, s.n_rows).rows):
+        geoid = s.geoid(row)
+        if geoid is None or s.geometry.feature(geoid) is None:
+            out.add(tuple(cells[q] for q in pos))
+    return out
+
+
+def _base_places(partition, te) -> set:
+    """The places of a partition's own pattern, before anything was carved
+    out of it: what a request for it covers on the wire."""
+    values = tuple(code for _, code in partition.path)
+    bases = [values + (ALL,)] if partition.codes is ALL else [values + (c,) for c in partition.codes]
+    return {p for p in te.universe if any(_pattern_has(b, p) for b in bases)}
+
+
+def _widen(pattern, width: int) -> tuple:
+    pattern = tuple(pattern)
+    return pattern[:-1] + (ALL,) * (width - len(pattern)) + pattern[-1:]
+
+
+def _carved_out(sent, partition, te) -> bool:
+    """Whether everything a request asks for was carved out of the
+    partition (pattern by pattern, not place by place)."""
+    asked = dict(sent.path)
+    values = tuple(asked.get(n, ALL) for n in te.hierarchy[:-1])
+    bases = [values + (ALL,)] if sent.codes is ALL else [values + (c,) for c in sent.codes]
+    width = len(te.hierarchy)
+    carved = [_widen(e, width) for e in partition.excluding]
+    return all(any(all(o is ALL or (i is not ALL and i == o) for i, o in zip(b, e)) for e in carved) for b in bases)
+
+
+def _descendants(result, ids) -> set:
+    out = set(ids)
+    grew = True
+    while grew:
+        grew = False
+        for pc in result.coverage.partitions:
+            if pc.partition.split_from in out and pc.id not in out:
+                out.add(pc.id)
+                grew = True
+    return out
+
+
+def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceeds: bool = True) -> None:
+    """The requests of a retry of ``before`` asked only for what was
+    outstanding there (within ``which``), and, when the retry could
+    ``proceed``, left nothing outstanding unasked.
+
+    On the wire a request asks for a pattern: a leaf's own pattern covers
+    what was carved out of it, so a data request is for what was outstanding
+    when it lies within the pattern of a leaf whose data was outstanding and
+    was not wholly carved out of it; a boundary request likewise, for a leaf
+    with rows lacking a boundary or whose data was outstanding (boundaries
+    are planned before the data is known); a lookup lists a level
+    under the pattern of a leaf whose data was outstanding."""
+    chosen_ids = None if which.partitions is None else _descendants(before, which.partitions)
+    for te in expected.targets:
+        own = [pc for pc in leaves(before, te) if chosen_ids is None or pc.id in chosen_ids]
+        existing = {row_place(r, te) for r in te.rows}
+        lacking = lacking_boundaries(before, te)
+        data_leaves, geo_leaves = [], []
+        for pc in own:
+            extent = {p for p in te.universe if partition_has(pc.partition, p)}
+            if pc.data == "unresolved" and which.what in ("all", "data"):
+                data_leaves.append((pc, extent))
+                if te.geometry:
+                    geo_leaves.append((pc, extent & existing))
+            elif pc.data == "answered" and which.what in ("all", "geometry") and extent & lacking:
+                geo_leaves.append((pc, extent & lacking))
+        data_out = set().union(*(e for _, e in data_leaves)) & te.places
+        geo_out = set().union(*(e & lacking for pc, e in geo_leaves if pc.data == "answered"))
+        data_cover, lookup_cover, geo_cover = set(), set(), set()
+        for sent in sends:
+            asked = send_places(sent, te)
+            if not asked:
+                continue
+            if sent.kind == "data":
+                fits = any(asked <= _base_places(pc.partition, te) and not _carved_out(sent, pc.partition, te)
+                           for pc, _ in data_leaves)
+                expect(fits, "retry-sends", f"set {te.target}: a retry asked again for {sorted(asked & te.places)[:3]}")
+                data_cover |= asked
+            elif sent.kind == "lookup":
+                under = any(all(dict(pc.partition.path).get(n, ALL) in (ALL, c) for n, c in sent.path) for pc, _ in data_leaves)
+                expect(under, "retry-sends", f"set {te.target}: a retry listed a branch with nothing outstanding ({sent.path})")
+                lookup_cover |= asked
+            elif sent.kind == "geometry":
+                rows = asked & existing
+                if not rows:
+                    continue
+                fits = any(asked <= _base_places(pc.partition, te) and not _carved_out(sent, pc.partition, te)
+                           for pc, _ in geo_leaves)
+                expect(fits, "retry-sends", f"set {te.target}: a retry asked again for boundaries of {sorted(rows)[:3]}")
+                geo_cover |= asked
+        if proceeds:
+            skipped = {p for p in data_out - data_cover if p in existing or p not in lookup_cover}
+            expect(not skipped, "retry-sends", f"set {te.target}: a retry left {sorted(skipped)[:3]} unasked")
+            skipped = geo_out - geo_cover
+            expect(not skipped, "retry-sends", f"set {te.target}: a retry left the boundaries of {sorted(skipped)[:3]} unasked")
+
+
+def check_history(result, tracked_runs) -> None:
+    """Every work record names one of the runs, each run appears, and each
+    run's attempts are its sends."""
+    ids = [t.id for t in tracked_runs]
+    runs = {r.run for r in result.coverage.work}
+    expect(runs == set(ids), "history", f"work records name runs {sorted(runs)}, not {sorted(ids)}")
+    for t in tracked_runs:
+        attempts = sum(len(r.attempts) for r in result.coverage.work if r.run == t.id)
+        sent = sum(1 for s in t.sends if s.kind != "metadata")
+        expect(attempts == sent, "history", f"run {t.id}: {attempts} attempts on record, {sent} sends")
+
+
+def save_and_load(result, folder):
+    """Save, read the archive's summary, load and compare cell for cell; the
+    loaded result (close it)."""
+    info = result.save(folder)
+    total = sum(s.n_rows for s in result.sets)
+    expect(archive_info(folder).n_rows == info.n_rows == total, "archive", "the archive's row count")
+    loaded = load_result(folder)
+    try:
+        expect(loaded.query == result.query and loaded.coverage == result.coverage, "archive", "query or coverage changed")
+        expect(loaded.failures == result.failures and loaded.notices == result.notices, "archive", "failures or notices changed")
+        expect(loaded.run_id == result.run_id and loaded.parent_run_id == result.parent_run_id, "archive", "run ids changed")
+        for a, b in zip(result.sets, loaded.sets):
+            expect(a.columns == b.columns and a.state == b.state, "archive", "a set's columns or state changed")
+            expect(a.columns is None or a.page(0, a.n_rows).rows == b.page(0, b.n_rows).rows, "archive", "a set's cells changed")
+            expect([(f.id, f.partition, f.columns, f.page(0, f.n_rows).rows) for f in a.fragments]
+                   == [(f.id, f.partition, f.columns, f.page(0, f.n_rows).rows) for f in b.fragments], "archive",
+                   "a set's fragments changed")
+            if a.geometry is not None:
+                expect(b.geometry is not None and sorted((f.geoid, f.geojson) for f in a.geometry.features())
+                       == sorted((f.geoid, f.geojson) for f in b.geometry.features()), "archive", "boundaries changed")
+        va, vb = result.view(), loaded.view()
+        expect([va.row_id(k) for k in range(va.n_rows)] == [vb.row_id(k) for k in range(vb.n_rows)], "row-identity",
+               "row identity changed across saving and loading")
+    except BaseException:
+        loaded.close()
+        raise
+    return loaded
+
+
+def key_absent(result, key: str) -> None:
+    for s in result.sets:
+        if s.columns is not None:
+            expect(not any(key in c for r in s.page(0, s.n_rows).rows for c in r if c), "key", "the key is in a cell")
+    for f in result.failures:
+        expect(key not in f["reason"] and not any(key in str(v) for v in dict(f["params"]).values()), "key", "the key is in a failure")
+    for n in result.notices:
+        expect(key not in n.message and key not in str(n.value), "key", "the key is in a notice")
+
+
+def recover(session, before, expected, folder, lift=(), *, which=RetrySelector(), settings=None):
+    """Save and load ``before``, lift the faults, retry the loaded result and
+    check the retry's sends and its result, which must be final."""
+    loaded = save_and_load(before, folder)
+    try:
+        for f in lift:
+            f.lift()
+        tracked = session.retry(loaded, which=which, settings=settings)
+        after = session.finish(tracked)
+        expect(after.parent_run_id == loaded.run_id, "history", "a retry does not name its parent")
+        check_retry_sends(loaded, tracked.sends, expected, which=which)
+        check_result(after, expected, final=True)
+        return after, tracked
+    finally:
+        loaded.close()
+
+
+def run_case(session, name, *, settings=None, final=False, withheld=None):
+    h = session.h
+    tracked = session.start(h.query(name), settings=settings)
+    result = session.finish(tracked)
+    check_result(result, h.expected(name), final=final, withheld=withheld)
+    return result, tracked
+
+
+# --------------------------------------------------------------------------
+# Scenarios: running, previewing, reading
+# --------------------------------------------------------------------------
+
+
+def exercise_preview_then_start(h, tmp_path) -> None:
+    """A preview is the plan, and the plan runs as shown."""
+    s = Session(h)
+    q = h.query("tracts")
+    recorder = Recorder()
+    plan = h.engine.plan(q, on_event=recorder)
+    expect(isinstance(plan, Plan) and plan.query == q, "plan", "plan() returns the query's plan")
+    check_preview_events(recorder)
+    expect(h.engine.plan(q).digest() == plan.digest(), "plan", "two previews of one query differ")
+    summary = plan.summary()
+    expect(summary.lookups_sent >= 1 and summary.data_requests >= 1, "plan", "the preview counts lookups and requests")
+    tracked = s.start(plan)
+    result = s.finish(tracked)
+    expect(result.plan_digest == plan.digest() and tracked.run.plan().digest() == plan.digest(), "plan",
+           "the run did not run the plan shown")
+    expect(not any(x.kind == "lookup" for x in tracked.sends), "plan", "a run of a preview resolved again")
+    check_result(result, h.expected("tracts"), final=True)
+
+
+def exercise_complete_cases(h, tmp_path) -> None:
+    """Cases with nothing scripted end complete with the expected answer:
+    repeated microdata rows count separately, and a lookup that finds
+    nothing settles its branch as empty."""
+    s = Session(h)
+    for name in ("counties", "counties_listed", "tracts_two_states", "asserted", "micro"):
+        first, _ = run_case(s, name, final=True)
+        second, _ = run_case(s, name, final=True)
+        check_same_order(first, second)
+    te = h.expected("micro").targets[0]
+    expect(len(te.rows) > len(set(te.rows)), "rows", "the microdata case has repeated rows")
+    result, tracked = run_case(s, "tracts_nowhere", final=True)
+    expect(not h.expected("tracts_nowhere").targets[0].places and result[0].n_rows == 0, "rows", "rows for no place")
+    expect(any(x.kind == "lookup" and dict(x.path).get("state") == "99" for x in tracked.sends), "lookup",
+           "the branch was settled without listing it")
+
+
+def exercise_paging_and_view(h, tmp_path) -> None:
+    """A large table pages, and the combined view stacks the sets."""
+    import random
+
+    s = Session(h)
+    big, _ = run_case(s, "large", final=True)
+    s0 = big[0]
+    expect(s0.n_rows >= 10_000, "rows", "the large case is large")
+    rng = random.Random(1)
+    for start in [0, s0.n_rows - 100] + [rng.randrange(0, s0.n_rows - 100) for _ in range(20)]:
+        page = s0.page(start, start + 100)
+        expect(len(page.rows) == 100 and page.start == start, "view", "a page of a hundred rows")
+    expect(s0.page(s0.n_rows - 10, s0.n_rows + 50).stop == s0.n_rows, "view", "a page clips to the rows that exist")
+    typed = s0.page(0, 5, typed=True)
+    expect(all(isinstance(c, int) or c is None for c in typed.rows[0][:1]), "view", "typed cells")
+    view = big.view()
+    expect(isinstance(view, TableView) and view.n_rows == sum(x.n_rows for x in big.sets), "view", "the view's rows")
+    expect([c.name for c in view.columns][:4] == ["product", "vintage", "sumlev", "desc"], "view", "context columns")
+    boundary = big[0].n_rows
+    vpage = view.page(boundary - 2, boundary + 2)
+    vintages = [str(big[0].target.product.vintage)] * 2 + [str(big[1].target.product.vintage)] * 2
+    expect([r[1] for r in vpage.rows] == vintages, "view", "the vintage column")
+    for k in (0, boundary - 1, boundary, view.n_rows - 1):
+        i, row = view.row_id(k)
+        own = big[i].page(row, row + 1).rows[0]
+        expect(view.page(k, k + 1).rows[0][4:4 + len(own)] == own, "view", "a view row is its set's row")
+    expect(sum(len(p) for p in view.batches(7_000)) == view.n_rows, "view", "batches cover the view")
+
+
+def exercise_boundaries(h, tmp_path) -> None:
+    """Rows and boundaries link both ways; a boundary that does not exist
+    leaves its row without one, and a retry asks only for that one."""
+    s = Session(h)
+    geo, _ = run_case(s, "geometry", final=True)
+    link(geo)
+    gap, _ = run_case(s, "boundary_gap", final=True)
+    ex = h.expected("boundary_gap")
+    expect(gap.data_complete and not gap.complete, "boundaries", "a boundary that does not exist")
+    expect(any(f["stage"] == "geometry" for f in gap.failures), "boundaries", "no failure for a missing boundary")
+    tracked = s.retry(gap)
+    again = s.finish(tracked)
+    check_retry_sends(gap, tracked.sends, ex)
+    check_result(again, ex, final=True)
+
+
+def link(result) -> None:
+    """Every row with a boundary links to it, and every boundary to its rows."""
+    for i, s in enumerate(result.sets):
+        g = s.geometry
+        expect(g is not None, "links", f"set {i} has no boundaries")
+        linked = 0
+        for row in range(s.n_rows):
+            geoid = s.geoid(row)
+            if geoid is not None and g.feature(geoid) is not None:
+                expect(row in g.rows(geoid), "links", f"set {i}: row {row} is not among its boundary's rows")
+                linked += 1
+        expect(linked == g.matched_rows, "links", f"set {i}: {linked} linked rows, {g.matched_rows} matched")
+        for feature in g.features():
+            rows = g.rows(feature.geoid)
+            expect(rows and all(s.geoid(r) == feature.geoid for r in rows), "links", f"set {i}: a boundary's rows")
+            expect(feature.geometry()["type"], "links", "a boundary's geometry")
+
+
+# --------------------------------------------------------------------------
+# Scenarios: recovery at every boundary
+# --------------------------------------------------------------------------
+
+
+def _answered(event) -> bool:
+    return isinstance(event, WorkFinished) and event.state == "answered"
+
+
+def exercise_cancel_after_first_lookup(h, tmp_path) -> None:
+    """Cancel after the first lookup answered and before the next: the
+    lookup is on record; saved, loaded and retried, the result is whole."""
+    s = Session(h)
+    name = "tracts_two_states"
+    ex = h.expected(name)
+    stall = h.inject(Fault("lookup", "stall", path={"state": "44"}))
+    tracked = s.start(h.query(name))
+    first = cancel_at(s, tracked, stall, lambda e: isinstance(e, AttemptFinished) and e.outcome == "ok")
+    check_result(first, ex)
+    expect(any(r.work.kind == "lookup" and r.state == "answered" for r in first.coverage.work), "kept",
+           "the lookup that answered is not on record")
+    expect(all(pc.data == "unresolved" for pc in leaves(first, ex.targets[0])), "kept", "data before any data request")
+    recover(s, first, ex, tmp_path / "lookup", lift=[stall])
+
+
+def exercise_cancel_after_first_batch_twice(h, tmp_path) -> None:
+    """Cancel after the first data batch of three; retry the loaded result
+    and cancel again after its first batch; retry again: the whole answer,
+    each request once, every attempt attributed to one of the three runs."""
+    s = Session(h)
+    name = "batches"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    stall44 = h.inject(Fault("data", "stall", path={"state": "44"}))
+    t1 = s.start(h.query(name))
+    r1 = cancel_at(s, t1, stall44, _answered)
+    check_result(r1, ex)
+    expect(settled(r1, te) == places(te, state="10"), "kept", f"kept {sorted(settled(r1, te))}")
+    loaded1 = save_and_load(r1, tmp_path / "one")
+    try:
+        stall44.lift()
+        stall72 = h.inject(Fault("data", "stall", path={"state": "72"}))
+        t2 = s.retry(loaded1)
+        r2 = cancel_at(s, t2, stall72, _answered)
+        check_retry_sends(loaded1, t2.sends, ex, proceeds=False)
+        check_result(r2, ex)
+        expect(settled(r2, te) == places(te, state="10") | places(te, state="44"), "kept", f"kept {sorted(settled(r2, te))}")
+        expect(r2.parent_run_id == r1.run_id, "history", "the second run does not name the first")
+    finally:
+        loaded1.close()
+    r3, t3 = recover(s, r2, ex, tmp_path / "two", lift=[stall72])
+    check_history(r3, [t1, t2, t3])
+
+
+def exercise_cancel_after_first_chunk(h, tmp_path) -> None:
+    """Cancel after a chunk of columns arrived and before the last: the chunk
+    is kept as a fragment; a retry fetches only the missing chunks."""
+    s = Session(h)
+    name = "wide"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    settings = RunSettings(plan=PlanPolicy(max_columns=3))
+    measures = [c for c in te.columns if c not in te.hierarchy and c not in ("NAME", "GEO_ID")]
+    stall = h.inject(Fault("data", "stall", columns=(measures[-1],)))
+    tracked = s.start(h.query(name), settings=settings)
+    first = cancel_at(s, tracked, stall, _answered)
+    check_result(first, ex)
+    fragments = first[0].fragments
+    kept = {c.name for f in fragments for c in f.columns} - set(te.hierarchy) - {"GEO_ID", "NAME"}
+    expect(fragments and kept and measures[-1] not in kept, "kept", f"no chunk kept as a fragment ({kept})")
+    after, retry = recover(s, first, ex, tmp_path / "chunk", lift=[stall])
+    asked = {c for x in retry.sends if x.kind == "data" for c in x.columns}
+    expect(not asked & kept, "retry-sends", f"a retry fetched kept columns again: {sorted(asked & kept)[:3]}")
+    expect(measures[-1] in asked, "retry-sends", "a retry did not fetch the missing chunk")
+
+
+def exercise_cancel_before_confirmation(h, tmp_path) -> None:
+    """Cancel after a batch came back without a code and before that code's
+    confirmation: the codes that came back are kept; a retry confirms the
+    missing one, and only it."""
+    s = Session(h)
+    name = "counties_listed"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    stall = h.inject(Fault("data", "stall", codes=("999",)))
+    tracked = s.start(h.query(name))
+    first = cancel_at(s, tracked, stall)
+    check_result(first, ex)
+    expect({("10", "001"), ("10", "003")} <= settled(first, te) and ("10", "999") not in settled(first, te), "kept",
+           f"kept {sorted(settled(first, te))}")
+    after, retry = recover(s, first, ex, tmp_path / "confirm", lift=[stall])
+    expect(leaf_map(after, te)[("10", "999")].data == "empty", "confirmation", "the missing code is not confirmed empty")
+
+
+def exercise_cancel_before_geometry(h, tmp_path) -> None:
+    """Cancel after the data and before any boundary: the data is kept; a
+    retry asks for boundaries only."""
+    s = Session(h)
+    name = "geometry"
+    ex = h.expected(name)
+    rows = len(ex.targets[0].rows)
+    stall = h.inject(Fault("geometry", "stall"))
+    tracked = s.start(h.query(name))
+    first = cancel_at(s, tracked, stall, lambda e: isinstance(e, Progress) and e.rows >= rows)
+    check_result(first, ex)
+    expect(first.data_complete and not first.complete, "kept", "the data was not kept")
+    after, retry = recover(s, first, ex, tmp_path / "geometry", lift=[stall])
+    expect(not any(x.kind == "data" for x in retry.sends), "retry-sends", "a retry of boundaries asked for data")
+
+
+def exercise_cancel_after_first_geometry_reply(h, tmp_path) -> None:
+    """Cancel after the first boundary reply of two: its boundaries are kept;
+    a retry asks only for the other."""
+    s = Session(h)
+    name = "geometry"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    stall = h.inject(Fault("geometry", "stall", path={"state": "44"}))
+    tracked = s.start(h.query(name))
+    first = cancel_at(s, tracked, stall, lambda e: isinstance(e, Progress) and e.done >= e.total - 1)
+    check_result(first, ex)
+    lacking = lacking_boundaries(first, te)
+    expect(first.data_complete and lacking == places(te, state="44"), "kept", f"rows lacking boundaries: {sorted(lacking)}")
+    recover(s, first, ex, tmp_path / "pages", lift=[stall])
+
+
+# --------------------------------------------------------------------------
+# Scenarios: retries narrowed
+# --------------------------------------------------------------------------
+
+
+def exercise_retry_named_partitions(h, tmp_path) -> None:
+    """A retry narrowed to named partitions asks only inside them and leaves
+    the others unresolved."""
+    s = Session(h)
+    name = "batches"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    settings = RunSettings(retries=1)
+    faults = [h.inject(Fault("data", "fail", path={"state": st})) for st in ("44", "72")]
+    first, t1 = run_case(s, name, settings=settings, withheld={0: places(te, state="44") | places(te, state="72")})
+    for st in ("44", "72"):
+        hits = [x for x in t1.sends if x.kind == "data" and dict(x.path).get("state") == st]
+        expect(len(hits) == 2, "attempts", f"state {st}: {len(hits)} sends, expected 1 + 1 retry")
+    for f in faults:
+        f.lift()
+    pid = leaf_map(first, te)[("44", "001")].id
+    which = RetrySelector(partitions=(pid,))
+    tracked = s.retry(first, which=which)
+    second = s.finish(tracked)
+    check_retry_sends(first, tracked.sends, ex, which=which)
+    check_result(second, ex, withheld={0: places(te, state="72")})
+    tracked = s.retry(second)
+    third = s.finish(tracked)
+    check_retry_sends(second, tracked.sends, ex)
+    check_result(third, ex, final=True)
+
+
+def exercise_retry_data_then_geometry(h, tmp_path) -> None:
+    """A retry of data only leaves boundaries owed to rows already held; a
+    retry of geometry only asks for no data."""
+    s = Session(h)
+    name = "geometry"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    fd = h.inject(Fault("data", "fail", path={"state": "44"}))
+    fg = h.inject(Fault("geometry", "fail", path={"state": "10"}))
+    first, _ = run_case(s, name, settings=RunSettings(retries=0), withheld={0: places(te, state="44")})
+    expect(lacking_boundaries(first, te) == places(te, state="10"), "boundaries", "the boundaries withheld")
+    fd.lift()
+    fg.lift()
+    which = RetrySelector(what="data")
+    tracked = s.retry(first, which=which)
+    second = s.finish(tracked)
+    check_retry_sends(first, tracked.sends, ex, which=which)
+    check_result(second, ex)
+    expect(second.data_complete and lacking_boundaries(second, te) == places(te, state="10"), "retry-sends",
+           "a retry of data changed the boundaries owed to rows already held")
+    which = RetrySelector(what="geometry")
+    tracked = s.retry(second, which=which)
+    third = s.finish(tracked)
+    check_retry_sends(second, tracked.sends, ex, which=which)
+    expect(not any(x.kind in ("data", "lookup") for x in tracked.sends), "retry-sends", "a retry of geometry asked for data")
+    check_result(third, ex, final=True)
+
+
+def exercise_geometry_retry_asks_only_for_missing(h, tmp_path) -> None:
+    """After rows came back without boundaries, a retry asks for the
+    boundaries of those rows only."""
+    s = Session(h)
+    name = "geometry"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    missing = {("44", "003"), ("44", "007")}
+    f = h.inject(Fault("geometry", "withhold", withhold=tuple(f"0500000US{a}{b}" for a, b in sorted(missing))))
+    first, _ = run_case(s, name)
+    expect(first.data_complete and lacking_boundaries(first, te) == missing, "boundaries", "the boundaries withheld")
+    expect(first.coverage.summary().rows_without_geometry == 2, "boundaries", "rows without boundaries")
+    f.lift()
+    tracked = s.retry(first)
+    second = s.finish(tracked)
+    check_retry_sends(first, tracked.sends, ex)
+    asked = set().union(*(send_places(x, te) for x in tracked.sends if x.kind == "geometry"))
+    expect(asked & te.places == missing, "retry-sends", f"a retry asked for boundaries of {sorted(asked & te.places)}")
+    check_result(second, ex, final=True)
+
+
+# --------------------------------------------------------------------------
+# Scenarios: faults and wrong replies
+# --------------------------------------------------------------------------
+
+
+def _hits(tracked, **where) -> list:
+    return [x for x in tracked.sends if x.kind == "data" and all(dict(x.path).get(k) == v for k, v in where.items())]
+
+
+def exercise_missing_code_confirmed_empty(h, tmp_path) -> None:
+    s = Session(h)
+    ex = h.expected("counties_listed")
+    te = ex.targets[0]
+    result, tracked = run_case(s, "counties_listed", final=True)
+    confirms = [x for x in tracked.sends if x.kind == "data" and x.codes == ("999",)]
+    expect(len(confirms) == 1, "confirmation", f"{len(confirms)} confirmations of the missing code")
+    expect(leaf_map(result, te)[("10", "999")].data == "empty", "confirmation", "the missing code is not empty")
+    expect(any(n.code == "scope.code_returned_nothing" for n in result.notices), "confirmation", "no notice")
+
+
+def exercise_missing_code_recovered(h, tmp_path) -> None:
+    s = Session(h)
+    h.inject(Fault("data", "withhold", path={"state": "10"}, withhold=("003",), times=1))
+    result, tracked = run_case(s, "counties_listed", final=True)
+    confirms = [x for x in tracked.sends if x.kind == "data" and x.codes == ("003",)]
+    expect(len(confirms) == 1 and confirms[0].fault is None, "confirmation", "the withheld code was not asked for alone")
+    expect(any(n.code == "scope.code_recovered" for n in result.notices), "confirmation", "no notice of the recovery")
+
+
+def exercise_confirmation_fails(h, tmp_path) -> None:
+    s = Session(h)
+    name = "counties_listed"
+    ex = h.expected(name)
+    h.inject(Fault("data", "withhold", path={"state": "10"}, withhold=("003",), times=1))
+    fail = h.inject(Fault("data", "fail", codes=("003",)))
+    first, tracked = run_case(s, name, settings=RunSettings(retries=2), withheld={0: {("10", "003")}})
+    expect(len([x for x in tracked.sends if x.codes == ("003",)]) == 3, "attempts", "a confirmation sent 1 + 2 times")
+    expect([f["kind"] for f in first.failures] == ["code_unconfirmed"], "missing", f"failures {[f['kind'] for f in first.failures]}")
+    recover(s, first, ex, tmp_path / "unconfirmed", lift=[fail])
+
+
+def exercise_subdivided_half_fails(h, tmp_path) -> None:
+    s = Session(h)
+    name = "counties_listed"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    h.inject(Fault("data", "too_long", path={"state": "10"}, times=1))
+    fail = h.inject(Fault("data", "fail", path={"state": "10"}, touching=("003",)))
+    tracked = s.start(h.query(name), settings=RunSettings(retries=1))
+    first = s.finish(tracked)
+    long = [x for x in tracked.sends if x.fault == "too_long"]
+    expect(len(long) == 1, "subdivision", "the over-long request")
+    parts = [x for x in tracked.sends if x.kind == "data" and dict(x.path).get("state") == "10" and x.fault != "too_long"]
+    expect(parts and all(set(x.codes) < set(long[0].codes) for x in parts), "subdivision", "not subdivided")
+    withheld = faulted_places(tracked.sends, te, ("fail",))
+    expect(("10", "003") in withheld and ("10", "001") not in withheld, "subdivision", f"withheld {sorted(withheld)}")
+    check_result(first, ex, withheld={0: withheld})
+    recover(s, first, ex, tmp_path / "subdivided", lift=[fail])
+
+
+def exercise_asserted_code_missing_from_wildcard(h, tmp_path) -> None:
+    s = Session(h)
+    h.inject(Fault("data", "withhold", path={"state": "10"}, codes="*", withhold=("003",), times=1))
+    result, tracked = run_case(s, "asserted", final=True)
+    wild = [x for x in tracked.sends if x.kind == "data" and x.codes is ALL]
+    alone = [x for x in tracked.sends if x.kind == "data" and x.codes == ("003",)]
+    expect(len(wild) == 1 and len(alone) == 1, "confirmation", "the asserted code was not asked for alone, once")
+
+
+def exercise_lookup_fails_then_refined(h, tmp_path) -> None:
+    s = Session(h)
+    name = "tracts"
+    ex = h.expected(name)
+    fail = h.inject(Fault("lookup", "fail", path={"state": "44"}))
+    first, tracked = run_case(s, name, settings=RunSettings(retries=1), withheld={0: ex.targets[0].places})
+    expect(len([x for x in tracked.sends if x.kind == "lookup"]) == 2, "attempts", "a lookup sent 1 + 1 times")
+    expect({f["kind"] for f in first.failures} == {"lookup_failed"}, "missing", "the failure of a lookup")
+    after, retry = recover(s, first, ex, tmp_path / "lookup", lift=[fail])
+    expect(any(x.kind == "lookup" for x in retry.sends), "retry-sends", "the branch was not listed again")
+
+
+def exercise_malformed_replies(h, tmp_path) -> None:
+    s = Session(h)
+    name = "counties"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    h.inject(Fault("data", "malformed", path={"state": "44"}, times=1))
+    _, tracked = run_case(s, name, final=True)
+    expect(len(_hits(tracked, state="44")) == 2, "attempts", "a malformed reply was not sent again, once")
+    bad = h.inject(Fault("data", "malformed", path={"state": "44"}))
+    first, tracked = run_case(s, name, settings=RunSettings(retries=2), withheld={0: places(te, state="44")})
+    expect(len(_hits(tracked, state="44")) == 3, "attempts", "a malformed reply sent 1 + 2 times")
+    expect([f["kind"] for f in first.failures] == ["malformed_reply"], "missing", "the failure of a malformed reply")
+    for f in first.failures:
+        expect(set(f) >= {"stage", "kind", "url", "params", "status", "reason", "product", "vintage", "sumlev", "level",
+                          "work_id", "attempts", "retryable"} and "key" not in dict(f["params"]), "failures", "a failure's fields")
+    try:
+        first.raise_for_incomplete()
+        raise AcceptanceFailure("complete", "raise_for_incomplete() did not raise")
+    except IncompleteResultError as error:
+        expect(error.result is first, "complete", "the error does not carry its result")
+    recover(s, first, ex, tmp_path / "malformed", lift=[bad])
+
+
+def exercise_wrong_columns(h, tmp_path) -> None:
+    s = Session(h)
+    name = "counties"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    bad = h.inject(Fault("data", "wrong_columns", path={"state": "44"}))
+    first, tracked = run_case(s, name, withheld={0: places(te, state="44")})
+    expect(len(_hits(tracked, state="44")) == 1, "attempts", "a wrong reply was sent again")
+    expect([f["kind"] for f in first.failures] == ["schema_mismatch"], "missing", "the failure of a wrong reply")
+    recover(s, first, ex, tmp_path / "wrong", lift=[bad])
+
+
+def exercise_key_refused_mid_run(h, tmp_path) -> None:
+    """After the key is refused nothing keyed is sent; a retry with the same
+    key sends nothing; with another key it completes."""
+    s = Session(h)
+    name = "batches"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    refuse = h.inject(Fault("data", "refuse_key", path={"state": "44"}))
+    outstanding = {0: places(te, state="44") | places(te, state="72")}
+    first, tracked = run_case(s, name, withheld=outstanding)
+    k = next(i for i, x in enumerate(tracked.sends) if x.fault == "refuse_key")
+    expect(not any(x.keyed for x in tracked.sends[k + 1:]), "key", "a keyed request after the key was refused")
+    expect(retry_eligibility(first.coverage).answer == "after_new_key", "key", "the retry answer")
+    tracked = s.retry(first)
+    second = s.finish(tracked)
+    expect(not any(x.keyed for x in tracked.sends), "key", "a retry with the refused key sent a keyed request")
+    check_result(second, ex, withheld=outstanding)
+    refuse.lift()
+    h.engine.set_credential(Credential(OTHER_KEY))
+    tracked = s.retry(second)
+    third = s.finish(tracked)
+    check_retry_sends(second, tracked.sends, ex)
+    check_result(third, ex, final=True)
+
+
+def exercise_key_echoed(h, tmp_path) -> None:
+    s = Session(h)
+    name = "counties"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    echo = h.inject(Fault("data", "echo_key", path={"state": "44"}))
+    first, tracked = run_case(s, name, withheld={0: places(te, state="44")})
+    expect(len(_hits(tracked, state="44")) == 1, "attempts", "a reply echoing the key was sent again")
+    expect([f["kind"] for f in first.failures] == ["credential_echo"], "missing", "the failure of an echo")
+    key_absent(first, h.key_text())
+    recover(s, first, ex, tmp_path / "echo", lift=[echo])
+
+
+def exercise_join_fails_then_retry(h, tmp_path) -> None:
+    s = Session(h)
+    name = "wide"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    measures = [c for c in te.columns if c not in te.hierarchy and c not in ("NAME", "GEO_ID")]
+    settings = RunSettings(plan=PlanPolicy(max_columns=3))
+    h.inject(Fault("data", "withhold", columns=(measures[0],), withhold=("003",), times=1))
+    first, _ = run_case(s, name, settings=settings, withheld={0: te.places})
+    expect([f["kind"] for f in first.failures] == ["chunk_join_failed"], "missing", "the failure of a join")
+    recover(s, first, ex, tmp_path / "join")
+
+
+def exercise_budget_reached(h, tmp_path) -> None:
+    s = Session(h)
+    name = "batches"
+    ex = h.expected(name)
+    te = ex.targets[0]
+    first, _ = run_case(s, name, settings=RunSettings(budgets=Budgets(rows=3)),
+                        withheld={0: places(te, state="44") | places(te, state="72")})
+    expect({f["kind"] for f in first.failures} == {"limit_exceeded"}, "missing", "the failure of a budget")
+    recover(s, first, ex, tmp_path / "budget")
+
+
+# --------------------------------------------------------------------------
+# Scenarios: concurrency, callbacks, closing
+# --------------------------------------------------------------------------
+
+
+def exercise_two_runs_share_the_limit(h, tmp_path) -> None:
+    """Two runs on one engine whose shared limit is one send: while one send
+    is held, the other run sends nothing; both finish, each stream whole."""
+    s = Session(h)
+    engine = h.make_engine(EngineSettings(max_in_flight=1))
+    try:
+        h.peak_in_flight(reset=True)
+        hold_a = h.inject(Fault("data", "stall", product=h.expected("counties").targets[0].product, level="county",
+                                path={"state": "44"}))
+        hold_b = h.inject(Fault("data", "stall", level="tract"))
+        ta = s.start(h.query("counties"), engine=engine)
+        expect(hold_a.wait_entered(WAIT), "boundary", "run A never sent")
+        expect(h.in_flight() == 1, "shared-limit", f"{h.in_flight()} sends in flight while A holds the only place")
+        tb = s.start(h.query("tracts"), engine=engine)
+        expect(not hold_b.wait_entered(QUIET), "shared-limit", "run B sent while A held the only place")
+        expect(h.in_flight() == 1 and h.peak_in_flight() <= 1, "shared-limit", f"peak {h.peak_in_flight()}")
+        hold_a.lift()
+        ra = s.finish(ta, alone=False)
+        expect(hold_b.wait_entered(WAIT), "shared-limit", "run B never sent once the place was free")
+        expect(h.in_flight() == 1, "shared-limit", f"{h.in_flight()} sends in flight while B holds the only place")
+        hold_b.lift()
+        rb = s.finish(tb, alone=False)
+        expect(h.peak_in_flight() <= 1 and h.in_flight() == 0, "shared-limit", f"peak {h.peak_in_flight()}")
+        check_result(ra, h.expected("counties"), final=True)
+        check_result(rb, h.expected("tracts"), final=True)
+        expect(ra.run_id != rb.run_id, "events", "two runs with one id")
+    finally:
+        engine.close()
+
+
+def _entered(holds, count: int, timeout: float) -> list:
+    """Wait until ``count`` of ``holds`` hold a send, or the timeout; the
+    holds holding one."""
+    import time
+
+    end = time.monotonic() + timeout
+    while True:
+        now = [x for x in holds if x.entered]
+        if len(now) >= count or time.monotonic() >= end:
+            return now
+        for x in holds:
+            if not x.entered and x.wait_entered(0.01):
+                break
+
+
+def exercise_three_runs_share_a_limit_of_two(h, tmp_path) -> None:
+    """Three runs started together on an engine whose shared limit is two
+    sends: two sends are held, the third run waits; each held send released
+    in turn lets the waiting run take its place, and never are three on the
+    wire."""
+    s = Session(h)
+    engine = h.make_engine(EngineSettings(max_in_flight=2))
+    names = ("counties", "tracts", "boundary_gap")
+    products = {n: h.expected(n).targets[0] for n in names}
+    holds = {n: h.inject(Fault("data", "stall", product=products[n].product, level=products[n].level)) for n in names}
+    try:
+        h.peak_in_flight(reset=True)
+        runs = {n: s.start(h.query(n), engine=engine) for n in names}
+        held = _entered(list(holds.values()), 2, WAIT)
+        expect(len(held) >= 2, "boundary", f"{len(held)} runs hold a send, not two")
+        expect(len(held) == 2, "shared-limit", "three runs hold a send under a limit of two")
+        expect(h.in_flight() == 2, "shared-limit", f"{h.in_flight()} sends in flight under a limit of two")
+        waiting = [x for x in holds.values() if x not in held]
+        expect(not waiting[0].wait_entered(QUIET), "shared-limit", "a third run sent while two sends held both places")
+        expect(h.in_flight() == 2 and h.peak_in_flight() == 2, "shared-limit", f"peak {h.peak_in_flight()}")
+        held[0].lift()
+        expect(waiting[0].wait_entered(WAIT), "shared-limit", "the third run never sent once a place was free")
+        expect(h.in_flight() == 2 and h.peak_in_flight() == 2, "shared-limit", f"peak {h.peak_in_flight()}")
+        held[1].lift()
+        waiting[0].lift()
+        results = {n: s.finish(t, alone=False) for n, t in runs.items()}
+        expect(h.peak_in_flight() == 2 and h.in_flight() == 0, "shared-limit", f"peak {h.peak_in_flight()}")
+        for n, r in results.items():
+            check_result(r, h.expected(n), final=True)
+    finally:
+        for x in holds.values():
+            x.lift()
+        engine.close()
+
+
+def exercise_cancelled_send_keeps_its_place(h, tmp_path) -> None:
+    """A send cancelled while on the wire keeps its place under the shared
+    limit until it reaches its deadline; then another run may use it."""
+    s = Session(h)
+    engine = h.make_engine(EngineSettings(max_in_flight=1))
+    hold = h.inject(Fault("data", "stall", level="county", path={"state": "44"}))
+    try:
+        h.peak_in_flight(reset=True)
+        ta = s.start(h.query("counties"), engine=engine)
+        cancel_at(s, ta, hold)
+        expect(h.in_flight() == 1, "cancelled-send-place", "a cancelled send still on the wire gave up its place")
+        tb = s.start(h.query("tracts"), engine=engine)
+        expect(not tb.run.wait(QUIET), "cancelled-send-place", "another run used the place of a send still on the wire")
+        expect(h.peak_in_flight() <= 1, "cancelled-send-place", f"peak {h.peak_in_flight()}")
+        h.advance_clock(RunSettings().deadline + 1.0)
+        rb = s.finish(tb)
+        check_result(rb, h.expected("tracts"), final=True)
+        expect(h.peak_in_flight() <= 1 and h.in_flight() == 0, "cancelled-send-place", f"peak {h.peak_in_flight()}")
+    finally:
+        hold.lift()
+        engine.close()
+
+
+def exercise_callbacks(h, tmp_path) -> None:
+    """A callback that raises, always or once, and one that blocks, never
+    break or stall a run."""
+    s = Session(h)
+    q = h.query("counties")
+    ex = h.expected("counties")
+    calls = []
+    called = threading.Event()
+
+    def always(event):
+        calls.append(event)
+        called.set()
+        raise RuntimeError("a broken front end")
+
+    tracked = s.start(q, on_event=always)
+    result = s.finish(tracked, events=False)
+    check_result(result, ex, final=True)
+    expect(called.wait(WAIT) and isinstance(calls[0], RunStarted), "callbacks", "the failing callback was never called")
+
+    once = []
+
+    def first_only(event):
+        once.append(event)
+        if len(once) == 1:
+            raise RuntimeError("a front end that fails once")
+
+    tracked = s.start(q, on_event=first_only)
+    check_result(s.finish(tracked), ex, final=True)
+
+    gate = threading.Event()
+    blocked = threading.Event()
+
+    def blocking(event):
+        blocked.set()
+        gate.wait(WAIT)
+
+    tracked = s.start(q, on_event=blocking)
+    try:
+        expect(blocked.wait(WAIT), "callbacks", "the blocking callback was never called")
+        expect(tracked.run.wait(WAIT), "callbacks", "a blocked callback stalled the run")
+        check_result(tracked.run.result(timeout=WAIT), ex, final=True)
+    finally:
+        gate.set()
+    s.finish(tracked)
+
+
+def exercise_close_during_run_and_preview(h, tmp_path) -> None:
+    """close() during a run cancels it; close() during a preview interrupts
+    it; a closed engine refuses later calls."""
+    s = Session(h)
+    q = h.query("counties")
+    engine = h.make_engine()
+    hold = h.inject(Fault("data", "stall", path={"state": "44"}))
+    try:
+        tracked = s.start(q, engine=engine)
+        expect(hold.wait_entered(WAIT), "boundary", "the run never sent")
+        left = engine.close()
+        expect(not left, "close", f"close() gave up on {left}")
+        expect(tracked.run.state == RunState.CANCELLED, "close", "close() did not cancel the run")
+        check_result(s.finish(tracked), h.expected("counties"))
+        try:
+            engine.start(q)
+            raise AcceptanceFailure("close", "a closed engine started a run")
+        except RunStateError:
+            pass
+    finally:
+        hold.lift()
+    engine = h.make_engine()
+    hold = h.inject(Fault("metadata", "stall"))
+    outcome = []
+    helper = threading.Thread(target=lambda: outcome.append(_call(engine.plan, q)), name="acceptance-preview")
+    helper.start()
+    try:
+        expect(hold.wait_entered(WAIT), "boundary", "the preview never asked for metadata")
+        left = engine.close()
+        helper.join(WAIT)
+        expect(not helper.is_alive() and not left, "close", f"close() gave up on {left}")
+        expect(outcome and isinstance(outcome[0], (RunStateError, OperationCancelled)), "close",
+               f"a preview interrupted by close() returned {outcome}")
+    finally:
+        hold.lift()
+        helper.join(WAIT)
+
+
+def _call(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except Exception as error:  # noqa: BLE001 - returned to the exercise
+        return error
+
+
+def exercise_slow_catalog(h, tmp_path) -> None:
+    """A catalog call held by a slow catalog stops waiting when cancelled."""
+    hold = h.hold_catalog()
+    token = CancelToken()
+    product = h.expected("counties").targets[0].product
+    outcome = []
+    helper = threading.Thread(target=lambda: outcome.append(_call(h.engine.catalog.levels, product, cancel=token)),
+                              name="acceptance-catalog")
+    helper.start()
+    try:
+        expect(hold.wait_entered(WAIT), "catalog", "the catalog call never waited")
+        token.cancel()
+        helper.join(WAIT)
+        expect(outcome and isinstance(outcome[0], OperationCancelled), "catalog", f"a cancelled catalog call gave {outcome}")
+    finally:
+        hold.lift()
+        helper.join(WAIT)
+    expect(any(r.level.name == "county" for r in h.engine.catalog.levels(product)), "catalog", "the catalog after the hold")
+
+
+# --------------------------------------------------------------------------
+# A case shaped like the app
+# --------------------------------------------------------------------------
+
+
+def exercise_app_shaped(h, tmp_path) -> None:
+    """Two levels and two vintages with differing columns, with boundaries:
+    the combined view, rows linked to boundaries, a saved session restored,
+    and an incomplete version (one vintage's boundaries withheld) retried
+    to completion after loading. Row identity holds within a result and
+    across saving and loading; a retry is compared as a multiset."""
+    s = Session(h)
+    name = "app"
+    ex = h.expected(name)
+    result, _ = run_case(s, name, final=True)
+    view = result.view()
+    data_names = []
+    for te in ex.targets:
+        data_names += [c for c in te.columns if c not in data_names]
+    names = [c.name for c in view.columns]
+    expect(names == ["product", "vintage", "sumlev", "desc"] + data_names, "view", f"the view's columns {names}")
+    expect(view.n_rows == sum(len(te.rows) for te in ex.targets), "view", "the view's rows")
+    rows = view.page(0, view.n_rows).rows
+    ids = [view.row_id(k) for k in range(view.n_rows)]
+    expect(ids == [view.row_id(k) for k in range(view.n_rows)], "row-identity", "row identity changed within a result")
+    expect(sorted(ids) == sorted((te.target, j) for te in ex.targets for j in range(len(te.rows))), "row-identity",
+           "row ids are not every row of every set once")
+    present = {n: view.present(n, 0, view.n_rows) for n in data_names}
+    for k, row in enumerate(rows):
+        i, j = ids[k]
+        te = ex.targets[i]
+        own = result[i].page(j, j + 1).rows[0]
+        expect(row[1] == str(te.product.vintage) and row[2] == ex.query.targets[i].level.sumlev, "view",
+               f"row {k}: context {row[:4]}")
+        expect(te.product.dataset in str(row[0]), "view", f"row {k}: product {row[0]}")
+        for q, n in enumerate(data_names):
+            has = n in te.columns
+            expect(present[n][k] == has, "view", f"row {k}: present({n}) is {present[n][k]}")
+            expect(row[4 + q] == (own[te.columns.index(n)] if has else None), "view", f"row {k}: cell {n}")
+    link(result)
+    loaded = save_and_load(result, tmp_path / "app")
+    loaded.close()
+    product = ex.targets[0].product
+    withheld = h.inject(Fault("geometry", "fail", product=product))
+    partial, _ = run_case(s, name, settings=RunSettings(retries=0))
+    expect(partial.data_complete and not partial.complete, "boundaries", "a vintage's boundaries withheld")
+    for te in ex.targets:
+        lacking = lacking_boundaries(partial, te)
+        expect(lacking == (te.places if te.product == product else set()) & {row_place(r, te) for r in te.rows},
+               "boundaries", f"set {te.target}: rows lacking boundaries {sorted(lacking)[:3]}")
+    recover(s, partial, ex, tmp_path / "partial", lift=[withheld])

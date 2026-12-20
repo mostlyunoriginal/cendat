@@ -402,6 +402,11 @@ class Case:
         #: is given, a reply's ``GEO_ID`` must agree with its own codes.
         self.layouts = tuple(layouts) if layouts is not None else (None,) * len(query.targets)
         self.rules: list = []
+        #: Consulted before the rules for every attempt: a callable
+        #: ``(case, kind, target, path, codes, chunk, request)`` returning an
+        #: outcome, or None to go on to the rules. An acceptance harness
+        #: answers its faults (and records each send) here.
+        self.intercept: Optional[Callable[..., Any]] = None
         self._lock = threading.Lock()
         if not (len(self.columns) == len(self.universes) == len(self.features) == len(self.levels) == len(self.layouts)
                 == len(query.targets)):
@@ -422,9 +427,17 @@ class Case:
             self.rules.append(Rule(kind, target, _path(where), None if codes is None else _codes(codes), chunk, list(outcomes)))
         return self
 
-    def next_outcome(self, kind: str, target: int, path: tuple = (), codes: Any = None, chunk: Optional[int] = None) -> Any:
+    def next_outcome(self, kind: str, target: int, path: tuple = (), codes: Any = None, chunk: Optional[int] = None,
+                     request: Any = None) -> Any:
         """The scripted outcome of the next attempt of such a request, or
-        :class:`Auto`. Safe from several threads."""
+        :class:`Auto`: what :attr:`intercept` answers, else the first rule
+        that matches. ``request`` is the request being sent (None for
+        metadata). Safe from several threads; called once per attempt."""
+        intercept = self.intercept
+        if intercept is not None:
+            outcome = intercept(self, kind, target, path, codes, chunk, request)
+            if outcome is not None:
+                return outcome
         with self._lock:
             for rule in self.rules:
                 if rule.outcomes and rule.matches(kind, target, path, codes, chunk):
@@ -457,14 +470,21 @@ class Scenario:
         self.variables = tuple(variables)
         self.capability_version = capability_version
         self.requires_key = requires_key
+        self._lock = threading.Lock()
+        self._index: dict = {}  # query digest -> the first case with it
+        self._indexed: list = []  # the cases the index was built from
 
     def add(self, case: Case) -> Case:
         self.cases.append(case)
         return case
 
     def case_for(self, query: Query) -> Optional[Case]:
+        """The first case whose query is ``query`` (by digest), or None."""
         digest = query.digest()
-        for case in self.cases:
-            if case.query.digest() == digest:
-                return case
-        return None
+        with self._lock:
+            if self._indexed != self.cases:
+                self._index = {}
+                for case in self.cases:
+                    self._index.setdefault(case.query.digest(), case)
+                self._indexed = list(self.cases)
+            return self._index.get(digest)

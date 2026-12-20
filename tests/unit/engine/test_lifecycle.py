@@ -542,14 +542,24 @@ def test_a_blocking_cancel_callback_cannot_consume_the_timeout_or_stop_the_cance
     e = make(case)
     run = e.start(case.query)
     release = threading.Event()
-    run._core.cancel.on_cancel(lambda: release.wait(10))
+    blocked = threading.Event()
+
+    def stuck():
+        blocked.set()
+        release.wait(60)
+
+    run._core.cancel.on_cancel(stuck)
     run._core.cancel.on_cancel(lambda: 1 / 0)
-    assert gate.wait_entered(5)
+    assert gate.wait_entered(60)
     start = time.monotonic()
     left = e.close(timeout=0.5)
-    assert time.monotonic() - start < 5
+    # close() returned while the callback was still blocked (it is released
+    # only below), named the helper it gave up on, and the cancel went on.
+    assert blocked.is_set() and not release.is_set()
     assert left == ("cendat-cancel-callbacks",)
+    assert any(t.name == "cendat-cancel-callbacks" and t.is_alive() for t in threading.enumerate())
     assert ended(run).state == RunState.CANCELLED
+    assert time.monotonic() - start < 60  # a guard against a hang only
     release.set()
 
 

@@ -56,18 +56,23 @@ def test_close_gives_up_on_a_callback_blocked_past_the_timeout_and_says_so(key, 
 
     def stuck(event):
         blocked.set()
-        release.wait(10)
+        release.wait(60)
 
     run = e.start(case.query, on_event=stuck)
-    assert blocked.wait(5) and gate.wait_entered(5)
+    assert blocked.wait(60) and gate.wait_entered(60)
     start = time.monotonic()
     left = e.close(timeout=0.3)
-    assert 0.2 <= time.monotonic() - start < 5  # coarse timers on some systems
+    took = time.monotonic() - start
+    # close() waited its timeout (a lower bound, coarse timers allowed for),
+    # then returned while the callback was still blocked (it is released
+    # only below), naming the delivery thread it gave up on.
+    assert took >= 0.2 and took < 60  # the upper bound guards against a hang only
+    assert not release.is_set() and len(left) == 1 and left[0].startswith("cendat-events-")
+    assert any(t.name == left[0] and t.is_alive() for t in threading.enumerate())
     assert run.state == RunState.CANCELLED
-    assert len(left) == 1 and left[0].startswith("cendat-events-")
     assert any("gave up" in r.getMessage() for r in caplog.records)
     release.set()
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 60
     while ours(e) and time.monotonic() < deadline:
         time.sleep(0.01)
     assert ours(e) == []

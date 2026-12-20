@@ -69,3 +69,45 @@ def supporting_work(partitions, first=1):
         outcome = "ok" if pc.data == "answered" else "empty"
         out.append(WorkRecord(work=work, state=pc.data, attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome=outcome),)))
     return tuple(out)
+
+
+# --------------------------------------------------------------------------
+# Timing without depending on the machine's speed
+# --------------------------------------------------------------------------
+
+#: A guard against a hang only; promptness is judged by order of events and
+#: complexity by growth, never by a number of seconds.
+HANG_CEILING_SECONDS = 60.0
+#: The ratio a size four times larger must stay under: linear work gives
+#: about 4, quadratic about 16.
+GROWTH_LIMIT = 8.0
+
+
+def best_time(fn, repeat=3):
+    """The shortest of ``repeat`` timings of ``fn()``, with the garbage
+    collector held off while it runs, so one scheduling hiccup cannot
+    decide a test."""
+    import gc
+    import time
+
+    best = None
+    for _ in range(repeat):
+        gc.collect()
+        gc.disable()
+        try:
+            started = time.perf_counter()
+            fn()
+            took = time.perf_counter() - started
+        finally:
+            gc.enable()
+        best = took if best is None else min(best, took)
+    return best
+
+
+def growth(prepare, sizes=(15_000, 60_000), repeat=3):
+    """How the time of some work grows with its size: ``prepare(n)`` builds
+    the inputs outside the timing and returns a callable doing the work.
+    Returns ``(ratio, small, large)``."""
+    small, large = (best_time(prepare(n), repeat) for n in sizes)
+    assert large < HANG_CEILING_SECONDS, f"{large:.0f} s at {sizes[1]:,}: the work hangs"
+    return large / max(small, 1e-9), small, large

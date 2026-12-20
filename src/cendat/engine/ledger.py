@@ -45,7 +45,7 @@ from cendat.contracts import (
 )
 from cendat.contracts.coverage import MISSING_GEOIDS_CAP
 from cendat.contracts.ids import code_sort_key
-from cendat.contracts.ledger_rules import deciding_work, outermost, pad, run_order
+from cendat.contracts.ledger_rules import deciding_work, listing_leaves_nothing, outermost, pad, run_order, target_names
 from cendat.contracts.retry import NOT_RETRYABLE as _NOT_RETRYABLE
 from cendat.contracts.retry import retry_eligibility
 from cendat.contracts.patterns import (
@@ -445,7 +445,10 @@ def decide_leaves(partitions: Iterable[Partition], work: Iterable[WorkRecord]) -
     confirmation item, or that run's join when its data came in chunks.
     Without data work of its own, a branch that waits for a lookup (not
     ``resolved``) is decided by its latest lookup when that did not answer
-    (or answered and left it nothing). A leaf made when its parent's
+    (or answered and left it nothing); a leaf whose shape could be asked for
+    but which the engine listed anyway is empty when that listing left
+    nothing of it (:func:`~cendat.contracts.ledger_rules.listing_leaves_nothing`).
+    A leaf made when its parent's
     reply arrived without some codes is the one child left without work of
     its own: that reply settled it. A sibling's work, or an older run's,
     never decides a leaf. Otherwise the state the resolver gave it.
@@ -469,6 +472,7 @@ def decide_leaves(partitions: Iterable[Partition], work: Iterable[WorkRecord]) -
         if p.split_from is not None:
             children.setdefault(p.split_from, []).append(p.id)
     out: dict = {}
+    names_of: dict = {}
     for p in ordered:
         if p.id in split:
             continue
@@ -478,7 +482,16 @@ def decide_leaves(partitions: Iterable[Partition], work: Iterable[WorkRecord]) -
             d, reason, columns = _decide(decider, records)
             out[p.id] = LeafDecision(d, reason, columns, decider.work.id if d == "answered" else None)
             continue
-        lookups = looked.get(p.id) if p.state != "resolved" else None  # a requestable leaf is decided by data work
+        lookups = looked.get(p.id)
+        if lookups and p.state == "resolved":
+            # A requestable leaf is decided by data work, unless the engine
+            # had to list it (the API would not take its wildcard) and the
+            # listing left nothing of it.
+            names = names_of.setdefault(p.target, target_names([q for q in ordered if q.target == p.target]))
+            if isinstance(names, tuple) and listing_leaves_nothing(p, lookups[-1], names=names):
+                out[p.id] = LeafDecision("empty")
+                continue
+            lookups = None
         if lookups:
             latest = lookups[-1]
             if latest.state != "answered":
