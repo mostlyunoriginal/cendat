@@ -140,8 +140,11 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
 
     Raises ``_Cancelled`` at a checkpoint or when the send is cancelled
     (the send keeps its place until it returns), and ``_Internal`` when the
-    transport raises :class:`~cendat.engine.work.SendDefect` or the send's
-    thread cannot be started."""
+    transport raises :class:`~cendat.engine.work.SendDefect` or the send
+    cannot be handed to its thread
+    (:class:`~cendat.engine.inflight.SendNotHandedOver`: nothing was sent,
+    or, when its start was interrupted after its thread took it, it may be
+    on the wire)."""
     if _over_budget(ctx, request, url_budget):
         return Outcome("toolong", _OVER_BUDGET, ctx.clock.monotonic())
     ctx.checkpoint()
@@ -181,7 +184,11 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
         try:
             verdict, value = ctx.engine._carry(activity, call, ctx.cancel, started + ctx.settings.deadline,
                                                ctx.credential)
-        except RuntimeError as exc:  # its thread could not be started: nothing was sent
+        except RuntimeError as exc:
+            # The send could not be handed to its thread: either nothing was
+            # sent (it has ended), or its start was interrupted after its
+            # thread took it, and it may be on the wire, lingering in its
+            # place until it returns. The error's text says which.
             raise _Internal(str(exc)) from None
         # The send was made: it counts, whatever it comes to.
         counted.commit()

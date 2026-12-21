@@ -118,8 +118,11 @@ class Engine(abc.ABC):
         so an event callback may close the engine.
 
         Returns the names of everything still outstanding at the deadline
-        (the calling thread's own activity aside); empty only when nothing
-        is. The engine stays closing until everything has ended: a second
+        (the calling thread's own activity aside), threads still returning
+        included; empty only when nothing is. Called from an event callback,
+        it does not wait for the delivery it runs on, nor for a
+        :meth:`plan` call waiting on that delivery, but reports that call.
+        The engine stays closing until everything has ended: a second
         call reports what is outstanding then, and reports nothing only once
         it has ended. From the moment it is called, :meth:`start`,
         :meth:`plan`, :meth:`retry` and :meth:`set_credential` raise

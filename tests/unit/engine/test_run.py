@@ -334,6 +334,42 @@ def test_a_dispatcher_that_cannot_take_run_finished_is_stopped_and_the_run_still
     assert c.dispatcher.join(5) and c.dispatcher.stopped and c.dispatcher.stop_reason == "error"
 
 
+def _until(predicate, timeout=10.0):
+    """Wait, looking every millisecond, until ``predicate()`` holds: a
+    barrier on a state no event announces."""
+    pause = threading.Event()
+    for _ in range(int(timeout * 1000)):
+        if predicate():
+            return True
+        pause.wait(0.001)
+    return predicate()
+
+
+class _AnnouncingRLock:
+    """A reentrant lock that says when another thread has to wait for it."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self.contended = threading.Event()
+
+    def acquire(self, blocking=True, timeout=-1):
+        if self._lock.acquire(False):
+            return True
+        if not blocking:
+            return False
+        self.contended.set()
+        return self._lock.acquire(True, timeout)
+
+    def release(self):
+        self._lock.release()
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+
+
 class HeldEmit:
     """Wraps a dispatcher's emit so that queuing one event class waits at a
     gate: a test can act while that event is being published."""
@@ -360,10 +396,16 @@ def test_waiters_wake_only_once_run_finished_is_queued():
     waiter = threading.Thread(target=lambda: c.run.wait(10) and woke.set())
     finisher = threading.Thread(target=lambda: c.finish(S.INCOMPLETE, result="R"))
     waiter.start()
+    # The waiter is waiting on the run's condition before the run finishes.
+    # (``_waiters`` is CPython's own list of a Condition's waiters; another
+    # interpreter would need the waiter to announce itself.)
+    assert _until(lambda: len(c._core.cond._waiters) == 1)
     finisher.start()
     assert held.entered.wait(5)
-    # The state and its event are one step: no waiter wakes in between.
-    assert not woke.wait(0.2)
+    # The state and its event are one step: while RunFinished is being
+    # queued, the run's condition is still held, so no waiter can wake.
+    assert not c._core.cond.acquire(blocking=False)
+    assert not woke.is_set()
     held.go.set()
     finisher.join(5)
     waiter.join(5)
@@ -375,13 +417,15 @@ def test_concurrent_control_calls_never_lose_a_required_event():
     c = control(got.append)
     c.advance(S.RESOLVING)
     held = HeldEmit(c.dispatcher, PlanReady)
+    publish = c._core.publish = _AnnouncingRLock()
     outcome = []
     planner = threading.Thread(target=lambda: c.planned(simple_plan()))
     canceller = threading.Thread(target=lambda: outcome.append(c.finish(S.CANCELLED, result="R")))
     planner.start()
     assert held.entered.wait(5)
     canceller.start()  # waits for the plan's publication to end
-    assert not canceller.join(0.2) and canceller.is_alive()
+    assert publish.contended.wait(5), "the cancel did not wait for the plan's publication"
+    assert canceller.is_alive() and outcome == []
     held.go.set()
     planner.join(5)
     canceller.join(5)

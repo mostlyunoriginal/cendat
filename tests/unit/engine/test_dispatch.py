@@ -157,36 +157,66 @@ def test_coalesced_progress_keeps_only_the_latest_and_the_last_is_exact():
     assert [t.limit for t in throttles] == [2]
 
 
+class _Counted:
+    """A callback that records events and signals each one."""
+
+    def __init__(self):
+        self.got = []
+        self.cond = threading.Condition()
+
+    def __call__(self, event):
+        with self.cond:
+            self.got.append(event)
+            self.cond.notify_all()
+
+    def wait_for(self, n, timeout=10.0):
+        with self.cond:
+            return self.cond.wait_for(lambda: len(self.got) >= n, timeout)
+
+
+def _until(predicate, timeout=10.0):
+    """Wait, looking every millisecond, until ``predicate()`` holds: a
+    barrier on a state no event announces."""
+    pause = threading.Event()
+    for _ in range(int(timeout * 1000)):
+        if predicate():
+            return True
+        pause.wait(0.001)
+    return predicate()
+
+
 def test_progress_is_paced_to_the_interval_but_never_lost():
-    now = [0.0]
-    got = []
-    d = EventDispatcher(RUN, got.append, progress_interval=10.0, pace_clock=lambda: now[0])
+    now = [0.0]  # the injected pacing clock: it never moves here
+    cb = _Counted()
+    d = EventDispatcher(RUN, cb, progress_interval=10.0, pace_clock=lambda: now[0])
     d.emit(progress(1))
-    deadline = time.monotonic() + 60  # a guard against a hang only
-    while not got and time.monotonic() < deadline:
-        time.sleep(0.001)
+    assert cb.wait_for(1)
     d.emit(progress(2))
     d.emit(progress(3))
-    time.sleep(0.05)
-    assert [p.done for p in got] == [1]  # the next is held until the interval passes
+    # The delivery thread has set the newest Progress aside (``_held``), or,
+    # were it not paced, delivered it: either is seen, and then judged.
+    assert _until(lambda: d._held is not None or len(cb.got) > 1)
+    assert [p.done for p in cb.got] == [1]  # the next is held until the interval passes
     d.emit(finished())  # ...or until the run finishes
     assert d.join(5)
-    assert [getattr(e, "done", None) for e in got] == [1, 3, None]
+    assert [getattr(e, "done", None) for e in cb.got] == [1, 3, None]
 
 
 def test_progress_is_released_when_its_interval_passes():
-    got = []
-    d = EventDispatcher(RUN, got.append, progress_interval=0.02)
+    now = [0.0]  # the injected pacing clock, moved by the test
+    cb = _Counted()
+    d = EventDispatcher(RUN, cb, progress_interval=0.05, pace_clock=lambda: now[0])
     d.emit(progress(1))
-    deadline = time.monotonic() + 60  # a guard against a hang only
-    while not got and time.monotonic() < deadline:
-        time.sleep(0.001)
+    assert cb.wait_for(1)
     d.emit(progress(2))
-    while len(got) < 2 and time.monotonic() < deadline:
-        time.sleep(0.005)
+    assert _until(lambda: d._held is not None or len(cb.got) > 1)
+    assert [p.done for p in cb.got] == [1]  # set aside: its interval has not passed
+    now[0] = 1.0  # the interval passes; the delivery thread looks again within it
+    assert cb.wait_for(2), "a Progress whose interval passed was not released"
+    assert [p.done for p in cb.got] == [1, 2]
     d.emit(finished())
     assert d.join(5)
-    assert [getattr(e, "done", None) for e in got][:2] == [1, 2]
+    assert [getattr(e, "done", None) for e in cb.got] == [1, 2, None]
 
 
 def test_notices_are_capped_and_the_rest_counted():

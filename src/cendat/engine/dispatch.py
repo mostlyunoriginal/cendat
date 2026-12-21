@@ -165,7 +165,13 @@ class EventDispatcher:
         self._stop_reason: Optional[str] = None
         self._on_stop: list = []
         self._on_exit = on_exit
+        self._on_enter: Optional[Callable[[], None]] = None
         self._started = False
+        #: The delivery thread has taken delivery over (its first act).
+        self._entered = False
+        #: A start that failed, or was interrupted, before the thread took
+        #: delivery over: the thread, if it comes up after all, does nothing.
+        self._withdrawn = False
         # Counters, readable at any time (approximate while the run goes on).
         self.emitted = 0
         self.delivered = 0
@@ -187,7 +193,9 @@ class EventDispatcher:
         """Start the delivery thread. Safe to repeat; nothing without a
         callback, or once delivery has been stopped. A thread that cannot be
         started stops delivery (``error``: the stop callbacks and the exit
-        hook run), and the error is raised."""
+        hook run), and the error is raised. A start interrupted after the
+        thread has taken delivery over raises the interruption and leaves
+        delivery to the thread, which ends it as usual."""
         with self._cond:
             if self._thread is None or self._started or self._stopped.is_set():
                 return
@@ -196,10 +204,21 @@ class EventDispatcher:
             self._thread.start()
         except BaseException:
             with self._cond:
-                self._started = False
-            self._stop("error")
-            self._exit()
+                mine = not self._entered
+                if mine:
+                    self._withdrawn = True
+                    self._started = False
+            if mine:
+                self._stop("error")
+                self._exit()
             raise
+
+    def on_enter(self, fn: Callable[[], None]) -> None:
+        """Call ``fn`` once, on the delivery thread, as its first act once it
+        has taken delivery over (before any callback). For an engine that
+        marks its delivery activity running. Set before :meth:`start`."""
+        with self._cond:
+            self._on_enter = fn
 
     def on_exit(self, fn: Callable[[], None]) -> None:
         """Call ``fn`` once, as the last act of the delivery thread, or when
@@ -427,7 +446,14 @@ class EventDispatcher:
         return dataclasses.replace(event, seq=self._seq, at=at)
 
     def _deliver_loop(self) -> None:
+        with self._cond:
+            if self._withdrawn:
+                return  # the starter took delivery back and stopped it
+            self._entered = True
+            enter, self._on_enter = self._on_enter, None
         reason = "error"
+        if enter is not None:
+            _quietly(enter)
         try:
             reason = self._loop()
         except BaseException:  # noqa: BLE001 - delivery ends; the run goes on

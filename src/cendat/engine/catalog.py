@@ -149,7 +149,7 @@ from cendat.contracts.transport import MAX_RETRY_WAIT, SendContext, SendTrace
 from .checks import ReplyProblem, check_lookup
 from .clock import Clock
 from .credential import CancelToken
-from .supervisor import Supervisor
+from .supervisor import Handoff, Supervisor
 
 __all__ = [
     "CatalogSnapshot",
@@ -879,7 +879,22 @@ class MetadataCatalog(_Reader):
                 fetch.waiters -= 1
 
     def _start(self, fetch: _Fetch, work: Callable[[Any], Any]) -> None:
-        thread = threading.Thread(target=self._carry, args=(fetch, work), name=fetch.name, daemon=True)
+        """Register ``fetch`` and hand it to a thread of its own
+        (:class:`~cendat.engine.supervisor.Handoff`). Whatever fails or
+        interrupts before the thread has taken it over, the fetch ends for
+        its waiters (``metadata.unavailable``, retryable), leaves the
+        fetches in flight and the register, and the next caller starts a new
+        one; an interruption is then raised to this caller. Once the thread
+        has taken it over, the thread ends it."""
+        handoff = Handoff()
+        try:
+            thread = threading.Thread(target=self._carry, args=(fetch, work, handoff), name=fetch.name, daemon=True)
+        except BaseException as exc:  # noqa: BLE001 - its waiters get the library's error
+            self._settle(fetch, None, _unavailable("The metadata could not be read: no thread could be made.",
+                                                   retryable=True))
+            if not isinstance(exc, Exception):
+                raise
+            return
         try:
             (fetch.activity,) = self._supervisor.admit((FETCH_KIND, fetch.name, fetch.token, thread))
         except RunStateError as exc:
@@ -887,14 +902,22 @@ class MetadataCatalog(_Reader):
             return
         try:
             thread.start()
-        except RuntimeError:
-            fetch.activity.end()
-            self._settle(fetch, None, _unavailable("The metadata could not be read: no thread could be started.",
-                                                   retryable=True))
+        except BaseException as exc:  # noqa: BLE001 - its waiters get the library's error
+            if handoff.take_back():
+                try:
+                    self._settle(fetch, None, _unavailable("The metadata could not be read: no thread could be started.",
+                                                           retryable=True))
+                finally:
+                    fetch.activity.end()
+            if not isinstance(exc, Exception):
+                raise
 
-    def _carry(self, fetch: _Fetch, work: Callable[[Any], Any]) -> None:
+    def _carry(self, fetch: _Fetch, work: Callable[[Any], Any], handoff: Optional[Handoff] = None) -> None:
         """The fetch's own thread: read, keep a definite answer, wake the
-        waiters, then end the activity (its last act)."""
+        waiters, then end the activity (its last act). It does nothing when
+        its starter took the fetch back first."""
+        if handoff is not None and not handoff.take():
+            return
         activity = fetch.activity
         activity.running()
         value, error = None, None

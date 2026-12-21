@@ -3,9 +3,9 @@ admission is one decision, ``close()`` reports truthfully what is still
 outstanding, a send keeps its place until it really ends, a run's deadline
 is enforced while a send is live, and the dispatcher's stop is one decision.
 
-Order is fixed with gates, events and the engine's virtual clock, never
-with sleeps; every wait has a timeout, so a wrong ordering fails in
-seconds. A watch for something that must not happen uses ``QUIET``.
+Order is fixed with gates, events, barriers and the engine's virtual
+clock, never with sleeps, and nothing is inferred from a quiet interval;
+every wait has a timeout, so a wrong ordering fails in seconds.
 """
 
 import logging
@@ -30,8 +30,6 @@ from cendat.engine.dispatch import EventDispatcher
 from cendat.testing import TEST_KEY, Gate, ReferenceEngine, Scenario, Stall, county_case
 
 THREE = {"01": ["001"], "10": ["001"], "44": ["001"]}
-#: How long to watch for something that must not happen.
-QUIET = 0.3
 #: The outer limit on a wait for something that must happen.
 WAIT = 10.0
 RUN_ID = "r-0123456789abcdef"
@@ -94,6 +92,36 @@ def _register_is(e, kinds, timeout=WAIT):
 def _close_began(e, timeout=WAIT):
     """Wait until close() has begun on ``e``."""
     return e.supervisor.wait_until(lambda state, acts: state != "open", timeout)
+
+
+class _Looks:
+    """Every decision a run waiting on a send takes: ``(now, verdict)``."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.seen = []
+
+    def wait_for(self, predicate, timeout=WAIT):
+        with self.cond:
+            return self.cond.wait_for(lambda: any(predicate(*x) for x in self.seen), timeout)
+
+
+def _decisions(monkeypatch):
+    """Record each decision of a run waiting on a send (a barrier on the run
+    having looked at the clock), without changing it."""
+    from cendat.engine import inflight
+
+    looks, real = _Looks(), inflight._Attempt.decide
+
+    def decide(self, now):
+        verdict = real(self, now)
+        with looks.cond:
+            looks.seen.append((now, verdict))
+            looks.cond.notify_all()
+        return verdict
+
+    monkeypatch.setattr(inflight._Attempt, "decide", decide)
+    return looks
 
 
 # --------------------------------------------------------------------------
@@ -199,9 +227,11 @@ def test_close_names_a_held_send_and_a_blocked_cancel_callback_until_each_has_en
         assert gate.wait_entered(WAIT)
         first = e.close(0.2)
         kinds = [_kind(n) for n in first]
-        # The send and the helper are outstanding; a run or the timer may
-        # still have been winding down at the deadline, nothing else.
-        assert blocked.is_set() and {"send", "helper"} <= set(kinds) <= {"send", "helper", "run", "timer"}
+        # The send and the helper are outstanding (the helper was reserved
+        # when closing began, and its callback blocks until released); a run
+        # or the timer may still have been winding down at the deadline,
+        # nothing else.
+        assert blocked.wait(WAIT) and {"send", "helper"} <= set(kinds) <= {"send", "helper", "run", "timer"}
         assert ended(run).state == RunState.CANCELLED
         assert _register_is(e, ["helper", "send"])
         second = e.close(0.05)
@@ -240,18 +270,22 @@ def test_close_names_a_held_send_every_time_until_it_returns(make):
     assert e.close(WAIT) == () and e.in_flight() == 0 and e.transport.wire.in_flight() == 0
 
 
-def test_a_live_send_past_its_deadline_is_a_timeout_and_lingers_until_it_returns(make):
+def test_a_live_send_past_its_deadline_is_a_timeout_and_lingers_until_it_returns(make, monkeypatch):
     case = county_case(THREE)
     gate = Gate()
     case.on("data", Stall(gate), where={"state": "10"})
     clock = VirtualClock()
     e = make(case, clock=clock)
     events = Events()
+    looks = _decisions(monkeypatch)
     run = e.start(case.query, settings=RunSettings(timeout=1.0, deadline=1.0), on_event=events)
     try:
         assert gate.wait_entered(WAIT)
-        assert not events.timed_out.wait(QUIET)  # live, within its deadline
-        clock.advance(30.0)
+        # At its deadline, not past it: the run looks and goes on waiting.
+        clock.advance(1.0)
+        assert looks.wait_for(lambda now, verdict: now == 1.0 and verdict is None)
+        assert not events.timed_out.is_set()  # live, within its deadline
+        clock.advance(29.0)
         assert events.timed_out.wait(WAIT), "the send was never given up at its deadline"
         assert ended(run).state == RunState.COMPLETED  # by its retry rules
         result = run.result()
@@ -369,6 +403,45 @@ def test_a_lingering_send_is_logged_once_when_it_ends(make, monkeypatch, caplog,
     assert e.close(WAIT) == ()
 
 
+class _Announcing:
+    """A lock that says when a thread has to wait for it."""
+
+    def __init__(self, contended):
+        self._lock = threading.Lock()
+        self._contended = contended
+
+    def acquire(self, blocking=True, timeout=-1):
+        if self._lock.acquire(False):
+            return True
+        if not blocking:
+            return False
+        self._contended.set()
+        return self._lock.acquire(True, timeout)
+
+    def release(self):
+        self._lock.release()
+
+    def locked(self):
+        return self._lock.locked()
+
+    __enter__ = acquire
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+def _until(predicate, timeout=WAIT):
+    """Wait, looking every millisecond, until ``predicate()`` holds: a
+    barrier on a state no event announces."""
+    pause = threading.Event()
+    end = Clock().monotonic() + timeout
+    while not predicate():
+        if Clock().monotonic() > end:
+            return False
+        pause.wait(0.001)
+    return True
+
+
 def _stoppable():
     """A dispatcher with a callback whose thread is never started: stopping
     it (``close()``) runs its stop callbacks on the calling thread."""
@@ -399,13 +472,18 @@ def test_a_callback_registered_at_any_point_around_the_stop_is_called_exactly_on
         # is set, when those are two steps.
         stopped = d._stopped
         registering = []
+        contended = threading.Event()
+        d._cond = threading.Condition(_Announcing(contended))
 
         class AtTheStop(threading.Event):
             def set(self):
                 t = threading.Thread(target=d.when_stopped, args=(fn,))
                 registering.append(t)
                 t.start()
-                t.join(QUIET)  # one decision: the registration waits for the stop
+                # One decision: the registration waits for the stop. Go on
+                # once it is waiting for the dispatcher's lock (or, were the
+                # stop two steps, has already registered and returned).
+                assert _until(lambda: contended.is_set() or not t.is_alive())
                 stopped.set()
 
             def is_set(self):
@@ -540,6 +618,14 @@ def test_the_register_never_holds_more_sends_than_the_limit_lingering_ones_inclu
     c.on("data", Stall(gc))
     e = make(a, b, c, settings=EngineSettings(max_in_flight=2))
     e.supervisor.peak_sends(reset=True)
+    refused, real_admit = threading.Event(), e.supervisor.admit_send
+    waiting_for = []
+
+    def admit_send(name, *, run_id, cancel):
+        activity = real_admit(name, run_id=run_id, cancel=cancel)
+        if activity is None and run_id in waiting_for:
+            refused.set()  # a send of run c asked for a place and was refused
+        return activity
     try:
         ra = e.start(a.query)
         assert ga.wait_entered(WAIT)
@@ -551,8 +637,11 @@ def test_the_register_never_holds_more_sends_than_the_limit_lingering_ones_inclu
         assert lingering.lingering and e.in_flight() == 1
         rb = e.start(b.query)
         assert gb.wait_entered(WAIT) and e.in_flight() == 2
+        e.supervisor.admit_send = admit_send
         rc = e.start(c.query)
-        assert not gc.wait_entered(QUIET), "a third send went out under a limit of two"
+        waiting_for.append(rc.id)
+        assert refused.wait(WAIT), "run c's send was never refused a place"
+        assert not gc.entered, "a third send went out under a limit of two"
         assert e.in_flight() == 2 and e.supervisor.peak_sends() == 2
         ga.release()  # the lingering send returns: its place is free
         assert gc.wait_entered(WAIT)
@@ -707,14 +796,18 @@ def test_closing_an_empty_supervisor_is_closed_at_once_and_waiting_never_blocks_
     assert s.begin_close() == () and s.state == "closed"
     s2 = Supervisor(1)
     a = s2.register("timer", "cendat-timer")
-    ended_it = threading.Thread(target=lambda: (s2.wait_changed(WAIT), None))
+    out = []
+    ended_it = threading.Thread(target=lambda: out.append(s2.wait_until(lambda state, acts: not acts, WAIT)))
     ended_it.start()
-    a.end()  # notifies the waiter
+    # Once the waiter is waiting (on the condition, the lock released), the
+    # register can still be changed, and the change wakes it.
+    assert _until(lambda: len(s2._changed._waiters) == 1)
+    a.end()
     ended_it.join(WAIT)
-    assert not ended_it.is_alive()
+    assert out == [True]
 
 
-def test_wait_empty_never_waits_for_the_callers_own_activity_or_a_preview_it_delivers():
+def test_wait_empty_never_waits_for_the_callers_own_activity_or_a_preview_it_delivers_but_reports_the_preview():
     from cendat.engine.supervisor import Supervisor
 
     s = Supervisor(1)
@@ -722,11 +815,14 @@ def test_wait_empty_never_waits_for_the_callers_own_activity_or_a_preview_it_del
     preview, events = s.admit(("preview", "cendat-plan-p", None, None), ("events", "cendat-events-p", None, me), run_id="p")
     other = s.register("helper", "cendat-cancel-callbacks")
     s.begin_close()
-    assert s.wait_empty(lambda: 0.0, me) == ("cendat-cancel-callbacks",)
+    assert s.wait_empty(lambda: 0.0, me) == ("cendat-plan-p", "cendat-cancel-callbacks")
     other.end()
-    assert s.wait_empty(lambda: 1.0, me) == ()
+    # Not waited for (a remaining time that never runs out returns at once),
+    # still reported; the caller's own delivery is neither.
+    assert s.wait_empty(lambda: WAIT * 100, me) == ("cendat-plan-p",)
     for x in (preview, events):
         x.end()
+    assert s.state == "closed" and s.wait_empty(lambda: 0.0, me) == ()
 
 
 def test_the_timer_wakes_a_wait_at_its_deadline_on_a_real_clock_and_on_cancel():

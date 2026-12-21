@@ -484,8 +484,10 @@ def test_a_preview_that_finishes_after_close_returns_no_plan(make, monkeypatch):
     case = county_case(THREE)
     e = make(case)
     real = resolve_module._Context.initial_plan
+    planning = threading.Event()
 
     def slow(self, resolution):
+        planning.set()  # the preview is in progress, past its resolution
         assert self.cancel.wait(10)  # close() has begun
         return real(self, resolution)
 
@@ -493,9 +495,10 @@ def test_a_preview_that_finishes_after_close_returns_no_plan(make, monkeypatch):
     out = []
     t = threading.Thread(target=lambda: out.append(_catch(lambda: e.plan(case.query))))
     t.start()
+    assert planning.wait(10)
     assert e.close(10) == ()
     t.join(10)
-    assert isinstance(out[0], RunStateError)
+    assert isinstance(out[0], RunStateError) and out[0].codes == ("run.bad_state",)
 
 
 def test_a_cancelled_preview_raises_operation_cancelled(make):
@@ -573,15 +576,23 @@ def test_a_blocking_cancel_callback_cannot_consume_the_timeout_or_stop_the_cance
     run._core.cancel.on_cancel(lambda: 1 / 0)
     assert gate.wait_entered(60)
     start = time.monotonic()
-    left = e.close(timeout=0.5)
-    # close() returned while the callback was still blocked (it is released
-    # only below), named the helper it gave up on, and the cancel went on.
-    assert blocked.is_set() and not release.is_set()
-    assert left == ("cendat-cancel-callbacks",)
-    assert any(t.name == "cendat-cancel-callbacks" and t.is_alive() for t in threading.enumerate())
-    assert ended(run).state == RunState.CANCELLED
-    assert time.monotonic() - start < 60  # a guard against a hang only
-    release.set()
+    try:
+        left = e.close(timeout=0.5)
+        # close() returned while the callback was still blocked (it is
+        # released only below), named the helper it gave up on, and the
+        # cancel went on. What else was still winding down at the deadline
+        # (the run, its dropped send, the timer) may be named too.
+        assert blocked.wait(10) and not release.is_set()
+        assert "cendat-cancel-callbacks" in left
+        assert {n.split("-")[1] for n in left} <= {"cancel", "run", "send", "timer"}
+        assert ended(run).state == RunState.CANCELLED
+        assert e.supervisor.wait_until(lambda state, acts: [a.kind for a in acts] == ["helper"], 10)
+        assert e.close(timeout=0.05) == ("cendat-cancel-callbacks",)
+        assert any(t.name == "cendat-cancel-callbacks" and t.is_alive() for t in threading.enumerate())
+        assert time.monotonic() - start < 60  # a guard against a hang only
+    finally:
+        release.set()
+    assert e.close(10) == ()
 
 
 def _catch(fn):
