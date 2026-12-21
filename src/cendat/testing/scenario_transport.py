@@ -11,9 +11,13 @@ request.
 
 What it is told and what it answers from:
 
-* Before each send the engine says which case and target the send is for,
-  and the work's view of it (:meth:`ScenarioTransport.note`); the case's
-  scripts are matched against that (``Case.on``), as they always were.
+* Before each send the reference engine says which case and target the
+  send is for, and the work's view of it (:meth:`ScenarioTransport.note`,
+  called through the engine's send observer, on the thread that sends);
+  the case's scripts are matched against that (``Case.on``), as they always
+  were. The work's view is not in the request: a column chunk's number and
+  the index of a target that shares its product and level with another
+  cannot be read from it.
 * The content of an answer comes from the request: a data request's rows
   are the rows of the target's universe that its ``for`` and ``in`` select,
   projected onto its ``get`` (a request for another product than the
@@ -32,12 +36,14 @@ What it is told and what it answers from:
   and :class:`~cendat.testing.Features` as the answer less, or exactly,
   what they name; :class:`~cendat.testing.Stall` holds the send at its
   gate; :class:`~cendat.testing.InternalError` cannot be sent by any
-  service: it raises :class:`InjectedInternalError`, which stands for a
-  defect in the engine's own send path.
+  service: it raises :class:`InjectedInternalError`, a
+  :class:`~cendat.engine.work.SendDefect`, which stands for a defect in the
+  engine's own send path.
 
 Every reply is searched for every credential the context holds, as a
 transport must. Reply bytes are counted as the reference engine always
-counted them (a table's compact JSON; a boundary reply's identifiers and
+counted them (a table's compact JSON,
+:func:`cendat.engine.replies.reply_bytes`; a boundary reply's identifiers and
 geometry texts), so results made before are made again byte for byte.
 """
 
@@ -51,6 +57,9 @@ from cendat.contracts import FailureInfo, Reply, ReplyTable
 from cendat.contracts.transport import MAX_RETRY_WAIT
 from cendat.engine.checks import lookup_columns
 from cendat.engine.credential import reply_echoes
+from cendat.engine.inflight import Wire, hold
+from cendat.engine.replies import reply_bytes
+from cendat.engine.work import SendDefect
 
 from .scenario import (
     Drop,
@@ -65,9 +74,8 @@ from .scenario import (
     Stall,
     TooLong,
 )
-from .wire import Wire, hold
 
-__all__ = ["ABANDONED", "InjectedInternalError", "OTHER_SHAPE", "ScenarioTransport", "reply_bytes"]
+__all__ = ["ABANDONED", "InjectedInternalError", "OTHER_SHAPE", "ScenarioTransport"]
 
 #: The second shape a case's ``conflicting`` identifiers arrive with: a
 #: usable boundary unlike any the builders make.
@@ -79,15 +87,10 @@ ABANDONED = Reply(outcome="retryable", failure=FailureInfo(kind="connection_erro
                                                           reason="The run was cancelled while the send was on the wire."))
 
 
-class InjectedInternalError(Exception):
+class InjectedInternalError(SendDefect):
     """A scripted defect inside the engine's send path (no service can
-    send one)."""
-
-
-def reply_bytes(header: Any, rows: Any) -> int:
-    """The bytes of a table reply's body: its JSON (a header row, then the
-    rows), UTF-8."""
-    return len(json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    send one): a :class:`~cendat.engine.work.SendDefect`, so the engine
+    treats it as an internal error of the work in hand."""
 
 
 def _echoed(context: Any, parsed: Any) -> bool:

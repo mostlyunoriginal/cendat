@@ -1,4 +1,4 @@
-"""A deliberately simple planner for the reference engine.
+"""The engine's planner: deliberately simple. Internal to engines.
 
 It is a pure function of the resolved query and a
 :class:`~cendat.contracts.planning.PlanningInputs` value (the policy, the
@@ -50,9 +50,9 @@ GEOMETRY_SERVICE = "TIGERweb"
 
 
 def default_capability(target: Target) -> GeometryCapability:
-    """The reference engine's boundary layer for a target: one layer,
-    filtered by each level whose upper-case name is a plain field name,
-    ordered by ``GEOID``."""
+    """The default boundary layer for a target: one layer, filtered by
+    each level whose upper-case name is a plain field name, ordered by
+    ``GEOID``."""
     hierarchy = tuple(target.level.hierarchy)
     return GeometryCapability(
         service=GEOMETRY_SERVICE,
@@ -67,7 +67,7 @@ def default_capability(target: Target) -> GeometryCapability:
 def default_inputs(query: Any, columns: Sequence[Sequence[str]], policy: Any, *, key_length: int = 0,
                    capability_version: int = 0, chunking: Optional[Sequence[bool]] = None,
                    capabilities: Optional[Sequence[Any]] = None) -> PlanningInputs:
-    """Planning inputs as the reference engine fills them: batching of codes
+    """Planning inputs as the engine fills them: batching of codes
     qualified for every product, chunking where ``chunking`` says (every
     target by default) with the geography and ``GEO_ID`` (where asked for)
     as the join key, and each target's capability (the default layer unless
@@ -288,7 +288,7 @@ def make_plan(
     (made by :func:`default_inputs` from ``policy`` when None); they are
     checked first. ``geometry_codes`` maps a
     partition to the codes its boundary request is narrowed to."""
-    from cendat.engine import ledger as L
+    from . import ledger as L
 
     if inputs is None:
         inputs = default_inputs(query, columns, policy if policy is not None else PlanPolicy(),

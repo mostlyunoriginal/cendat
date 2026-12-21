@@ -2,8 +2,7 @@
 
 What a front end needs, and nothing else:
 
-* :class:`Engine`: the interface every engine implements (the production
-  engine, and the reference engine in :mod:`cendat.testing`);
+* :class:`Engine`: the interface the engine implements;
   :data:`EventCallback` is the type of its ``on_event``.
 * :class:`Run` and :class:`RunState`: the handle of one run and its states.
 * :class:`Credential` and :class:`CancelToken`.
@@ -21,12 +20,19 @@ What a front end needs, and nothing else:
 
 **Internal to engines.** The modules below are for implementing an engine,
 not for front ends; they are importable from their own modules, are not
-re-exported here, and may change without notice: the run control
+re-exported here, and may change without notice: the engine itself
+(:mod:`cendat.engine.core`, with :mod:`cendat.engine.resolve`,
+:mod:`cendat.engine.planner`, :mod:`cendat.engine.execute`,
+:mod:`cendat.engine.driver` and :mod:`cendat.engine.work`), what it is told
+of the metadata (:mod:`cendat.engine.metadata`, provisional), the sends in
+flight (:mod:`cendat.engine.inflight`), the run control
 (:mod:`cendat.engine.run`), the event dispatcher
 (:mod:`cendat.engine.dispatch`), the clock (:mod:`cendat.engine.clock`),
 the ledger operations (:mod:`cendat.engine.ledger`), the reply checks
-(:mod:`cendat.engine.checks`), the storage (:mod:`cendat.engine.store`) and
-the archive's writer (:mod:`cendat.engine.archive`).
+(:mod:`cendat.engine.checks`), the replies (:mod:`cendat.engine.replies`),
+the storage (:mod:`cendat.engine.store`) and the archive's writer
+(:mod:`cendat.engine.archive`). The engine is not offered from this
+package yet: it has no real transport or catalog to be made with.
 
 This package imports only the standard library and :mod:`cendat.contracts`.
 """

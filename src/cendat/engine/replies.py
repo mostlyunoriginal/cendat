@@ -44,7 +44,7 @@ from cendat.contracts.transport import SendFacts, classify
 
 from .credential import reply_echoes
 
-__all__ = ["KEY_ERROR_HEADER", "body_kind", "decode_reply", "header_value", "is_invalid_key"]
+__all__ = ["KEY_ERROR_HEADER", "body_kind", "decode_reply", "header_value", "is_invalid_key", "reply_bytes"]
 
 #: The header the API sets on its answer to a missing or invalid key.
 KEY_ERROR_HEADER = "x-datawebapi-keyerror"
@@ -228,3 +228,10 @@ def decode_reply(
     return Reply(outcome=verdict.outcome, status=status, failure=FailureInfo(kind=verdict.kind, reason=_reason(verdict.kind, status),
                                                                               retryable=verdict.retryable),
                  retry_after=verdict.retry_after if verdict.retryable else None, **common)
+
+
+def reply_bytes(header: Any, rows: Any) -> int:
+    """The bytes of a table reply's body: its JSON (a header row, then the
+    rows), UTF-8. What the engine counts for rows it makes itself (a join of
+    column chunks, a reply less its carved-out rows)."""
+    return len(json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":"), ensure_ascii=False).encode("utf-8"))

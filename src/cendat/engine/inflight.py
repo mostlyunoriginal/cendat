@@ -1,13 +1,15 @@
-"""The sends on the wire, and how a held send waits.
+"""The sends in flight, and how a held send waits. Internal to engines.
 
 A :class:`Wire` counts the sends that are inside a transport's ``send``:
-entered and not yet returned. The test transports enter and leave it; an
-engine that shares it can see the count. A send held at a
-:class:`~cendat.testing.scenario.Gate` whose run is cancelled may stop
-holding its caller (:func:`hold`): it is then *lingering*, still on the
-wire and still holding its place under its engine's shared limit, until its
-gate is released (its reply comes, and is discarded) or its deadline
-passes on the clock; :meth:`Wire.reap` ends those.
+entered and not yet returned. A transport enters and leaves it; an engine
+that shares it can see the count. A send held at a gate (any object with
+``enter(cancel)``, ``released`` and ``wait_released(timeout)``) whose run
+is cancelled may stop holding its caller (:func:`hold`): it is then
+*lingering*, still on the wire and still holding its place under its
+engine's shared limit, until its gate is released (its reply comes, and is
+discarded) or its deadline passes on the clock; :meth:`Wire.reap` ends
+those. The engine's side of that is the cancel token each send is given
+(:class:`_SendToken`).
 """
 
 from __future__ import annotations
@@ -68,8 +70,8 @@ class Wire:
 
 
 class _Waiting:
-    """A cancel token as :meth:`~cendat.testing.scenario.Gate.enter` reads
-    one, for a token that offers only a ``cancelled`` flag."""
+    """A cancel token as a gate's ``enter`` reads one, for a token that
+    offers only a ``cancelled`` flag."""
 
     def __init__(self, token: Any) -> None:
         self._token = token
@@ -87,8 +89,9 @@ def hold(gate: Any, context: Any, clock: Any, started: float) -> str:
     """Hold a send at ``gate``. Returns ``"released"`` when the gate is
     released (or its safety net passes), ``"lingering"`` when the send's
     run was cancelled first and its cancel token takes the send over
-    (a token with a ``linger(gate)`` method: the reference engine's, so its
-    run may end while the send stays on the wire), and ``"deadline"`` when
+    (a token with a ``linger(gate)`` method: the engine's
+    :class:`_SendToken`, so its run may end while the send stays on the
+    wire), and ``"deadline"`` when
     the run was cancelled, nothing took the send over, and the send's
     deadline passed on ``clock`` before the gate was released (the caller
     keeps waiting, as on a real wire, until then)."""
@@ -107,3 +110,30 @@ def hold(gate: Any, context: Any, clock: Any, started: float) -> str:
             return "deadline"
         gate.wait_released(0.05)
     return "released"
+
+
+class _SendToken:
+    """The cancel token one send is given: the run's flag, and a way for a
+    transport holding the send when the run is cancelled to let the run end
+    while the send stays on the wire (:meth:`linger`): the send keeps its
+    place under the engine's shared limit until its gate is released or its
+    deadline passes."""
+
+    def __init__(self, cancel: Any, wire: Wire, clock: Any, release: Any) -> None:
+        self._cancel = cancel
+        self._wire = wire
+        self._clock = clock
+        self._release = release
+        self.deadline = 0.0
+        self.lingering = False
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.cancelled
+
+    def on_cancel(self, callback: Any) -> Any:
+        return self._cancel.on_cancel(callback)
+
+    def linger(self, gate: Any) -> None:
+        self.lingering = True
+        self._wire.linger(gate, self._clock, self.deadline, self._release)

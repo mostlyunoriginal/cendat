@@ -28,7 +28,10 @@ from cendat.engine import ledger as ledger_module
 from cendat.engine import run as run_module
 from cendat.engine import store as store_module
 from cendat.testing import ReferenceEngine, ReferenceHarness
-from cendat.testing import engine as reference
+from cendat.engine import driver as driver_module
+from cendat.engine import execute as execute_module
+from cendat.engine import inflight as inflight_module
+from cendat.engine import resolve as resolve_module
 from cendat.testing import harness as harness_interface
 
 from . import acceptance as A
@@ -42,32 +45,32 @@ HERE = Path(__file__).resolve().parent
 
 
 def drops_a_returned_row(mp):
-    settle = reference._Execution._settle_rows
+    settle = execute_module._Execution._settle_rows
 
     def wrong(self, ws, p, header, rows, nbytes):
         return settle(self, ws, p, header, rows[:-1] if len(rows) > 1 else rows, nbytes)
 
-    mp.setattr(reference._Execution, "_settle_rows", wrong)
+    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
 
 
 def duplicates_a_row(mp):
-    settle = reference._Execution._settle_rows
+    settle = execute_module._Execution._settle_rows
 
     def wrong(self, ws, p, header, rows, nbytes):
         return settle(self, ws, p, header, list(rows) + list(rows[:1]), nbytes)
 
-    mp.setattr(reference._Execution, "_settle_rows", wrong)
+    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
 
 
 def reports_complete_with_a_partition_unanswered(mp):
-    end = reference._Execution._end
+    end = execute_module._Execution._end
 
     def wrong(self, ws, state, **kw):
         if state == "failed":
             return end(self, ws, "empty", rows=0)
         return end(self, ws, state, **kw)
 
-    mp.setattr(reference._Execution, "_end", wrong)
+    mp.setattr(execute_module._Execution, "_end", wrong)
 
 
 def _answered_leaves(coverage):
@@ -116,13 +119,13 @@ def exceeds_the_shared_limit(mp):
 
 
 def frees_a_cancelled_sends_place_at_once(mp):
-    linger = reference.Wire.linger
+    linger = inflight_module.Wire.linger
 
     def wrong(self, gate, clock, deadline, release):
         release()
         linger(self, gate, clock, deadline, lambda: None)
 
-    mp.setattr(reference.Wire, "linger", wrong)
+    mp.setattr(inflight_module.Wire, "linger", wrong)
 
 
 def _wrap_callbacks(mp, wrap):
@@ -168,11 +171,11 @@ def emits_events_out_of_order(mp):
 
 
 def loses_a_fragment_at_cancel(mp):
-    mp.setattr(reference._Execution, "_keep_arrived_chunks", lambda self: None)
+    mp.setattr(execute_module._Execution, "_keep_arrived_chunks", lambda self: None)
 
 
 def settles_a_missing_code_without_confirming_it(mp):
-    do = reference._Execution._do
+    do = execute_module._Execution._do
 
     def wrong(self, ws):
         if ws.work.kind == "confirm":
@@ -180,16 +183,16 @@ def settles_a_missing_code_without_confirming_it(mp):
             return None
         return do(self, ws)
 
-    mp.setattr(reference._Execution, "_do", wrong)
+    mp.setattr(execute_module._Execution, "_do", wrong)
 
 
 def reverses_the_rows_of_each_reply(mp):
-    settle = reference._Execution._settle_rows
+    settle = execute_module._Execution._settle_rows
 
     def wrong(self, ws, p, header, rows, nbytes):
         return settle(self, ws, p, header, list(rows)[::-1], nbytes)
 
-    mp.setattr(reference._Execution, "_settle_rows", wrong)
+    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
 
 
 def interleaves_the_rows_of_two_replies(mp):
@@ -213,7 +216,7 @@ def interleaves_the_rows_of_two_replies(mp):
 
 
 def asks_again_for_every_boundary_of_a_partition(mp):
-    mp.setattr(reference._Driver, "_missing_boundaries", staticmethod(lambda *args: None))
+    mp.setattr(driver_module._Driver, "_missing_boundaries", staticmethod(lambda *args: None))
 
 
 def settles_a_header_only_table_unchecked(mp):
@@ -236,7 +239,7 @@ def settles_a_header_only_table_unchecked(mp):
 
 
 def checks_only_the_runs_own_key(mp):
-    mp.setattr(reference._Context, "keys", lambda self: () if self.credential is None else (self.credential,))
+    mp.setattr(resolve_module._Context, "keys", lambda self: () if self.credential is None else (self.credential,))
 
 
 def redacts_only_the_message(mp):
@@ -263,7 +266,7 @@ def _without_self_checks(mp):
 def drops_an_asserted_code_when_a_listing_fails(mp):
     """The merge as it was: a branch whose listing failed, inside a broader
     resolved partition, is absorbed by it and its code is no longer owed."""
-    merge = reference.merge_scope
+    merge = resolve_module.merge_scope
 
     def wrong(level, clauses, lookup, **kw):
         out = merge(level, clauses, lookup, **kw)
@@ -283,13 +286,13 @@ def drops_an_asserted_code_when_a_listing_fails(mp):
                         for c in out.lookups)
         return dataclasses.replace(out, partitions=kept, lookups=lookups)
 
-    mp.setattr(reference, "merge_scope", wrong)
+    mp.setattr(resolve_module, "merge_scope", wrong)
     _without_self_checks(mp)
 
 
 def accepts_a_join_after_a_failed_chunk(mp):
     """Chunks are joined though one failed: its columns are left null."""
-    join = reference._Execution._join
+    join = execute_module._Execution._join
 
     def wrong(self, ws):
         deps = [self.states[d] for d in ws.work.depends_on]
@@ -308,14 +311,14 @@ def accepts_a_join_after_a_failed_chunk(mp):
                 d.state, d.failure = "answered", None
         return join(self, ws)
 
-    mp.setattr(reference._Execution, "_join", wrong)
+    mp.setattr(execute_module._Execution, "_join", wrong)
     _without_self_checks(mp)
 
 
 def trusts_a_saved_results_intents_on_retry(mp):
     """A retry plans with the intents a saved result says it had, and the
     loader believes the file."""
-    mp.setattr(reference._Driver, "_retry_intents", lambda self, parent: tuple(parent.coverage.intents))
+    mp.setattr(driver_module._Driver, "_retry_intents", lambda self, parent: tuple(parent.coverage.intents))
     mp.setattr(archive_module, "_derived_problems", lambda result, plans: None)
     _without_self_checks(mp)
 
@@ -328,26 +331,26 @@ def reads_a_sets_state_from_the_manifest(mp):
 
 def replaces_every_data_requests_vintage(mp):
     """Every data request goes out for vintage 1901 of its product."""
-    send = reference._Context.send
+    send = resolve_module._Context.send
 
     def wrong(self, ws, kind, target, path, codes, chunk=None, request=None, check=None):
         if request is not None and request.endpoint == "data":
             request = dataclasses.replace(request, product=dataclasses.replace(request.product, vintage=1901))
         return send(self, ws, kind, target, path, codes, chunk, request, check)
 
-    mp.setattr(reference._Context, "send", wrong)
+    mp.setattr(resolve_module._Context, "send", wrong)
 
 
 def replaces_each_boundary_layer_and_drops_its_filters(mp):
     """Every boundary request goes to layer 9999, with no filters."""
-    send = reference._Context.send
+    send = resolve_module._Context.send
 
     def wrong(self, ws, kind, target, path, codes, chunk=None, request=None, check=None):
         if request is not None and request.tiger is not None:
             request = dataclasses.replace(request, tiger=dataclasses.replace(request.tiger, layer=9999, filters=()))
         return send(self, ws, kind, target, path, codes, chunk, request, check)
 
-    mp.setattr(reference._Context, "send", wrong)
+    mp.setattr(resolve_module._Context, "send", wrong)
 
 
 TRIANGLE = '{"type":"Polygon","coordinates":[[[0,0],[1,0],[0,1],[0,0]]]}'
@@ -367,20 +370,20 @@ def returns_one_triangle_for_every_boundary(mp):
 
 def records_status_599_on_success(mp):
     """A successful attempt is recorded with status 599."""
-    attempt = reference._Context.attempt
+    attempt = resolve_module._Context.attempt
 
     def wrong(self, ws, outcome, **kw):
         if outcome in ("ok", "empty"):
             kw["status"] = 599
         return attempt(self, ws, outcome, **kw)
 
-    mp.setattr(reference._Context, "attempt", wrong)
+    mp.setattr(resolve_module._Context, "attempt", wrong)
 
 
 def discards_every_microdata_reply(mp):
     """Every microdata reply is dropped: the schema is said to be unknown and
     the work finished as empty."""
-    settle = reference._Execution._settle_rows
+    settle = execute_module._Execution._settle_rows
 
     def wrong(self, ws, p, header, rows, nbytes):
         if self.query.targets[p.target].product.dataset == "test/micro":
@@ -388,7 +391,7 @@ def discards_every_microdata_reply(mp):
             return self._end(ws, "empty", rows=0)
         return settle(self, ws, p, header, rows, nbytes)
 
-    mp.setattr(reference._Execution, "_settle_rows", wrong)
+    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
 
 
 def plans_every_product_by_the_first_targets_levels(mp):
@@ -409,19 +412,19 @@ def plans_every_product_by_the_first_targets_levels(mp):
 def drops_one_more_row_than_a_carve_out_explains(mp):
     """For a partition with carve-outs, one row that belongs to it is
     dropped as well as the carved rows."""
-    settle = reference._Execution._settle_rows
+    settle = execute_module._Execution._settle_rows
 
     def wrong(self, ws, p, header, rows, nbytes):
         if p.excluding and rows:
             names = [n for n, _ in p.path] + [self.query.targets[p.target].level.name]
             at = [list(header).index(n) for n in names]
-            carved = reference.PatternIndex((e, None) for e in p.excluding)
+            carved = execute_module.PatternIndex((e, None) for e in p.excluding)
             keep = [r for r in rows if carved.any_superset(tuple(r[q] for q in at))]
             own = [r for r in rows if not carved.any_superset(tuple(r[q] for q in at))]
             rows = keep + own[1:]
         return settle(self, ws, p, header, rows, nbytes)
 
-    mp.setattr(reference._Execution, "_settle_rows", wrong)
+    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
 
 
 #: The checks of the trace, which a wrong engine may be run without, to

@@ -1,8 +1,9 @@
 """The catalog: the metadata an engine reads, and how it is listed and
 searched.
 
-:class:`Catalog` is the interface every engine's catalog implements (the
-production catalog, and the reference catalog in :mod:`cendat.testing`).
+:class:`Catalog` is the interface every catalog an engine is given
+implements (the catalog that reads the Census metadata, and the test kit's
+catalog over a scripted scenario).
 The pure functions below are the parts of its behavior that must not differ
 between implementations: how patterns are bounded, compiled and matched,
 how a listing records its filters, how a ``within`` constraint on codes is

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+import cendat
 import cendat.engine as engine
 import cendat.testing as testing
 
@@ -29,6 +30,102 @@ def _imports(path):
                 yield alias.name, 0
         elif isinstance(node, ast.ImportFrom):
             yield node.module or "", node.level
+
+
+# --------------------------------------------------------------------------
+# The direction of imports, every import resolved (relative ones included)
+# --------------------------------------------------------------------------
+
+SRC = Path(cendat.__file__).resolve().parent
+EVERY_MODULE = sorted(SRC.rglob("*.py"))
+
+
+def _package_of(path, root):
+    """The dotted package a file under ``root`` (the ``cendat`` folder)
+    belongs to: its folder's, also for an ``__init__.py``."""
+    return ".".join(("cendat",) + path.relative_to(root).parent.parts)
+
+
+def _cendat_names(path, root=None):
+    """Every name of ``cendat`` that ``path`` imports, absolute: ``import
+    a.b`` gives ``a.b``; ``from m import n`` gives ``m.n`` (``m`` when ``n``
+    is ``*``), with a relative ``m`` resolved against the file's package."""
+    root = SRC if root is None else root
+    package = _package_of(path, root).split(".")
+    names = []
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            names += [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = ".".join(package[: len(package) - (node.level - 1)] + ([node.module] if node.module else []))
+            else:
+                base = node.module or ""
+            names += [base if alias.name == "*" else f"{base}.{alias.name}" for alias in node.names]
+    return [n for n in names if n == "cendat" or n.startswith("cendat.")]
+
+
+def _within(name, *packages):
+    return any(name == p or name.startswith(p + ".") for p in packages)
+
+
+def _boundary_problems(root):
+    """Every import across a boundary in the package at ``root``: the
+    contracts import only the contracts; the engine only the contracts and
+    itself; nothing outside the test kit imports the test kit."""
+    problems = []
+    for path in sorted(root.rglob("*.py")):
+        where = path.relative_to(root).as_posix()
+        for name in _cendat_names(path, root):
+            if where.startswith("contracts/") and not _within(name, "cendat.contracts"):
+                problems.append(f"{where} imports {name}")
+            elif where.startswith("engine/") and not _within(name, "cendat.contracts", "cendat.engine"):
+                problems.append(f"{where} imports {name}")
+            elif not where.startswith("testing/") and _within(name, "cendat.testing"):
+                problems.append(f"{where} imports {name}")
+    return problems
+
+
+def test_imports_point_one_way_contracts_then_engine_then_the_test_kit():
+    assert {p.relative_to(SRC).parts[0] for p in EVERY_MODULE} >= {"contracts", "engine", "testing"}
+    assert _boundary_problems(SRC) == []
+
+
+@pytest.mark.parametrize(
+    "where, line, wrong",
+    [
+        ("contracts/x.py", "from cendat.engine import ledger", True),
+        ("contracts/x.py", "from .. import engine", True),
+        ("contracts/x.py", "from .records import LevelRecord", False),
+        ("engine/x.py", "from .. import testing", True),
+        ("engine/x.py", "from cendat import testing", True),
+        ("engine/x.py", "import cendat.testing.scenario", True),
+        ("engine/x.py", "from cendat.testing.scenario import Case", True),
+        ("engine/x.py", "from cendat import CenDatHelper", True),
+        ("engine/x.py", "from . import ledger", False),
+        ("engine/x.py", "from ..contracts import Query", False),
+        ("engine/x.py", "from cendat.engine.store import Segment", False),
+        ("CenDatHelper.py", "from .testing import ReferenceEngine", True),
+        ("CenDatHelper.py", "from .engine import Credential", False),
+        ("testing/x.py", "from .scenario import Case", False),
+        ("testing/x.py", "from cendat.engine.core import CoreEngine", False),
+    ],
+)
+def test_the_boundary_check_finds_a_wrong_import_in_any_form(tmp_path, where, line, wrong):
+    root = tmp_path / "cendat"
+    path = root / where
+    path.parent.mkdir(parents=True)
+    path.write_text("from __future__ import annotations\n\nif True:\n    " + line + "\n", encoding="utf-8")
+    assert bool(_boundary_problems(root)) is wrong, _cendat_names(path, root)
+
+
+def test_the_engine_runs_without_the_test_kit_in_a_fresh_interpreter():
+    modules = sorted(p.stem for p in ENGINE if p.stem != "__init__")
+    code = ("import importlib, sys\n"
+            f"for m in {modules!r}: importlib.import_module('cendat.engine.' + m)\n"
+            "print(sorted(m for m in sys.modules if m.startswith('cendat.testing')))")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "core" in modules and out.stdout.strip() == "[]"
 
 
 @pytest.mark.parametrize("path", ENGINE, ids=lambda p: p.name)
@@ -134,6 +231,14 @@ def test_the_engine_exports_exactly_what_a_front_end_needs():
         ("cendat.engine.archive", ("save_result", "estimate_archive_bytes")),
         ("cendat.engine.checks", ("check_table", "check_lookup", "check_features")),
         ("cendat.engine.ledger", ("split_explicit", "retry_needs", "rows_problems")),
+        ("cendat.engine.core", ("CoreEngine", "PLANS_KEPT")),
+        ("cendat.engine.metadata", ("MetadataSource", "QueryFacts", "TargetFacts", "unknown_query")),
+        ("cendat.engine.resolve", ("_Context", "_evidence")),
+        ("cendat.engine.execute", ("_Execution", "_join_rows")),
+        ("cendat.engine.driver", ("_Driver",)),
+        ("cendat.engine.work", ("SendDefect", "SentRequest", "_WorkState")),
+        ("cendat.engine.planner", ("make_plan", "default_capability")),
+        ("cendat.engine.inflight", ("Wire", "hold")),
     ],
 )
 def test_internals_stay_in_their_modules_and_say_so(module, names):

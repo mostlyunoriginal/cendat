@@ -413,7 +413,7 @@ def test_an_open_segment_is_written_encoded(tmp_path):
 
 
 def test_rows_set_aside_at_publication_are_not_saved_and_the_rest_loads(tmp_path, monkeypatch, key):
-    from cendat.testing import engine as reference
+    from cendat.engine import execute as reference
 
     case = county_case({"10": ["001", "003"], "44": ["001", "003"]}, name="aside")
     universe = case.universes[0]

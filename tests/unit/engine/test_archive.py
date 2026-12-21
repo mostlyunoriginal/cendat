@@ -434,7 +434,7 @@ def test_text_and_integer_buffers_are_checked(engine, tmp_path):
     rows.result(timeout=10)
     from cendat.contracts import ALL, Attempt, Column, Expectation, Partition, WorkRecord, Work, intents_for
     from cendat.engine.store import Segment, StoredResult, StoredSet
-    from cendat.testing import planner as P
+    from cendat.engine import planner as P
 
     big = [str(10**6 + i * 7) for i in range(300)]
     text = [f"name {i}" for i in range(300)]

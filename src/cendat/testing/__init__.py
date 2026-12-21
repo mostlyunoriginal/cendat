@@ -1,15 +1,19 @@
-"""A reference engine and scenario builders, for tests and for front-end
-development. **Not a stable API**: anything here may change without notice,
-and nothing here is importable from :mod:`cendat.engine` or :mod:`cendat`;
-the production API never depends on it. Its synthetic credential,
-:data:`TEST_KEY`, is a constant of this package for tests only.
+"""The test kit: scenarios and their builders, the fake Census services,
+the acceptance harness, and the engine over a scenario, for tests and for
+front-end development. **Not a stable API**: anything here may change
+without notice, and nothing here is importable from :mod:`cendat.engine` or
+:mod:`cendat`; the package's API never depends on it. Its synthetic
+credential, :data:`TEST_KEY`, is a constant of this package for tests only.
 
-:class:`ReferenceEngine` implements :class:`cendat.engine.Engine` over a
-:class:`Scenario` instead of the network: catalog records, and for each
-query a :class:`Case` saying how it resolves, which rows exist, and how
-chosen requests should fail, stall or misbehave. It drives the real run
-handle, event dispatcher, ledger operations and result storage, so what a
-front end sees is what it will see from the production engine.
+:class:`ReferenceEngine` is the engine (:class:`cendat.engine.core.CoreEngine`)
+constructed over a :class:`Scenario` instead of the network: catalog
+records, and for each query a :class:`Case` saying how it resolves, which
+rows exist, and how chosen requests should fail, stall or misbehave. The
+scenario supplies the engine's metadata
+(:class:`~cendat.testing.metadata.ScenarioMetadata`), its catalog and, unless
+another is given, its transport; everything else is the engine's own, so
+what a front end sees is what it will see from the engine over the real
+services.
 
 Write a scenario in a few lines with the builders::
 
@@ -33,7 +37,8 @@ injects (faults, barriers, the trace); :class:`WorldHarness` the harness
 over any engine given as a constructor, and :class:`ReferenceHarness` that
 for the reference engine. A scenario's scripts reach the reference engine
 through :class:`~cendat.testing.scenario_transport.ScenarioTransport`, the
-transport it uses when none is given.
+transport it uses when none is given; the engine tells it, before each
+send, what the send is for.
 
 Waits never sleep: the engine's clock is a
 :class:`~cendat.engine.clock.VirtualClock` unless another is given, and a
@@ -41,6 +46,8 @@ Waits never sleep: the engine's clock is a
 """
 
 from __future__ import annotations
+
+from cendat.engine.inflight import Wire
 
 from .builders import (
     ACS5_2022,
@@ -63,7 +70,6 @@ from .harness import TEST_KEY, AcceptanceHarness, Fault, FaultHandle, Sent
 from .reference_harness import ReferenceHarness
 from .scenario_transport import InjectedInternalError, ScenarioTransport
 from .transport import FakeTransport
-from .wire import Wire
 from .world_harness import WorldHarness
 from .scenario import (
     Auto,

@@ -227,7 +227,7 @@ def test_a_place_twice_that_passes_the_reply_checks_is_still_not_published(engin
     repeats one and pairs the chunks' places one to one, and rows of
     carved-out places are dropped before they are stored. So it is reached
     here by switching the reply check off: the leaf is still set aside."""
-    from cendat.testing import engine as reference
+    from cendat.engine import execute as reference
 
     monkeypatch.setattr(reference._Execution, "_one_per_place", lambda self, target: False)
     case, twice = _twice("twice-unchecked")

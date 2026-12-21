@@ -470,7 +470,7 @@ class Case:
     def capability(self, target: int) -> Any:
         """The target's boundary capability entry, or None when boundaries
         are not available for it."""
-        from .planner import default_capability
+        from cendat.engine.planner import default_capability
 
         if self.capabilities is None:
             return default_capability(self.query.targets[target])

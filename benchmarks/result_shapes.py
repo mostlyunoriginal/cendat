@@ -172,7 +172,7 @@ def _pages(result, seed: int) -> dict:
 
 def _publication_timer():
     """Time spent assembling, checking and publishing results."""
-    from cendat.testing import engine as reference
+    from cendat.engine import execute as reference
 
     spent = [0.0]
     assemble = reference._Execution.assemble

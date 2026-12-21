@@ -35,7 +35,12 @@ from cendat.testing import (
     county_case,
     tract_case,
 )
-from cendat.testing import engine as reference
+from cendat.engine import core as core_module
+from cendat.engine import driver as driver_module
+from cendat.engine import execute as execute_module
+from cendat.engine import planner as planner_module
+from cendat.engine import resolve as resolve_module
+from cendat.engine import work as work_module
 
 THREE = {"01": ["001"], "10": ["001"], "44": ["001"]}
 HEADER = ("B01001_001E", "B01001_002E", "NAME", "GEO_ID", "state", "county")
@@ -106,7 +111,7 @@ def test_a_5000_digit_integer_cell_ends_as_text_with_a_notice(make):
 
 def test_an_error_while_resolving_fails_the_run(make, monkeypatch):
     case = county_case(THREE)
-    monkeypatch.setattr(reference._Context, "resolve", lambda self, **kw: 1 / 0)
+    monkeypatch.setattr(resolve_module._Context, "resolve", lambda self, **kw: 1 / 0)
     events = Events()
     run = ended(make(case).start(case.query, on_event=events), events)
     assert run.state == RunState.FAILED
@@ -121,14 +126,14 @@ def test_an_error_while_planning_fails_the_run(make, monkeypatch):
     def broken(**kw):
         raise KeyError("planner")
 
-    monkeypatch.setattr(reference.P, "make_plan", broken)
+    monkeypatch.setattr(planner_module, "make_plan", broken)
     run = ended(make(case).start(case.query))
     assert run.state == RunState.FAILED
 
 
 def test_an_ordinary_exception_during_execution_keeps_what_arrived(make, monkeypatch):
     case = county_case(THREE)
-    real = reference._Execution._do
+    real = execute_module._Execution._do
     calls = []
 
     def flaky(self, ws):
@@ -137,7 +142,7 @@ def test_an_ordinary_exception_during_execution_keeps_what_arrived(make, monkeyp
             raise ValueError(f"bad reply near {TEST_KEY}")
         return real(self, ws)
 
-    monkeypatch.setattr(reference._Execution, "_do", flaky)
+    monkeypatch.setattr(execute_module._Execution, "_do", flaky)
     events = Events()
     run = ended(make(case).start(case.query, on_event=events), events)
     r = consistent(run, events)
@@ -193,7 +198,7 @@ def test_a_result_that_cannot_be_typed_is_assembled_again_as_text(make, monkeypa
     def broken(columns, segments):
         raise OverflowError("cannot type")
 
-    monkeypatch.setattr(reference, "effective_columns", broken)
+    monkeypatch.setattr(execute_module, "effective_columns", broken)
     events = Events()
     run = ended(make(case).start(case.query, on_event=events), events)
     r = consistent(run, events)
@@ -213,7 +218,7 @@ def test_a_result_that_cannot_be_assembled_at_all_is_published_empty(make, monke
             raise RuntimeError("ledger broken")
         return real(*args, **kw)
 
-    monkeypatch.setattr(reference.L, "build_coverage", broken)
+    monkeypatch.setattr(ledger, "build_coverage", broken)
     events = Events()
     run = ended(make(case).start(case.query, on_event=events), events)
     r = consistent(run, events)
@@ -227,7 +232,7 @@ def test_a_run_that_cannot_build_even_an_empty_result_still_ends(make, monkeypat
     def broken(*args, **kw):
         raise RuntimeError("ledger broken")
 
-    monkeypatch.setattr(reference.L, "build_coverage", broken)
+    monkeypatch.setattr(ledger, "build_coverage", broken)
     events = Events()
     run = ended(make(case).start(case.query, on_event=events), events)
     assert run.state == RunState.FAILED and events.events[-1].complete is False
@@ -259,7 +264,7 @@ def test_an_error_while_handling_a_cancel_before_the_plan_fails_the_run(make, mo
     def broken(self, stop):
         raise RuntimeError("cannot wind up")
 
-    monkeypatch.setattr(reference._Driver, "_finish_cancelled_before_plan", broken)
+    monkeypatch.setattr(driver_module._Driver, "_finish_cancelled_before_plan", broken)
     e = make(case)
     run = e.start(case.query)
     assert gate.wait_entered(5)
@@ -354,7 +359,7 @@ def test_the_lease_ends_on_every_outcome(make, outcome, monkeypatch):
         ended(run)
     else:
         def refuse(*a, **k):
-            raise RunStateError(reference._issue("run.bad_state", "no"))
+            raise RunStateError(work_module._issue("run.bad_state", "no"))
 
         monkeypatch.setattr(ReferenceEngine, "_launch", refuse)
         with pytest.raises(RunStateError):
@@ -416,7 +421,7 @@ def test_close_waits_for_a_launch_in_progress_and_never_joins_before_start(make,
                 assert go.wait(10)
             super().start()
 
-    monkeypatch.setattr(reference.threading, "Thread", SlowStart)
+    monkeypatch.setattr(core_module.threading, "Thread", SlowStart)
     runs, closed = [], []
     launcher = real(target=lambda: runs.append(e.start(case.query)))
     launcher.start()
@@ -465,13 +470,13 @@ def test_close_cancels_a_blocked_preview_which_then_returns_no_plan(make):
 def test_a_preview_that_finishes_after_close_returns_no_plan(make, monkeypatch):
     case = county_case(THREE)
     e = make(case)
-    real = reference._Context.initial_plan
+    real = resolve_module._Context.initial_plan
 
     def slow(self, resolution):
         assert self.cancel.wait(10)  # close() has begun
         return real(self, resolution)
 
-    monkeypatch.setattr(reference._Context, "initial_plan", slow)
+    monkeypatch.setattr(resolve_module._Context, "initial_plan", slow)
     out = []
     t = threading.Thread(target=lambda: out.append(_catch(lambda: e.plan(case.query))))
     t.start()
@@ -710,11 +715,11 @@ def test_a_run_thread_that_cannot_start_is_unregistered_and_its_events_end(make,
                 raise RuntimeError("can't start new thread")
             super().start()
 
-    monkeypatch.setattr(reference.threading, "Thread", NoStart)
+    monkeypatch.setattr(core_module.threading, "Thread", NoStart)
     with pytest.raises(RuntimeError):
         e.start(case.query, on_event=Events())
     assert e.runs() == () and e.redactor.count == 1
-    monkeypatch.setattr(reference.threading, "Thread", real)
+    monkeypatch.setattr(core_module.threading, "Thread", real)
     assert e.close(5) == ()
 
 

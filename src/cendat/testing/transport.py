@@ -40,12 +40,12 @@ from typing import Any, Optional
 from cendat.contracts import ALL, Reply
 from cendat.contracts.transport import request_url
 from cendat.engine.replies import decode_reply
+from cendat.engine.inflight import Wire, hold
 
 from .fake_api import FakeCensusAPI, HttpRequest, HttpResponse, Received
 from .harness import TEST_KEY, Fault, Sent
 from .scenario import Gate
 from .scenario_transport import ABANDONED
-from .wire import Wire, hold
 from .world import LEVELS
 
 __all__ = ["FakeTransport", "FaultControl"]

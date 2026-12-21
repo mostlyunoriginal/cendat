@@ -293,7 +293,7 @@ def test_a_forgotten_or_foreign_plan_says_what_to_do(make):
 
 
 def test_the_engine_remembers_only_its_last_plans(make, monkeypatch):
-    from cendat.testing import engine as module
+    from cendat.engine import core as module
 
     monkeypatch.setattr(module, "PLANS_KEPT", 2)
     case = county_case({"10": ["001", "003"]})

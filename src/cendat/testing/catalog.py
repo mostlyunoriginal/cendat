@@ -2,7 +2,9 @@
 from memory. It implements :class:`cendat.contracts.catalog.Catalog`, with
 the errors, order, identity of codes, bounds on patterns and cancellation
 stated there. Nothing is fetched; the generation changes only on
-:meth:`ScenarioCatalog.refresh`.
+:meth:`ScenarioCatalog.refresh`. (What the scenario's cases say of each
+query is the engine's metadata source,
+:class:`~cendat.testing.metadata.ScenarioMetadata`.)
 
 Two test hooks: :attr:`ScenarioCatalog.gate` makes every call wait (a slow
 catalog), and :attr:`ScenarioCatalog.unavailable` names products whose

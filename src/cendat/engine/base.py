@@ -1,8 +1,8 @@
 """The interface every engine implements.
 
 Front ends, the helper and the acceptance tests are written against
-:class:`Engine` alone, so the reference engine in :mod:`cendat.testing` and
-the production engine are interchangeable.
+:class:`Engine` alone, so an engine is interchangeable whatever metadata
+source, catalog and transport it was built with.
 """
 
 from __future__ import annotations

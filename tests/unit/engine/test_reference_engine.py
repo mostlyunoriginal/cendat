@@ -402,7 +402,7 @@ def test_the_expansion_limit_ends_further_work_as_limit_exceeded(make):
     case.on("data", Drop(("001", "003")) if False else Rows(("B01001_001E", "B01001_002E", "NAME", "GEO_ID", "state", "county"), ()))
     _, r = finish(make(case), case.query)
     assert r.complete  # an empty batch: no expansions at all
-    from cendat.testing.engine import _Execution
+    from cendat.engine.execute import _Execution
 
     assert _Execution  # the limit itself is covered below through a tiny policy
 
@@ -467,7 +467,7 @@ def test_a_join_whose_keys_disagree_fails_and_keeps_its_chunks(make):
 
 
 def test_a_join_refuses_repeated_or_null_keys_and_disagreeing_identifiers():
-    from cendat.testing.engine import _join_rows
+    from cendat.engine.execute import _join_rows
 
     target = wide_case().query.targets[0]
     h = ["A", "GEO_ID", "state", "county"]
@@ -769,7 +769,7 @@ def test_a_failed_run_says_so_in_run_finished(make):
 def test_an_internal_error_before_any_request_fails_the_run(make, monkeypatch):
     case = county_case(DE_RI)
     e = make(case)
-    from cendat.testing import engine as module
+    from cendat.engine import resolve as module
 
     monkeypatch.setattr(module, "_intents", lambda q: 1 / 0)
     run = e.start(case.query)

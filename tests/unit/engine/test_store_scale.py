@@ -18,7 +18,7 @@ from cendat.engine import load_result
 from cendat.engine import store as S
 from cendat.engine.store import Segment
 from cendat.testing import ReferenceEngine, Scenario, large_case
-from cendat.testing import engine as reference
+from cendat.engine import work as reference
 
 SMALL, LARGE = 40, 160
 ROWS = 20

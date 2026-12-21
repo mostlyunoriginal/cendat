@@ -22,7 +22,7 @@ from cendat.engine.store import Segment, StoredResult, StoredSet
 from cendat.engine import archive as A
 from cendat.engine.store import DICT_MAX
 from cendat.testing import Fatal, MissingFeatures, ReferenceEngine, Scenario, county_case, wide_case
-from cendat.testing import planner as P
+from cendat.engine import planner as P
 
 from .fixtures.archives.editing import Edit
 

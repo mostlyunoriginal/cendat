@@ -23,11 +23,11 @@ from typing import Any, Callable, Optional
 from cendat.contracts import EngineSettings, Query
 from cendat.engine import Credential
 from cendat.engine.clock import VirtualClock
+from cendat.engine.inflight import Wire
 
 from .fake_api import FakeCensusAPI
 from .harness import MOMENTS, TEST_KEY, Fault
 from .transport import FakeTransport, FaultControl
-from .wire import Wire
 from .world import CASE_NAMES, World, case_query, expected_answer
 
 __all__ = ["WorldHarness"]

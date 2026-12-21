@@ -240,7 +240,7 @@ def test_a_request_that_cannot_fit_even_with_one_code_is_refused_when_planned(ma
 
 
 def test_a_product_not_qualified_for_batching_gets_one_request_per_code(make):
-    from cendat.testing import planner as P
+    from cendat.engine import planner as P
 
     case = many_codes(5)
     engine = make(case)
