@@ -19,6 +19,7 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import os
 import random
 import ssl
 import threading
@@ -681,10 +682,54 @@ def test_g10_the_environment_certificate_bundle_is_used_and_verification_is_neve
     assert [s.verify for s in adapter.seen()] == ["/etc/ssl/a-bundle.pem", True, True]
 
 
+def _no_proxy_list_removed(monkeypatch):
+    """Remove the no-proxy list under both spellings. On Windows the names of
+    environment variables are not case-sensitive, so the two spellings are one
+    variable and the second removal finds nothing: it must not raise."""
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+
+class _CaseInsensitiveEnviron(dict):
+    """An environment whose names fold case, as on Windows."""
+
+    def __setitem__(self, name, value):
+        super().__setitem__(name.upper(), value)
+
+    def __getitem__(self, name):
+        return super().__getitem__(name.upper())
+
+    def __delitem__(self, name):
+        super().__delitem__(name.upper())
+
+    def __contains__(self, name):
+        return super().__contains__(name.upper())
+
+    def get(self, name, default=None):
+        return super().get(name.upper(), default)
+
+
+def test_g10_the_no_proxy_list_is_removed_where_names_fold_case(monkeypatch):
+    environ = _CaseInsensitiveEnviron()
+    monkeypatch.setattr(os, "environ", environ)
+    monkeypatch.setenv("NO_PROXY", "api.census.gov")  # what the autouse fixture does, under both spellings
+    monkeypatch.setenv("no_proxy", "api.census.gov")
+    assert len(environ) == 1
+    monkeypatch.setattr(requests.utils, "proxy_bypass", lambda host: False)  # the system's own lookup is not the test's
+    monkeypatch.delenv("NO_PROXY")
+    with pytest.raises(KeyError):  # deleting each spelling in turn fails where they are one variable
+        monkeypatch.delenv("no_proxy")
+    monkeypatch.setenv("NO_PROXY", "api.census.gov")
+    _no_proxy_list_removed(monkeypatch)
+    assert "NO_PROXY" not in environ and "no_proxy" not in environ and len(environ) == 0
+    assert not requests.utils.should_bypass_proxies("https://api.census.gov/data", no_proxy=None)  # what requests sees
+    monkeypatch.setenv("https_proxy", "http://proxy.invalid:3128")
+    assert requests.utils.get_environ_proxies("https://api.census.gov/data").get("https") == "http://proxy.invalid:3128"
+
+
 def test_g10_an_environment_proxy_is_honoured(pair, monkeypatch):
     transport, adapter = pair
-    monkeypatch.delenv("NO_PROXY")
-    monkeypatch.delenv("no_proxy")
+    _no_proxy_list_removed(monkeypatch)
     monkeypatch.setenv("HTTPS_PROXY", "http://proxy.invalid:3128")
     monkeypatch.setattr(requests.utils, "proxy_bypass", lambda host: False)  # the system's own lookup is not the test's
     transport.send(data(), ctx())
