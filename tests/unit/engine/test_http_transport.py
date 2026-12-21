@@ -537,94 +537,37 @@ def test_g7_a_jar_that_is_given_a_cookie_keeps_none(pair):
 
 class Logging:
     """A service that logs the request line as ``urllib3`` does, on the
-    logger it uses, while the send is in progress; and notes whether the
-    filter was on."""
+    logger it uses, while the send is in progress."""
 
-    def __init__(self, api=None, gate=None):
+    def __init__(self, api=None):
         self.api = api or FakeCensusAPI(World())
-        self.filtered = []
-        self.gate = gate
 
     def __call__(self, request):
         logger = logging.getLogger(REQUEST_LOGGER)
-        self.filtered.append(bool(logger.filters))
         path = request.url.split("api.census.gov", 1)[-1]
         logger.debug('%s://%s:%s "%s %s %s" %s %s', "https", "api.census.gov", 443, "GET", path, "HTTP/1.1", 200, 10)
         logger.debug("Starting new HTTPS connection (1): api.census.gov:443 for " + request.url)
         logger.debug("request %(url)s", {"url": quote(request.url, safe="")})
-        if self.gate is not None:
-            self.gate.wait(WAIT)
         return self.api(request)
 
 
 def test_g8_the_request_log_never_holds_the_key(caplog):
+    """More in ``test_http_request_log.py``: every logger of the libraries,
+    exception and stack text, every form of the key, several transports."""
     caplog.set_level(logging.DEBUG, logger="urllib3")
     service = Logging()
     transport, _ = http_transport(service)
-    logger = logging.getLogger(REQUEST_LOGGER)
     try:
-        assert logger.filters == []
         reply = transport.send(data(), ctx())
-        assert reply.outcome == "table" and service.filtered == [True]
+        assert reply.outcome == "table"
         records = [r for r in caplog.records if r.name == REQUEST_LOGGER]
         assert len(records) == 3
         for record in records:
             text = record.getMessage()
             assert TEST_KEY not in text and not KEY.occurs_in(text), text
         assert "[redacted]" in records[0].getMessage() and "[redacted]" in records[2].getMessage()
-        assert logger.filters == []  # removed once the send returned
-        transport.send(Request(endpoint="geography", product=ACS), ctx())
-        assert service.filtered[-1] is False  # no key in use: no filter
     finally:
         transport.close()
-
-
-def test_g8_the_filter_stays_until_the_last_send_with_the_key_returns(caplog):
-    caplog.set_level(logging.DEBUG, logger="urllib3")
-    gate = threading.Event()
-    service = Logging(gate=gate)
-    transport, adapter = http_transport(service)
-    logger = logging.getLogger(REQUEST_LOGGER)
-    fast = NetworkFault("answer", match=lambda url: "state:10" in url,
-                        response=HttpResponse(200, (), b'[["NAME","state"],["Delaware","10"]]'))
-    adapter.add(fast)
-    out = {}
-    slow = threading.Thread(target=lambda: out.setdefault("slow", transport.send(data(("44",)), ctx())))
-    slow.start()
-    try:
-        deadline = time.monotonic() + WAIT
-        while not service.filtered and time.monotonic() < deadline:
-            time.sleep(0.005)
-        assert service.filtered == [True]
-        assert transport.send(data(("10",)), ctx()).outcome == "table"
-        assert logger.filters != []  # the slow send still holds the key
-    finally:
-        gate.set()
-        slow.join(WAIT)
-    assert not slow.is_alive() and out["slow"].outcome == "table"
-    assert logger.filters == []
-    transport.close()
-
-
-def test_g8_two_transports_each_remove_only_their_own_filter():
-    gate = threading.Event()
-    t1, _ = http_transport(Logging(gate=gate))
-    t2, _ = http_transport()
-    logger = logging.getLogger(REQUEST_LOGGER)
-    worker = threading.Thread(target=t1.send, args=(data(), ctx()))
-    worker.start()
-    try:
-        deadline = time.monotonic() + WAIT
-        while not logger.filters and time.monotonic() < deadline:
-            time.sleep(0.005)
-        t2.send(data(), ctx())
-        assert len(logger.filters) == 1  # t1's, still in use
-    finally:
-        gate.set()
-        worker.join(WAIT)
-        t1.close()
-        t2.close()
-    assert logger.filters == []
 
 
 # --------------------------------------------------------------------------
@@ -1219,14 +1162,12 @@ def test_close_during_a_body_stops_the_read():
     holder = {}
 
     class Closing:
-        """A cancel token that closes the transport the third time it is read."""
-
-        looks = 0
+        """A cancel token that closes the transport the first time it is read
+        once the request has reached the adapter (while the body is read)."""
 
         @property
         def cancelled(self):
-            Closing.looks += 1
-            if Closing.looks == 3:
+            if adapter.seen() and not holder["t"].closed:
                 holder["t"].close()
             return False
 
@@ -1265,8 +1206,11 @@ def test_the_adapter_serves_a_real_requests_response_in_chunks():
     response = adapter.send(prepared, stream=True)
     assert isinstance(response, requests.Response) and response.status_code == 200
     assert response.headers["Content-Encoding"] == "gzip"
-    raw = response.raw.read(1000, decode_content=False)
-    assert len(raw) == 5 and gzip.decompress(raw + response.raw.read(decode_content=False)) == TABLE * 20
+    wire = response.raw._fp  # the body as a socket file gives it: what has arrived, or all that was asked for
+    first, second = wire.read1(1000), wire.read(10)
+    assert len(first) == 5 and len(second) == 10
+    rest = response.raw.read(decode_content=False)
+    assert gzip.decompress(first + second + rest) == TABLE * 20
 
 
 def test_the_adapter_checks_its_faults():
@@ -1331,7 +1275,10 @@ def test_decompression_in_steps_gives_the_body_whatever_the_reads(step):
     assert _decoded("deflate", raw.compress(body) + raw.flush(), step) == body
     assert _decoded("gzip, deflate", zlib.compress(gzip.compress(body)), step) == body
     assert _decoded("identity", body, step) == body
-    assert _decoded("compress", body, step) == body  # not accepted: passed through as it came
+    assert _decoded("gzip, identity", member, step) == body
+    for refused in ("compress", "br", "gzip, gzip, gzip"):  # not accepted, or more layers than two
+        with pytest.raises(http_module._Unaccepted):
+            _decoded(refused, body, step)
 
 
 @pytest.mark.parametrize("encoding, body", [
@@ -1372,7 +1319,7 @@ def test_a_body_that_passes_the_ceiling_in_its_last_step_is_too_large():
             transport.close()
 
 
-def test_the_log_filter_rewrites_bytes_and_drops_a_record_it_cannot_read(monkeypatch):
+def test_the_log_filter_redacts_the_printed_text_and_drops_a_record_it_cannot_read(monkeypatch):
     from cendat.engine.credential import Redactor
     from cendat.engine.http import _KeyFilter
 
@@ -1381,7 +1328,8 @@ def test_the_log_filter_rewrites_bytes_and_drops_a_record_it_cannot_read(monkeyp
     log_filter = _KeyFilter(redactor)
     record = logging.LogRecord(REQUEST_LOGGER, logging.DEBUG, __file__, 1, "%s %s %d", (TEST_KEY.encode(), b"plain", 3), None)
     assert log_filter.filter(record)
-    assert record.args[1] == b"plain" and record.args[2] == 3 and TEST_KEY.encode() not in record.args[0]
+    assert record.args == () and TEST_KEY not in record.msg and "b'plain' 3" in record.msg
+    assert record.getMessage() == record.msg
     record = logging.LogRecord(REQUEST_LOGGER, logging.DEBUG, __file__, 1, "%(a)s", ({"a": TEST_KEY},), None)
     assert log_filter.filter(record) and TEST_KEY not in record.getMessage()
     monkeypatch.setattr(redactor, "redact", lambda text: 1 / 0)
@@ -1454,16 +1402,23 @@ class NoDate:
         raise RuntimeError("no calendar")
 
 
-def test_a_retry_date_without_a_date_header_is_read_against_the_clock_or_the_system():
-    soon = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True)
-    for clock, low, high in ((VirtualClock(epoch=datetime(2027, 1, 1, tzinfo=timezone.utc)), 0.0, 0.0), (NoDate(), 30.0, 61.0)):
+def test_a_retry_date_without_a_date_header_is_read_against_the_clock_or_the_system(monkeypatch):
+    """Read against the transport's clock; against the system's time only for
+    a clock that cannot tell the date (here a fixed time, not today's)."""
+    import cendat.engine.replies as replies_module
+
+    base = datetime(2031, 3, 4, 5, 6, 7, tzinfo=timezone.utc)
+    soon = format_datetime(base + timedelta(seconds=60), usegmt=True)
+    monkeypatch.setattr(replies_module, "_system_now", lambda: base + timedelta(seconds=15))
+    for clock, wait in ((VirtualClock(epoch=base), 60.0), (VirtualClock(epoch=base.replace(tzinfo=None)), 60.0),
+                        (VirtualClock(epoch=base + timedelta(seconds=90)), 0.0), (NoDate(), 45.0)):
         adapter = FakeCensusAdapter(answering(503, [("Retry-After", soon)]))
         transport = HttpTransport(clock=clock, adapter=lambda origin, a=adapter: a)
         try:
             reply = transport.send(data(), ctx())
         finally:
             transport.close()
-        assert low <= reply.retry_after <= high, reply
+        assert reply.retry_after == wait, (clock, reply)
 
 
 def test_a_close_between_taking_the_session_and_sending_sends_nothing(monkeypatch):
@@ -1478,3 +1433,62 @@ def test_a_close_between_taking_the_session_and_sending_sends_nothing(monkeypatc
     reply = transport.send(data(), ctx())
     assert reply.failure.kind == "connection_error" and "closed" in reply.failure.reason
     assert adapter.seen() == ()
+
+
+# --------------------------------------------------------------------------
+# What the request carries, checked on the prepared request
+# --------------------------------------------------------------------------
+
+
+def test_no_netrc_lookup_is_ever_made(pair, monkeypatch):
+    looked = []
+
+    def lookup(*args, **kwargs):
+        looked.append(args)
+        raise AssertionError("a .netrc lookup was made")
+
+    monkeypatch.setattr(requests.utils, "get_netrc_auth", lookup)
+    monkeypatch.setattr(requests.sessions, "get_netrc_auth", lookup)
+    transport, adapter = pair
+    replies = [transport.send(r, ctx()) for r in requests_of_every_kind()]
+    assert looked == [] and replies[0].outcome == "table" and len(adapter.seen()) == len(replies)
+
+
+@pytest.mark.parametrize("header", ["Authorization", "Proxy-Authorization", "authorization"])
+def test_credentials_in_a_header_of_the_prepared_request_are_refused(pair, monkeypatch, header):
+    transport, adapter = pair
+    monkeypatch.setattr(HttpTransport, "_headers", staticmethod(lambda: {header: "Basic dXNlcjpwYXNz", "User-Agent": USER_AGENT}))
+    with pytest.raises(TransportPolicyError):
+        transport.send(data(), ctx())
+    assert adapter.seen() == ()
+
+
+def test_a_body_on_the_prepared_request_is_refused(pair, monkeypatch):
+    transport, adapter = pair
+    prepare_body = requests.models.PreparedRequest.prepare_body
+
+    def with_body(self, data, files, json=None):
+        prepare_body(self, data, files, json)
+        self.body = b"x=1"
+
+    monkeypatch.setattr(requests.models.PreparedRequest, "prepare_body", with_body)
+    with pytest.raises(TransportPolicyError):
+        transport.send(data(), ctx())
+    assert adapter.seen() == ()
+
+
+@pytest.mark.parametrize("headers, kind", [([("X-Echo", f"key={TEST_KEY}")], "credential_echo"),
+                                           ([("X-DataWebAPI-KeyError", "1")], "invalid_key")])
+def test_a_204_goes_through_the_decoder_like_any_reply(headers, kind):
+    transport, _ = http_transport(answering(204, headers, b""))
+    try:
+        reply = transport.send(data(), ctx())
+    finally:
+        transport.close()
+    assert reply.outcome != "empty" and reply.failure.kind == kind
+
+
+def test_the_user_agent_carries_the_installed_version():
+    from importlib import metadata
+
+    assert USER_AGENT == f"cendat/{metadata.version('cendat')}"

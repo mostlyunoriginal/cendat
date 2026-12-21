@@ -60,7 +60,8 @@ order; the first row that matches decides:
 6     any other 3xx (redirects are never followed)        ``final``, ``redirect``
 7     a batched request that is too long for the          ``too_long`` (subdivide, do not resend)
       service: HTTP 414, or over :data:`OVER_LONG_URL`
-      bytes and an HTML 400 or an HTTP 520
+      bytes and an HTTP 400 whose body is an HTML page,
+      or an HTTP 520 (whatever its body)
 8     HTTP 429, 500, 502, 503, 504, 520 to 524            ``retryable``, ``server_error``; the wait
                                                           the service asked for, capped
 9     HTTP 204 (no content, so no header)                 ``empty``
@@ -424,7 +425,10 @@ class SendFacts:
     refusal of a key, which repeats the key it refuses).
     ``url_bytes`` and ``batched`` (the request asks for more than one code
     at its level) decide whether a failure means the URL was too long.
-    ``retry_after`` is the wait the service asked for, in seconds.
+    ``retry_after`` is the wait the service asked for, in seconds
+    (:func:`cendat.engine.replies.retry_after` reads it from the
+    ``Retry-After`` header: digits with an optional decimal part, or an HTTP
+    date).
     """
 
     error: Optional[str] = None
@@ -496,7 +500,7 @@ def classify(facts: SendFacts) -> Classification:
     if 300 <= status < 400:
         return Classification(outcome="final", kind="redirect")
     if facts.batched and (
-        status == 414 or (facts.url_bytes > OVER_LONG_URL and (status == 520 or (status == 400 and facts.body != "error_text")))
+        status == 414 or (facts.url_bytes > OVER_LONG_URL and (status == 520 or (status == 400 and facts.body == "html")))
     ):
         return Classification(outcome="too_long", kind="server_error" if status == 520 else "http_error")
     if status in _RETRY_STATUSES:

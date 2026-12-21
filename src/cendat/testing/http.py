@@ -9,9 +9,13 @@ settings), hands the request to a service (a function from an
 :class:`~cendat.testing.fake_api.HttpRequest` to an
 :class:`~cendat.testing.fake_api.HttpResponse`, by default a
 :class:`~cendat.testing.fake_api.FakeCensusAPI`), and returns the answer as
-a real ``requests.Response`` whose raw body is a ``urllib3`` response read
-in chunks of ``chunk_size`` bytes, with a ``Content-Length``, optionally
-compressed (``encoding``: ``"gzip"`` or ``"deflate"``, with its
+a real ``requests.Response``, built as ``requests``' own adapter builds
+one (``HTTPAdapter.build_response``, so a ``Set-Cookie`` lands in the
+response's cookie jar as it does in real life), whose raw body is a
+``urllib3`` response over a body that behaves as a socket file does
+(``read(n)`` gives ``n`` bytes or all that is left; ``read1(n)`` gives what
+has arrived, at most ``chunk_size`` bytes), with a ``Content-Length``,
+optionally compressed (``encoding``: ``"gzip"`` or ``"deflate"``, with its
 ``Content-Encoding``), so the client's streaming read, its decompression
 and its ceiling on reply bytes run for real.
 
@@ -59,6 +63,7 @@ transport.
 from __future__ import annotations
 
 import gzip
+import http.client
 import io
 import socket
 import threading
@@ -137,8 +142,9 @@ class Seen:
 
 
 class _Body(io.RawIOBase):
-    """A response body as a connection gives it: at most ``chunk`` bytes per
-    read of a stated size (a read of everything gives everything); after
+    """A response body as a socket file gives it: ``read(n)`` gives ``n``
+    bytes or all that is left, as a buffered socket file waits for them;
+    ``read1(n)`` gives what has arrived, at most ``chunk`` bytes. After
     ``stop`` bytes, a timeout (``timeout``) or the end."""
 
     def __init__(self, data: bytes, chunk: int, *, stop: Optional[int] = None, timeout: bool = False) -> None:
@@ -152,22 +158,48 @@ class _Body(io.RawIOBase):
     def readable(self) -> bool:
         return True
 
-    def read(self, amt: int = -1) -> bytes:
+    def _take(self, amt: Optional[int], most: int) -> bytes:
         if self.closed:
             return b""
         if self._at >= self._stop:
             if self._timeout and self._stop < len(self._data):
                 raise socket.timeout("timed out")
             return b""
-        size = self._stop - self._at if amt is None or amt < 0 else min(amt, self._chunk)
-        out = self._data[self._at:min(self._stop, self._at + size)]
+        left = self._stop - self._at
+        size = min(most, left if amt is None or amt < 0 else min(amt, left))
+        out = self._data[self._at:self._at + size]
         self._at += len(out)
         return out
 
-    def readinto(self, b: Any) -> int:  # pragma: no cover - urllib3 calls read()
+    def read(self, amt: int = -1) -> bytes:
+        return self._take(amt, len(self._data))
+
+    def read1(self, amt: int = -1) -> bytes:
+        return self._take(amt, self._chunk)
+
+    def readinto(self, b: Any) -> int:  # pragma: no cover - urllib3 calls read() or read1()
         out = self.read(len(b))
         b[:len(out)] = out
         return len(out)
+
+
+class _Original:
+    """What ``urllib3`` keeps of the ``http.client`` response it wraps, as
+    ``requests`` reads it: the header message (its cookie extraction reads
+    ``Set-Cookie`` there), and whether the body is closed."""
+
+    def __init__(self, pairs: list, body: _Body) -> None:
+        self.msg = http.client.HTTPMessage()
+        for name, value in pairs:
+            self.msg[name] = value
+        self._body = body
+        self._method = "GET"
+
+    def isclosed(self) -> bool:
+        return self._body.closed
+
+    def close(self) -> None:
+        self._body.close()
 
 
 _EXPANDING: dict = {}
@@ -294,14 +326,16 @@ class FakeCensusAdapter(requests.adapters.BaseAdapter):
             wire = body
         pairs = [(n, v) for n, v in pairs if n.lower() != "content-length"] + [("Content-Length", str(len(wire)))]
         stop = fault.after if kind in ("read_timeout", "cut_short") else None
+        body = _Body(wire, self.chunk_size, stop=stop, timeout=kind == "read_timeout")
         raw = urllib3.HTTPResponse(
-            body=_Body(wire, self.chunk_size, stop=stop, timeout=kind == "read_timeout"),
+            body=body,
             headers=pairs,
             status=status,
             reason="",
             preload_content=False,
             decode_content=False,
             enforce_content_length=True,
+            original_response=_Original(pairs, body),
         )
         return requests.adapters.HTTPAdapter.build_response(self, request, raw)
 

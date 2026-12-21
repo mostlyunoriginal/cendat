@@ -160,6 +160,11 @@ def test_the_length_with_a_key_counts_exactly_what_the_key_adds_to_data_requests
         (SendFacts(status=400, body="html", batched=True, url_bytes=OVER_LONG_URL + 1), "too_long", "http_error"),
         (SendFacts(status=400, body="error_text", batched=True, url_bytes=OVER_LONG_URL + 1), "final", "error_object"),
         (SendFacts(status=400, body="html", batched=True, url_bytes=OVER_LONG_URL), "final", "unexpected_status"),
+        # a long batched request answered 400 with anything but an HTML page is not "too long"
+        (SendFacts(status=400, body="error_object", batched=True, url_bytes=OVER_LONG_URL + 1), "final", "unexpected_status"),
+        (SendFacts(status=400, body="other", batched=True, url_bytes=OVER_LONG_URL + 1), "final", "unexpected_status"),
+        (SendFacts(status=400, body="table", batched=True, url_bytes=OVER_LONG_URL + 1), "final", "unexpected_status"),
+        (SendFacts(status=400, batched=True, url_bytes=OVER_LONG_URL + 1), "final", "unexpected_status"),
         (SendFacts(status=520, batched=True, url_bytes=OVER_LONG_URL + 1), "too_long", "server_error"),
         (SendFacts(status=520, batched=True, url_bytes=100), "retryable", "server_error"),
         (SendFacts(status=429), "retryable", "server_error"),

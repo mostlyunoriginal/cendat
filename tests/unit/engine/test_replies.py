@@ -12,7 +12,7 @@ import pytest
 
 from cendat.contracts import Reply
 from cendat.engine import Credential
-from cendat.engine.replies import body_kind, decode_reply, header_value, is_invalid_key
+from cendat.engine.replies import body_kind, decode_reply, header_value, is_invalid_key, is_key_refusal
 from cendat.testing import TEST_KEY
 
 RECORDED = Path(__file__).resolve().parents[1] / "fixtures" / "recorded"
@@ -149,3 +149,84 @@ def test_no_input_makes_the_decoder_raise():
         reply = decode_reply(status=status, headers=headers, body=body, expects=rng.choice(["table", "document"]),
                              url_bytes=rng.randint(0, 5000), batched=rng.random() < 0.5)
         assert isinstance(reply, Reply)
+
+
+# The refused key, the URL too long and the wait asked for, as measured ---------------
+
+
+def test_the_key_error_header_is_the_refused_key_only_with_the_value_one():
+    table = b'[["NAME","state"],["Alabama","01"]]'
+    for value, outcome in (("1", "key_refused"), (" 1 ", "key_refused"), ("0", "table"), ("", "table"), ("yes", "table"),
+                           ("10", "table")):
+        reply = decode_reply(status=200, headers={"X-DataWebAPI-KeyError": value}, body=table, expects="table")
+        assert reply.outcome == outcome, value
+
+
+@pytest.mark.parametrize("location, refused", [
+    ("https://api.census.gov/data/invalid_key.html", True),
+    ("https://api.census.gov/data/missing_key.html", True),
+    ("/data/invalid_key.html", True),
+    ("https://api.census.gov/data/INVALID_KEY.html?x=1", True),
+    ("https://example.org/page?why=invalid_key", False),
+    ("https://example.org/page#missing_key.html", False),
+    ("https://example.org/invalid_key.html.evil/next", False),
+    ("https://example.org/data/not_invalid_key.html", False),
+    ("https://example.org/invalid_key", False),
+    ("https://[invalid_key.html", False),
+])
+def test_the_redirect_to_the_key_page_is_recognised_by_the_path_of_its_location(location, refused):
+    reply = decode_reply(status=302, headers={"Location": location}, body=b"", expects="table")
+    assert (reply.outcome == "key_refused") is refused, reply
+    assert is_key_refusal(302, {"Location": location}) is refused and not is_key_refusal(200, {"Location": location})
+    if not refused:
+        assert reply.failure.kind == "redirect"
+
+
+@pytest.mark.parametrize("status, body, too_long", [
+    (400, b"<html><body>Bad Request</body></html>", True),
+    (520, b"<html>origin error</html>", True),
+    (520, b"", True),
+    (414, b"", True),
+    (400, b'{"error": "unknown variable"}', False),
+    (400, b"error: unknown variable 'X'", False),
+    (400, b"", False),
+    (400, b"something else", False),
+])
+def test_too_long_is_what_the_classification_table_says(status, body, too_long):
+    reply = decode_reply(status=status, body=body, expects="table", url_bytes=7830, batched=True)
+    assert (reply.outcome == "too_long") is too_long, reply
+
+
+@pytest.mark.parametrize("text, wait", [
+    ("7", 7.0), (" 7 ", 7.0), ("1.5", 1.5), ("0", 0.0), ("120", 120.0), ("121", 120.0), ("9" * 310, 120.0),
+    ("1e2", None), ("1_1", None), ("-1", None), ("+5", None), ("nan", None), ("inf", None), ("1.", None), (".5", None),
+    ("0x10", None), ("５", None), ("", None), ("soon", None),
+])
+def test_retry_after_in_seconds_is_digits_with_an_optional_decimal_part(text, wait):
+    reply = decode_reply(status=503, headers={"Retry-After": text}, body=b"", expects="table")
+    assert reply.retry_after == wait, text
+
+
+def test_retry_after_as_a_date_is_read_against_the_date_header_or_the_time_given():
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    base = datetime(2031, 5, 6, 7, 8, 9, tzinfo=timezone.utc)
+    when = format_datetime(base + timedelta(seconds=45), usegmt=True)
+    dated = {"Retry-After": when, "Date": format_datetime(base, usegmt=True)}
+    assert decode_reply(status=503, headers=dated, body=b"").retry_after == 45.0
+    assert decode_reply(status=503, headers={"Retry-After": when}, body=b"", now=base).retry_after == 45.0
+    naive = base.replace(tzinfo=None)  # a time without a zone is read as UTC
+    assert decode_reply(status=503, headers={"Retry-After": when}, body=b"", now=naive).retry_after == 45.0
+    later = base + timedelta(seconds=100)
+    assert decode_reply(status=503, headers={"Retry-After": when}, body=b"", now=later).retry_after == 0.0
+    far = format_datetime(base + timedelta(days=3), usegmt=True)
+    assert decode_reply(status=429, headers={"Retry-After": far}, body=b"", now=base).retry_after == 120.0
+
+
+def test_retry_after_as_a_date_without_a_time_given_is_read_against_the_system_time():
+    """Dates no system time of this package's life can pass, or reach."""
+    far = "Fri, 31 Dec 9999 23:59:59 GMT"
+    past = "Mon, 01 Jan 1990 00:00:00 GMT"
+    assert decode_reply(status=503, headers={"Retry-After": far}, body=b"").retry_after == 120.0
+    assert decode_reply(status=503, headers={"Retry-After": past}, body=b"").retry_after == 0.0

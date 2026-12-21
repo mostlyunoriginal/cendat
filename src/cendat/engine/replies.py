@@ -32,12 +32,26 @@ A body that is ``other`` where a table or a document was expected is a
 ``malformed_reply`` (:func:`~cendat.contracts.transport.classify`).
 
 **The invalid-key answer** (:func:`is_invalid_key`): a redirect whose
-``Location`` names the API's missing-key or invalid-key page, a response
-with the API's key-error header (``x-datawebapi-keyerror``), or that page
-itself (an HTML page titled "Missing Key" or "Invalid Key"). The first two,
-the API's refusal (:func:`is_key_refusal`), are recognised before the reply
-is searched for a key, because the refusal repeats the key it refuses
-(:func:`decode_reply`).
+``Location`` has a path that ends in the API's missing-key or invalid-key
+page (``/missing_key.html``, ``/invalid_key.html``), a response with the
+API's key-error header set to ``1`` (``X-DataWebAPI-KeyError: 1``), or that
+page itself (an HTML page titled "Missing Key" or "Invalid Key"). The first
+two, the API's refusal (:func:`is_key_refusal`), are recognised before the
+reply is searched for a key, because the refusal repeats the key it refuses
+(:func:`decode_reply`). Measured against the live service on 2026-12-21:
+the refusal of an unknown key is HTTP 302 with ``X-DataWebAPI-KeyError: 1``
+and a ``Location`` whose path ends in ``/invalid_key.html``. A header with
+any other value, and a ``Location`` that only mentions a key page in its
+query, its fragment or another part of its path, are not the refusal.
+
+**The wait asked for** (:func:`retry_after`): ``Retry-After`` in seconds is
+digits with an optional decimal part (``7``, ``1.5``), nothing else; as an
+HTTP date it is the seconds from the response's ``Date`` (or, without one,
+from the time :func:`decode_reply` is given, or the system's) to that date,
+at least 0. Either way it is at most
+:data:`~cendat.contracts.transport.MAX_RETRY_WAIT`, a number too large to
+hold included. This is the one place a date becomes seconds: a transport
+gives :func:`decode_reply` its clock's time and nothing else.
 
 Failure reasons are newly written here; nothing of the body or the URL is
 repeated in them. This module is internal to engines.
@@ -45,23 +59,28 @@ repeated in them. This module is internal to engines.
 
 from __future__ import annotations
 
+import email.utils
 import json
 import math
 import re
 from collections.abc import Mapping
+from datetime import datetime, timezone
 from typing import Any, Iterable, Optional
+from urllib.parse import urlsplit
 
 from cendat.contracts import FailureInfo, Reply, ReplyTable
-from cendat.contracts.transport import SendFacts, classify
+from cendat.contracts.transport import MAX_RETRY_WAIT, SendFacts, classify
 
 from .credential import reply_echoes
 
 __all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "body_kind", "decode_reply", "header_value", "is_invalid_key", "is_key_refusal",
-           "reply_bytes"]
+           "reply_bytes", "retry_after"]
 
-#: The header the API sets on its answer to a missing or invalid key.
+#: The header the API sets, to ``1``, on its answer to a missing or invalid
+#: key.
 KEY_ERROR_HEADER = "x-datawebapi-keyerror"
-_KEY_PAGES = ("missing_key", "invalid_key")
+#: The last part of the path of the API's missing-key and invalid-key pages.
+_KEY_PAGES = ("missing_key.html", "invalid_key.html")
 _KEY_TITLE = re.compile(r"<title>\s*(missing|invalid)\s+key\s*</title>", re.IGNORECASE)
 #: How much of an HTML page is read to recognize the invalid-key page.
 _TITLE_WINDOW = 4096
@@ -217,19 +236,29 @@ def body_kind(body: bytes) -> tuple:
     return "other", parsed
 
 
+def _is_key_page(location: str) -> bool:
+    """Whether the path of a ``Location`` ends in the API's missing-key or
+    invalid-key page (any letter case; its query and fragment are not read)."""
+    try:
+        path = urlsplit(location.strip()).path
+    except ValueError:
+        return False
+    return path.rsplit("/", 1)[-1].lower() in _KEY_PAGES
+
+
 def is_key_refusal(status: Optional[int], headers: Any) -> bool:
     """Whether a response is the API's own refusal of a key, recognised by
-    its status and headers alone: the key-error header
-    (``x-datawebapi-keyerror``), or a redirect whose ``Location`` names the
-    API's missing-key or invalid-key page. ``headers`` as
-    :func:`decode_reply` takes them."""
+    its status and headers alone: the key-error header set to ``1``
+    (``X-DataWebAPI-KeyError: 1``), or a redirect whose ``Location`` has a
+    path that ends in the API's missing-key or invalid-key page. ``headers``
+    as :func:`decode_reply` takes them."""
     if not _is_pairs(headers):
         headers = _headers(headers)
-    if header_value(headers, KEY_ERROR_HEADER) is not None:
+    if (header_value(headers, KEY_ERROR_HEADER) or "").strip() == "1":
         return True
     if status is not None and 300 <= status < 400:
-        location = (header_value(headers, "location") or "").lower()
-        if any(page in location for page in _KEY_PAGES):
+        location = header_value(headers, "location")
+        if location is not None and _is_key_page(location):
             return True
     return False
 
@@ -247,15 +276,57 @@ def is_invalid_key(status: Optional[int], headers: Any, body: bytes) -> bool:
     return bool(text) and text.lstrip().startswith("<") and _KEY_TITLE.search(text) is not None
 
 
-def _retry_after(headers: Any) -> Optional[float]:
-    value = header_value(headers, "retry-after")
+_SECONDS = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+
+
+def _system_now() -> datetime:
+    """The system's time, in UTC: the time a date is read against when none
+    is given."""
+    return datetime.now(timezone.utc)
+
+
+def _utc(when: datetime) -> datetime:
+    """``when`` with a time zone: one without is read as UTC."""
+    return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+
+
+def _http_date(text: str) -> Optional[datetime]:
+    try:
+        when = email.utils.parsedate_to_datetime(text.strip())
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:  # pragma: no cover - older interpreters returned None
+        return None
+    return _utc(when)
+
+
+def retry_after(headers: Any, now: Optional[datetime] = None) -> Optional[float]:
+    """The wait, in seconds, a response's ``Retry-After`` asks for (see the
+    module docstring), or None when it has none that can be read. ``now``
+    is the time a date is read against when the response has no ``Date``
+    (the system's when None; read as UTC when it has no time zone).
+    ``headers`` as :func:`decode_reply` takes them. Never raises for what a
+    server sends."""
+    value = header_value(headers if _is_pairs(headers) else _headers(headers), "retry-after")
     if value is None:
         return None
-    try:
-        seconds = float(value.strip())
-    except ValueError:
+    text = value.strip()
+    if _SECONDS.fullmatch(text):
+        seconds = float(text)  # digits too many to hold are infinite: the longest wait
+    else:
+        when = _http_date(text)
+        if when is None:
+            return None
+        base = _http_date(header_value(headers, "date") or "")
+        if base is None:
+            base = _utc(now if isinstance(now, datetime) else _system_now())
+        try:
+            seconds = (when - base).total_seconds()
+        except OverflowError:  # pragma: no cover - two dates the interpreter holds are never that far apart
+            seconds = math.inf
+    if math.isnan(seconds):  # pragma: no cover - neither form can give it
         return None
-    return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    return min(MAX_RETRY_WAIT, max(0.0, seconds))
 
 
 _REASONS = {
@@ -290,6 +361,7 @@ def decode_reply(
     batched: bool = False,
     seconds: float = 0.0,
     error: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> Reply:
     """The :class:`~cendat.contracts.Reply` one send comes to.
 
@@ -300,7 +372,13 @@ def decode_reply(
     :class:`~cendat.contracts.transport.SendFacts` names them).
     ``expects`` is ``"table"`` or ``"document"``; ``credentials`` every
     credential to look for; ``url_bytes`` and ``batched`` describe the
-    request, for recognizing a URL that was too long.
+    request, for recognizing a URL that was too long. ``now`` is the time a
+    ``Retry-After`` date is read against when the response has no ``Date``
+    (:func:`retry_after`): a transport gives its clock's time; None is the
+    system's.
+
+    ``body`` may be a ``bytearray``: it is read, never copied or kept (a
+    transport hands over the one buffer it read the body into).
 
     **Never raises for what a server sends**: any status number, any
     headers and any body bytes give a :class:`~cendat.contracts.Reply`,
@@ -340,7 +418,6 @@ def decode_reply(
         raise TypeError("body is bytes")
     if error is None and (not isinstance(status, int) or isinstance(status, bool)):
         raise TypeError("status is the HTTP status, a whole number, unless error is set")
-    body = bytes(body)
     seconds = float(seconds) if isinstance(seconds, (int, float)) and math.isfinite(seconds) and seconds >= 0 else 0.0
     keys = tuple(credentials or ())
     if error is not None:
@@ -363,7 +440,7 @@ def decode_reply(
         echoed_key=echoed,
         url_bytes=url_bytes,
         batched=batched,
-        retry_after=_retry_after(pairs),
+        retry_after=retry_after(pairs, now),
     )
     verdict = classify(facts)
     common = {"bytes": len(body), "seconds": seconds}

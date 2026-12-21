@@ -281,7 +281,8 @@ class FakeTransport:
                 # A real transport stops reading at the ceiling.
                 error, body = "too_large", body[:ceiling]
         reply = decode_reply(status=status, headers=headers, body=body, expects=expects, credentials=context.credentials,
-                             url_bytes=len(full.encode("utf-8")), batched=batched, error=error)
+                             url_bytes=len(full.encode("utf-8")), batched=batched, error=error,
+                             now=self.clock.now() if callable(getattr(self.clock, "now", None)) else None)
         self.record_reply(index, reply)
         return reply
 
