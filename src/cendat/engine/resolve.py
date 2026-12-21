@@ -2,10 +2,10 @@
 
 :class:`_Context` is what one run (or planning call) has while it works:
 its metadata facts (:class:`~cendat.engine.metadata.QueryFacts`), its key,
-its cancel token and its events. It sends every request through the
-engine's transport with one retry budget per work item
-(:meth:`_Context.send`), checking each reply for a key the engine holds,
-and records each attempt. It resolves a query (:meth:`_Context.resolve`):
+its cancel token, its events and the account of its counted limits
+(:class:`~cendat.engine.budget.Account`). It sends every request through
+:mod:`cendat.engine.attempts` (:meth:`_Context.send`), checking each reply
+for a key the engine holds, and records each attempt. It resolves a query (:meth:`_Context.resolve`):
 one metadata request per product the query names, then each target's
 clauses merged by :func:`cendat.contracts.merge_scope`, its lookups sent
 through the transport; a listing the facts say cannot be made is answered
@@ -24,25 +24,22 @@ from cendat.contracts import (
     Attempt,
     AttemptFinished,
     FAILURE_KINDS,
-    FailureInfo,
     Issue,
     MetadataUnavailableError,
     Group,
     Plan,
-    PlanLimitError,
     PlanPolicy,
-    Reply,
     Request,
     Resolution,
     ResolutionListing,
     ResolvedQuery,
-    RetryScheduled,
     RunSettings,
 )
 from cendat.contracts.errors import clipped
-from cendat.contracts.transport import SendContext, SendTrace
 from cendat.contracts.scope_merge import merge_scope
 
+from . import attempts as A
+from . import budget as B
 from . import checks as C
 from . import credential as K
 from . import planner as P
@@ -50,27 +47,13 @@ from .credential import CancelToken, Credential
 from .run import redacted_plan
 from .metadata import IDENTIFIERS, QueryFacts
 from .work import (
-    SendDefect,
-    SentRequest,
     _Cancelled,
     _CancelledBeforePlan,
-    _Failure,
-    _Internal,
     _WorkState,
     _failure,
     _issue,
     _plain,
 )
-
-MAX_RETRY_WAIT = 120.0
-
-#: What an attempt comes to when its send passed the run's deadline
-#: (``RunSettings.deadline``, on the engine's clock) before it returned: a
-#: timeout, retried by the work's ordinary rules. The send lingers until it
-#: returns, and what it returns then is discarded.
-_PAST_DEADLINE = Reply(outcome="retryable", failure=FailureInfo(
-    kind="connection_error", retryable=True,
-    reason="No reply came within the send's deadline; the engine stopped waiting for it."))
 
 
 class _Resolution:
@@ -161,28 +144,19 @@ def _intents(query: Any) -> tuple:
     return intents_for(query)
 
 
-class _Call:
-    """One ``Transport.send``, made on the send's own thread: the engine's
-    observer (when there is one) is told what the send is for on that same
-    thread, just before it."""
-
-    __slots__ = ("transport", "request", "context", "observe", "what")
-
-    def __init__(self, transport: Any, request: Any, context: Any, observe: Any, what: tuple) -> None:
-        self.transport, self.request, self.context, self.observe, self.what = transport, request, context, observe, what
-
-    def __call__(self) -> Any:
-        if self.observe is not None:
-            self.observe(*self.what)
-        return self.transport.send(self.request, self.context)
-
-
 class _Context:
     """What one run (or planning call) sends, and how it records attempts."""
 
     def __init__(self, engine: Any, run_id: str, facts: QueryFacts, settings: RunSettings,
-                 credential: Optional[Credential], cancel: CancelToken, emitter: Any, *, observe: Any = None) -> None:
+                 credential: Optional[Credential], cancel: CancelToken, emitter: Any, *, observe: Any = None,
+                 account: Optional[B.Account] = None) -> None:
         self.engine = engine
+        #: The account of the run's counted limits: every send is counted
+        #: against ``attempts`` before it takes a place.
+        self.account = account if account is not None else B.Account.for_budgets(settings.budgets)
+        #: Set when the run executes its plan: from then on each send also
+        #: counts against the plan's ceiling (``planned_sends``).
+        self.executing = False
         self.run_id = run_id
         self.facts = facts
         #: Told, just before each send, what the send is for in the engine's
@@ -271,128 +245,17 @@ class _Context:
     def emitter_start(self) -> float:
         return self.clock.monotonic() - self.emitter.elapsed()
 
+    def send_quantities(self) -> dict:
+        """What one send is counted as in the run's account."""
+        return {"attempts": 1, B.PLANNED_SENDS: 1} if self.executing else {"attempts": 1}
+
     def send(self, ws: Optional[_WorkState], kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None,
-             request: Any = None, check: Any = None) -> tuple:
-        """Attempt a request through the engine's transport until it gives
-        an answer, fails for good or runs out of retries:
-        ``("ok", value, started)``, ``("failed", failure, started)`` or
-        ``("toolong", failure, started)``, where a failure is a
-        :class:`_Failure` or a :class:`~cendat.engine.checks.ReplyProblem`.
-        Raises ``_Cancelled`` at a checkpoint, and ``_Internal`` when the
-        transport raises :class:`~cendat.engine.work.SendDefect`.
-
-        Every reply body that arrives is counted here, once
-        (:attr:`received_bytes`), whatever its kind and outcome, and a failed
-        attempt records its reply's bytes (None when no body arrived); an attempt that succeeds is
-        recorded by the caller, with the same reply's bytes.
-
-        ``check`` (when given) is applied to an answer (a ``table``,
-        ``document`` or ``empty`` :class:`~cendat.contracts.Reply`): it
-        returns what the caller gets in place of the reply, or a
-        :class:`~cendat.engine.checks.ReplyProblem`. A retryable problem (a
-        reply that is not a well-formed table) is sent again within the same
-        budget, like a timeout; any other problem fails the work at once and
-        is returned as the failure. Without ``check`` the caller gets the
-        reply."""
-        budget = 1 + self.settings.retries
-        transport = self.engine._transport
-        trace_kind = "metadata" if ws is None else ws.work.kind
-        n = 0
-        while True:
-            n += 1
-            self.checkpoint()
-            attempt_no = len(ws.attempts) + 1 if ws is not None else n
-            name = f"cendat-send-{self.run_id}-{'metadata' if ws is None else ws.work.id}-{attempt_no}"
-            # A place under the engine's limit is a send on its register,
-            # taken before Transport.send is entered and held until it returns.
-            activity = self.engine._take_place(name, self.run_id, self.cancel)
-            try:
-                self.checkpoint()
-                started = self.clock.monotonic()
-                if ws is not None:
-                    self.engine._log(
-                        SentRequest(self.run_id, ws.work.id, ws.work.kind, target, path, codes,
-                                    tuple(request.get) if request is not None else (), tuple(ws.work.partitions))
-                    )
-                context = SendContext(
-                    credential=self.credential,
-                    timeout=self.settings.timeout,
-                    deadline=self.settings.deadline,
-                    max_reply_bytes=self.settings.budgets.reply_bytes,
-                    cancel=self.cancel,
-                    held=self.keys,
-                    trace=SendTrace(run=self.run_id, work=None if ws is None else ws.work.id, attempt=attempt_no,
-                                    kind=trace_kind),
-                )
-            except BaseException:
-                activity.end()  # never sent
-                raise
-            call = _Call(transport, request, context, self.observe, (kind, target, path, codes, chunk))
-            try:
-                verdict, value = self.engine._carry(activity, call, self.cancel, started + self.settings.deadline,
-                                                    self.credential)
-            except RuntimeError as exc:  # its thread could not be started: nothing was sent
-                raise _Internal(str(exc)) from None
-            if verdict == "raised":
-                if isinstance(value, SendDefect):
-                    raise _Internal(str(value)) from None
-                raise value
-            if verdict == "cancelled":
-                # The run stops now; the send lingers on the register, holding
-                # its place, until it returns. No reply reached the run: no
-                # bytes.
-                self.attempt(ws, "cancelled", started=started)
-                raise _Cancelled()
-            # Past its deadline the send is given up on as a timeout (it
-            # lingers until it returns); otherwise the reply is the run's.
-            reply = value if verdict == "reply" else _PAST_DEADLINE
-            # Every reply body is counted once, here, as it arrives: used,
-            # failed or refused (by a check here, or a budget later).
-            self.received_bytes += reply.bytes
-            # What a failed attempt records: its reply's bytes, None when no
-            # body arrived.
-            nbytes = reply.bytes or None
-            if reply.outcome == "retryable":
-                failure = _Failure.of(reply)
-                last = n >= budget
-                delay = None
-                if not last:
-                    delay = min(MAX_RETRY_WAIT, reply.retry_after if reply.retry_after is not None else float(2 ** (n - 1)))
-                self.attempt(ws, "retryable", status=reply.status, kind=failure.kind, nbytes=nbytes, started=started,
-                             wait=delay)
-                if last:
-                    return "failed", failure, started
-                if ws is not None:
-                    self.emit(RetryScheduled, work_id=ws.work.id, attempt=n, delay=delay, reason=failure.kind)
-                if self.clock.sleep(delay, self.cancel):
-                    raise _Cancelled()
-                continue
-            if reply.outcome in ("final", "key_refused"):
-                failure = _Failure.of(reply)
-                self.attempt(ws, "refused" if reply.outcome == "key_refused" else "fatal", status=reply.status,
-                             kind=failure.kind, nbytes=nbytes, started=started)
-                return "failed", failure, started
-            if reply.outcome == "too_long":
-                failure = _Failure.of(reply)
-                self.attempt(ws, "fatal", status=reply.status, kind=failure.kind, nbytes=nbytes, started=started)
-                return "toolong", failure, started
-            if check is None:
-                return "ok", reply, started
-            value = check(reply)
-            if not isinstance(value, C.ReplyProblem):
-                return "ok", value, started
-            if not value.retryable:
-                self.attempt(ws, "fatal", status=reply.status, kind=value.kind, nbytes=nbytes, started=started)
-                return "failed", value, started
-            last = n >= budget
-            delay = None if last else min(MAX_RETRY_WAIT, float(2 ** (n - 1)))
-            self.attempt(ws, "retryable", status=reply.status, kind=value.kind, nbytes=nbytes, started=started, wait=delay)
-            if last:
-                return "failed", value, started
-            if ws is not None:
-                self.emit(RetryScheduled, work_id=ws.work.id, attempt=n, delay=delay, reason=value.kind)
-            if self.clock.sleep(delay, self.cancel):
-                raise _Cancelled()
+             request: Any = None, check: Any = None, url_budget: Optional[int] = None) -> tuple:
+        """Attempt a request until it gives an answer, fails for good, runs
+        out of retries or meets a limit (:func:`cendat.engine.attempts.send`):
+        ``("ok", value, started)``, ``("failed", failure, started)``,
+        ``("toolong", failure, started)`` or ``("limit", refused, started)``."""
+        return A.send(self, ws, kind, target, path, codes, chunk, request=request, check=check, url_budget=url_budget)
 
     # -- resolving -----------------------------------------------------------
 
@@ -414,6 +277,8 @@ class _Context:
                 status, outcome, _ = self.send(None, "metadata", target, (), None, request=request)
             except _Cancelled:
                 raise _CancelledBeforePlan(False, []) from None
+            if status == "limit":
+                raise B.plan_refusal(outcome, what="Reading metadata")
             if status != "ok":
                 raise MetadataUnavailableError(
                     _issue("metadata.unavailable", f"Metadata of {clipped(product)} could not be read.", retryable=outcome.retryable,
@@ -469,8 +334,9 @@ class _Context:
                 listings.append(ResolutionListing(target=intent.target, level=call.level, path=call.path, outcome=call.outcome,
                                                   found=call.found, work=ws.work.id))
             partitions.extend(merged.partitions)
-        if len(partitions) > budget:
-            raise PlanLimitError(_issue("plan.too_large", f"The query needs more than {budget:,} partitions."))
+        refused = self.account.fits({"partitions": len(partitions)})
+        if refused is not None:
+            raise B.plan_refusal(refused, what="The query")
         resolved = ResolvedQuery(
             query=query, catalog_generation=self.engine.catalog.generation, capability_version=self.engine._metadata.capability_version,
             intents=intents, columns=tuple(tuple(c.name for c in cols) for cols in facts.columns), partitions=tuple(partitions),
@@ -509,6 +375,10 @@ class _Context:
             ws.state = "cancelled"
             ws.failure = _failure(ws, "cancelled", "The run was cancelled during this lookup.", redact=self.redact)
             return ws
+        if status == "limit":
+            # A listing that cannot be made fails resolving: what it would
+            # have found decides the ledger.
+            raise B.plan_refusal(outcome, what="Listing a level")
         if status != "ok":
             ws.state = "failed"
             if outcome.kind == "credential_echo":
@@ -547,6 +417,7 @@ class _Context:
             data=[p.id for p in resolution.partitions if p.state == "resolved"],
             geometry=geometry,
             lookups_sent=sum(len(w.attempts) for w in resolution.lookups),
+            resolve_sends=self.account.used("attempts"),
         ))
 
     def _redacted_plan(self, plan: Plan) -> Plan:

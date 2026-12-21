@@ -69,7 +69,7 @@ class SentRequest:
 class _WorkState:
     """A work item while its run goes on."""
 
-    __slots__ = ("work", "state", "attempts", "rows", "children", "failure", "target", "found", "run")
+    __slots__ = ("work", "state", "attempts", "rows", "children", "failure", "target", "found", "run", "limit")
 
     def __init__(self, work: Work, target: int, run: Optional[str] = None) -> None:
         self.work = work
@@ -81,6 +81,8 @@ class _WorkState:
         self.children: list = []
         self.failure: Optional[FailureRecord] = None
         self.found: tuple = ()
+        #: The limit that stopped it, when it ended ``limit_exceeded``.
+        self.limit: Optional[str] = None
 
     @property
     def finished(self) -> bool:
@@ -153,7 +155,7 @@ def _stage(kind: str) -> str:
 
 
 def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = None, retryable: bool = False,
-             redact: Any = None, cause: Optional[str] = None) -> FailureRecord:
+             redact: Any = None, cause: Optional[str] = None, limit: Optional[str] = None) -> FailureRecord:
     """The failure of a work item; every text in it redacted with ``redact``
     (:func:`_redacted`)."""
     w = ws.work
@@ -178,6 +180,7 @@ def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = 
         attempts=len(ws.attempts),
         retryable=retryable,
         cause=cause if cause != kind else None,
+        limit=limit,
     )
     return record if redact is None else _redacted(record, redact)
 
@@ -194,7 +197,8 @@ def _redacted(record: Any, redact: Any) -> Any:
             return Issue(code=record.code, message="A detail of this remark held the API key and was removed.")
         if isinstance(record, FailureRecord):
             return FailureRecord(stage=record.stage, kind=record.kind, reason="A detail of this failure held the API key and was removed.",
-                                 work_id=record.work_id, attempts=record.attempts, retryable=record.retryable)
+                                 work_id=record.work_id, attempts=record.attempts, retryable=record.retryable,
+                                 limit=record.limit)
         raise
 
 

@@ -53,6 +53,11 @@ FAILURE_KEYS = (
 )
 #: Why the engine added a column the user did not ask for.
 ADDED_FOR = ("geometry",)
+#: The limits a failure (``FailureRecord.limit``) or a ``WorkFinished``
+#: event may name: the settings of ``Budgets``, the allowance of expansion
+#: of a planned item, and the ceiling on sends a plan states.
+LIMIT_NAMES = ("partitions", "work", "attempts", "rows", "features", "reply_bytes", "bytes_in_flight", "retained_bytes",
+               "expansion", "planned_sends")
 
 
 def _require(condition: bool, message: str) -> None:
@@ -474,6 +479,14 @@ class FailureRecord(Mapping):
     target_index: Optional[int] = None
     #: The ledger partitions it bears on, where it has them.
     partition_ids: tuple = ()
+    #: For work a limit stopped (``limit_exceeded``), the limit's name: a
+    #: setting of ``Budgets`` (``attempts``, ``partitions``, ``work``,
+    #: ``rows``, ``features``, ``reply_bytes``, ``bytes_in_flight``,
+    #: ``retained_bytes``), ``expansion`` (the allowance of work a planned
+    #: item may add at run time) or ``planned_sends`` (the ceiling on sends
+    #: its plan states); None otherwise. An attribute only, like
+    #: ``target_index``.
+    limit: Optional[str] = None
 
     def __post_init__(self) -> None:
         _require(self.target_index is None or (_is_int(self.target_index) and self.target_index >= 0),
@@ -505,6 +518,8 @@ class FailureRecord(Mapping):
         _require(_is_int(self.attempts) and self.attempts >= 0, "FailureRecord.attempts is a non-negative int")
         _require(isinstance(self.retryable, bool), "FailureRecord.retryable is a bool")
         _require(self.cause is None or self.cause in FAILURE_KINDS, "FailureRecord.cause is a failure kind or None")
+        _require(self.limit is None or (isinstance(self.limit, str) and self.limit in LIMIT_NAMES),
+                 "FailureRecord.limit is the name of a limit or None")
         object.__setattr__(self, "params", params)
         _fits_record(self, [self.reason, self.url or "", *(x for p in params for x in p)], "FailureRecord")
 
@@ -549,6 +564,7 @@ class FailureRecord(Mapping):
             **({"cause": self.cause} if self.cause is not None else {}),  # written only when set
             **({"target_index": self.target_index} if self.target_index is not None else {}),
             **({"partition_ids": list(self.partition_ids)} if self.partition_ids else {}),
+            **({"limit": self.limit} if self.limit is not None else {}),  # written only when set
         }
 
     @classmethod
@@ -643,12 +659,13 @@ COLUMN_FIELDS = (
     "index", "name", "occurrence", "role", "label", "concept", "group",
     "declared_type", "effective_type", "attribute_of", "value_labels",
 )  # fmt: skip
-#: The fields a failure document must have (``cause``, ``target_index`` and
-#: ``partition_ids`` are written only when set, so they may be left out).
+#: The fields a failure document must have (``cause``, ``target_index``,
+#: ``partition_ids`` and ``limit`` are written only when set, so they may be
+#: left out).
 FAILURE_FIELDS = (
     "stage", "kind", "reason", "url", "params", "status", "product", "level", "work_id", "attempts", "retryable",
 )  # fmt: skip
-FAILURE_OPTIONAL_FIELDS = ("cause", "target_index", "partition_ids")
+FAILURE_OPTIONAL_FIELDS = ("cause", "target_index", "partition_ids", "limit")
 
 
 def _read_pairs(r: Any, value: Any, path: tuple) -> Any:
@@ -719,6 +736,7 @@ def read_failure(r: Any, value: Any, path: tuple) -> Any:
         cause=r.text(o.get("cause"), path + ("cause",), nullable=True),
         target_index=r.integer(o.get("target_index"), path + ("target_index",), nullable=True),
         partition_ids=r.array(o.get("partition_ids", []), path + ("partition_ids",), r.text),
+        limit=r.text(o.get("limit"), path + ("limit",), nullable=True),
     )
 
 

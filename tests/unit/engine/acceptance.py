@@ -89,6 +89,12 @@ from cendat.contracts import (
     ALL,
     Clause,
     Group,
+    LevelRef,
+    Options,
+    ProductRef,
+    Query,
+    Target,
+    Variables,
     AttemptFinished,
     CendatError,
     EventsDropped,
@@ -611,9 +617,24 @@ def _pattern_has(pattern, place) -> bool:
 def partition_has(partition, place) -> bool:
     """Whether a place lies in a partition's extent: its own pattern, less
     what was carved out of it."""
+    return _in_extent(_extent(partition, len(place)), place)
+
+
+def _extent(partition, width: int) -> tuple:
+    """A partition's extent for places of ``width`` codes, made once: the
+    patterns that name a whole place (looked up as a set), the others, and
+    what was carved out."""
     values = tuple(code for _, code in partition.path)
     bases = [values + (ALL,)] if partition.codes is ALL else [values + (c,) for c in partition.codes]
-    return any(_pattern_has(b, place) for b in bases) and not any(_pattern_has(e, place) for e in partition.excluding)
+    whole = frozenset(b for b in bases if len(b) == width and ALL not in b)
+    rest = tuple(b for b in bases if not (len(b) == width and ALL not in b))
+    return whole, rest, tuple(partition.excluding)
+
+
+def _in_extent(extent, place) -> bool:
+    whole, rest, excluding = extent
+    return ((place in whole or any(_pattern_has(b, place) for b in rest))
+            and not any(_pattern_has(e, place) for e in excluding))
 
 
 def leaves(result, te) -> list:
@@ -628,8 +649,10 @@ def leaf_map(result, te) -> dict:
     own = leaves(result, te)
     out = {}
     unplanned = result.plan_digest is None
+    width = len(te.hierarchy)
+    extents = [(pc, _extent(pc.partition, width)) for pc in own]
     for place in te.universe:
-        hits = [pc for pc in own if partition_has(pc.partition, place)]
+        hits = [pc for pc, extent in extents if _in_extent(extent, place)]
         if unplanned:
             if place in te.places:
                 expect(hits and all(pc.data == "unresolved" for pc in hits), "coverage",
@@ -1876,6 +1899,44 @@ def exercise_budget_reached(h, tmp_path) -> None:
                         withheld={0: places(te, state="44") | places(te, state="72")})
     expect({f["kind"] for f in first.failures} == {"limit_exceeded"}, "missing", "the failure of a budget")
     recover(s, first, ex, tmp_path / "budget")
+
+
+#: The most codes one request may list: the service answers a longer list
+#: from its first 999 codes only, the rest dropped without a sign.
+MOST_CODES = 1000
+
+
+def exercise_long_lists_of_codes(h, tmp_path) -> None:
+    """1,200 codes named under one path, at the default URL budget and at
+    the largest one: no request lists more than 1,000 codes, the result is
+    complete with no code recovered on its own, and the run makes exactly
+    the sends its plan states (the preview, those it made to resolve it)."""
+    s = Session(h)
+    product = ProductRef(dataset="test/large", vintage=2023)
+    tracts = sorted(p[2] for p in h.places(product, "tract") if p[:2] == ("06", "001"))[:1200]
+    expect(len(tracts) == 1200, "setup", f"the world holds {len(tracts)} tracts under one county, not 1,200")
+    level = LevelRef(name="tract", sumlev="140", requires=("state", "county"))
+    measures = tuple(v for v in h.variables(product) if v.endswith("_001E"))[:2]
+    query = Query(targets=(Target(product=product, level=level, measures=Variables(names=measures)),),
+                  scope=(Clause(where={"state": "06", "county": "001", "tract": tracts}),), options=Options(names=True))
+    h.add_case("long_list", query)
+    for budget in (None, 7000):
+        settings = RunSettings() if budget is None else RunSettings(plan=PlanPolicy(url_budget=budget))
+        mark = len(h.sends())
+        plan = h.engine.plan(query, settings=settings)
+        resolving = h.sends()[mark:]
+        expect(len(resolving) == plan.summary().resolve_sends, "plan",
+               f"the preview made {len(resolving)} sends and says {plan.summary().resolve_sends}")
+        tracked = s.start(plan, settings=settings)
+        result = s.finish(tracked)
+        check_result(result, h.expected("long_list"), final=True)
+        lists = [x for x in tracked.sends if x.kind == "data"]
+        longest = max(len(x.codes) for x in lists)
+        expect(longest <= MOST_CODES, "requests", f"a request lists {longest:,} codes")
+        expect(not any(n.code == "scope.code_recovered" for n in result.notices), "confirmation",
+               "codes were left out of a long list and recovered one by one")
+        expect(len(tracked.sends) == plan.estimates.requests_exact, "plan",
+               f"{len(tracked.sends)} sends against the {plan.estimates.requests_exact} the plan states")
 
 
 # --------------------------------------------------------------------------

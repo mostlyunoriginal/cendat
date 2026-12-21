@@ -54,6 +54,8 @@ a wildcard parent the level does not let stay open       400 ``error: wildcard n
 a parent left out that the level does not let stay open  400 ``error: ambiguous geography``          measured against the live service, 2026-12-19 (block
                                                                                                      groups)
 a code the world does not hold, in a list                dropped; a repeated code gives one row      measured against the live service, 2026-12-19
+a list of more than :data:`MAX_LISTED` (1,000) codes,    answered HTTP 200 from its first 999 codes  measured against the live service, 2026-12-21
+in ``for`` or in ``in``                                  only, the rest dropped without a sign
 a request matching nothing                               HTTP 204, no body                           measured against the live service, 2026-12-19 and
                                                                                                      2026-12-20
 columns                                                  the ``get`` items in order, then the        measured against the live service, 2026-12-19;
@@ -64,8 +66,10 @@ row order                                                the service's own: here
                                                          requests (two chunks of columns) differ     their rows differently is assumed)
 a microdata place                                        as many identical rows as it holds          measured against the live service, 2026-12-19 (the
                                                                                                      counts assumed)
-a URL longer than ``max_url_bytes`` (default             HTTP 400, an HTML page                      measured against the live service, 2026-12-19: 4,594
-:data:`MAX_URL_BYTES`, 8,192)                                                                        bytes answered, 9,094 refused; the limit assumed
+a URL longer than ``max_url_bytes`` (default             HTTP 520 with a 7,339-byte HTML page        measured against the live service, 2026-12-21 (key
+:data:`MAX_URL_BYTES`, 7,498: the largest measured as    (``long_url_status``: 400 gives the 435-    included): 7,498 bytes accepted, 7,830 refused with
+accepted)                                                byte HTML 400 page, 414 a bare HTTP 414)    HTTP 520 and a 7,339-byte HTML page, once with HTTP
+                                                                                                     400 and a 435-byte HTML page for the same URL
 metadata shapes (``data.json``, ``geography.json``,      as recorded                                 recorded ``api_data_json_dada9df17c.json`` and the
 ``variables.json``, ``groups.json``,                                                                 ``*_geography_json_*``, ``*_variables_json_*`` and
 ``groups/{NAME}.json``)                                                                              ``*_groups_json_*`` files
@@ -118,6 +122,8 @@ __all__ = [
     "HttpRequest",
     "HttpResponse",
     "MAX_GET",
+    "MAX_LISTED",
+    "LONG_URL_STATUSES",
     "MAX_URL_BYTES",
     "Received",
     "TIGER_HOST",
@@ -130,9 +136,18 @@ TIGER_HOST = "tigerweb.geo.census.gov"
 TIGER_ROOT = "/arcgis/rest/services/TIGERweb"
 #: The most items a ``get`` may hold.
 MAX_GET = 50
-#: By default, above this many bytes a URL is refused with the service's
-#: HTML 400 page (assumed; see the module docstring).
-MAX_URL_BYTES = 8192
+#: The most codes a list in ``for`` or ``in`` is answered for whole: a
+#: longer list is answered from its first ``MAX_LISTED - 1`` codes only, the
+#: rest dropped without a sign (measured against the live service).
+MAX_LISTED = 1000
+#: By default, above this many bytes (the key included) a URL is refused:
+#: the largest URL measured as accepted by the live service, 7,498 bytes
+#: (one of 7,830 was refused; see the module docstring).
+MAX_URL_BYTES = 7498
+#: How an over-long URL is refused (``long_url_status``): the measured HTTP
+#: 520 with its HTML page by default; the HTML 400 page it once gave; or a
+#: bare HTTP 414.
+LONG_URL_STATUSES = (520, 400, 414)
 #: By default, the most features one TIGERweb page returns: the
 #: ``maxRecordCount`` the boundary services report.
 TIGER_MAX_RECORDS = 100_000
@@ -149,6 +164,14 @@ _NOT_FOUND_PAGE = (
 _NOT_FOUND_PAGE = _NOT_FOUND_PAGE + b" " * max(0, 427 - len(_NOT_FOUND_PAGE))
 _LONG_URL_PAGE = (b"<html><head><title>400 Bad Request</title></head><body><h1>Bad Request</h1>"
                   b"<p>The request line is too long.</p></body></html>")
+_LONG_URL_PAGE = _LONG_URL_PAGE + b" " * max(0, 435 - len(_LONG_URL_PAGE))
+_ORIGIN_ERROR_PAGE = (b"<!DOCTYPE html><html><head><title>520: Web server is returning an unknown error</title></head>"
+                      b"<body><h1>Web server is returning an unknown error</h1><p>Error code 520</p></body></html>")
+_ORIGIN_ERROR_PAGE = _ORIGIN_ERROR_PAGE + b" " * max(0, 7339 - len(_ORIGIN_ERROR_PAGE))
+#: The refusal of an over-long URL, by status.
+_LONG_URL_REFUSALS = {
+    520: (("Content-Type", "text/html; charset=UTF-8"),), 400: (("Content-Type", "text/html"),), 414: (),
+}
 
 
 @dataclass(frozen=True)
@@ -251,6 +274,15 @@ def _without_key(url: str) -> str:
     return url.split("?", 1)[0] + "?" + "&".join(pieces)
 
 
+def _answered_codes(name: str, codes: Any) -> tuple:
+    """``(name, codes)`` as the service answers them: a list of more than
+    :data:`MAX_LISTED` codes is cut to its first ``MAX_LISTED - 1``, in the
+    order the request gives them."""
+    if codes is not ALL and len(codes) > MAX_LISTED:
+        codes = codes[:MAX_LISTED - 1]
+    return name, codes
+
+
 def _split_predicate(text: str) -> Optional[tuple]:
     name, sep, codes = text.rpartition(":")
     if not sep or not name or not codes:
@@ -272,10 +304,16 @@ class FakeCensusAPI:
     :class:`HttpRequest` with an :class:`HttpResponse`; it holds no state
     and is safe from any thread. ``accepted_keys`` are the keys the service
     knows (text); a data request with any other key is refused as the live
-    service refuses an unknown key. By default (None) every key is known."""
+    service refuses an unknown key. By default (None) every key is known.
+    A URL longer than ``max_url_bytes`` is refused with
+    ``long_url_status`` (one of :data:`LONG_URL_STATUSES`)."""
 
     def __init__(self, world: World, *, row_order: str = "server", max_url_bytes: int = MAX_URL_BYTES,
-                 max_records: int = TIGER_MAX_RECORDS, order_seed: int = 0, accepted_keys: Any = None) -> None:
+                 max_records: int = TIGER_MAX_RECORDS, order_seed: int = 0, accepted_keys: Any = None,
+                 long_url_status: int = 520) -> None:
+        if long_url_status not in LONG_URL_STATUSES:
+            raise ValueError(f"long_url_status is one of {LONG_URL_STATUSES}")
+        self.long_url_status = long_url_status
         if accepted_keys is not None and (isinstance(accepted_keys, str) or not all(isinstance(k, str) for k in accepted_keys)):
             raise ValueError("accepted_keys is a collection of keys as text, or None")
         self.accepted_keys = None if accepted_keys is None else frozenset(accepted_keys)
@@ -394,7 +432,9 @@ class FakeCensusAPI:
         if not isinstance(request, HttpRequest):
             raise TypeError("the fake API answers an HttpRequest")
         if len(request.url.encode("utf-8")) > self.max_url_bytes:
-            return HttpResponse(400, (("Content-Type", "text/html"),), _LONG_URL_PAGE)
+            status = self.long_url_status
+            body = {520: _ORIGIN_ERROR_PAGE, 400: _LONG_URL_PAGE, 414: b""}[status]
+            return HttpResponse(status, _LONG_URL_REFUSALS[status], body)
         if request.method != "GET":
             return HttpResponse(405, (), b"")
         parts = urlsplit(request.url)
@@ -449,7 +489,7 @@ class FakeCensusAPI:
         predicate = _split_predicate(values.get("for", ""))
         if predicate is None:
             return _error_text(400, "missing 'for' parameter")
-        level, codes = predicate
+        level, codes = _answered_codes(predicate[0], predicate[1])
         if level not in world.levels_of(product):
             return _error_text(400, "unknown/unsupported geography hierarchy")
         # The level's record is the one statement of its rules: which
@@ -462,7 +502,7 @@ class FakeCensusAPI:
                 parsed = _split_predicate(item)
                 if parsed is None or parsed[0] not in parents or parsed[0] in given:
                     return _error_text(400, "unknown/unsupported geography hierarchy")
-                given[parsed[0]] = parsed[1]
+                given[parsed[0]] = _answered_codes(*parsed)[1]
         wildcards = record.wildcard
         loose = omitted = False
         for name in parents:

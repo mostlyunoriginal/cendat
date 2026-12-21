@@ -10,7 +10,8 @@ request that cannot fit the URL budget even with one code is refused with
 ``plan.request_too_long``.
 
 Each partition's explicit codes are batched under its path, as many to a
-request as the URL budget allows (one per request where the target's
+request as the URL budget allows and never more than
+:data:`MAX_CODES_IN_REQUEST` (one per request where the target's
 product is not qualified for batching); before execution the partition is split
 into one leaf per batch (:func:`cendat.engine.ledger.split_for_batches`), so
 every data item serves exactly one leaf and asks for exactly its pattern. A
@@ -48,6 +49,12 @@ from cendat.contracts.planning import GeometryCapability, PlanningInputs, Target
 from cendat.contracts.transport import encoded_length
 
 GEOMETRY_SERVICE = "TIGERweb"
+
+#: The most codes one request lists, whatever the URL budget. Measured
+#: against the live service on 2026-12-21: a list of more than 1,000 codes,
+#: in ``for=`` or in ``in=``, is answered HTTP 200 from its first 999 codes
+#: only, the rest dropped without a sign.
+MAX_CODES_IN_REQUEST = 1000
 
 
 def default_capability(target: Target) -> GeometryCapability:
@@ -128,8 +135,9 @@ def batches(target: Target, partition: Partition, get: Sequence[str], url_budget
             batch_codes: bool = True) -> list:
     """The partition's codes in request batches: sorted, split greedily so
     that every URL, with a key of ``key_length`` characters, stays within
-    ``url_budget``; one code to a batch when ``batch_codes`` is false. A
-    wildcard is one batch. A request that cannot fit even with one code is
+    ``url_budget`` and no batch holds more than :data:`MAX_CODES_IN_REQUEST`
+    codes; one code to a batch when ``batch_codes`` is false. A wildcard is
+    one batch. A request that cannot fit even with one code is
     ``PlanLimitError`` (``plan.request_too_long``)."""
     def fits(codes: Any) -> bool:
         return url_length(data_request(target, partition.path, codes, get), key_length) <= url_budget
@@ -142,7 +150,7 @@ def batches(target: Target, partition: Partition, get: Sequence[str], url_budget
     current: list = []
     for code in sorted(partition.codes):
         trial = current + [code]
-        if (batch_codes or not current) and fits(tuple(trial)):
+        if (batch_codes or not current) and len(trial) <= MAX_CODES_IN_REQUEST and fits(tuple(trial)):
             current = trial
             continue
         if not current:
@@ -155,15 +163,27 @@ def batches(target: Target, partition: Partition, get: Sequence[str], url_budget
     return out
 
 
-def expansions(partition: Partition) -> tuple:
-    """What a data request for the partition may add at run time, with the
-    limit: the codes it asks for, plus eight."""
+def expansions(partition: Partition, per_request: int = 1) -> tuple:
+    """What the data of the partition may add at run time, and its one
+    allowance, in work items admitted (shared by every kind it names and by
+    everything descended from the planned item): room for the codes it asks
+    for plus eight, each asked for again as ``per_request`` work items (one
+    request, or every chunk of columns and their join)."""
     if partition.codes is not ALL and len(partition.codes) > 1:
-        n = len(partition.codes) + 8
+        n = (len(partition.codes) + 8) * per_request
         return (Expansion(kind="confirm", limit=n), Expansion(kind="subdivide", limit=n))
     if partition.codes is ALL and partition.asserted:
-        return (Expansion(kind="confirm", limit=len(partition.asserted) + 8),)
+        return (Expansion(kind="confirm", limit=(len(partition.asserted) + 8) * per_request),)
     return ()
+
+
+def allowance(work: Work, kind: Optional[str] = None) -> int:
+    """A planned item's one allowance of expansion, in work items: the
+    largest limit it names (0 when it names none, or does not name
+    ``kind``)."""
+    if kind is not None and all(x.kind != kind for x in work.may_expand):
+        return 0
+    return max((x.limit for x in work.may_expand), default=0)
 
 
 def chunk_columns(target: Target, columns: Sequence[str], max_columns: int, key: Optional[Sequence[str]] = None) -> list:
@@ -200,7 +220,7 @@ def data_work(next_id: int, partition: Partition, target: Target, columns: Seque
                 parent=parent,
                 request=data_request(target, partition.path, partition.codes, get),
                 expects=expects_all,
-                may_expand=expansions(partition) if kind == "data" else (),
+                may_expand=expansions(partition, 1) if kind == "data" else (),
             )
         ]
     out = []
@@ -223,7 +243,7 @@ def data_work(next_id: int, partition: Partition, target: Target, columns: Seque
             parent=parent,
             depends_on=tuple(w.id for w in out),
             expects=expects_all,
-            may_expand=expansions(partition),
+            may_expand=expansions(partition, len(chunks) + 1),
         )
     )
     return out
@@ -278,6 +298,7 @@ def make_plan(
     data: Sequence[str],
     geometry: Sequence[str] = (),
     lookups_sent: int = 0,
+    resolve_sends: int = 0,
     warnings: tuple = (),
     geometry_codes: Optional[dict] = None,
     inputs: Optional[PlanningInputs] = None,
@@ -332,8 +353,12 @@ def make_plan(
     warnings = tuple(warnings) + unsupported_geometry(query, intents, inputs, warned)
     if added:
         partitions = L.ledger_order(tuple(partitions) + tuple(added))
+    # One first send for every planned item that sends; and the most that
+    # expansion may add: every item's one allowance, in work items admitted
+    # (each sends at most once before its resends), so the sum bounds the
+    # first sends it can make.
     exact = sum(1 for w in work if w.request is not None)
-    extra = sum(max((x.limit for x in w.may_expand), default=0) for w in work)
+    extra = sum(allowance(w) for w in work)
     return Plan(
         query=query,
         query_digest=query.digest(),
@@ -347,6 +372,7 @@ def make_plan(
         warnings=warnings,
         estimates=PlanEstimates(requests_exact=exact, requests_estimated=exact + extra),
         lookups_sent=lookups_sent,
+        resolve_sends=resolve_sends,
     )
 
 

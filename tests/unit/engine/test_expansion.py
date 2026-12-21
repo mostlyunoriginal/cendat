@@ -1,0 +1,303 @@
+"""Expansion is made whole or not at all.
+
+What a run adds (the split of a batch whose reply left codes out, with a
+confirmation for each; the division of a leaf whose request is too long) is
+planned completely and reserved in one step: partitions, work, and the
+allowance of the planned item it descends from. If any does not fit,
+nothing is created and the item ends ``limit_exceeded`` naming the limit.
+A leaf whose request is too long is divided whole: each half is asked for
+again with every column the leaf owes, so the result equals the healthy one
+cell for cell, whichever chunk of columns met the refusal."""
+
+import pytest
+
+from cendat.contracts import Budgets, Clause, Options, Query, RunSettings
+from cendat.engine import execute as execute_module
+from cendat.testing import ReferenceHarness
+from cendat.testing.harness import Fault
+from cendat.testing.world import ACS5_2023, COUNTY, SERIES, _target
+
+WAIT = 60
+COUNTIES = ["001", "003", "005", "007"]
+
+
+@pytest.fixture
+def h():
+    harness = ReferenceHarness()
+    yield harness
+    harness.close()
+
+
+@pytest.fixture
+def accounts(monkeypatch):
+    made = []
+    try:
+        from cendat.engine import budget as B
+    except ImportError:  # an engine without the account: nothing to record
+        return made
+    real = B.Account.for_budgets.__func__
+
+    def recording(cls, budgets):
+        account = real(cls, budgets)
+        made.append(account)
+        return account
+
+    monkeypatch.setattr(B.Account, "for_budgets", classmethod(recording))
+    return made
+
+
+def wide_query(counties=COUNTIES, measures=SERIES[:60]):
+    """Sixty measures of named counties of state 44: two chunks of columns
+    and their join for each leaf."""
+    return Query(targets=(_target(ACS5_2023, COUNTY, measures),), scope=(Clause(where={"state": "44", "county": counties}),),
+                 options=Options(names=True, geoids=True))
+
+
+def cells(result):
+    s = result.sets[0]
+    names = [c.name for c in s.columns]
+    return sorted((tuple(zip(names, row)) for row in s.page(0, s.n_rows).rows), key=repr)
+
+
+def healthy(h, query):
+    result = h.engine.start(query).result(timeout=WAIT)
+    try:
+        assert result.complete
+        return cells(result)
+    finally:
+        result.close()
+
+
+def single_query():
+    return Query(targets=(_target(ACS5_2023, COUNTY),), scope=(Clause(where={"state": "10", "county": ["001", "003", "999"]}),),
+                 options=Options(names=True, geoids=True))
+
+
+# --------------------------------------------------------------------------
+# Splitting a batch
+# --------------------------------------------------------------------------
+
+
+def test_a_partition_limit_of_three_with_two_codes_missing_from_a_batch_makes_nothing(h, accounts):
+    query = single_query()  # county 999 does not exist
+    h.inject(Fault("data", "withhold", path={"state": "10"}, withhold=("003",), times=1))
+    result = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=3))).result(timeout=WAIT)
+    try:
+        # The split would make a holder and two children: five partitions.
+        assert len(result.coverage.partitions) == 1 and not result.complete and result[0].n_rows == 0
+        (record,) = [r for r in result.coverage.work if r.work.kind == "data"]
+        assert record.state == "limit_exceeded" and record.children == () and "budgets.partitions" in record.failure.reason
+        assert [n.path for n in result.notices if n.code == "plan.too_large"] == [("budgets", "partitions")]
+        assert all(a.outstanding() == {} for a in accounts)
+    finally:
+        result.close()
+
+
+def test_codes_left_out_of_joined_chunks_are_kept_for_inspection_when_their_split_does_not_fit(h):
+    query = wide_query(["001", "003", "999"])
+    plan = h.engine.plan(query)
+    result = h.engine.start(plan, settings=RunSettings(budgets=Budgets(work=len(plan.work)))).result(timeout=WAIT)
+    try:
+        (join,) = [r for r in result.coverage.work if r.work.kind == "join"]
+        assert join.state == "limit_exceeded" and "budgets.work" in join.failure.reason
+        assert result[0].n_rows == 0 and len(result.sets[0].fragments) == 2  # the chunks, never rows of the result
+        assert len(result.coverage.partitions) == len(plan.partitions)
+    finally:
+        result.close()
+
+
+# --------------------------------------------------------------------------
+# Dividing a leaf whose request is too long
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("chunk", [0, 1], ids=["first-chunk", "second-chunk"])
+def test_a_request_too_long_for_the_service_divides_the_leaf_whole(h, chunk):
+    query = wide_query()
+    want = healthy(h, query)
+    measure = SERIES[0] if chunk == 0 else SERIES[55]
+    h.inject(Fault("data", "too_long", columns=(measure,), times=1))
+    mark = len(h.sends())
+    result = h.engine.start(query).result(timeout=WAIT)
+    try:
+        assert result.complete and cells(result) == want
+        leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
+        assert len(leaves) == 2 and all(len(pc.partition.codes) == 2 for pc in leaves)
+        # Each half asked for again whole: two chunks and a join.
+        assert [r.work.kind for r in result.coverage.work if r.work.parent is not None] == ["data", "data", "join"] * 2
+        retired = [r for r in result.coverage.work if r.work.parent is None and r.state == "not_attempted"]
+        assert {r.work.kind for r in retired} <= {"data", "join"} and "join" in {r.work.kind for r in retired}
+        assert result.failures == ()
+        data = [x for x in h.sends()[mark:] if x.kind == "data"]
+        assert len(data) == (5 if chunk == 0 else 6)
+    finally:
+        result.close()
+
+
+@pytest.mark.parametrize("chunk", [0, 1], ids=["first-chunk", "second-chunk"])
+def test_a_leaf_too_long_with_no_room_to_divide_ends_limit_exceeded_and_nothing_is_half_made(h, accounts, chunk):
+    query = wide_query()
+    plan = h.engine.plan(query)
+    measure = SERIES[0] if chunk == 0 else SERIES[55]
+    h.inject(Fault("data", "too_long", columns=(measure,), times=1))
+    result = h.engine.start(plan, settings=RunSettings(budgets=Budgets(work=len(plan.work)))).result(timeout=WAIT)
+    try:
+        assert not result.complete and result[0].n_rows == 0
+        assert len(result.coverage.partitions) == len(plan.partitions)
+        assert sorted(r.work.id for r in result.coverage.work if r.run == result.run_id) == sorted(w.id for w in plan.work)
+        limited = [r for r in result.coverage.work if r.state == "limit_exceeded"]
+        assert len(limited) == 1 and "budgets.work" in limited[0].failure.reason
+        # The chunk that did arrive is kept for inspection only.
+        assert len(result.sets[0].fragments) == 1
+        assert all(a.outstanding() == {} for a in accounts)
+    finally:
+        result.close()
+
+
+# --------------------------------------------------------------------------
+# One allowance for everything descended from a planned item
+# --------------------------------------------------------------------------
+
+
+def test_a_planned_items_allowance_counts_the_work_it_admitted(h, accounts):
+    from cendat.engine import budget as B
+
+    query = wide_query()
+    plan = h.engine.plan(query)
+    (join,) = [w for w in plan.work if w.kind == "join"]
+    h.inject(Fault("data", "too_long", columns=(SERIES[0],), times=1))
+    accounts.clear()
+    result = h.engine.start(plan).result(timeout=WAIT)
+    try:
+        (account,) = accounts
+        added = [r for r in result.coverage.work if r.work.parent is not None]
+        assert account.used((B.EXPANSION, join.id)) == len(added) == 6
+        assert account.limit((B.EXPANSION, join.id)) == (len(COUNTIES) + 8) * 3
+        assert account.used("work") == len(plan.work) + 6 and account.used("partitions") == len(plan.partitions) + 2
+    finally:
+        result.close()
+
+
+def test_a_refused_expansion_takes_nothing_from_the_allowance(h, accounts):
+    from cendat.engine import budget as B
+
+    query = wide_query()
+    plan = h.engine.plan(query)
+    (join,) = [w for w in plan.work if w.kind == "join"]
+    h.inject(Fault("data", "too_long", columns=(SERIES[0],), times=1))
+    accounts.clear()
+    result = h.engine.start(plan, settings=RunSettings(budgets=Budgets(work=len(plan.work) + 5))).result(timeout=WAIT)
+    try:
+        (account,) = accounts
+        assert account.used((B.EXPANSION, join.id)) == 0 and account.used("work") == len(plan.work)
+        assert account.outstanding() == {}
+    finally:
+        result.close()
+
+
+def test_an_allowance_too_small_for_the_whole_expansion_makes_none_of_it(h, monkeypatch):
+    query = wide_query()
+    plan = h.engine.plan(query)
+    h.inject(Fault("data", "too_long", columns=(SERIES[0],), times=1))
+    # Room for five work items: the division needs six.
+    monkeypatch.setattr(execute_module.P, "allowance", lambda work, kind=None: 5 if work.may_expand else 0)
+    result = h.engine.start(plan).result(timeout=WAIT)
+    try:
+        assert len(result.coverage.partitions) == len(plan.partitions) and not result.complete
+        (limited,) = [r for r in result.coverage.work if r.state == "limit_exceeded"]
+        assert "allowance" in limited.failure.reason
+        assert [n.value for n in result.notices if n.code == "plan.too_large"] == ["expansion"]
+    finally:
+        result.close()
+
+
+# --------------------------------------------------------------------------
+# The work that decides a leaf covers every column it owes
+# --------------------------------------------------------------------------
+
+
+def test_a_leaf_decided_by_work_without_a_column_it_owes_is_a_failure_not_nulls(h, monkeypatch):
+    """A confirmation that asks for fewer columns than its leaf owes (as a
+    division that copied one chunk's request into its halves would) and is
+    checked against those fewer columns: its rows must not settle the
+    leaf with nulls in place of the column it lacks."""
+    query = Query(targets=(_target(ACS5_2023, COUNTY, ("B01001_001E", "B01001_002E")),),
+                  scope=(Clause(where={"state": "10", "county": ["001", "003"]}),), options=Options(names=True))
+    real = execute_module._Execution._confirmations
+
+    def short(self, w, target, t, children):
+        items = real(self, w, target, t, children)
+        cut = []
+        for item in items:
+            get = tuple(n for n in item.request.get if n != "B01001_002E")
+            columns = tuple(n for n in item.expects.columns if n != "B01001_002E")
+            cut.append(execute_module.replace(item, request=execute_module.replace(item.request, get=get),
+                                              expects=execute_module.replace(item.expects, columns=columns)))
+        return cut
+
+    monkeypatch.setattr(execute_module._Execution, "_confirmations", short)
+    h.inject(Fault("data", "withhold", path={"state": "10"}, withhold=("003",), times=1))
+    result = h.engine.start(query).result(timeout=WAIT)
+    try:
+        assert not result.complete
+        (failed,) = [r for r in result.coverage.work if r.state == "failed"]
+        assert failed.work.kind == "confirm" and failed.failure.kind == "schema_mismatch"
+        s = result.sets[0]
+        column = [c.name for c in s.columns].index("B01001_002E")
+        assert all(row[column] is not None for row in s.page(0, s.n_rows).rows)
+    finally:
+        result.close()
+
+
+# --------------------------------------------------------------------------
+# Boundaries after a leaf is divided
+# --------------------------------------------------------------------------
+
+
+def boundaries(result):
+    """Each row's boundary, by the row's cells, and what the coverage says
+    of boundaries."""
+    s = result.sets[0]
+    names = [c.name for c in s.columns]
+    out = []
+    rows = s.page(0, s.n_rows).rows
+    for row in range(s.n_rows):
+        cells_ = tuple(zip(names, rows[row]))
+        feature = s.geometry.feature(s.geoid(row))
+        out.append((cells_, None if feature is None else feature.geojson))
+    leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
+    summary = result.coverage.summary()
+    return (sorted(out, key=repr), sorted(pc.geometry for pc in leaves), sum(pc.rows_without_geometry for pc in leaves),
+            summary.rows_without_geometry, s.geometry.n_features, s.geometry.unmatched_rows)
+
+
+@pytest.mark.parametrize("shape", ["chunked-first", "chunked-second", "one-request"])
+def test_a_divided_leaf_ends_with_the_boundary_of_every_row_it_holds(h, shape):
+    measures = SERIES[:60] if shape.startswith("chunked") else ("B01001_001E",)
+    query = Query(targets=(_target(ACS5_2023, COUNTY, measures),), scope=(Clause(where={"state": "44", "county": COUNTIES}),),
+                  options=Options(names=True, geometry=True))
+    first = h.engine.start(query).result(timeout=WAIT)
+    try:
+        assert first.complete
+        want = boundaries(first)
+    finally:
+        first.close()
+    if shape == "one-request":
+        h.inject(Fault("data", "too_long", path={"state": "44"}, times=1))
+    else:
+        h.inject(Fault("data", "too_long", columns=(SERIES[0] if shape == "chunked-first" else SERIES[55],), times=1))
+    result = h.engine.start(query).result(timeout=WAIT)
+    try:
+        assert len([pc for pc in result.coverage.partitions if pc.is_leaf]) == 2  # the leaf was divided
+        got = boundaries(result)
+        # Every row with the boundary the healthy run gave it; one leaf
+        # there, two here, each with every boundary.
+        assert got[0] == want[0] and got[2:] == want[2:] and result.complete and result.failures == ()
+        assert want[1] == ["answered"] and got[1] == ["answered", "answered"] and got[2] == got[3] == 0
+        # The boundary work is the planned one, for the parent's codes: its
+        # features, keyed by GEO_ID, cover the rows of both halves.
+        (page,) = [r for r in result.coverage.work if r.work.kind == "geometry_page"]
+        divided = next(pc for pc in result.coverage.partitions if not pc.is_leaf)
+        assert page.work.partitions == (divided.id,) and page.state == "answered"
+    finally:
+        result.close()

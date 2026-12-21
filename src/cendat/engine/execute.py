@@ -4,9 +4,19 @@ engines.
 :class:`_Execution` does the work in plan order, one request at a time:
 data and confirmation tables settle into stored rows (a batch missing some
 codes is split and each missing code confirmed on its own; an asserted
-code or pattern missing from a wildcard reply is carved out; an over-long
-batch is subdivided), column chunks are joined (:func:`_join_rows`), and
-boundaries are fetched and reconciled after the data. It then assembles
+code or pattern missing from a wildcard reply is carved out; a leaf whose
+request is too long is divided), column chunks are joined
+(:func:`_join_rows`), and boundaries are fetched and reconciled after the
+data.
+
+Every counted limit is decided by the run's account
+(:class:`cendat.engine.budget.Account`). Expansion is made whole or not at
+all: what a leaf's split or division adds (its partitions and every item of
+work, joins included) is planned completely, then reserved in one step
+(partitions, work, and the allowance of the planned item it descends from);
+if anything does not fit, nothing is created, the item ends
+``limit_exceeded`` naming the limit, and chunks that arrived for the leaf
+are kept for inspection only. It then assembles
 the result (:meth:`_Execution.assemble`): the coverage is built only by
 :func:`cendat.engine.ledger.derive_coverage` and checked against what the
 query owes and against the rows held before it is published. Assembly
@@ -47,11 +57,14 @@ from cendat.contracts import (
     partition_id,
     work_id,
 )
+from contextlib import nullcontext
+
 from cendat.contracts.errors import quoted, shown_text
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES, failure_records
 from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
 from cendat.contracts.ledger_rules import outermost
 
+from . import budget as B
 from . import checks as C
 from . import ledger as L
 from . import planner as P
@@ -66,7 +79,6 @@ from .store import (
     open_segment_problems,
     retained_of,
 )
-from .replies import reply_bytes
 from .resolve import _evidence
 from .work import _Cancelled, _Internal, _WorkState, _failure, _issue, _redacted
 
@@ -202,14 +214,21 @@ class _Execution:
         self.retained = retained_of(s for v in self.segments.values() for s in v)
         self.failures = 0
         self.done = 0
-        self.expanded_from: dict = {}
         self.join_of: dict = {}
-        self.sends = 0
+        #: The run's account of its counted limits (shared with resolving).
+        self.account = driver.ctx.account
+        #: The limits that stopped work in this run, each named once in a
+        #: notice.
+        self.limits_reached: set = set()
         #: Unfinished work that may add work: whether the progress is an
         #: estimate, kept as a running count.
         self.expandable = 0
         self.next_work = 1 + max([int(r.work.id[1:]) for r in self.prior] + [int(w.id[1:]) for w in (plan.work if plan else ())] + [0])
         if plan is not None:
+            # What the run holds before it decides anything: the rows and
+            # boundaries a retry carries from its parent.
+            self.account.preload({"rows": self.rows_total})
+            self.account.preload({("features", t): len(held) for t, held in self.features.items()})
             for w in plan.work:
                 ws = self._add(w)
                 (self.geometry_queue if w.kind.startswith("geometry") else self.queue).append(ws)
@@ -220,7 +239,7 @@ class _Execution:
     def bytes_total(self) -> int:
         """Bytes of every reply body this run received, of every kind
         (metadata and lookups while resolving included) and outcome, counted
-        once as each arrived (:meth:`_Context.send`). Rows the engine makes
+        once as each arrived (:func:`cendat.engine.attempts.attempt`). Rows the engine makes
         itself (a join) are not replies, and are not counted."""
         return self.ctx.received_bytes if self.ctx is not None else 0
 
@@ -265,7 +284,9 @@ class _Execution:
                    rows=self.rows_total, bytes=self.bytes_total, failures=self.failures)
 
     def _end(self, ws: _WorkState, state: str, *, kind: Optional[str] = None, reason: str = "", rows: Optional[int] = None,
-             retryable: bool = False, cause: Optional[str] = None) -> None:
+             retryable: bool = False, cause: Optional[str] = None, retired: bool = False) -> None:
+        """End a work item. ``retired``: work made unnecessary by the
+        division of its leaf (it is ``not_attempted``, not a failure)."""
         if ws.state is None and ws.work.may_expand:
             self.expandable -= 1
         ws.state = state
@@ -273,10 +294,13 @@ class _Execution:
             ws.rows = rows
         if state in UNRESOLVED_WORK_STATES:
             ws.failure = _failure(ws, kind or state, reason or f"The work ended {state}.", retryable=retryable,
-                                  redact=self.ctx.redact, cause=cause if cause in FAILURE_KINDS else None)
-            self.failures += 1
+                                  redact=self.ctx.redact, cause=cause if cause in FAILURE_KINDS else None,
+                                  limit=ws.limit if state == "limit_exceeded" else None)
+            if not retired:
+                self.failures += 1
         self.done += 1
-        self._emit(WorkFinished, work_id=ws.work.id, state=state, rows=ws.rows)
+        self._emit(WorkFinished, work_id=ws.work.id, state=state, rows=ws.rows,
+                   limit=ws.limit if state == "limit_exceeded" else None)
         self._progress()
 
     def _notice(self, issue: Issue) -> None:
@@ -284,15 +308,72 @@ class _Execution:
         self.notices.append(issue)
         self._emit(Notice, issue=issue)
 
-    def _expansion_room(self, ws: _WorkState, kind: str, wanted: int) -> int:
-        root = ws.work.id
-        while self.states[root].work.parent is not None and self.states[root].work.parent in self.states:
-            root = self.states[root].work.parent
-        limit = next((x.limit for x in self.states[root].work.may_expand if x.kind == kind), 0)
-        used = self.expanded_from.get(root, 0)
-        allowed = max(0, min(wanted, limit - used))
-        self.expanded_from[root] = used + wanted
-        return allowed
+    def _limited(self, ws: _WorkState, refused: Any) -> None:
+        """End ``ws`` ``limit_exceeded``, its failure's reason naming the
+        limit (``refused``: a :class:`~cendat.engine.budget.Refused`, or a
+        limit's name), and name the limit once in a ``plan.too_large``
+        notice of the run (its ``path`` ``("budgets", name)`` for a setting,
+        its ``value`` the name), so an app can say which setting to raise."""
+        limit = refused if isinstance(refused, str) else refused.limit
+        ws.limit = limit
+        if B.is_setting(limit):
+            reason = f"The run's limit on {B.describe(limit)} (budgets.{limit}) was reached."
+        elif limit == B.EXPANSION:
+            reason = "The allowance of work added at run time for this planned item was reached."
+        else:
+            reason = f"The limit on {B.describe(limit)} was reached."
+        self._end(ws, "limit_exceeded", reason=reason)
+        if limit not in self.limits_reached:
+            self.limits_reached.add(limit)
+            value = getattr(self.settings.budgets, limit, None) if B.is_setting(limit) else None
+            self._notice(B.limit_issue(limit, value))
+
+    def _root(self, ws: _WorkState) -> str:
+        """The planned item whose allowance of expansion ``ws`` draws on:
+        up its expansion parents, and from a chunk of columns to its join
+        (the item that decides the leaf)."""
+        wid = ws.work.id
+        seen: set = set()
+        while wid not in seen:
+            seen.add(wid)
+            w = self.states[wid].work
+            if w.parent is not None and w.parent in self.states:
+                wid = w.parent
+                continue
+            join = self.join_of.get(wid)
+            if join is not None:
+                wid = join.work.id
+                continue
+            break
+        return wid
+
+    def _reserve_expansion(self, ws: _WorkState, kind: str, partitions: Sequence[Partition], items: Sequence[Work]) -> Any:
+        """Reserve a whole expansion in one step: its partitions, its work
+        and the allowance of the planned item it descends from (one
+        allowance, shared by everything descended from that item, counted
+        in work admitted). A :class:`~cendat.engine.budget.Reservation`,
+        or the :class:`~cendat.engine.budget.Refused` naming what did not
+        fit (nothing is reserved then)."""
+        root = self.states[self._root(ws)].work
+        allowance = (B.EXPANSION, root.id)
+        if self.account.limit(allowance) is None:
+            self.account.set_limit(allowance, P.allowance(root))
+        if not P.allowance(root, kind):
+            return B.Refused(allowance, len(items), 0)
+        return self.account.reserve({"partitions": len(partitions), "work": len(items), allowance: len(items)})
+
+    def _admit_expansion(self, ws: _WorkState, partitions: Sequence[Partition], items: Sequence[Work], reservation: Any) -> list:
+        """Create a reserved expansion: what was reserved is used, its
+        partitions join the ledger and its work is added, as ``ws``'s
+        children (``WorkAdded``). The caller ends ``ws`` and queues the new
+        work."""
+        reservation.commit()
+        self._add_partitions(partitions)
+        self.next_work = max(self.next_work, 1 + max(int(item.id[1:]) for item in items))
+        added = [self._add(item) for item in items]
+        ws.children = [c.work.id for c in added]
+        self._emit(WorkAdded, parent=ws.work.id, work=tuple(ws.children))
+        return added
 
     # -- the loop ------------------------------------------------------------
 
@@ -355,13 +436,6 @@ class _Execution:
             if not ws.finished:
                 self._end(ws, "not_attempted", reason="Not attempted: an internal error stopped the run.")
 
-    def _budget_work(self, ws: _WorkState) -> bool:
-        if self.sends >= self.settings.budgets.work:
-            self._end(ws, "limit_exceeded", reason="The run's budget of work items was reached.")
-            return False
-        self.sends += 1
-        return True
-
     def _do(self, ws: _WorkState) -> None:
         w = ws.work
         if w.kind == "join":
@@ -369,8 +443,6 @@ class _Execution:
             return
         if self.ctx.key_refused and w.request is not None and w.request.keyed:
             self._end(ws, "not_attempted", reason="Not attempted: the API refused the key.", cause="invalid_key")
-            return
-        if not self._budget_work(ws):
             return
         p = self.by_id[w.partitions[0]]
         join = self.join_of.get(w.id)
@@ -394,7 +466,10 @@ class _Execution:
             return list(checked.header), list(checked.rows), reply
 
         status, outcome, started = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request,
-                                                 check=check)
+                                                 check=check, url_budget=self.policy.url_budget)
+        if status == "limit":
+            self._limited(ws, outcome)
+            return
         if status == "failed":
             fkind = outcome.kind
             if fkind == "invalid_key":
@@ -404,7 +479,7 @@ class _Execution:
             self._end(ws, "failed", kind=fkind, reason=outcome.reason, retryable=outcome.retryable, cause=outcome.kind)
             return
         if status == "toolong":
-            self._subdivide(ws, p)
+            self._divide(ws, p)
             return
         header, rows, reply = outcome
         if not rows:
@@ -464,29 +539,56 @@ class _Execution:
             index[(h, seen[h])] = i
         return [index.get((c.name, c.occurrence)) for c in self.columns[target]]
 
-    def _store(self, pid: str, wid: str, target: int, header: Sequence[str], rows: list, nbytes: int) -> bool:
+    def _store(self, pid: str, wid: str, target: int, header: Sequence[str], rows: list, nbytes: Optional[int]) -> Optional[str]:
+        """Store ``rows`` for ``pid``: None, or the name of the limit that
+        refused them (nothing is stored then). ``nbytes`` is the size of the
+        reply they came in (None: rows the engine made itself, a join, which
+        are no reply); the rows are counted against ``rows`` in the
+        account."""
         budgets = self.settings.budgets
-        if nbytes > budgets.reply_bytes or nbytes > budgets.bytes_in_flight:
-            return False
-        if self.rows_total + len(rows) > budgets.rows:
-            return False
-        builder = self.builders.get(target)
-        if builder is None:
-            builder = self.builders[target] = SegmentBuilder(len(self.columns[target]))
-        before = builder.nbytes
-        piece = builder.append(rows, self._positions(target, header), partition=pid, work=wid,
-                               room=budgets.retained_bytes - self.retained + before)
-        if piece is None:
-            return False
+        if nbytes is not None:
+            if nbytes > budgets.reply_bytes:
+                return "reply_bytes"
+            if nbytes > budgets.bytes_in_flight:
+                return "bytes_in_flight"
+        counted = self.account.reserve({"rows": len(rows)})
+        if not counted:
+            return counted.limit
+        with counted:
+            builder = self.builders.get(target)
+            if builder is None:
+                builder = self.builders[target] = SegmentBuilder(len(self.columns[target]))
+            before = builder.nbytes
+            piece = builder.append(rows, self._positions(target, header), partition=pid, work=wid,
+                                   room=budgets.retained_bytes - self.retained + before)
+            if piece is None:
+                return "retained_bytes"
+            counted.commit()
         self.segments.setdefault(pid, []).append(piece)
         self.retained += builder.nbytes - before
         self.rows_total += len(rows)
-        return True
+        return None
 
-    def _settle_rows(self, ws: _WorkState, p: Partition, header: Sequence[str], rows: list, nbytes: int) -> None:
-        """Store rows for ``p`` (a reply or a join), splitting it first when
-        some codes it asked for did not come back."""
+    def _settle_rows(self, ws: _WorkState, p: Partition, header: Sequence[str], rows: list, nbytes: Optional[int],
+                     replies: Optional[list] = None) -> None:
+        """Store rows for ``p`` (a reply, or a join of ``replies``, the
+        chunks it joined), splitting it first when some codes it asked for
+        did not come back. The split is made whole or not at all
+        (:meth:`_reserve_expansion`); when it, or the rows, do not fit, the
+        item ends ``limit_exceeded`` and the chunks are kept for inspection
+        only."""
         w = ws.work
+        # The work that decides a leaf covers every column the leaf owes: a
+        # leaf decided by work without one is a failure of the leaf, never
+        # rows with nulls in its place.
+        lacking = [c.name for c in self.columns[p.target] if c.name not in header]
+        if lacking:
+            if replies:
+                self._keep_fragments(p, replies)
+            self._end(ws, "failed", kind="chunk_join_failed" if w.kind == "join" else "schema_mismatch",
+                      reason=f"The work deciding this partition does not hold every column it owes (without "
+                             f"{', '.join(shown_text(n) for n in sorted(lacking)[:5])}).")
+            return
         # The leaf's rows have arrived whole: chunks kept for inspection are
         # spent, whatever request brought them.
         self.fragments.pop(p.id, None)
@@ -499,7 +601,6 @@ class _Execution:
             # out belongs to other partitions, so those rows are not its own.
             excluded = PatternIndex((e, None) for e in p.excluding)
             rows = [r for r in rows if not excluded.any_superset(tuple(r[q] for q in positions))]
-            nbytes = reply_bytes(header, rows)
             if not rows:
                 self._end(ws, "empty", rows=0)
                 return
@@ -510,56 +611,73 @@ class _Execution:
             missing = [c for c in p.codes if c not in returned]
             if missing:
                 kids = L.split_explicit(p, [sorted(returned & set(p.codes))] + [[c] for c in missing])
-                holder, children = kids[0], [(kid, kid.codes) for kid in kids[1:]]
+                holder, children = kids[0], list(kids[1:])
         elif p.asserted:
             asserted = PatternIndex((a, None) for a in p.asserted)
             hit = {a for r in rows for a, _ in asserted.supersets(tuple(r[q] for q in positions))}
             whole = p.bases()[0]
             excluded = PatternIndex((e, None) for e in p.excluding)
-            lacking = [a for a in p.asserted
-                       if a != whole and is_prefix_pattern(a) and not excluded.any_superset(a) and a not in hit]
-            lacking = outermost(lacking)
-            if lacking:
-                kids = L.split_wildcard(p, lacking)
-                holder, children = kids[0], [(kid, kid.codes) for kid in kids[1:]]
-        if not self._store(holder.id, w.id, p.target, header, rows, nbytes):
-            self._end(ws, "limit_exceeded", reason="A budget of the run (rows, reply bytes or retained memory) was reached.")
-            return
-        if not children:
-            if w.kind == "confirm" and p.codes is not ALL:
-                self._notice(_issue("scope.code_recovered", f"Code {', '.join(shown_text(c) for c in p.codes)} was missing from a batched reply but returned rows when asked alone.",
-                                    field="within", value=",".join(p.codes)))
-            self._end(ws, "answered", rows=len(rows))
-            return
-        self._add_partitions([holder] + [c for c, _ in children])
-        room = self._expansion_room(ws, "confirm", len(children))
-        names = [c.name for c in self.columns[p.target]]
-        added = []
-        for i, (child, _codes) in enumerate(children):
+            lacking_asserted = [a for a in p.asserted
+                                if a != whole and is_prefix_pattern(a) and not excluded.any_superset(a) and a not in hit]
+            lacking_asserted = outermost(lacking_asserted)
+            if lacking_asserted:
+                kids = L.split_wildcard(p, lacking_asserted)
+                holder, children = kids[0], list(kids[1:])
+        reservation: Any = None
+        items: list = []
+        if children:
+            # The whole expansion first: each code left out is asked for
+            # again on its own (in chunks, with a join, when the leaf's
+            # columns are chunked).
+            items = self._confirmations(w, target, p.target, children)
+            reservation = self._reserve_expansion(ws, "confirm", [holder] + children, items)
+            if not reservation:
+                if replies:
+                    self._keep_fragments(p, replies)
+                self._limited(ws, reservation)
+                return
+        with reservation if reservation is not None else nullcontext():
+            refused = self._store(holder.id, w.id, p.target, header, rows, nbytes)
+            if refused is not None:
+                if replies:
+                    self._keep_fragments(p, replies)
+                self._limited(ws, refused)
+                return
+            if not children:
+                if w.kind == "confirm" and p.codes is not ALL:
+                    self._notice(_issue("scope.code_recovered", f"Code {', '.join(shown_text(c) for c in p.codes)} was missing from a batched reply but returned rows when asked alone.",
+                                        field="within", value=",".join(p.codes)))
+                self._end(ws, "answered", rows=len(rows))
+                return
+            added = self._admit_expansion(ws, [holder] + children, items, reservation)
+        ws.rows = len(rows)
+        self._end(ws, "expanded", rows=len(rows))
+        for cws in reversed(added):
+            self.queue.appendleft(cws)
+
+    def _confirmations(self, w: Work, target: Any, t: int, children: Sequence[Partition]) -> list:
+        """The work that asks for each child of a split again: one
+        confirmation, or every chunk of columns and their join. Numbered
+        from the next work id; nothing is added."""
+        names = [c.name for c in self.columns[t]]
+        n = self.next_work
+        items: list = []
+        for child in children:
             if len(P.chunk_columns(target, names, self.policy.max_columns)) == 1:
-                items = [Work(
-                    id=self._new_id(),
+                items.append(Work(
+                    id=work_id(n),
                     kind="confirm",
                     partitions=(child.id,),
                     parent=w.id,
                     request=P.data_request(target, child.path, child.codes, P.get_names(target, names)),
                     expects=replace(w.expects, path=child.path, codes=child.codes, asserted=(), columns=tuple(names)),
-                )]
+                ))
+                n += 1
             else:  # a code missing from joined chunks is asked for again, in chunks
-                items = P.data_work(self.next_work, child, target, names, self.policy.max_columns, parent=w.id)
-                self.next_work += len(items)
-            for item in items:
-                cws = self._add(item)
-                added.append(cws)
-                if i >= room:
-                    self._end(cws, "limit_exceeded", reason="The planned limit on work added at run time was reached.")
-        ws.children = [c.work.id for c in added]
-        ws.rows = len(rows)
-        self._emit(WorkAdded, parent=w.id, work=tuple(ws.children))
-        self._end(ws, "expanded", rows=len(rows))
-        for cws in reversed(added):
-            if not cws.finished:
-                self.queue.appendleft(cws)
+                more = P.data_work(n, child, target, names, self.policy.max_columns, parent=w.id)
+                items.extend(more)
+                n += len(more)
+        return items
 
     def _add_partitions(self, parts: Sequence[Partition]) -> None:
         for p in parts:
@@ -567,32 +685,51 @@ class _Execution:
                 self.partitions.append(p)
                 self.by_id[p.id] = p
 
-    def _subdivide(self, ws: _WorkState, p: Partition) -> None:
+    def _divide(self, ws: _WorkState, p: Partition) -> None:
+        """A request too long for the service (or, with the key in use, for
+        the URL budget): the leaf is divided. Its codes are halved into two
+        child partitions, each planned again as a new leaf with its whole
+        column set (one request, or every chunk and a join, by the planner's
+        own :func:`~cendat.engine.planner.data_work`); the leaf's join and
+        its other chunks, sent or not, are retired. The whole replacement is
+        reserved first; if it does not fit, nothing is made and the item
+        ends ``limit_exceeded``."""
         w = ws.work
         depth = p.id.count(".")
         if p.codes is ALL or len(p.codes) < 2 or depth >= MAX_SUBDIVIDE_DEPTH:
             self._end(ws, "failed", kind="http_error", reason="The request was too long and cannot be divided further.")
             return
+        target = self.query.targets[p.target]
+        names = [c.name for c in self.columns[p.target]]
         half = len(p.codes) // 2
         kids = L.split_explicit(p, [p.codes[:half], p.codes[half:]])
-        if self._expansion_room(ws, "subdivide", 2) < 2:
-            self._end(ws, "limit_exceeded", reason="The planned limit on work added at run time was reached.")
-            return
-        self._add_partitions(kids)
-        added = []
+        items: list = []
+        n = self.next_work
         for kid in kids:
-            cw = Work(
-                id=self._new_id(),
-                kind="data",
-                partitions=(kid.id,),
-                parent=w.id,
-                request=replace(w.request, for_=(w.request.for_[0], kid.codes)),
-                expects=replace(w.expects, codes=kid.codes, asserted=kid.asserted),
-            )
-            added.append(self._add(cw))
-        ws.children = [c.work.id for c in added]
-        self._emit(WorkAdded, parent=w.id, work=tuple(ws.children))
+            more = P.data_work(n, kid, target, names, self.policy.max_columns, parent=w.id)
+            items.extend(more)
+            n += len(more)
+        reservation = self._reserve_expansion(ws, "subdivide", kids, items)
+        if not reservation:
+            # The leaf stays as it is: its join (if any) finds this chunk
+            # unfinished and keeps what arrived for inspection.
+            self._limited(ws, reservation)
+            return
+        join = self.join_of.get(w.id)
+        added = self._admit_expansion(ws, kids, items, reservation)
         self._end(ws, "expanded")
+        if join is not None:
+            # The old join and the leaf's other chunks are retired: the new
+            # leaves are asked for whole. What arrived for them is dropped.
+            for d in join.work.depends_on:
+                self.chunks.pop(d, None)
+                sibling = self.states[d]
+                if not sibling.finished:
+                    self._end(sibling, "not_attempted", reason="Retired: its leaf was divided and asked for again whole.",
+                              retired=True)
+            if not join.finished:
+                self._end(join, "not_attempted", reason="Retired: its leaf was divided and asked for again whole.",
+                          retired=True)
         for cws in reversed(added):
             self.queue.appendleft(cws)
 
@@ -631,9 +768,8 @@ class _Execution:
             self._end(ws, "failed", kind="chunk_join_failed",
                       reason=f"The chunks do not hold every column asked for (without {', '.join(sorted(lacking)[:5])}).")
             return
-        self.fragments.pop(p.id, None)
-        nbytes = reply_bytes(header, rows)
-        self._settle_rows(ws, p, header, rows, nbytes)
+        # Joined rows are no reply: no reply's size is compared with them.
+        self._settle_rows(ws, p, header, rows, None, replies)
 
     def _keep_arrived_chunks(self) -> None:
         """When the run stops before a join: the chunks that arrived for it
@@ -688,6 +824,9 @@ class _Execution:
             return pairs, reply
 
         status, outcome, started = self.ctx.send(ws, "geometry", p.target, p.path, codes, None, request=w.request, check=check)
+        if status == "limit":
+            self._limited(ws, outcome)
+            return
         if status != "ok":
             if outcome.kind == "credential_echo":
                 self._end(ws, "failed", kind="credential_echo", reason=outcome.reason)
@@ -703,11 +842,16 @@ class _Execution:
         held = self.features.get(p.target, {})
         merged, refused = C.reconcile_features(held, self.refused_features.get(p.target), pairs)
         n = len({g for g, _ in pairs if isinstance(g, str) and g in merged})
-        if len(merged) > self.settings.budgets.features:
-            # The reply arrived (and was counted); the budget refuses it.
+        quantity = ("features", p.target)
+        grown = len(merged) - self.account.used(quantity)
+        over = self.account.charge({quantity: grown}) if grown > 0 else None
+        if over is not None:
+            # The reply arrived (and was counted); the limit refuses it.
             self.ctx.attempt(ws, "ok", status=http, rows=n, nbytes=reply.bytes, started=started)
-            self._end(ws, "limit_exceeded", reason="The run's budget of boundary features was reached.")
+            self._limited(ws, over)
             return
+        if grown < 0:
+            self.account.reduce({quantity: -grown})
         self.features[p.target] = merged
         self.refused_features[p.target] = refused
         nbytes = reply.bytes

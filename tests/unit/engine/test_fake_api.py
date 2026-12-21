@@ -122,13 +122,30 @@ def test_no_key_is_the_services_missing_key_answer(api):
     assert response.status == 302 and "missing_key" in headers["Location"] and headers["x-datawebapi-keyerror"] == "1"
 
 
-def test_an_over_long_url_is_the_html_bad_request(api):
+def test_an_over_long_url_is_refused_as_measured(api):
     codes = ",".join(f"{k:06d}" for k in range(1, 1300))
     response = data(api, ACS5_2023, f"get=NAME&for=tract:{codes}&in=state:44 county:001")
-    assert response.status == 400 and response.body.startswith(b"<html>")
-    assert len(f"{API}/2023/acs/acs5?get=NAME&for=tract:{codes}") > fake_module.MAX_URL_BYTES
+    assert response.status == 520 and response.body.startswith(b"<!DOCTYPE html>") and len(response.body) == 7339
+    assert len(f"{API}/2023/acs/acs5?get=NAME&for=tract:{codes}") > fake_module.MAX_URL_BYTES == 7498
     short = ",".join(f"{k:06d}" for k in range(1, 500))
     assert data(api, ACS5_2023, f"get=NAME&for=tract:{short}&in=state:44 county:001").status == 200
+    # The other refusals a test can ask for: the HTML 400 the service once
+    # gave for the same URL, and a bare 414.
+    for status, body in ((400, b"<html>"), (414, b"")):
+        other = data(FakeCensusAPI(World(), long_url_status=status), ACS5_2023,
+                     f"get=NAME&for=tract:{codes}&in=state:44 county:001")
+        assert other.status == status and other.body.startswith(body)
+    assert len(data(FakeCensusAPI(World(), long_url_status=400), ACS5_2023, f"get=NAME&for=tract:{codes}").body) == 435
+    with pytest.raises(ValueError):
+        FakeCensusAPI(World(), long_url_status=413)
+
+
+def test_a_url_of_the_largest_size_measured_as_accepted_is_answered(api):
+    from cendat.testing.fake_api import HttpRequest
+
+    base = f"{API}/2023/acs/acs5?get=NAME&for=state:10&key="
+    assert api(HttpRequest(base + "k" * (7498 - len(base)))).status == 200
+    assert api(HttpRequest(base + "k" * (7499 - len(base)))).status == 520
 
 
 def test_rows_come_in_the_services_own_order(api):
@@ -368,7 +385,7 @@ def test_the_measured_answers_are_given_exactly(api):
 
 def test_the_limits_are_arguments_of_the_fake_services():
     small = FakeCensusAPI(World(), max_url_bytes=200, max_records=2)
-    assert data(small, ACS5_2023, "get=" + ",".join(f"B{k:05d}_001E" for k in range(1, 20)) + "&for=state:10").status == 400
+    assert data(small, ACS5_2023, "get=" + ",".join(f"B{k:05d}_001E" for k in range(1, 20)) + "&for=state:10").status == 520
     page = tiger(small, "tigerWMS_ACS2023", 82, f"where={W_STATE_IN_10}&f=geojson&orderByFields=GEOID&resultRecordCount=1000")
     assert len(page["features"]) == 2 and page["exceededTransferLimit"] is True
     every = tiger(FakeCensusAPI(World()), "tigerWMS_ACS2023", 82, "where=1%3D1&returnGeometry=false&f=geojson")

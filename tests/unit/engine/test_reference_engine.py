@@ -553,8 +553,8 @@ def test_conflicting_or_missing_features(make):
 
 @pytest.mark.parametrize(
     "budgets",
-    [Budgets(rows=4), Budgets(reply_bytes=10), Budgets(retained_bytes=100), Budgets(work=1)],
-    ids=["rows", "reply_bytes", "retained", "work"],
+    [Budgets(rows=4), Budgets(reply_bytes=10), Budgets(retained_bytes=100)],
+    ids=["rows", "reply_bytes", "retained"],
 )
 def test_a_budget_ends_work_as_limit_exceeded_and_keeps_what_arrived(make, budgets):
     case = county_case(DE_RI)

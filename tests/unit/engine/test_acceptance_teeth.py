@@ -340,10 +340,10 @@ def replaces_every_data_requests_vintage(mp):
     """Every data request goes out for vintage 1901 of its product."""
     send = resolve_module._Context.send
 
-    def wrong(self, ws, kind, target, path, codes, chunk=None, request=None, check=None):
+    def wrong(self, ws, kind, target, path, codes, chunk=None, request=None, check=None, **kw):
         if request is not None and request.endpoint == "data":
             request = dataclasses.replace(request, product=dataclasses.replace(request.product, vintage=1901))
-        return send(self, ws, kind, target, path, codes, chunk, request, check)
+        return send(self, ws, kind, target, path, codes, chunk, request, check, **kw)
 
     mp.setattr(resolve_module._Context, "send", wrong)
 
@@ -352,10 +352,10 @@ def replaces_each_boundary_layer_and_drops_its_filters(mp):
     """Every boundary request goes to layer 9999, with no filters."""
     send = resolve_module._Context.send
 
-    def wrong(self, ws, kind, target, path, codes, chunk=None, request=None, check=None):
+    def wrong(self, ws, kind, target, path, codes, chunk=None, request=None, check=None, **kw):
         if request is not None and request.tiger is not None:
             request = dataclasses.replace(request, tiger=dataclasses.replace(request.tiger, layer=9999, filters=()))
-        return send(self, ws, kind, target, path, codes, chunk, request, check)
+        return send(self, ws, kind, target, path, codes, chunk, request, check, **kw)
 
     mp.setattr(resolve_module._Context, "send", wrong)
 

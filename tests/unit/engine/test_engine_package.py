@@ -255,6 +255,8 @@ def test_the_engine_exports_exactly_what_a_front_end_needs():
         ("cendat.engine.core", ("CoreEngine", "PLANS_KEPT")),
         ("cendat.engine.metadata", ("MetadataSource", "QueryFacts", "TargetFacts", "unknown_query")),
         ("cendat.engine.resolve", ("_Context", "_evidence")),
+        ("cendat.engine.attempts", ("attempt", "send", "Outcome")),
+        ("cendat.engine.budget", ("Account", "Reservation", "Refused", "admit_plan")),
         ("cendat.engine.execute", ("_Execution", "_join_rows")),
         ("cendat.engine.driver", ("_Driver",)),
         ("cendat.engine.work", ("SendDefect", "SentRequest", "_WorkState")),

@@ -19,7 +19,6 @@ from cendat.contracts import (
     OperationCancelled,
     Partition,
     Plan,
-    PlanLimitError,
     QueryError,
     RetrySelector,
     RunSettings,
@@ -32,6 +31,7 @@ from cendat.contracts.errors import clipped, shown_text
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES
 from cendat.contracts import is_name
 
+from . import budget as B
 from . import credential as K
 from . import ledger as L
 from . import planner as P
@@ -208,6 +208,7 @@ class _Driver:
         else:
             plan, resolution = self.plan, self.resolution
         control.planned(plan)
+        self._admit(plan)
         execution = _Execution(
             self,
             plan=plan,
@@ -263,7 +264,7 @@ class _Driver:
         # out again (what it leaves, and columns read as text) are not.
         notices = []
         for n in parent.notices:
-            if n.code not in ("retry.not_retryable", "type.fallback_text") and n not in notices:
+            if n.code not in ("retry.not_retryable", "type.fallback_text") and not _names_a_limit(n) and n not in notices:
                 notices.append(n)
         for pid, reason in needs.left:
             if reason == "invalid_key":
@@ -277,7 +278,6 @@ class _Driver:
         self.needs = needs
         data = list(needs.data)
         partitions = list(carried.partitions)
-        budget = self.settings.budgets.partitions
 
         def stopped() -> _CancelledBeforePlan:
             # Nothing is lost: the parent's ledger, history, rows and plan
@@ -302,8 +302,9 @@ class _Driver:
         def within_budget() -> None:
             # The same budget as a first run's: the ledger the run plans over,
             # partitions made by refinement included.
-            if len(partitions) > budget:
-                raise PlanLimitError(_issue("plan.too_large", f"The retry needs more than {budget:,} partitions."))
+            refused = self.ctx.account.fits({"partitions": len(partitions)})
+            if refused is not None:
+                raise B.plan_refusal(refused, what="The retry")
 
         within_budget()
         relist = [pid for pid in data if pid in set(needs.relookup) or not self._requestable(facts, by_id[pid])]
@@ -363,10 +364,12 @@ class _Driver:
             data=data,
             geometry=geometry,
             lookups_sent=sum(1 for _ in needs.relookup),
+            resolve_sends=self.ctx.account.used("attempts"),
             geometry_codes=narrowed,
         )
         plan = self.ctx._redacted_plan(plan)
         control.planned(plan)
+        self._admit(plan)
         execution = _Execution(
             self,
             plan=plan,
@@ -429,6 +432,15 @@ class _Driver:
         values = dict(p.path)
         loose = [n for n in names if values.get(n, ALL) is ALL]
         return not loose or (p.codes is ALL and all(n in wild for n in loose))
+
+    def _admit(self, plan: Plan) -> None:
+        """Charge the plan to the run's account before any of it is sent
+        (:func:`cendat.engine.budget.admit_plan`): a plan the run's limits
+        cannot afford is refused with ``PlanLimitError`` naming the limit,
+        and the run ends ``FAILED``. From here each send also counts against
+        the plan's ceiling on sends."""
+        B.admit_plan(self.ctx.account, plan, self.settings.retries)
+        self.ctx.executing = True
 
     # -- endings -------------------------------------------------------------
 
@@ -534,6 +546,12 @@ def _query_contains_key() -> QueryError:
             "result was not published. Remove the key's value from every name, code and filter, and run the query again.",
         )
     )
+
+
+def _names_a_limit(issue: Any) -> bool:
+    """Whether a notice says a limit of its run stopped work: a retry works
+    that out again for itself."""
+    return issue.code == "plan.too_large" and (tuple(issue.path[:1]) == ("budgets",) or issue.value in (B.EXPANSION, B.PLANNED_SENDS))
 
 
 def _first_wildcard(p: Partition, names: Sequence[str]) -> Optional[tuple]:

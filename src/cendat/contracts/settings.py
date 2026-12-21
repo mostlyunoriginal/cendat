@@ -15,7 +15,7 @@ from typing import Any, Optional
 
 from . import errors as E
 from .ids import PARTITION_ID_RE
-from .plan import PlanPolicy
+from .plan import DEFAULT_RETRIES, PlanPolicy
 
 RETRY_WHAT = ("all", "data", "geometry")
 
@@ -66,11 +66,41 @@ _BUDGET_HIGH = 10**15
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Budgets:
-    """Limits enforced while replies are received, so a run stops before
-    memory does. Work stopped by a budget ends ``limit_exceeded``."""
+    """Limits of one run, each with one meaning.
+
+    The counted limits:
+
+    * ``partitions``: every partition of the run's ledger, parents that were
+      split and their children alike (a retry's ledger includes what it
+      carries from its parent);
+    * ``work``: logical work created for this execution: the planned items
+      (joins included) and whatever expansion adds at run time (a batch
+      split for codes it left out, with a confirmation for each; a request
+      divided because it was too long). Not lookups, and not sends;
+    * ``attempts``: every send the run actually makes, of every kind:
+      metadata, lookups, data, confirmations, boundary pages, and each
+      resend;
+    * ``rows``: data rows held for publication across every set of the run,
+      the rows a retry carries from its parent included;
+    * ``features``: for each set, the distinct boundary identifiers held
+      with a boundary, those a retry carries included.
+
+    And the limits in bytes: ``reply_bytes`` (one HTTP reply as
+    decompressed; the transport enforces it), ``bytes_in_flight`` and
+    ``retained_bytes``.
+
+    A plan whose planned work, partitions or first sends do not fit is
+    refused before any of it is sent (``plan.too_large``, the issue's
+    ``path`` naming the limit). Work a limit stops at run time ends
+    ``limit_exceeded``; its failure's reason names the limit, and the result
+    carries one ``plan.too_large`` notice for each limit that stopped
+    something, its ``path`` ``("budgets", name)`` and its ``value`` the
+    name. The byte defaults are provisional, to be replaced by measured
+    values."""
 
     partitions: int = 100_000
     work: int = 200_000
+    attempts: int = 500_000
     rows: int = 50_000_000
     reply_bytes: int = 256 * 1024 * 1024
     bytes_in_flight: int = 1024 * 1024 * 1024
@@ -79,7 +109,7 @@ class Budgets:
 
     def __post_init__(self) -> None:
         problems = E.Problems("settings")
-        for name in ("partitions", "work", "rows", "reply_bytes", "bytes_in_flight", "retained_bytes", "features"):
+        for name in ("partitions", "work", "attempts", "rows", "reply_bytes", "bytes_in_flight", "retained_bytes", "features"):
             _int_in(problems, self, name, 1, _BUDGET_HIGH)
         problems.raise_if_any()
 
@@ -101,7 +131,7 @@ class RunSettings:
     """
 
     max_workers: int = 25
-    retries: int = 3
+    retries: int = DEFAULT_RETRIES
     timeout: float = 30.0
     deadline: float = 300.0
     budgets: Budgets = Budgets()

@@ -51,6 +51,7 @@ SCENARIOS = [
     A.exercise_saved_intents_are_not_authority,
     A.exercise_saved_state_is_not_authority,
     A.exercise_budget_reached,
+    A.exercise_long_lists_of_codes,
     # Concurrency, callbacks, closing.
     A.exercise_two_runs_share_the_limit,
     A.exercise_three_runs_share_a_limit_of_two,

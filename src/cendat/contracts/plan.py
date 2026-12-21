@@ -70,6 +70,12 @@ from .query import (
 )
 
 PLAN_SCHEMA = 1
+#: The most a URL budget may be: the live service accepted a URL of 7,498
+#: bytes and refused one of 7,830 (measured 2026-12-21; HTTP 520 or 400 with
+#: an HTML page), so a budget leaves room below that.
+MAX_URL_BUDGET = 7000
+#: How many times a send is made again by default (``RunSettings.retries``).
+DEFAULT_RETRIES = 3
 #: The largest plan document ``Plan.from_json`` reads.
 MAX_PLAN_JSON_BYTES = 64 * 1024 * 1024
 #: Migrations of older plan documents: ``{version: function(document) -> document}``.
@@ -656,8 +662,11 @@ def _finite_nonneg(value: Any) -> bool:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Expansion:
-    """Work the executor may add at run time, with a limit covering everything
-    descended from one planned item."""
+    """A kind of work the executor may add at run time for a planned item,
+    with the item's allowance: the most work items (joins included) it may
+    admit for everything descended from that item, counted as admitted, not
+    as asked for. An item naming several kinds has one allowance shared by
+    all of them (the largest limit it names)."""
 
     kind: str
     limit: int
@@ -780,7 +789,9 @@ def _setting(problems: E.Problems, name: str, value: Any, low: int, high: int) -
 class PlanPolicy:
     """The planner's rules: URL budget, column limit and geometry page size.
 
-    Target codes under one path are batched up to the URL budget.
+    Target codes under one path are batched up to the URL budget (at most
+    :data:`MAX_URL_BUDGET` bytes, 7,000; 4,000 by default), and never more
+    than 1,000 to a request whatever the budget.
     ``batch_inner_parent`` stays empty: batching a wildcard level under a
     list of parent codes would make one request serve several partitions,
     so it is not available, and a non-empty value is refused."""
@@ -794,7 +805,7 @@ class PlanPolicy:
     def __post_init__(self) -> None:
         problems = E.Problems("settings")
         _setting(problems, "version", self.version, 1, 1_000_000)
-        _setting(problems, "url_budget", self.url_budget, 256, 100_000)
+        _setting(problems, "url_budget", self.url_budget, 256, MAX_URL_BUDGET)
         _setting(problems, "max_columns", self.max_columns, 1, 50)
         _setting(problems, "page_size", self.page_size, 1, 100_000)
         pairs = self.batch_inner_parent
@@ -825,8 +836,11 @@ class PlanPolicy:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlanEstimates:
-    """Requests known exactly, requests including what may be added at run
-    time, and estimated features and bytes where known."""
+    """Requests known exactly (one first send for every planned item that
+    sends: what a run makes when nothing is resent and nothing is added),
+    requests including what may be added at run time (the exact ones plus
+    every planned item's allowance of expansion, counted in work items, so a
+    bound on first sends), and estimated features and bytes where known."""
 
     requests_exact: int = 0
     requests_estimated: int = 0
@@ -851,7 +865,14 @@ class PlanEstimates:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PlanSummary:
-    """The counts a front end shows for a plan."""
+    """The counts a front end shows for a plan: what was already sent to
+    resolve it (``resolve_sends``: metadata and lookups, resends included;
+    ``lookups_sent`` the lookups among them), the work planned by kind
+    (``work_by_kind``, joins included; ``requests_by_kind`` only what sends),
+    and ``sends_ceiling``, the most sends a run of it can still make with the
+    ``retries`` the summary was made for (every planned send and everything
+    expansion may add, each with its resends). A run enforces that ceiling,
+    so it holds."""
 
     requests_by_kind: tuple
     requests_exact: int
@@ -860,15 +881,20 @@ class PlanSummary:
     lookups_sent: int
     unplanned_partitions: int
     warnings: int
+    work_by_kind: tuple = ()
+    resolve_sends: int = 0
+    sends_ceiling: int = 0
+    retries: int = DEFAULT_RETRIES
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Plan:
     """The preview, and exactly what a run executes.
 
-    ``lookups_sent`` is history (how many lookups resolving sent), not plan:
-    it is kept for the summary and left out of :meth:`digest`, so two previews
-    of one query have one digest.
+    ``lookups_sent`` and ``resolve_sends`` are history (how many lookups,
+    and how many sends of every kind, resolving made), not plan: they are
+    kept for the summary and left out of :meth:`digest`, so two previews of
+    one query have one digest.
     """
 
     schema: int = PLAN_SCHEMA
@@ -884,6 +910,7 @@ class Plan:
     warnings: tuple = ()
     estimates: PlanEstimates = PlanEstimates()
     lookups_sent: int = 0
+    resolve_sends: int = 0
 
     def __post_init__(self) -> None:
         _require(self.schema == PLAN_SCHEMA, f"Plan.schema is {PLAN_SCHEMA}")
@@ -930,15 +957,28 @@ class Plan:
         _require(all(isinstance(x, E.Issue) for x in warnings), "Plan.warnings holds Issue")
         _require(isinstance(self.estimates, PlanEstimates), "Plan.estimates is a PlanEstimates")
         _nonneg_int(self.lookups_sent, "Plan.lookups_sent")
+        _nonneg_int(self.resolve_sends, "Plan.resolve_sends")
         object.__setattr__(self, "intents", intents)
         object.__setattr__(self, "columns", columns)
         object.__setattr__(self, "partitions", partitions)
         object.__setattr__(self, "work", work)
         object.__setattr__(self, "warnings", warnings)
 
-    def summary(self) -> PlanSummary:
+    def sends_ceiling(self, retries: int = DEFAULT_RETRIES) -> int:
+        """The most sends a run of this plan can make with ``retries``
+        resends of each: every planned send and everything expansion may add
+        (``estimates.requests_estimated``), each made at most ``1 + retries``
+        times. Sends made to resolve the plan are not included."""
+        _nonneg_int(retries, "retries")
+        return self.estimates.requests_estimated * (1 + retries)
+
+    def summary(self, retries: int = DEFAULT_RETRIES) -> PlanSummary:
+        """The counts of :class:`PlanSummary`, the ceiling on sends for a run
+        with ``retries`` resends of each send."""
         counts: dict = {}
+        kinds: dict = {}
         for w in self.work:
+            kinds[w.kind] = kinds.get(w.kind, 0) + 1
             if w.request is not None:
                 counts[w.kind] = counts.get(w.kind, 0) + 1
         return PlanSummary(
@@ -949,11 +989,16 @@ class Plan:
             lookups_sent=self.lookups_sent,
             unplanned_partitions=sum(1 for p in self.partitions if p.state == "unresolved"),
             warnings=len(self.warnings),
+            work_by_kind=tuple(sorted(kinds.items())),
+            resolve_sends=self.resolve_sends,
+            sends_ceiling=self.sends_ceiling(retries),
+            retries=retries,
         )
 
     def to_json(self) -> dict:
         document = self._planned_json()
         document["lookups_sent"] = self.lookups_sent
+        document["resolve_sends"] = self.resolve_sends
         return document
 
     def _planned_json(self) -> dict:
@@ -1179,7 +1224,7 @@ def _read_plan(r: Reader, value: Any) -> Any:
         (),
         (
             "schema", "query", "query_digest", "catalog_generation", "policy", "capability_version", "intents",
-            "columns", "partitions", "work", "warnings", "estimates", "lookups_sent",
+            "columns", "partitions", "work", "warnings", "estimates", "lookups_sent", "resolve_sends",
         ),
     )  # fmt: skip
     if o is BAD:
@@ -1200,5 +1245,6 @@ def _read_plan(r: Reader, value: Any) -> Any:
         warnings=r.array(o["warnings"], ("warnings",), lambda v, p: read_issue(r, v, p)),
         estimates=_read_estimates(r, o["estimates"], ("estimates",)),
         lookups_sent=r.integer(o["lookups_sent"], ("lookups_sent",)),
+        resolve_sends=r.integer(o["resolve_sends"], ("resolve_sends",)),
     )
 

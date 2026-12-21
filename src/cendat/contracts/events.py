@@ -93,6 +93,7 @@ from typing import Any, ClassVar, Optional
 from . import errors as E
 from .coverage import ATTEMPT_OUTCOMES, WORK_STATES, CoverageSummary
 from .ids import RUN_ID_RE, WORK_ID_RE
+from .result import LIMIT_NAMES
 
 PHASES = ("resolving", "planning", "executing", "reconciling", "finishing")
 DELIVERIES = ("always", "droppable", "coalesced", "capped")
@@ -264,11 +265,16 @@ class WorkFinished(Event):
     work_id: str
     state: str
     rows: Optional[int] = None
+    #: For work a limit stopped (``limit_exceeded``), the limit's name (see
+    #: ``FailureRecord.limit``); None otherwise.
+    limit: Optional[str] = None
 
     def _check(self) -> None:
         _work_id(self.work_id, "work_id")
         _require(self.state in WORK_STATES, f"state is one of {WORK_STATES}")
         _require(self.rows is None or (_is_int(self.rows) and self.rows >= 0), "rows is None or a non-negative int")
+        _require(self.limit is None or self.limit in LIMIT_NAMES, "limit is the name of a limit or None")
+        _require(self.limit is None or self.state == "limit_exceeded", "only work stopped by a limit names one")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
