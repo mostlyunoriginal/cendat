@@ -31,8 +31,8 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass
-from typing import Any, Optional
+from dataclasses import FrozenInstanceError, dataclass
+from typing import Any, Iterator, Optional
 
 from . import errors as E
 from ._json import (
@@ -553,26 +553,147 @@ class Request:
         }
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+#: How many rows :meth:`ReplyTable.batches` gives at a time, at most.
+REPLY_BATCH_ROWS = 256
+
+
 class ReplyTable:
     """The table a data reply holds: a header and rows of text or ``None``.
+    An immutable value, in one of two forms that read the same:
+
+    * **rows**: ``ReplyTable(header=…, rows=…)`` holds a tuple of rows, each
+      checked here (scripted and injected transports, tests, small tables);
+    * **body**: :meth:`from_body` holds the reply's body, already checked by
+      the decoder that made it (:func:`cendat.engine.replies.decode_reply`),
+      its header and its number of rows; its rows are parsed from the body
+      again each time they are read. Holding one costs its body (the bytes
+      the transport read) and nothing for its rows.
+
+    Read the rows by :meth:`batches`, tuples of at most
+    :data:`REPLY_BATCH_ROWS` rows, as often as wanted: a reader builds one
+    batch at a time. :attr:`rows` gives every row as one tuple, for code
+    that wants them all; on a table backed by its body it builds every row
+    as Python objects, which costs several times the body (5 to 7 times for
+    an ordinary table, more for one of tiny cells), and keeps nothing.
+    :attr:`n_rows` is the number of rows, known without reading them.
+
+    Equality, hashing and ``repr`` are by header and rows, whatever the
+    form (``repr`` builds every row).
 
     Not to be confused with a tabulation
     (:class:`~cendat.contracts.convert.Tabulation`), which is what
     ``Result.tabulate`` computes."""
 
-    header: tuple
-    rows: tuple
+    __slots__ = ("header", "_rows", "_body", "_n_rows", "_read")
 
-    def __post_init__(self) -> None:
-        header = _tuple(self.header, "ReplyTable.header")
-        _require(len(header) > 0 and all(isinstance(h, str) for h in header), "ReplyTable.header holds column names")
-        rows = tuple(tuple(r) for r in _tuple(self.rows, "ReplyTable.rows"))
+    def __init__(self, *, header: Any, rows: Any) -> None:
+        header = _table_header(header)
+        rows = tuple(tuple(r) for r in _tuple(rows, "ReplyTable.rows"))
         for row in rows:
             _require(len(row) == len(header), "every row of a table is as long as its header")
             _require(all(c is None or isinstance(c, str) for c in row), "a table cell is text or None")
-        object.__setattr__(self, "header", header)
-        object.__setattr__(self, "rows", rows)
+        _set_table(self, header, rows, None, len(rows), None)
+
+    @classmethod
+    def from_body(cls, *, header: Any, n_rows: int, body: Any, read: Any) -> "ReplyTable":
+        """A table backed by its reply's body: ``body`` (``bytes``, or a
+        read-only ``memoryview``) whose rows ``read(body)`` gives, an
+        iterator of tuples of rows (each a tuple of text or ``None``, as long
+        as ``header``), ``n_rows`` of them in all, the same each time. The
+        caller has checked the body whole before this; nothing of it is
+        checked here but the types."""
+        header = _table_header(header)
+        _nonneg_int(n_rows, "ReplyTable.n_rows")
+        _require(isinstance(body, bytes) or (isinstance(body, memoryview) and body.readonly),
+                 "a table's body is bytes or a read-only view")
+        _require(callable(read), "a table backed by its body has a reader")
+        table = object.__new__(cls)
+        _set_table(table, header, None, body, n_rows, read)
+        return table
+
+    @property
+    def rows(self) -> tuple:
+        """Every row, as one tuple (see the class docstring for its cost)."""
+        if self._rows is not None:
+            return self._rows
+        return tuple(row for batch in self._read(self._body) for row in batch)
+
+    @property
+    def n_rows(self) -> int:
+        """How many rows the table holds."""
+        return self._n_rows
+
+    @property
+    def body_backed(self) -> bool:
+        """Whether the table is backed by its reply's body."""
+        return self._body is not None
+
+    @property
+    def body_bytes(self) -> int:
+        """The bytes of the body a table backed by its body holds (0 for a
+        table of rows)."""
+        return 0 if self._body is None else len(self._body)
+
+    def batches(self) -> Iterator[tuple]:
+        """The rows, in order, as tuples of at most :data:`REPLY_BATCH_ROWS`
+        rows; a new iterator each call."""
+        if self._rows is None:
+            return iter(self._read(self._body))
+        rows = self._rows
+        return (rows[i:i + REPLY_BATCH_ROWS] for i in range(0, len(rows), REPLY_BATCH_ROWS))
+
+    def _each(self) -> Iterator[tuple]:
+        for batch in self.batches():
+            yield from batch
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, ReplyTable):
+            return NotImplemented
+        if self is other:
+            return True
+        if self.header != other.header or self._n_rows != other._n_rows:
+            return False
+        if self._rows is not None and other._rows is not None:
+            return self._rows == other._rows
+        if self._body is not None and other._body is not None and self._read is other._read and self._body == other._body:
+            return True
+        return all(a == b for a, b in zip(self._each(), other._each()))
+
+    def __hash__(self) -> int:
+        return hash((self.header, self._n_rows))
+
+    def __repr__(self) -> str:
+        return f"ReplyTable(header={self.header!r}, rows={self.rows!r})"
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name: str) -> None:
+        raise FrozenInstanceError(f"cannot delete field {name!r}")
+
+    def __reduce__(self) -> tuple:
+        if self._rows is not None:
+            return (_table_of_rows, (self.header, self._rows))
+        return (_table_of_body, (self.header, self._n_rows, bytes(self._body), self._read))
+
+
+def _table_header(header: Any) -> tuple:
+    header = _tuple(header, "ReplyTable.header")
+    _require(len(header) > 0 and all(isinstance(h, str) for h in header), "ReplyTable.header holds column names")
+    return header
+
+
+def _set_table(table: ReplyTable, header: tuple, rows: Optional[tuple], body: Any, n_rows: int, read: Any) -> None:
+    for name, value in (("header", header), ("_rows", rows), ("_body", body), ("_n_rows", n_rows), ("_read", read)):
+        object.__setattr__(table, name, value)
+
+
+def _table_of_rows(header: tuple, rows: tuple) -> ReplyTable:
+    return ReplyTable(header=header, rows=rows)
+
+
+def _table_of_body(header: tuple, n_rows: int, body: bytes, read: Any) -> ReplyTable:
+    return ReplyTable.from_body(header=header, n_rows=n_rows, body=body, read=read)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -648,7 +769,7 @@ class Reply:
     def rows_empty(self) -> bool:
         """Whether the reply holds no data: HTTP 204, or a table with a
         header and no rows (whose header must still be checked)."""
-        return self.outcome == "empty" or (self.outcome == "table" and not self.table.rows)
+        return self.outcome == "empty" or (self.outcome == "table" and self.table.n_rows == 0)
 
 
 def _finite_nonneg(value: Any) -> bool:

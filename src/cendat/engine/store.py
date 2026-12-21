@@ -24,6 +24,11 @@ chosen over many rows:
 * :class:`TextColumn`: the UTF-8 text of every cell, end to end, with the end
   offset of each cell (a high bit marks a null).
 
+A reply's rows reach a segment through :class:`StagedRows`: written there
+a batch at a time, in the open layout, where nothing else can see them,
+and made a piece in one step (:meth:`SegmentBuilder.commit`) once every
+check of the reply has passed, or let go.
+
 Where a leaf's rows are is an index: a :class:`Piece` per reply (and leaf),
 naming a segment and the range of its rows that hold them. A set is its
 pieces in the ledger's order of leaves, then the reply's order, whatever
@@ -228,7 +233,26 @@ class OpenColumn(TextColumn):
         return cls(array("I"), bytearray(), NULL32)
 
     def extend(self, cells: Sequence) -> None:
-        parts = [b"" if c is None else c.encode("utf-8") for c in cells]
+        self.extend_encoded(cells, self.encoded(cells))
+
+    @staticmethod
+    def encoded(cells: Sequence) -> list:
+        """The UTF-8 of each cell (``b""`` for a null): what :meth:`extend`
+        appends, made first so its size is known (:meth:`cost`)."""
+        return [b"" if c is None else c.encode("utf-8") for c in cells]
+
+    def cost(self, parts: Sequence) -> int:
+        """The bytes this column would grow by if ``parts`` were appended:
+        their text and one end offset each (and, when the text would pass
+        what 32-bit offsets hold, every offset widened to 64 bits)."""
+        base = (self.ends[-1] & (self.null_bit - 1)) if len(self.ends) else 0
+        text = sum(map(len, parts))
+        if self.null_bit == NULL32 and base + text >= NULL32 - 1:
+            return text + 8 * len(parts) + 4 * len(self.ends)
+        return text + self.ends.itemsize * len(parts)
+
+    def extend_encoded(self, cells: Sequence, parts: Sequence) -> None:
+        """Append ``cells``, whose UTF-8 is ``parts`` (:meth:`encoded`)."""
         ends = self.ends
         base = (ends[-1] & (self.null_bit - 1)) if len(ends) else 0
         lengths = list(map(len, parts))
@@ -242,6 +266,22 @@ class OpenColumn(TextColumn):
             if c is None:
                 ends[start + i] |= null
         self.blob += b"".join(parts)
+
+    def extend_column(self, other: "OpenColumn") -> None:
+        """Append every cell of another open column, by its buffers: its end
+        offsets moved past this column's text, its text after this one's."""
+        n = len(other.ends)
+        if not n:
+            return
+        base = (self.ends[-1] & (self.null_bit - 1)) if len(self.ends) else 0
+        text = len(other.blob)
+        if other.null_bit != self.null_bit or (self.null_bit == NULL32 and base + text >= NULL32 - 1):
+            self.extend(other.cells(0, n))  # offsets of another width: cell by cell
+            return
+        # A null cell's end is the end before it with the null bit set; with
+        # the sum below the null bit, adding the base keeps the bit as it is.
+        self.ends.extend(map(base.__add__, other.ends))
+        self.blob += other.blob
 
     def _widen(self) -> None:
         self.ends = array("Q", ((e & MASK32) | (NULL64 if e & NULL32 else 0) for e in self.ends))
@@ -472,6 +512,17 @@ class Segment:
         self.n_rows = first + n
         return first
 
+    def append_segment(self, other: "Segment") -> int:
+        """Append every row of another open segment of the same columns, by
+        its buffers; returns the first of the rows appended."""
+        if self.sealed or other.sealed:
+            raise _sealed_error()
+        first = self.n_rows
+        for column, more in zip(self.columns, other.columns):
+            column.extend_column(more)
+        self.n_rows = first + other.n_rows
+        return first
+
     def truncate(self, n: int) -> None:
         """Keep the first ``n`` rows of an open segment."""
         if self.sealed:
@@ -566,6 +617,70 @@ class Piece:
         return f"Piece({self.partition}, {self.work}, rows {self.first} to {self.first + self.n_rows} of {self.segment!r})"
 
 
+class StagedBatch:
+    """One batch of rows made ready for :class:`StagedRows`: each column's
+    cells and their UTF-8, and :attr:`nbytes`, what writing it adds."""
+
+    __slots__ = ("n_rows", "cells", "parts", "nbytes")
+
+    def __init__(self, n_rows: int, cells: list, parts: list, nbytes: int) -> None:
+        self.n_rows, self.cells, self.parts, self.nbytes = n_rows, cells, parts, nbytes
+
+
+class StagedRows:
+    """One reply's rows, written a batch at a time to storage that nothing
+    else can see: an open segment of the set's columns that no ledger,
+    result, fragment or export holds, until :meth:`SegmentBuilder.commit`
+    makes it a piece in one step, or :meth:`discard` lets it go.
+
+    A batch is made ready first (:meth:`prepare`, which says how many bytes
+    writing it adds), so its storage can be reserved before it is written
+    (:meth:`write`). ``positions[j]`` is where the set's column ``j`` is in
+    a reply row (``None``: not in the reply, all null), as for
+    :meth:`Segment.from_rows`."""
+
+    __slots__ = ("segment", "positions")
+
+    def __init__(self, width: int, positions: Sequence) -> None:
+        self.segment: Optional[Segment] = Segment.open(width)
+        self.positions = list(positions)
+
+    @property
+    def n_rows(self) -> int:
+        return self.segment.n_rows if self.segment is not None else 0
+
+    @property
+    def nbytes(self) -> int:
+        """The memory the staged rows take now."""
+        return self.segment.nbytes if self.segment is not None else 0
+
+    def prepare(self, rows: Sequence) -> StagedBatch:
+        """A batch of reply rows made ready to write, and what writing it
+        adds to :attr:`nbytes`."""
+        if self.segment is None:
+            raise ValueError("these staged rows were already committed or discarded")
+        n = len(rows)
+        by_position = list(zip(*rows)) if n else []
+        nulls = (None,) * n
+        cells = [nulls if p is None else by_position[p] for p in self.positions]
+        parts = [OpenColumn.encoded(c) for c in cells]
+        nbytes = sum(column.cost(p) for column, p in zip(self.segment.columns, parts))
+        return StagedBatch(n, cells, parts, nbytes)
+
+    def write(self, batch: StagedBatch) -> None:
+        """Write a batch made ready by :meth:`prepare` (the next, in order)."""
+        segment = self.segment
+        if segment is None:
+            raise ValueError("these staged rows were already committed or discarded")
+        for column, cells, parts in zip(segment.columns, batch.cells, batch.parts):
+            column.extend_encoded(cells, parts)
+        segment.n_rows += batch.n_rows
+
+    def discard(self) -> None:
+        """Let the staged rows go (safe to repeat; nothing after a commit)."""
+        self.segment = None
+
+
 class SegmentBuilder:
     """Where a run stores one set's rows: each reply is appended to the open
     segment, which is sealed once it holds :data:`SEGMENT_ROWS` rows or
@@ -614,6 +729,50 @@ class SegmentBuilder:
             return None
         piece = Piece(segment, first, n, partition, work)
         if segment.n_rows >= SEGMENT_ROWS or segment.nbytes >= SEGMENT_BYTES:
+            self.seal()
+        return piece
+
+    def commit(self, staged: "StagedRows", *, partition: str, work: str, room: Optional[int] = None) -> Optional[Piece]:
+        """Make one reply's staged rows (:class:`StagedRows`) the piece of
+        ``partition``, in one step, as :meth:`append` stores rows: a reply of
+        :data:`DIRECT_ROWS` rows or more is a sealed segment of its own,
+        encoded from the staged columns; any other is appended to the open
+        segment by its buffers (or becomes the open segment when there is
+        none). The piece, or None, and nothing stored, when the builder
+        would then take more than ``room`` bytes; the staged rows are the
+        builder's once a piece is returned, and the caller's to discard
+        otherwise."""
+        segment = staged.segment
+        if segment is None:
+            raise ValueError("these staged rows were already committed or discarded")
+        n = segment.n_rows
+        if n >= DIRECT_ROWS:
+            segment.seal()
+            if room is not None and self.nbytes + segment.nbytes + PIECE_BYTES > room:
+                return None
+            staged.segment = None
+            self.sealed_bytes += segment.nbytes
+            self.pieces += 1
+            return Piece(segment, 0, n, partition, work)
+        if self.open is not None and self.open.n_rows and self.open.n_rows + n > SEGMENT_ROWS:
+            self.seal()
+        adopted = self.open is None
+        if adopted:
+            self.open = segment
+            first = 0
+        else:
+            first = self.open.append_segment(segment)
+        self.pieces += 1
+        if room is not None and self.nbytes > room:
+            self.pieces -= 1
+            if adopted:
+                self.open = None
+            else:
+                self.open.truncate(first)
+            return None
+        staged.segment = None
+        piece = Piece(self.open, first, n, partition, work)
+        if self.open.n_rows >= SEGMENT_ROWS or self.open.nbytes >= SEGMENT_BYTES:
             self.seal()
         return piece
 

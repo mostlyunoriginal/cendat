@@ -18,7 +18,8 @@ a test transport turn the same bytes into the same reply.
   (``error: unknown variable 'X'``);
 * JSON: a table when it is a list whose first item is a non-empty list of
   text (the header) and whose every other item is a list as long, of text
-  or null; the API's error object when it is a mapping with an ``error``
+  or null, no row (the header included) longer than
+  :data:`MAX_ROW_BYTES` in the body; the API's error object when it is a mapping with an ``error``
   member (the data API's, and TIGERweb's, which comes with HTTP 200); a
   document when it is any other mapping; anything else is ``other``;
 * anything else is ``other``: text that is not UTF-8, JSON that does not
@@ -65,16 +66,17 @@ import math
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 from urllib.parse import urlsplit
 
 from cendat.contracts import FailureInfo, Reply, ReplyTable
+from cendat.contracts.plan import REPLY_BATCH_ROWS
 from cendat.contracts.transport import MAX_RETRY_WAIT, SendFacts, classify
 
 from .credential import reply_echoes
 
-__all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "body_kind", "decode_reply", "header_value", "is_invalid_key", "is_key_refusal",
-           "reply_bytes", "retry_after"]
+__all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "MAX_ROW_BYTES", "body_kind", "decode_reply", "header_value", "is_invalid_key",
+           "is_key_refusal", "reply_bytes", "retry_after", "table_batches"]
 
 #: The header the API sets, to ``1``, on its answer to a missing or invalid
 #: key.
@@ -147,21 +149,6 @@ def _text(body: bytes) -> Optional[str]:
         return None
 
 
-def _is_table(value: Any) -> bool:
-    if not isinstance(value, list) or not value:
-        return False
-    header = value[0]
-    if not isinstance(header, list) or not header or not all(isinstance(h, str) for h in header):
-        return False
-    width = len(header)
-    for row in value[1:]:
-        if not isinstance(row, list) or len(row) != width:
-            return False
-        if not all(c is None or isinstance(c, str) for c in row):
-            return False
-    return True
-
-
 #: The deepest nesting a reply's JSON may have: what a
 #: :class:`~cendat.contracts.Reply` document can hold
 #: (:func:`cendat.contracts._json.freeze_json`).
@@ -202,14 +189,193 @@ def _holdable(value: Any) -> bool:
     return True
 
 
+# --------------------------------------------------------------------------
+# A table, a row at a time
+# --------------------------------------------------------------------------
+
+#: The most bytes one row of a table (its header included) may take in the
+#: body, from its ``[`` to its ``]``. A longer row is not parsed: the body
+#: is not a table (``malformed_reply``). The widest rows the service writes
+#: are a few kilobytes.
+MAX_ROW_BYTES = 1024 * 1024
+#: How many body bytes one batch of rows is cut from, at most (a row longer
+#: than this is a batch of its own, up to :data:`MAX_ROW_BYTES`).
+_BATCH_BYTES = 64 * 1024
+_WS = rb"[ \t\n\r]*+"
+#: A JSON string as bytes: what lies between its quotes is checked by the
+#: JSON parser (escapes, control characters) and as UTF-8.
+_STRING = rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"'
+_CELL = rb"(?:" + _STRING + rb"|null)"
+#: One row: text and null cells only, so nothing nested, no number and no
+#: other value is ever handed to the parser.
+_ROW = rb"\[" + _WS + rb"(?:" + _CELL + _WS + rb"(?:," + _WS + _CELL + _WS + rb")*+)?\]"
+_ROW_RE = re.compile(_ROW)
+_ROWS_RE = re.compile(_ROW + rb"(?:" + _WS + rb"," + _WS + _ROW + rb"){0,%d}" % (REPLY_BATCH_ROWS - 1))
+_WS_RE = re.compile(_WS)
+_OPEN, _CLOSE, _COMMA = ord("["), ord("]"), ord(",")
+
+
+class _NotTable(Exception):
+    """The body is not a table (raised and caught inside this module)."""
+
+
+def _skip(body: Any, pos: int) -> int:
+    return _WS_RE.match(body, pos).end()
+
+
+def _starts_array(body: Any) -> bool:
+    """Whether a body's first byte after JSON white space is ``[``."""
+    pos = _skip(body, 0)
+    return pos < len(body) and body[pos] == _OPEN
+
+
+def _parse(body: Any, start: int, stop: int) -> list:
+    """The rows of ``body[start:stop]`` (one or more rows and the commas
+    between them, as the row patterns found them), parsed by the standard
+    library: lists of text or None. Strict UTF-8, strict JSON (no control
+    character in a string, every escape valid), and no text that is not
+    Unicode (a lone surrogate). Raises :class:`_NotTable`."""
+    try:
+        text = bytes(body[start:stop]).decode("utf-8")
+        rows = json.loads("[" + text + "]")
+    except ValueError:
+        raise _NotTable() from None
+    if "\\u" in text:
+        for row in rows:
+            for cell in row:
+                if cell is not None and _SURROGATE.search(cell) is not None:
+                    raise _NotTable()
+    return rows
+
+
+def _header(body: Any) -> tuple:
+    """``(header, position after it)`` of a body that begins a table.
+    Raises :class:`_NotTable`."""
+    pos = _skip(body, 0)
+    if pos >= len(body) or body[pos] != _OPEN:
+        raise _NotTable()
+    pos = _skip(body, pos + 1)
+    found = _ROW_RE.match(body, pos, min(len(body), pos + MAX_ROW_BYTES))
+    if found is None:
+        raise _NotTable()
+    (header,) = _parse(body, pos, found.end())
+    if not header or not all(isinstance(h, str) for h in header):
+        raise _NotTable()
+    return tuple(header), found.end()
+
+
+def _row_lists(body: Any, pos: int, width: int) -> Iterator[list]:
+    """The rows after the header, as lists of lists, a batch at a time (at
+    most :data:`~cendat.contracts.plan.REPLY_BATCH_ROWS` rows, cut from at
+    most :data:`_BATCH_BYTES` of body, or one row of up to
+    :data:`MAX_ROW_BYTES`), each row as long as the header; then the end of
+    the outer array and nothing but white space after it. Nothing of a
+    batch is built before its bytes are found to be rows within the bound.
+    Raises :class:`_NotTable`."""
+    n = len(body)
+    pos = _skip(body, pos)
+    while True:
+        if pos >= n:
+            raise _NotTable()
+        if body[pos] == _CLOSE:
+            if _skip(body, pos + 1) != n:
+                raise _NotTable()
+            return
+        if body[pos] != _COMMA:
+            raise _NotTable()
+        pos = _skip(body, pos + 1)
+        found = _ROWS_RE.match(body, pos, min(n, pos + _BATCH_BYTES))
+        if found is None:
+            found = _ROW_RE.match(body, pos, min(n, pos + MAX_ROW_BYTES))
+            if found is None:
+                raise _NotTable()
+        rows = _parse(body, pos, found.end())
+        for row in rows:
+            if len(row) != width:
+                raise _NotTable()
+        yield rows
+        pos = _skip(body, found.end())
+
+
+def table_batches(body: Any) -> Iterator[tuple]:
+    """The rows of a table's body, a batch at a time: tuples of rows, each
+    a tuple of text or None. The reader of a
+    :class:`~cendat.contracts.ReplyTable` backed by its body
+    (:meth:`~cendat.contracts.ReplyTable.from_body`), for a body
+    :func:`decode_reply` found to be a table; a body that is not one raises
+    ``ValueError``."""
+    try:
+        header, pos = _header(body)
+        for rows in _row_lists(body, pos, len(header)):
+            yield tuple(map(tuple, rows))
+    except _NotTable:
+        raise ValueError("the body is not the table it was found to be") from None
+
+
+def _read_table(body: Any, echo: Any = None) -> Optional[ReplyTable]:
+    """The table a body holds, checked whole a batch at a time and backed by
+    the body (see :func:`body_kind`), or None when it is not a table.
+    ``echo`` (when given) is called with the header and with each batch, as
+    parsed, and returns whether it found a key; the first found is the
+    answer: ``(table or None, found)``."""
+    found = False
+    try:
+        header, pos = _header(body)
+        if echo is not None:
+            found = echo([list(header)])
+        n = 0
+        for rows in _row_lists(body, pos, len(header)):
+            n += len(rows)
+            if echo is not None and not found:
+                found = echo(rows)
+    except _NotTable:
+        return None, found
+    return ReplyTable.from_body(header=header, n_rows=n, body=body, read=table_batches), found
+
+
+def _held(body: Any) -> Any:
+    """What a table reply keeps of its body: the bytes themselves, or a
+    read-only view of a ``bytearray`` (the transport hands over the buffer
+    it read the body into; it is not copied)."""
+    return body if isinstance(body, bytes) else memoryview(body).toreadonly()
+
+
 def body_kind(body: bytes) -> tuple:
     """``(kind, parsed)``: what a body is found to be (see the module
-    docstring) and its parsed JSON (None unless it parsed). ``kind`` is
-    None for no body, else one of
-    :data:`~cendat.contracts.transport.BODY_KINDS`. Never raises for any
-    bytes."""
+    docstring) and what it was read into. ``kind`` is None for no body,
+    else one of :data:`~cendat.contracts.transport.BODY_KINDS`. ``parsed``
+    is, for a table, the :class:`~cendat.contracts.ReplyTable` backed by the
+    body (:func:`_read_table`); for any other body that parsed as JSON (a
+    document, an error object, a value a reply cannot hold) its parsed
+    value; None otherwise. Never raises for any bytes.
+
+    **A table is read a row at a time.** A body whose first byte after
+    white space is ``[`` is read row by row: each row is found in the bytes
+    (its cells text or null, nothing nested), held to
+    :data:`MAX_ROW_BYTES`, and only then parsed by the standard library,
+    a batch of rows at a time; nothing of a row outlives its check. Such a
+    body that is not a table is ``other`` and nothing (``parsed`` None):
+    the general parser is never given it."""
+    return _body_kind(body, None)[:2]
+
+
+def _body_kind(body: Any, echo: Any) -> tuple:
+    """:func:`body_kind`, and whether ``echo`` found a key in what was
+    parsed of a table: ``(kind, parsed, found)``."""
     if not body:
-        return None, None
+        return None, None, False
+    if _starts_array(body):
+        table, found = _read_table(_held(body), echo)
+        if table is not None:
+            return "table", table, found
+        return "other", None, found
+    kind, parsed = _whole_kind(body)
+    return kind, parsed, False
+
+
+def _whole_kind(body: Any) -> tuple:
+    """What a body that does not begin a JSON array is found to be, read
+    whole: the decoder of documents."""
     text = _text(body)
     if text is None:
         return "other", None
@@ -229,8 +395,6 @@ def body_kind(body: bytes) -> tuple:
         return "other", None
     if not _holdable(parsed):
         return "other", parsed
-    if isinstance(parsed, list):
-        return ("table" if _is_table(parsed) else "other"), parsed
     if isinstance(parsed, dict):
         return ("error_object" if "error" in parsed else "document"), parsed
     return "other", parsed
@@ -377,8 +541,17 @@ def decode_reply(
     (:func:`retry_after`): a transport gives its clock's time; None is the
     system's.
 
-    ``body`` may be a ``bytearray``: it is read, never copied or kept (a
-    transport hands over the one buffer it read the body into).
+    ``body`` may be a ``bytearray``: it is never copied. A table reply
+    keeps it, as a read-only view, for its rows are read from it again (a
+    transport hands over the one buffer it read the body into, and does not
+    change it afterwards); any other reply keeps nothing of it.
+
+    **A table is backed by its body.** A table's body is checked whole, a
+    row at a time (:func:`body_kind`), and the reply's
+    :class:`~cendat.contracts.ReplyTable` holds the body, its header and
+    its number of rows (:meth:`~cendat.contracts.ReplyTable.from_body`):
+    its rows are parsed again, a batch at a time, by whoever reads them.
+    Its rows are searched for a held key as each batch is parsed.
 
     **Never raises for what a server sends**: any status number, any
     headers and any body bytes give a :class:`~cendat.contracts.Reply`,
@@ -424,14 +597,18 @@ def decode_reply(
         verdict = classify(SendFacts(error=error, expects=expects, url_bytes=url_bytes, batched=batched))
         return Reply(outcome=verdict.outcome, failure=verdict.failure(_reason(verdict.kind, None)), bytes=len(body),
                      seconds=seconds, retry_after=verdict.retry_after)
-    kind, parsed = body_kind(body)
-    if status == 204:
-        kind = None
     # The API's refusal of a key repeats the key it refuses (in a cookie
     # holding the request's URL): it is the refused key, not an echo. See
     # "The refused key comes first" above.
     refused = is_key_refusal(status, pairs)
-    echoed = not refused and bool(keys) and reply_echoes(keys, body=body, parsed=parsed, headers=pairs)
+    search = not refused and bool(keys)
+    # A table's rows are searched as each batch is parsed, and let go.
+    echo = (lambda rows: reply_echoes(keys, parsed=rows)) if search else None
+    kind, parsed, found = _body_kind(body, echo)
+    if status == 204:
+        kind = None
+    table = parsed if isinstance(parsed, ReplyTable) else None
+    echoed = search and (found or reply_echoes(keys, body=body, parsed=None if table is not None else parsed, headers=pairs))
     facts = SendFacts(
         status=status,
         body=kind,
@@ -445,8 +622,7 @@ def decode_reply(
     verdict = classify(facts)
     common = {"bytes": len(body), "seconds": seconds}
     if verdict.outcome == "table":
-        return Reply(outcome="table", status=status, table=ReplyTable(header=tuple(parsed[0]), rows=tuple(tuple(r) for r in parsed[1:])),
-                     **common)
+        return Reply(outcome="table", status=status, table=table, **common)
     if verdict.outcome == "document":
         return Reply(outcome="document", status=status, document=parsed, **common)
     if verdict.outcome == "empty":

@@ -62,6 +62,8 @@ This module is internal to engines: front ends never call it.
 
 from __future__ import annotations
 
+import operator
+from array import array
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
@@ -74,6 +76,7 @@ __all__ = [
     "MIN_RING_POSITIONS",
     "RETRYABLE_KINDS",
     "Checked",
+    "TableCheck",
     "IdentifierLayout",
     "ReplyExpectation",
     "ReplyProblem",
@@ -86,6 +89,12 @@ __all__ = [
 ]
 
 
+
+#: The types a cell may have.
+_CELL_TYPES = frozenset({str, type(None)})
+#: How many arrays the hashes of the places a reply names are kept in (a
+#: power of two): each is read whole, once, for the verdict.
+_PLACE_BUCKETS = 256
 
 #: Problems that sending again may cure: the reply was not a well-formed
 #: table.
@@ -206,71 +215,233 @@ def _code_problem(code: Any, what: str) -> Optional[ReplyProblem]:
     return None
 
 
+class TableCheck:
+    """The checks of :func:`check_table`, fed a table's rows a batch at a
+    time and asked for the verdict at the end: ``TableCheck(header,
+    expected)``, then :meth:`feed` with each batch of rows, in order, then
+    :meth:`verdict`.
+
+    What the header decides is worked out once, when it is given. Each
+    check over the rows keeps, as rows pass, the first problem it has met
+    (the first row, in order, for each geography column, each asked list
+    and each repeated column), so the verdict is the problem
+    :func:`check_table` reports for the whole table: the order of the
+    module docstring, every kind and its retryability the same. What is
+    kept is bounded by the number of columns, and for a product whose rows
+    are one per place by the number of places (the places seen), never by
+    the number of cells: a place is kept as one 64-bit hash of its codes,
+    eight bytes, and two places with the same hash are told apart by
+    reading the rows again (``reread``, a callable giving the table's
+    batches of rows again; without it the rows are kept for that only as
+    their hashes, and a repeated hash is taken as a repeated place).
+
+    :attr:`decided` is true once the verdict is a problem whatever rows
+    follow (a bad header, a row of the wrong shape): the caller may stop
+    reading then. Never raises for rows made of JSON values."""
+
+    def __init__(self, header: Any, expected: ReplyExpectation, *, reread: Any = None) -> None:
+        self.expected = expected
+        self._reread = reread
+        self.rows = 0
+        #: A problem of the header itself, or the first row of the wrong
+        #: shape: final.
+        self._final: Optional[ReplyProblem] = _header_problem(header)
+        self.header: tuple = tuple(header) if self._final is None else ()
+        self._width = len(self.header)
+        self._columns: Optional[ReplyProblem] = None  # the column set (checked after the rows' shape)
+        self._lacking: Optional[ReplyProblem] = None  # a geography column missing (after the repeats)
+        self._repeats: list = []  # (i, j): a repeated column and its first occurrence, in header order
+        self._repeat_bad: set = set()
+        self._codes: list = []  # (name, position), the geography in order
+        self._code_bad: dict = {}  # index in _codes: its first problem
+        self._asked: list = []  # (index, position, allowed)
+        self._asked_bad: set = set()
+        self._places: Optional[list] = None  # 256 arrays of 64-bit hashes of the places seen
+        self._place_key: Any = None
+        self._geoid: Optional[tuple] = None
+        self._geoid_bad: Optional[ReplyProblem] = None
+        if self._final is None:
+            self._plan()
+
+    def _plan(self) -> None:
+        header, expected = self.header, self.expected
+        names = set(header)
+        wanted = set(expected.columns)
+        if names != wanted:
+            extra = sorted(names - wanted)
+            lacking = sorted(wanted - names)
+            parts = []
+            if lacking:
+                parts.append("without " + ", ".join(lacking[:5]))
+            if extra:
+                parts.append("with " + ", ".join(extra[:5]) + ", not asked for")
+            self._columns = ReplyProblem("schema_mismatch",
+                                         "The reply's columns are not the columns asked for: " + "; ".join(parts) + ".")
+            return  # nothing after the column set can be reported
+        first: dict = {}
+        for i, h in enumerate(header):
+            if h in first:
+                self._repeats.append((i, first[h]))
+            else:
+                first[h] = i
+        geography = tuple(expected.parents) + (expected.level,)
+        for name in geography:
+            if name not in names:
+                self._lacking = ReplyProblem("schema_mismatch", f"The reply lacks the geography column {name}.")
+                return  # only the repeats come before it
+        position = first
+        self._codes = [(name, position[name]) for name in geography]
+        for index, (name, codes) in enumerate(expected.asked):
+            if codes is ALL or name not in position:
+                continue
+            self._asked.append((index, name, position[name], set(codes)))
+        geo = [position[n] for n in geography]
+        if expected.one_per_place is True:
+            self._places = [array("q") for _ in range(_PLACE_BUCKETS)]
+            self._place_key = operator.itemgetter(*geo)
+        if "GEO_ID" in position and (expected.sumlev or expected.layout is not None):
+            self._geoid = (position["GEO_ID"], geo, geography)
+
+    @property
+    def decided(self) -> bool:
+        """Whether the verdict is already a problem, whatever rows follow."""
+        return self._final is not None
+
+    def feed(self, rows: Any) -> None:
+        """Check one batch of rows (each a tuple or list), the next in the
+        table's order. Each check reads the batch a column at a time."""
+        if self._final is not None:
+            return
+        width = self._width
+        for n, r in enumerate(rows):
+            if not isinstance(r, (tuple, list)) or len(r) != width:
+                reason = "A row is not as long as the header."
+            elif not _CELL_TYPES.issuperset(map(type, r)) and not all(c is None or isinstance(c, str) for c in r):
+                reason = "A cell is neither text nor null."
+            else:
+                continue
+            self.rows += n + 1
+            self._final = ReplyProblem("malformed_reply", reason)
+            return
+        self.rows += len(rows)
+        if self._columns is not None or not rows:
+            return
+        for i, j in self._repeats:
+            if i not in self._repeat_bad and any(r[i] != r[j] for r in rows):
+                self._repeat_bad.add(i)
+        if self._lacking is not None:
+            return
+        for index, (name, k) in enumerate(self._codes):
+            if index in self._code_bad:
+                continue
+            column = [r[k] for r in rows]
+            what = f"A {name} code"
+            # Each distinct code is judged once; only a batch holding a bad
+            # one is read in order, for the first.
+            if any(_code_problem(c, what) is not None for c in set(column)):
+                self._code_bad[index] = next(p for p in (_code_problem(c, what) for c in column) if p is not None)
+        for index, name, k, allowed in self._asked:
+            if index not in self._asked_bad and not allowed.issuperset([r[k] for r in rows]):
+                self._asked_bad.add(index)
+        if self._places is not None:
+            buckets, mask = self._places, _PLACE_BUCKETS - 1
+            for h in map(hash, map(self._place_key, rows)):
+                buckets[h & mask].append(h)
+        if self._geoid is not None and self._geoid_bad is None:
+            for r in rows:
+                problem = self._geoid_problem(r)
+                if problem is not None:
+                    self._geoid_bad = problem
+                    break
+
+    def _geoid_problem(self, r: Any) -> Optional[ReplyProblem]:
+        k, geo, geography = self._geoid
+        expected = self.expected
+        geoid = r[k]
+        if geoid is None:
+            if expected.layout is not None:
+                return ReplyProblem("level_mismatch", "A row has no GEO_ID where the level's identifiers are known.")
+            return None
+        if expected.sumlev and not geoid.startswith(expected.sumlev):
+            return ReplyProblem("level_mismatch", f"A GEO_ID does not begin with the summary level {expected.sumlev}.")
+        if expected.layout is not None:
+            own = expected.layout.geoid({n: r[q] for n, q in zip(geography, geo)})
+            if own is None or geoid != own:
+                return ReplyProblem("level_mismatch", "A GEO_ID does not agree with the row's own geography codes.")
+        return None
+
+    def verdict(self) -> Optional[ReplyProblem]:
+        """The first problem of the whole table, in the order of the module
+        docstring, or None when every check passed."""
+        if self._final is not None:
+            return self._final
+        if self._columns is not None:
+            return self._columns
+        if self._repeat_bad:
+            i = min(self._repeat_bad)
+            return ReplyProblem("schema_mismatch", f"The repeated column {self.header[i]} holds different values.")
+        if self._lacking is not None:
+            return self._lacking
+        if self._code_bad:
+            return self._code_bad[min(self._code_bad)]
+        if self._asked_bad:
+            index = min(self._asked_bad)
+            name = next(n for i, n, _, _ in self._asked if i == index)
+            return ReplyProblem("schema_mismatch", f"The reply holds a {name} code that was not asked for.")
+        if self._places is not None and self._place_twice():
+            return ReplyProblem("malformed_reply", "The reply repeats a place: two rows have the same geography codes.")
+        return self._geoid_bad
+
+    def _place_twice(self) -> bool:
+        """Whether two rows name the same place: two equal hashes, then
+        (when the rows can be read again) two equal codes among the rows
+        with such a hash."""
+        same: set = set()
+        for bucket in self._places:
+            if len(set(bucket)) != len(bucket):
+                seen: set = set()
+                for h in bucket:
+                    if h in seen:
+                        same.add(h)
+                    seen.add(h)
+        if not same:
+            return False
+        if self._reread is None:
+            return True
+        keys: set = set()
+        for batch in self._reread():
+            for r in batch:
+                key = self._place_key(r)
+                if hash(key) in same:
+                    if key in keys:
+                        return True
+                    keys.add(key)
+        return False
+
+
+def _header_problem(header: Any) -> Optional[ReplyProblem]:
+    if not isinstance(header, (tuple, list)) or not header:
+        return ReplyProblem("malformed_reply", "The reply has no header row.")
+    if not all(isinstance(h, str) and h for h in header):
+        return ReplyProblem("malformed_reply", "The reply's header holds something other than column names.")
+    return None
+
+
 def check_table(header: Any, rows: Any, expected: ReplyExpectation) -> Any:
     """A data or confirmation reply checked against ``expected``: a
     :class:`Checked` with its rows, or the first :class:`ReplyProblem` (see
-    the module docstring for the order)."""
-    shaped = _shape(header, rows)
-    if isinstance(shaped, ReplyProblem):
-        return shaped
-    header, rows = shaped
-    names = set(header)
-    wanted = set(expected.columns)
-    if names != wanted:
-        extra = sorted(names - wanted)
-        lacking = sorted(wanted - names)
-        parts = []
-        if lacking:
-            parts.append("without " + ", ".join(lacking[:5]))
-        if extra:
-            parts.append("with " + ", ".join(extra[:5]) + ", not asked for")
-        return ReplyProblem("schema_mismatch", "The reply's columns are not the columns asked for: " + "; ".join(parts) + ".")
-    problem = _repeats_agree(header, rows)
+    the module docstring for the order). The whole table at once, through
+    :class:`TableCheck`."""
+    check = TableCheck(header, expected, reread=lambda: (rows,))
+    if check.decided:
+        return check.verdict()
+    if not isinstance(rows, (tuple, list)):
+        return ReplyProblem("malformed_reply", "The reply's rows are not a list.")
+    check.feed(rows)
+    problem = check.verdict()
     if problem is not None:
         return problem
-    geography = tuple(expected.parents) + (expected.level,)
-    for name in geography:
-        if name not in names:
-            return ReplyProblem("schema_mismatch", f"The reply lacks the geography column {name}.")
-    position = {h: header.index(h) for h in names}
-    for name in geography:
-        k = position[name]
-        for r in rows:
-            problem = _code_problem(r[k], f"A {name} code")
-            if problem is not None:
-                return problem
-    for name, codes in expected.asked:
-        if codes is ALL or name not in position:
-            continue
-        allowed = set(codes)
-        k = position[name]
-        for r in rows:
-            if r[k] not in allowed:
-                return ReplyProblem("schema_mismatch", f"The reply holds a {name} code that was not asked for.")
-    if expected.one_per_place is True:
-        geo = [position[n] for n in geography]
-        seen: set = set()
-        for r in rows:
-            key = tuple(r[q] for q in geo)
-            if key in seen:
-                return ReplyProblem("malformed_reply", "The reply repeats a place: two rows have the same geography codes.")
-            seen.add(key)
-    if "GEO_ID" in position and (expected.sumlev or expected.layout is not None):
-        k = position["GEO_ID"]
-        geo = [position[n] for n in geography]
-        for r in rows:
-            geoid = r[k]
-            if geoid is None:
-                if expected.layout is not None:
-                    return ReplyProblem("level_mismatch", "A row has no GEO_ID where the level's identifiers are known.")
-                continue
-            if expected.sumlev and not geoid.startswith(expected.sumlev):
-                return ReplyProblem("level_mismatch", f"A GEO_ID does not begin with the summary level {expected.sumlev}.")
-            if expected.layout is not None:
-                own = expected.layout.geoid({n: r[q] for n, q in zip(geography, geo)})
-                if own is None or geoid != own:
-                    return ReplyProblem("level_mismatch", "A GEO_ID does not agree with the row's own geography codes.")
-    return Checked(header, rows)
+    return Checked(tuple(header), tuple(tuple(r) for r in rows))
 
 
 def lookup_columns(request: Request) -> tuple:

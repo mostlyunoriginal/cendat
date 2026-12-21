@@ -25,6 +25,20 @@ The quantities (:data:`COUNTED`, the limits of
                 boundary (carried ones included); a quantity per set
 ==============  ==========================================================
 
+and the two limits in bytes the account holds (the third,
+``reply_bytes``, is the transport's):
+
+===================  =====================================================
+``bytes_in_flight``  the bodies of table replies held and not yet settled:
+                     a data or confirmation reply's from the moment it
+                     arrives until its rows are committed or discarded, and
+                     a chunk's until its join is settled
+``retained_bytes``   the rows held for publication (as the store counts
+                     them, carried ones included), used once committed;
+                     and, reserved, the private storage a reply's rows are
+                     written to before every check has passed
+===================  =====================================================
+
 and two that are not settings: ``planned_sends``, the ceiling on the sends
 an execution may make that its plan states
 (:meth:`cendat.contracts.Plan.sends_ceiling`), so the plan's statement is
@@ -54,6 +68,8 @@ from cendat.contracts.errors import shown_text
 #: The counted limits of :class:`~cendat.contracts.Budgets`, as the account
 #: names them.
 COUNTED = ("partitions", "work", "attempts", "rows", "features")
+#: The limits in bytes the account holds (see the module docstring).
+BYTES = ("bytes_in_flight", "retained_bytes")
 #: The ceiling on an execution's sends that its plan states.
 PLANNED_SENDS = "planned_sends"
 #: The family of the allowances of expansion, one per planned item.
@@ -132,6 +148,12 @@ class Reservation:
         with self._account._lock:
             return {q: n for q, n in self._left.items() if n}
 
+    def add(self, amounts: Mapping[Hashable, int]) -> Optional["Refused"]:
+        """Reserve ``amounts`` more under this reservation, all or none:
+        None when done, else the :class:`Refused` naming the first that
+        does not fit (nothing more is reserved then)."""
+        return self._account._add(self, amounts)
+
     def commit(self, amounts: Optional[Mapping[Hashable, int]] = None) -> None:
         """Count ``amounts`` (by default everything left) as used."""
         self._account._settle(self, amounts, used=True)
@@ -165,8 +187,9 @@ class Account:
 
     @classmethod
     def for_budgets(cls, budgets: Any) -> "Account":
-        """An account with the counted limits of ``budgets``."""
-        return cls({name: getattr(budgets, name) for name in COUNTED})
+        """An account with the counted limits of ``budgets`` and its
+        limits in bytes (:data:`BYTES`)."""
+        return cls({name: getattr(budgets, name) for name in COUNTED + BYTES})
 
     # -- reading -------------------------------------------------------------
 
@@ -265,6 +288,17 @@ class Account:
             if left is not None and n > left:
                 return Refused(q, n, left)
         return None
+
+    def _add(self, reservation: Reservation, amounts: Mapping[Hashable, int]) -> Optional[Refused]:
+        with self._lock:
+            refused = self._refusal(amounts)
+            if refused is not None:
+                return refused
+            for q, n in amounts.items():
+                n = _amount(n)
+                self._reserved[q] = self._reserved.get(q, 0) + n
+                reservation._left[q] = reservation._left.get(q, 0) + n
+            return None
 
     def _settle(self, reservation: Reservation, amounts: Optional[Mapping[Hashable, int]], *, used: bool) -> None:
         with self._lock:

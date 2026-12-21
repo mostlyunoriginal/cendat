@@ -9,6 +9,19 @@ request is too long is divided), column chunks are joined
 (:func:`_join_rows`), and boundaries are fetched and reconciled after the
 data.
 
+A table reply is read a batch of rows at a time (:class:`_Intake`): each
+batch is checked (:class:`cendat.engine.checks.TableCheck`) and, for a
+reply that settles a leaf, written to private storage
+(:class:`cendat.engine.store.StagedRows`) that no ledger, result, fragment
+or export can see; only when the last check has passed are the rows
+committed, in one step, as the leaf's piece. A check that fails, a cancel,
+a limit or an exception discards them. Chunks of columns wait for their
+join as their replies' bodies (:class:`_Chunk`). What is held is reserved
+in the run's account before it is held and given back when it goes: a
+reply's body (``bytes_in_flight``) until its rows are committed or
+discarded, a chunk's until its join is settled, and the private storage
+(``retained_bytes`` and ``rows``) before each batch is written.
+
 Every counted limit is decided by the run's account
 (:class:`cendat.engine.budget.Account`). Expansion is made whole or not at
 all: what a leaf's split or division adds (its partitions and every item of
@@ -29,6 +42,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import operator
 from collections import deque
 from dataclasses import dataclass, replace
 from collections.abc import Mapping
@@ -46,6 +60,7 @@ from cendat.contracts import (
     Plan,
     PlanPolicy,
     Progress,
+    ReplyTable,
     Resolution,
     RunState,
     Work,
@@ -60,6 +75,7 @@ from cendat.contracts import (
 from contextlib import nullcontext
 
 from cendat.contracts.errors import quoted, shown_text
+from cendat.contracts.plan import REPLY_BATCH_ROWS
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES, failure_records
 from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
 from cendat.contracts.ledger_rules import outermost
@@ -71,6 +87,7 @@ from . import planner as P
 from .store import (
     Segment,
     SegmentBuilder,
+    StagedRows,
     StoredFragment,
     StoredResult,
     StoredSet,
@@ -154,6 +171,195 @@ def _geojson_order(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_geojson_order(v) for v in value]
     return value
+
+
+@dataclass(frozen=True)
+class _Over:
+    """What a reply's check gives in place of its rows when a limit refused
+    to hold its body: the limit's name."""
+
+    limit: str
+    nbytes: int
+    status: Optional[int]
+
+
+class _Intake:
+    """One table's rows on their way to the store, read a batch at a time
+    (a reply's from its body, a join's from the rows it made).
+
+    Each batch is given to the reply's checks
+    (:class:`~cendat.engine.checks.TableCheck`, none for a join), and, for
+    rows that settle a leaf, to the decisions of settling as they pass (the
+    rows a partition carved out are dropped; the explicit codes and the
+    asserted places that came back are noted, which are bounded by the
+    partition's own lists), and written to private storage
+    (:class:`~cendat.engine.store.StagedRows`) that nothing else can see:
+    each batch's rows and storage are reserved in the run's account
+    (``rows``, ``retained_bytes``) before it is written. When a limit
+    refuses a batch, the storage is let go and given back, the refusal is
+    kept for the verdict, and the batches that follow are still checked
+    (a check's problem comes before a limit, as it always has).
+
+    The body of a reply is reserved (``bytes_in_flight``) by :meth:`hold`
+    when it arrives, and given back by :meth:`close`, which also lets go of
+    whatever was not committed. :meth:`close` is safe to repeat; every path
+    that takes an intake closes it, an exception's included."""
+
+    __slots__ = ("account", "check", "staged", "storage", "body", "refused", "kept", "nbytes", "n_rows",
+                 "_excluded", "_ex_key", "_wanted", "returned", "_asserted", "_as_key", "hit", "_level")
+
+    def __init__(self, account: Any, *, header: Sequence, p: Partition, level: str, check: Optional[C.TableCheck],
+                 positions: Optional[Sequence], width: int, nbytes: Optional[int]) -> None:
+        self.account = account
+        self.check = check
+        self.nbytes = nbytes
+        self.n_rows = 0
+        self.kept = 0
+        self.refused: Optional[str] = None
+        self.body: Any = None
+        self.storage: Any = None
+        self.staged = StagedRows(width, positions) if positions is not None else None
+        self.returned: set = set()
+        self.hit: set = set()
+        self._excluded = self._ex_key = self._wanted = self._asserted = self._as_key = self._level = None
+        names = tuple(p.names) + (level,)
+        if self.staged is None or not all(n in header for n in names):
+            return  # no rows settle (a chunk), or the checks will refuse the header
+        header = list(header)
+        key = operator.itemgetter(*[header.index(n) for n in names])
+        single = len(names) == 1
+        as_tuple = (lambda r: (key(r),)) if single else key
+        if p.excluding:
+            self._excluded = PatternIndex((e, None) for e in p.excluding)
+            self._ex_key = as_tuple
+        self._level = header.index(level)
+        if p.codes is not ALL:
+            self._wanted = set(p.codes)
+        elif p.asserted:
+            self._asserted = PatternIndex((a, None) for a in p.asserted)
+            self._as_key = as_tuple
+
+    def hold(self, nbytes: int) -> Optional[str]:
+        """Reserve a reply's body as it arrives: None, or the name of the
+        limit that refused it."""
+        held = self.account.reserve({"bytes_in_flight": nbytes})
+        if not held:
+            return held.limit
+        self.body = held
+        return None
+
+    @property
+    def decided(self) -> bool:
+        """Whether the checks have already found a problem that no later row
+        can change."""
+        return self.check is not None and self.check.decided
+
+    def feed(self, rows: Sequence) -> None:
+        """One batch of the table's rows, in order."""
+        self.n_rows += len(rows)
+        if self.check is not None:
+            self.check.feed(rows)
+            if self.check.decided:
+                self._let_go()
+                return
+        if self.staged is not None:
+            self.stage(rows)
+
+    def stage(self, rows: Sequence) -> None:
+        """The settling half of :meth:`feed`: drop the rows carved out, note
+        what came back, and write the rest to the private storage, reserved
+        first."""
+        if self._excluded is not None:
+            excluded, key = self._excluded, self._ex_key
+            rows = [r for r in rows if not excluded.any_superset(key(r))]
+            if not rows:
+                return
+        self.kept += len(rows)
+        if self._level is not None:
+            k = self._level
+            if self._wanted is not None:
+                wanted = self._wanted
+                self.returned.update(c for c in (r[k] for r in rows) if c in wanted)
+            elif self._asserted is not None:
+                asserted, key = self._asserted, self._as_key
+                for r in rows:
+                    self.hit.update(a for a, _ in asserted.supersets(key(r)))
+        if self.refused is not None:
+            return
+        if self.storage is None:
+            self.storage = self.account.reserve({})
+        refused = self.storage.add({"rows": len(rows)})
+        if refused is None:
+            batch = self.staged.prepare(rows)
+            refused = self.storage.add({"retained_bytes": batch.nbytes})
+            if refused is None:
+                self.staged.write(batch)
+                return
+        self.refused = refused.limit
+        self._let_go()
+
+    def verdict(self) -> Optional[C.ReplyProblem]:
+        """The checks' verdict over every row fed (None for a join)."""
+        return self.check.verdict() if self.check is not None else None
+
+    def storage_refusal(self) -> Optional[str]:
+        """The limit that refused the rows' storage, as the store decided it
+        when it took all the rows at once: ``rows`` when every row kept
+        does not fit, else ``retained_bytes``. None when they were all
+        written."""
+        if self.refused is None:
+            return None
+        if self.refused != "rows" and self.account.fits({"rows": self.kept}) is not None:
+            return "rows"
+        return self.refused
+
+    def staged_bytes(self) -> int:
+        """The private storage reserved for the rows written."""
+        return self.storage.left.get("retained_bytes", 0) if self.storage is not None else 0
+
+    def _let_go(self) -> None:
+        """Let the private storage go and give back what it reserved."""
+        if self.staged is not None:
+            self.staged.discard()
+        if self.storage is not None:
+            self.storage.release()
+
+    def close(self) -> None:
+        """Give back everything still reserved (the body, the storage) and
+        let go of the rows not committed."""
+        self._let_go()
+        if self.body is not None:
+            self.body.release()
+
+
+class _Chunk:
+    """A chunk of columns waiting for its join: its header and the table
+    its reply holds (backed by the reply's body; None for HTTP 204), and the
+    reservation of that body (``bytes_in_flight``), given back by
+    :meth:`release` when its join is settled or the chunk is dropped."""
+
+    __slots__ = ("header", "table", "held")
+
+    def __init__(self, header: Sequence, table: Any = None, held: Any = None) -> None:
+        self.header = list(header)
+        self.table = table
+        self.held = held
+
+    @classmethod
+    def of_rows(cls, header: Sequence, rows: Sequence) -> "_Chunk":
+        """A chunk holding ``rows`` themselves."""
+        return cls(header, ReplyTable(header=tuple(header), rows=tuple(rows)) if rows else None)
+
+    def rows(self) -> list:
+        """Every row of the chunk, read from its table a batch at a time."""
+        if self.table is None:
+            return []
+        return [row for batch in self.table.batches() for row in batch]
+
+    def release(self) -> None:
+        if self.held is not None:
+            self.held.release()
+            self.held = None
 
 
 class _Execution:
@@ -382,6 +588,14 @@ class _Execution:
         cancelled; any other exception at all is an internal error
         (:meth:`interrupt`)."""
         try:
+            self._run()
+        finally:
+            # Nothing the run held stays reserved after it.
+            self._drop_chunks()
+        self._note_conflicts()
+
+    def _run(self) -> None:
+        try:
             while self.queue:
                 self.current = self.queue.popleft()
                 if not self.current.finished:
@@ -403,7 +617,6 @@ class _Execution:
                     self._end(ws, "cancelled", reason="The run was cancelled before this work finished.")
         except BaseException as exc:  # noqa: BLE001 - keep what arrived
             self.interrupt(exc)
-        self._note_conflicts()
 
     def _note_conflicts(self) -> None:
         """One ``geometry.conflicting_feature`` notice per target whose
@@ -435,6 +648,7 @@ class _Execution:
         for ws in self.states.values():
             if not ws.finished:
                 self._end(ws, "not_attempted", reason="Not attempted: an internal error stopped the run.")
+        self._drop_chunks()
 
     def _do(self, ws: _WorkState) -> None:
         w = ws.work
@@ -455,15 +669,35 @@ class _Execution:
             if reply.outcome == "empty":
                 # No content: no header to check (the one written here is the
                 # request's, for the bookkeeping of chunks).
-                return self._request_header(w, p), [], reply
+                return self._request_header(w, p), None, reply
             if reply.outcome != "table":
                 return C.ReplyProblem("malformed_reply", "The reply is not a table.")
             # Every table is checked, a header with no rows included, before
-            # anything settles: only then is it an empty answer.
-            checked = C.check_table(reply.table.header, reply.table.rows, expectation)
-            if isinstance(checked, C.ReplyProblem):
-                return checked
-            return list(checked.header), list(checked.rows), reply
+            # anything settles: only then is it an empty answer. Its rows are
+            # read a batch at a time, checked, and (for a reply that settles
+            # a leaf) written to private storage, committed only once every
+            # check has passed (_settle_rows).
+            header = reply.table.header
+            intake = self._intake(p, header, C.TableCheck(header, expectation, reread=reply.table.batches),
+                                  store=not siblings, nbytes=reply.bytes)
+            try:
+                over = intake.hold(reply.bytes)
+                if over is not None:
+                    intake.close()
+                    return _Over(over, reply.bytes, reply.status)
+                for batch in reply.table.batches():
+                    self.ctx.checkpoint()
+                    intake.feed(batch)
+                    if intake.decided:
+                        break
+                problem = intake.verdict()
+            except BaseException:
+                intake.close()
+                raise
+            if problem is not None:
+                intake.close()
+                return problem
+            return list(header), intake, reply
 
         status, outcome, started = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request,
                                                  check=check, url_budget=self.policy.url_budget)
@@ -481,25 +715,39 @@ class _Execution:
         if status == "toolong":
             self._divide(ws, p)
             return
-        header, rows, reply = outcome
-        if not rows:
+        if isinstance(outcome, _Over):
+            # The reply arrived (and was counted); a limit refused to hold it.
+            self.ctx.attempt(ws, "ok", status=outcome.status, nbytes=outcome.nbytes or None, started=started)
+            self._limited(ws, outcome.limit)
+            return
+        header, intake, reply = outcome
+        kept = False
+        try:
+            n = intake.n_rows if intake is not None else 0
             nbytes = reply.bytes
-            self.ctx.attempt(ws, "empty", status=reply.status, rows=0, nbytes=nbytes, started=started)
-            self._end(ws, "empty", rows=0)
+            if not n:
+                self.ctx.attempt(ws, "empty", status=reply.status, rows=0, nbytes=nbytes, started=started)
+                self._end(ws, "empty", rows=0)
+                if siblings:
+                    self.chunks[w.id] = _Chunk(header)
+                elif p.codes is not ALL:
+                    for code in p.codes:
+                        self._notice(_issue("scope.code_returned_nothing", f"Code {quoted(code)} returned nothing; a code typed without its leading zeros is the usual cause.",
+                                            field="within", value=code))
+                return
+            self.ctx.attempt(ws, "ok", status=reply.status, rows=n, nbytes=nbytes, started=started)
             if siblings:
-                self.chunks[w.id] = (header, [])
-            elif p.codes is not ALL:
-                for code in p.codes:
-                    self._notice(_issue("scope.code_returned_nothing", f"Code {quoted(code)} returned nothing; a code typed without its leading zeros is the usual cause.",
-                                        field="within", value=code))
-            return
-        nbytes = reply.bytes
-        self.ctx.attempt(ws, "ok", status=reply.status, rows=len(rows), nbytes=nbytes, started=started)
-        if siblings:
-            self.chunks[w.id] = (header, rows)
-            self._end(ws, "answered", rows=len(rows))
-            return
-        self._settle_rows(ws, p, header, rows, nbytes)
+                # The chunk waits for its join as its reply's body, still
+                # reserved.
+                self.chunks[w.id] = _Chunk(header, reply.table, intake.body)
+                intake.body = None
+                kept = True
+                self._end(ws, "answered", rows=n)
+                return
+            self._settle_rows(ws, p, header, intake)
+        finally:
+            if intake is not None and not kept:
+                intake.close()
 
     def _expectation(self, w: Work, p: Partition) -> C.ReplyExpectation:
         """What a reply to ``w`` must hold (see :mod:`cendat.engine.checks`)."""
@@ -539,46 +787,68 @@ class _Execution:
             index[(h, seen[h])] = i
         return [index.get((c.name, c.occurrence)) for c in self.columns[target]]
 
-    def _store(self, pid: str, wid: str, target: int, header: Sequence[str], rows: list, nbytes: Optional[int]) -> Optional[str]:
-        """Store ``rows`` for ``pid``: None, or the name of the limit that
-        refused them (nothing is stored then). ``nbytes`` is the size of the
-        reply they came in (None: rows the engine made itself, a join, which
-        are no reply); the rows are counted against ``rows`` in the
-        account."""
+    def _intake(self, p: Partition, header: Sequence[str], check: Optional[C.TableCheck], *, store: bool,
+                nbytes: Optional[int]) -> _Intake:
+        """An intake for a table's rows (:class:`_Intake`); ``store``: the
+        rows settle ``p`` (else they are only checked: a chunk)."""
+        level = self.query.targets[p.target].level.name
+        positions = self._positions(p.target, header) if store else None
+        width = len(self.columns[p.target]) if store else 0
+        return _Intake(self.account, header=header, p=p, level=level, check=check, positions=positions, width=width,
+                       nbytes=nbytes)
+
+    def _store(self, pid: str, wid: str, target: int, intake: _Intake) -> Optional[str]:
+        """Commit the rows an intake staged as ``pid``'s piece, in one step:
+        None, or the name of the limit that refused them (nothing is stored
+        then, and the caller closes the intake). The limits in the order
+        they have always been decided: ``reply_bytes`` (the size of the
+        reply the rows came in; a join's rows are no reply), ``rows`` and
+        ``retained_bytes`` (decided as the rows were staged, and
+        ``retained_bytes`` again for the store as it is after the commit,
+        as the store counts it)."""
         budgets = self.settings.budgets
-        if nbytes is not None:
-            if nbytes > budgets.reply_bytes:
-                return "reply_bytes"
-            if nbytes > budgets.bytes_in_flight:
-                return "bytes_in_flight"
-        counted = self.account.reserve({"rows": len(rows)})
-        if not counted:
-            return counted.limit
-        with counted:
-            builder = self.builders.get(target)
-            if builder is None:
-                builder = self.builders[target] = SegmentBuilder(len(self.columns[target]))
-            before = builder.nbytes
-            piece = builder.append(rows, self._positions(target, header), partition=pid, work=wid,
-                                   room=budgets.retained_bytes - self.retained + before)
-            if piece is None:
-                return "retained_bytes"
-            counted.commit()
+        if intake.nbytes is not None and intake.nbytes > budgets.reply_bytes:
+            return "reply_bytes"
+        refused = intake.storage_refusal()
+        if refused is not None:
+            return refused
+        builder = self.builders.get(target)
+        if builder is None:
+            builder = self.builders[target] = SegmentBuilder(len(self.columns[target]))
+        before = builder.nbytes
+        # What the staging reserved is given back; the store's own count
+        # then decides, as it always has.
+        intake.storage.release({"retained_bytes": intake.staged_bytes()})
+        left = self.account.left("retained_bytes")
+        piece = builder.commit(intake.staged, partition=pid, work=wid, room=None if left is None else left + before)
+        if piece is None:
+            return "retained_bytes"
+        intake.storage.commit()
+        grown = builder.nbytes - before
+        if grown > 0:
+            self.account.preload({"retained_bytes": grown})
+        elif grown < 0:
+            self.account.reduce({"retained_bytes": -grown})
         self.segments.setdefault(pid, []).append(piece)
-        self.retained += builder.nbytes - before
-        self.rows_total += len(rows)
+        self.retained += grown
+        self.rows_total += intake.kept
         return None
 
-    def _settle_rows(self, ws: _WorkState, p: Partition, header: Sequence[str], rows: list, nbytes: Optional[int],
+    def _settle_rows(self, ws: _WorkState, p: Partition, header: Sequence[str], intake: _Intake,
                      replies: Optional[list] = None) -> None:
-        """Store rows for ``p`` (a reply, or a join of ``replies``, the
-        chunks it joined), splitting it first when some codes it asked for
-        did not come back. The split is made whole or not at all
+        """Commit the rows ``intake`` staged for ``p`` (a reply's, checked
+        whole, or a join of ``replies``, the chunks it joined), splitting
+        ``p`` first when some codes it asked for did not come back. Every
+        decision is made from what the intake noted as the rows passed (how
+        many were kept once the rows ``p`` carved out were dropped, the
+        explicit codes and the asserted places that came back), never from a
+        list of rows. The split is made whole or not at all
         (:meth:`_reserve_expansion`); when it, or the rows, do not fit, the
         item ends ``limit_exceeded`` and the chunks are kept for inspection
-        only."""
+        only. The caller closes the intake: what was not committed is let go
+        and given back."""
         w = ws.work
-        # The work that decides a leaf covers every column the leaf owes: a
+        # The work that decides a leaf covers every column it owes: a
         # leaf decided by work without one is a failure of the leaf, never
         # rows with nulls in its place.
         lacking = [c.name for c in self.columns[p.target] if c.name not in header]
@@ -593,28 +863,21 @@ class _Execution:
         # spent, whatever request brought them.
         self.fragments.pop(p.id, None)
         target = self.query.targets[p.target]
-        level = target.level.name
-        k = list(header).index(level)
-        positions = [list(header).index(n) for n in p.names + (level,)]
-        if p.excluding:
-            # The request asked for the partition's pattern; what it carved
-            # out belongs to other partitions, so those rows are not its own.
-            excluded = PatternIndex((e, None) for e in p.excluding)
-            rows = [r for r in rows if not excluded.any_superset(tuple(r[q] for q in positions))]
-            if not rows:
-                self._end(ws, "empty", rows=0)
-                return
-        returned = {r[k] for r in rows}
+        # What the request carved out belongs to other partitions: those rows
+        # were dropped as they passed.
+        if p.excluding and not intake.kept:
+            self._end(ws, "empty", rows=0)
+            return
         holder = p
         children: list = []
         if p.codes is not ALL:
+            returned = intake.returned
             missing = [c for c in p.codes if c not in returned]
             if missing:
-                kids = L.split_explicit(p, [sorted(returned & set(p.codes))] + [[c] for c in missing])
+                kids = L.split_explicit(p, [sorted(returned)] + [[c] for c in missing])
                 holder, children = kids[0], list(kids[1:])
         elif p.asserted:
-            asserted = PatternIndex((a, None) for a in p.asserted)
-            hit = {a for r in rows for a, _ in asserted.supersets(tuple(r[q] for q in positions))}
+            hit = intake.hit
             whole = p.bases()[0]
             excluded = PatternIndex((e, None) for e in p.excluding)
             lacking_asserted = [a for a in p.asserted
@@ -636,8 +899,9 @@ class _Execution:
                     self._keep_fragments(p, replies)
                 self._limited(ws, reservation)
                 return
+        n = intake.kept
         with reservation if reservation is not None else nullcontext():
-            refused = self._store(holder.id, w.id, p.target, header, rows, nbytes)
+            refused = self._store(holder.id, w.id, p.target, intake)
             if refused is not None:
                 if replies:
                     self._keep_fragments(p, replies)
@@ -647,11 +911,11 @@ class _Execution:
                 if w.kind == "confirm" and p.codes is not ALL:
                     self._notice(_issue("scope.code_recovered", f"Code {', '.join(shown_text(c) for c in p.codes)} was missing from a batched reply but returned rows when asked alone.",
                                         field="within", value=",".join(p.codes)))
-                self._end(ws, "answered", rows=len(rows))
+                self._end(ws, "answered", rows=n)
                 return
             added = self._admit_expansion(ws, [holder] + children, items, reservation)
-        ws.rows = len(rows)
-        self._end(ws, "expanded", rows=len(rows))
+        ws.rows = n
+        self._end(ws, "expanded", rows=n)
         for cws in reversed(added):
             self.queue.appendleft(cws)
 
@@ -722,7 +986,7 @@ class _Execution:
             # The old join and the leaf's other chunks are retired: the new
             # leaves are asked for whole. What arrived for them is dropped.
             for d in join.work.depends_on:
-                self.chunks.pop(d, None)
+                self._drop_chunk(d)
                 sibling = self.states[d]
                 if not sibling.finished:
                     self._end(sibling, "not_attempted", reason="Retired: its leaf was divided and asked for again whole.",
@@ -736,6 +1000,18 @@ class _Execution:
     # -- joins ---------------------------------------------------------------
 
     def _join(self, ws: _WorkState) -> None:
+        """Join a leaf's chunks and settle the leaf. The chunks waited as
+        their replies' bodies; their rows are read here, the joined rows of
+        the one leaf are made (as many as one request returns), and the
+        chunks are dropped, and their bodies given back, once the join is
+        settled, whatever it came to (when something stops the run in the
+        middle, they stay for the run's ending, which keeps them as
+        fragments or drops them)."""
+        self._join_chunks(ws)
+        for d in ws.work.depends_on:
+            self._drop_chunk(d)
+
+    def _join_chunks(self, ws: _WorkState) -> None:
         w = ws.work
         p = self.by_id[w.partitions[0]]
         target = self.query.targets[p.target]
@@ -743,7 +1019,8 @@ class _Execution:
         replies = []
         for d in deps:
             if d.state in ("answered", "empty") and d.work.id in self.chunks:
-                replies.append((d.work.id,) + self.chunks[d.work.id])
+                chunk = self.chunks[d.work.id]
+                replies.append((d.work.id, chunk.header, chunk.rows()))
         failed = [d for d in deps if d.state not in ("answered", "empty")]
         if failed:
             self._keep_fragments(p, replies)
@@ -769,7 +1046,26 @@ class _Execution:
                       reason=f"The chunks do not hold every column asked for (without {', '.join(sorted(lacking)[:5])}).")
             return
         # Joined rows are no reply: no reply's size is compared with them.
-        self._settle_rows(ws, p, header, rows, None, replies)
+        # They are staged and committed as a reply's are.
+        intake = self._intake(p, header, None, store=True, nbytes=None)
+        try:
+            for i in range(0, len(rows), REPLY_BATCH_ROWS):
+                intake.feed(rows[i:i + REPLY_BATCH_ROWS])
+            del rows
+            self._settle_rows(ws, p, header, intake, replies)
+        finally:
+            intake.close()
+
+    def _drop_chunk(self, wid: str) -> None:
+        """Drop a chunk waiting for its join, and give back its body."""
+        chunk = self.chunks.pop(wid, None)
+        if chunk is not None:
+            chunk.release()
+
+    def _drop_chunks(self) -> None:
+        """Drop every chunk still waiting (the run has ended)."""
+        for wid in list(self.chunks):
+            self._drop_chunk(wid)
 
     def _keep_arrived_chunks(self) -> None:
         """When the run stops before a join: the chunks that arrived for it
@@ -780,7 +1076,7 @@ class _Execution:
             if ws.finished or w.kind != "join":
                 continue
             p = self.by_id[w.partitions[0]]
-            replies = [(d,) + self.chunks[d] for d in w.depends_on
+            replies = [(d, self.chunks[d].header, self.chunks[d].rows()) for d in w.depends_on
                        if d in self.chunks and self.states[d].state in ("answered", "empty")]
             if replies:
                 self._keep_fragments(p, replies)

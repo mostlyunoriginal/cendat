@@ -119,10 +119,11 @@ def _calls(n, key, monkeypatch):
                 return _real(*a, **kw)
             monkeypatch.setattr(owner, name, call)
 
-    counted(S.SegmentBuilder, "append")
+    counted(S.SegmentBuilder, "commit")
     counted(S.Segment, "nbytes")
     counted(S.Segment, "seal")
-    counted(S.OpenColumn, "extend")
+    counted(S.OpenColumn, "extend_encoded")
+    counted(S.OpenColumn, "extend_column")
     counted(S, "encode_column")
     counted(S.Piece, "cells")
     counted(S.Piece, "type_errors")
@@ -138,6 +139,6 @@ def _calls(n, key, monkeypatch):
 
 def test_the_work_of_a_run_grows_linearly_with_its_requests(key, monkeypatch):
     small, large = _calls(SMALL, key, monkeypatch), _calls(LARGE, key, monkeypatch)
-    assert set(small) >= {"append", "extend", "cells", "_rows_in_extent", "finished"}
+    assert set(small) >= {"commit", "extend_encoded", "cells", "_rows_in_extent", "finished"}
     for name in small | large:
         assert large[name] <= 4.5 * max(small[name], 1), (name, small[name], large[name])

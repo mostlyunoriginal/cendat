@@ -47,22 +47,34 @@ HERE = Path(__file__).resolve().parent
 # --------------------------------------------------------------------------
 
 
-def drops_a_returned_row(mp):
+def _changes_the_rows_that_settle(mp, change):
+    """The rows of a table that passed its checks are changed, all at once,
+    by ``change(execution, partition, header, rows)`` before they settle:
+    the rows each intake stages are held back, and handed to its staging,
+    changed, when the leaf settles."""
+    held: dict = {}
+    stage = execute_module._Intake.stage
     settle = execute_module._Execution._settle_rows
 
-    def wrong(self, ws, p, header, rows, nbytes):
-        return settle(self, ws, p, header, rows[:-1] if len(rows) > 1 else rows, nbytes)
+    def hold(self, rows):
+        held.setdefault(id(self), []).extend(rows)
 
+    def wrong(self, ws, p, header, intake, replies=None):
+        rows = change(self, p, header, held.pop(id(intake), []))
+        for i in range(0, len(rows), 256):
+            stage(intake, rows[i:i + 256])
+        return settle(self, ws, p, header, intake, replies)
+
+    mp.setattr(execute_module._Intake, "stage", hold)
     mp.setattr(execute_module._Execution, "_settle_rows", wrong)
+
+
+def drops_a_returned_row(mp):
+    _changes_the_rows_that_settle(mp, lambda self, p, header, rows: rows[:-1] if len(rows) > 1 else rows)
 
 
 def duplicates_a_row(mp):
-    settle = execute_module._Execution._settle_rows
-
-    def wrong(self, ws, p, header, rows, nbytes):
-        return settle(self, ws, p, header, list(rows) + list(rows[:1]), nbytes)
-
-    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
+    _changes_the_rows_that_settle(mp, lambda self, p, header, rows: list(rows) + list(rows[:1]))
 
 
 def reports_complete_with_a_partition_unanswered(mp):
@@ -186,12 +198,7 @@ def settles_a_missing_code_without_confirming_it(mp):
 
 
 def reverses_the_rows_of_each_reply(mp):
-    settle = execute_module._Execution._settle_rows
-
-    def wrong(self, ws, p, header, rows, nbytes):
-        return settle(self, ws, p, header, list(rows)[::-1], nbytes)
-
-    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
+    _changes_the_rows_that_settle(mp, lambda self, p, header, rows: list(rows)[::-1])
 
 
 def interleaves_the_rows_of_two_replies(mp):
@@ -306,15 +313,16 @@ def accepts_a_join_after_a_failed_chunk(mp):
         failed = [d for d in deps if d.state not in ("answered", "empty")]
         arrived = [d for d in deps if d.work.id in self.chunks]
         if failed and arrived:
-            header, rows = self.chunks[arrived[0].work.id]
+            chunk = self.chunks[arrived[0].work.id]
+            header, rows = chunk.header, chunk.rows()
             geo = list(self.query.targets[ws.target].level.hierarchy)
             at = [list(header).index(g) for g in geo]
             for d in failed:
                 get = [n for n in d.work.expects.columns if n not in geo]
                 # Identifiers copied from a chunk that arrived; the failed chunk's measures left null.
                 cells = [list(header).index(n) if n in ("GEO_ID", "NAME") and n in header else None for n in get]
-                self.chunks[d.work.id] = (get + geo, [tuple(None if q is None else r[q] for q in cells) + tuple(r[q] for q in at)
-                                                      for r in rows])
+                self.chunks[d.work.id] = execute_module._Chunk.of_rows(
+                    get + geo, [tuple(None if q is None else r[q] for q in cells) + tuple(r[q] for q in at) for r in rows])
                 d.state, d.failure = "answered", None
         return join(self, ws)
 
@@ -392,11 +400,11 @@ def discards_every_microdata_reply(mp):
     the work finished as empty."""
     settle = execute_module._Execution._settle_rows
 
-    def wrong(self, ws, p, header, rows, nbytes):
+    def wrong(self, ws, p, header, intake, replies=None):
         if self.query.targets[p.target].product.dataset == "test/micro":
             self.columns = (None,)
             return self._end(ws, "empty", rows=0)
-        return settle(self, ws, p, header, rows, nbytes)
+        return settle(self, ws, p, header, intake, replies)
 
     mp.setattr(execute_module._Execution, "_settle_rows", wrong)
 
@@ -419,9 +427,7 @@ def plans_every_product_by_the_first_targets_levels(mp):
 def drops_one_more_row_than_a_carve_out_explains(mp):
     """For a partition with carve-outs, one row that belongs to it is
     dropped as well as the carved rows."""
-    settle = execute_module._Execution._settle_rows
-
-    def wrong(self, ws, p, header, rows, nbytes):
+    def change(self, p, header, rows):
         if p.excluding and rows:
             names = [n for n, _ in p.path] + [self.query.targets[p.target].level.name]
             at = [list(header).index(n) for n in names]
@@ -429,9 +435,9 @@ def drops_one_more_row_than_a_carve_out_explains(mp):
             keep = [r for r in rows if carved.any_superset(tuple(r[q] for q in at))]
             own = [r for r in rows if not carved.any_superset(tuple(r[q] for q in at))]
             rows = keep + own[1:]
-        return settle(self, ws, p, header, rows, nbytes)
+        return rows
 
-    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
+    _changes_the_rows_that_settle(mp, change)
 
 
 # -- Wrong engines at the transport: what leaves the engine, and what it
@@ -592,12 +598,7 @@ def records_a_request_it_did_not_send(mp):
 def merges_identical_microdata_rows(mp):
     """Identical rows of one reply are kept once (a microdata place's
     repeated observations collapse)."""
-    settle = execute_module._Execution._settle_rows
-
-    def wrong(self, ws, p, header, rows, nbytes):
-        return settle(self, ws, p, header, list(dict.fromkeys(tuple(r) for r in rows)), nbytes)
-
-    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
+    _changes_the_rows_that_settle(mp, lambda self, p, header, rows: list(dict.fromkeys(tuple(r) for r in rows)))
 
 
 #: The checks of the trace, which a wrong engine may be run without, to

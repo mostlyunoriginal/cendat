@@ -125,20 +125,15 @@ def _table(header: Any, rows: Any) -> Optional[ReplyTable]:
     """The table a scripted header and rows come to, judged as the decoder
     judges a reply: their JSON, as the service would send it (escaped, so a
     lone surrogate is sent as a service would send one), must be a table by
-    :func:`~cendat.engine.replies.body_kind`; the table is then built from
-    that JSON, exactly as :func:`~cendat.engine.replies.decode_reply`
+    :func:`~cendat.engine.replies.body_kind`, which gives the table backed
+    by that JSON, exactly as :func:`~cendat.engine.replies.decode_reply`
     builds it. None for anything the decoder would refuse."""
     try:
         body = json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":")).encode("ascii")
     except (TypeError, ValueError, RecursionError):
         return None
     kind, parsed = body_kind(body)
-    if kind != "table":
-        return None
-    try:
-        return ReplyTable(header=tuple(parsed[0]), rows=tuple(tuple(r) for r in parsed[1:]))
-    except (ValueError, TypeError):  # pragma: no cover - a table body_kind accepts is a ReplyTable
-        return None
+    return parsed if kind == "table" and isinstance(parsed, ReplyTable) else None
 
 
 class _Note:
