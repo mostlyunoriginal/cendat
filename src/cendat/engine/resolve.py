@@ -37,6 +37,7 @@ from cendat.contracts import (
     RetryScheduled,
     RunSettings,
 )
+from cendat.contracts.errors import clipped
 from cendat.contracts.transport import SendContext, SendTrace
 from cendat.contracts.scope_merge import merge_scope
 
@@ -378,7 +379,7 @@ class _Context:
                 raise _CancelledBeforePlan(False, []) from None
             if status != "ok":
                 raise MetadataUnavailableError(
-                    _issue("metadata.unavailable", f"Metadata of {product} could not be read.", retryable=outcome.retryable,
+                    _issue("metadata.unavailable", f"Metadata of {clipped(product)} could not be read.", retryable=outcome.retryable,
                            status=getattr(outcome, "status", None), product=product)
                 )
         self.check_metadata(facts.columns)

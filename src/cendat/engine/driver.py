@@ -27,6 +27,7 @@ from cendat.contracts import (
     failure_code,
     partition_id,
 )
+from cendat.contracts.errors import clipped, shown_text
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES
 from cendat.contracts import is_name
 
@@ -195,7 +196,7 @@ class _Driver:
             problems = tuple(f"partition {pid}: {why}" for pid, why in sorted(unaccepted.items()))
         if problems:
             raise RunStateError(_issue("retry.incompatible", "This result cannot be retried: what its query owes, or the "
-                                       f"catalog, is not what made it ({problems[0][:200]}). It can still be read; "
+                                       f"catalog, is not what made it ({clipped(problems[0][:200])}). It can still be read; "
                                        "run its query again instead."))
         needs = L.retry_needs(parent.coverage, self.which, key_replaced=self.key_replaced)
         carried = L.carry_settled(parent.coverage)
@@ -218,7 +219,7 @@ class _Driver:
             if reason == "invalid_key":
                 text = f"Partition {pid} is left as it is: the API refused the key ('invalid_key'), and it has not been replaced."
             else:
-                text = f"Partition {pid} is left as it is: trying again cannot change '{reason}'."
+                text = f"Partition {pid} is left as it is: trying again cannot change '{shown_text(reason)}'."
             notices.append(_issue("retry.not_retryable", text))
         prior = list(carried.work)
         next_work = carried.next_work

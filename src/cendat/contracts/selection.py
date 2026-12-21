@@ -153,7 +153,8 @@ class Selection:
                 if ref not in selected:
                     problems.add(
                         E.SELECTION_PRODUCT_NOT_SELECTED,
-                        f"{item if isinstance(item, str) else item.name!r} belongs to {ref}, which is not a selected product.",
+                        f"{E.quoted(item if isinstance(item, str) else item.name)} belongs to {E.clipped(ref)}, "
+                        "which is not a selected product.",
                         path=(name, i),
                         field=field,
                         product=ref,
@@ -219,12 +220,12 @@ class Selection:
             problems.add(E.SELECTION_NO_PRODUCTS, "No product is selected.", field="products", path=("products",))
         for i, ref in enumerate(self.products):
             if not any(p == ref for p, _ in self.levels):
-                problems.add(E.SELECTION_NO_LEVELS, f"No geography level is selected for {ref}.", field="levels", path=("products", i), product=ref, value=str(ref))
+                problems.add(E.SELECTION_NO_LEVELS, f"No geography level is selected for {E.clipped(ref)}.", field="levels", path=("products", i), product=ref, value=str(ref))
             if not self._measures_for(ref):
                 what = "variables" if self.request == "variables" else "groups"
                 problems.add(
                     E.SELECTION_NO_MEASURES,
-                    f"Nothing would be requested from {ref}: select {what} for it, or deselect it.",
+                    f"Nothing would be requested from {E.clipped(ref)}: select {what} for it, or deselect it.",
                     field="groups" if self.request == "groups" else "variables",
                     path=("products", i),
                     product=ref,
@@ -380,7 +381,7 @@ def selection_from_query(query: Query) -> Selection:
         else:
             first = variables.setdefault(t.product, t.measures.names)
             if first != t.measures.names:
-                raise _not_editable(f"two levels of {t.product} ask for different variables")
+                raise _not_editable(f"two levels of {E.clipped(t.product)} ask for different variables")
     try:
         selection = Selection(
             products=tuple(products),

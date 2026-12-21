@@ -66,7 +66,7 @@ from cendat.contracts import (
     RunStateError,
     fragment_id,
 )
-from cendat.contracts.errors import describe_value
+from cendat.contracts.errors import describe_value, quoted, shown_text
 from cendat.contracts.convert import not_available
 from cendat.contracts.retry import retry_eligibility
 
@@ -633,7 +633,7 @@ def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list
     try:
         return convert(cells, kind)
     except (ValueError, OverflowError):
-        raise ConversionError(Issue(code="convert.failed", message=f"A cell of column {j} is not a {kind}, which the column's type says it is.")) from None
+        raise ConversionError(Issue(code="convert.failed", message=f"A cell of column {j:d} is not a {shown_text(kind)}, which the column's type says it is.")) from None
 
 
 class _Rows:
@@ -742,14 +742,14 @@ def _one_column(columns: tuple, item: Any) -> int:
         raise _bad("A column is chosen by index or by name.", item)
     if isinstance(item, int):
         if not 0 <= item < len(columns):
-            raise _bad(f"Column index {item} is out of range (0 to {len(columns) - 1}).", item)
+            raise _bad(f"Column index {item:d} is out of range (0 to {len(columns) - 1}).", item)
         return item
     if isinstance(item, str):
         found = [c.index for c in columns if c.name == item]
         if not found:
-            raise _bad(f"No column is named {item!r}.", item)
+            raise _bad(f"No column is named {quoted(item)}.", item)
         if len(found) > 1:
-            raise _bad(f"Several columns are named {item!r}; choose one by index ({', '.join(map(str, found))}).", item)
+            raise _bad(f"Several columns are named {quoted(item)}; choose one by index ({', '.join(f'{k:d}' for k in found)}).", item)
         return found[0]
     raise _bad("A column is chosen by index or by name.", item)
 
@@ -968,7 +968,7 @@ class StoredSet:
             self._check()
             row = _int_arg(row, "row")
             if row >= self.n_rows:
-                raise _bad(f"Row {row} is out of range ({self.n_rows} rows).", row)
+                raise _bad(f"Row {row:d} is out of range ({self.n_rows:d} rows).", row)
             if self._geoid_column is None:
                 return None
             seg, r = self._rows.locate(row)
@@ -1154,7 +1154,7 @@ class StoredView:
     def row_id(self, row: int) -> tuple:
         row = _int_arg(row, "row")
         if row >= self.n_rows:
-            raise _bad(f"Row {row} is out of range ({self.n_rows} rows).", row)
+            raise _bad(f"Row {row:d} is out of range ({self.n_rows:d} rows).", row)
         k = bisect.bisect_right(self._starts, row) - 1
         return (self._indices[k], row - self._starts[k])
 
@@ -1586,7 +1586,7 @@ class StoredResult(Leasable):
             indices = list(sets)
             for i in indices:
                 if not isinstance(i, int) or isinstance(i, bool) or not 0 <= i < len(self.sets):
-                    raise _bad(f"Set index {i!r} is out of range (0 to {len(self.sets) - 1}).", i)
+                    raise _bad(f"Set index {quoted(i)} is out of range (0 to {len(self.sets) - 1}).", i)
             if len(set(indices)) != len(indices):
                 raise _bad("A set appears twice in the view.", indices)
         return StoredView([self.sets[i] for i in indices], indices)

@@ -39,9 +39,12 @@ parsed; text within it whose written form would be longer, such as
 ``1e5`` written as ``100000.0``, is refused once parsed.)
 
 Evaluation rules: a null never satisfies a condition (``!=`` and ``not in``
-included); a ratio whose denominator is zero or null is false; a ratio is
-computed exactly when it does not fit a float (a whole number too large for
-one); comparing text
+included); a ratio whose denominator is zero or null is false; a ratio of
+two whole numbers is compared exactly with a whole number, whatever their
+size (``(2**53 + 1) / 2**53 > 1`` and ``1 / 10**500 > 0`` hold), and with a
+decimal literal by the rules of floating point, as any arithmetic on a
+decimal is; a ratio is computed exactly when it does not fit a float (a
+whole number too large for one); comparing text
 with a number raises :class:`~.errors.ConversionError`. ``in`` is membership
 when its right side is a list, and "is contained in the text" when its right
 side is a text column. Every column a filter names is looked up before any
@@ -117,8 +120,8 @@ def _bad(message: str, text: Any = None, path: tuple = ()) -> E.QueryError:
 
 def _q(text: str) -> str:
     """``text`` quoted for a message, shortened as an error shortens a
-    rejected text (:func:`~.errors.shown_text`)."""
-    return repr(text) if len(text) <= E.TEXT_SHOWN else E.shown_text(text)
+    rejected text (:func:`~.errors.quoted`)."""
+    return E.quoted(text)
 
 
 def _is_number(value: Any) -> bool:
@@ -271,9 +274,9 @@ class Condition:
         if isinstance(left, (ColumnRef, Ratio)) and isinstance(right, Constant):
             if op in ("in", "not in"):
                 if not right.is_list:
-                    raise _bad(f"'{op}' after a column needs a list, such as [1, 2]; to test text, write 'CDP' in NAME.", str(self))
+                    raise _bad(f"'{E.shown_text(op)}' after a column needs a list, such as [1, 2]; to test text, write 'CDP' in NAME.", str(self))
             elif right.is_list:
-                raise _bad(f"'{op}' compares with one value, not a list.", str(self))
+                raise _bad(f"'{E.shown_text(op)}' compares with one value, not a list.", str(self))
             if isinstance(left, Ratio):
                 values = right.value if right.is_list else (right.value,)
                 if any(isinstance(v, str) for v in values):
@@ -282,7 +285,7 @@ class Condition:
             if left.is_list:
                 raise _bad("A list can only follow 'in' or 'not in'.", str(self))
             if op in ("in", "not in") and not isinstance(left.value, str):
-                raise _bad(f"'{op}' with a column on the right tests for text inside it, so the left side is quoted text.", str(self))
+                raise _bad(f"'{E.shown_text(op)}' with a column on the right tests for text inside it, so the left side is quoted text.", str(self))
         else:
             raise _bad(
                 "A condition is 'column op literal', 'literal op column' or 'column / column op literal'.",
@@ -348,7 +351,10 @@ class Condition:
                 raise _mismatch("a ratio divides numbers, not text", self)
             if d == 0:
                 return False
-            return _apply(self.op, _ratio(n, d), self.right.value, self)
+            right = self.right.value
+            if isinstance(n, int) and isinstance(d, int) and not isinstance(right, float):
+                return _apply_whole_ratio(self.op, n, d, right, self)
+            return _apply(self.op, _ratio(n, d), right, self)
         if isinstance(self.left, ColumnRef):
             value = _cell(row, self.left.name, self)
             if value is None:
@@ -360,7 +366,7 @@ class Condition:
         literal = self.left.value
         if self.op in ("in", "not in"):
             if not isinstance(value, str):
-                raise _mismatch(f"column {self.right.name!r} is a number, not text to search in", self)
+                raise _mismatch(f"column {_q(self.right.name)} is a number, not text to search in", self)
             found = literal in value
             return found if self.op == "in" else not found
         return _apply(self.op, literal, value, self)
@@ -382,6 +388,27 @@ def _ratio(n: Any, d: Any) -> Any:
     if not d_finite:  # a finite or infinite numerator over an infinite or NaN denominator
         return math.nan if (not n_finite or math.isnan(d)) else 0.0
     return n if d > 0 else -n  # an infinite or NaN numerator over a whole number too large for a float
+
+
+def _apply_whole_ratio(op: str, n: int, d: int, right: Any, condition: Condition) -> bool:
+    """``n / d`` (whole numbers, ``d`` not zero) compared with ``right``:
+    exactly with a whole number (by multiplying out, so no size loses
+    precision), and with a decimal by the rules of floating point."""
+    if isinstance(right, int):
+        if d < 0:
+            return bool(_COMPARE[op](-n, -right * d))
+        return bool(_COMPARE[op](n, right * d))
+    if op not in ("in", "not in"):
+        return _apply(op, _ratio(n, d), right, condition)  # text: refused there
+    members, has_text, _ = condition.right._members
+    if has_text:
+        raise _mismatch("a value is compared with a list holding the other kind (text or number)", condition)
+    if n % d:  # not a whole number: it can equal only a decimal member
+        quotient = _ratio(n, d)
+        found = quotient in members and any(isinstance(m, float) and m == quotient for m in members)
+    else:
+        found = n // d in members
+    return found if op == "in" else not found
 
 
 def _mismatch(reason: str, condition: Condition) -> E.ConversionError:
@@ -556,7 +583,7 @@ class BoundFilter:
                     E.Issue(
                         code=E.CONVERT_TYPE_MISMATCH,
                         field="where",
-                        message=f"Column {_q(name)} was bound as {kind}, but a row holds {type(value).__name__}.",
+                        message=f"Column {_q(name)} was bound as {E.shown_text(kind)}, but a row holds {type(value).__name__}.",
                         value=E.describe_value(name),
                     )
                 )
@@ -685,7 +712,7 @@ class _Tokens:
                 out.append(("punct", ch))
                 i += 1
                 continue
-            raise _bad(f"Unexpected character {ch!r} in a condition.", text)
+            raise _bad(f"Unexpected character {_q(ch)} in a condition.", text)
         return out
 
     @staticmethod

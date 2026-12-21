@@ -14,6 +14,7 @@ carry an undocumented code. Adding a code means adding a constant here.
 from __future__ import annotations
 
 import dataclasses
+import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
@@ -417,6 +418,34 @@ def shown_text(text: str) -> str:
     if len(text) <= TEXT_SHOWN:
         return text
     return f"'{text[:TEXT_SHOWN]}\u2026' ({len(text):,} characters)"
+
+
+def quoted(value: Any) -> str:
+    """``value`` as an error message quotes it. A text of at most
+    :data:`TEXT_SHOWN` characters is its ``repr``; a longer one is shown by
+    :func:`shown_text`; any other value as :func:`describe_value` shows it.
+    Every value a caller supplied goes into a message through this
+    function, :func:`shown_text` or :func:`clipped`."""
+    if isinstance(value, str):
+        return safe_text(repr(value) if len(value) <= TEXT_SHOWN else shown_text(value))
+    return str(describe_value(value))
+
+
+def clipped(text: Any) -> str:
+    """``text`` (made a ``str``) with every run of more than
+    :data:`TEXT_SHOWN` characters without a space cut to its first
+    :data:`TEXT_SHOWN` - 1 and an ellipsis. For text the library worded
+    that may hold a value it was given (an exception's text, a clause or
+    a product written out): a word is kept whole, a long value is not.
+    Applying it twice changes nothing more."""
+    try:
+        text = text if isinstance(text, str) else str(text)
+    except Exception:  # noqa: BLE001 - a value whose str fails is still described
+        text = f"<{type(text).__name__}>"
+    return safe_text(_LONG_RUN.sub(lambda m: m.group()[: TEXT_SHOWN - 1] + "\u2026", text))
+
+
+_LONG_RUN = re.compile(r"\S{%d,}" % (TEXT_SHOWN + 1))
 
 
 def _brief(value: Any, depth: int = 0) -> str:

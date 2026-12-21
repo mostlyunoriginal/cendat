@@ -35,6 +35,7 @@ from cendat.contracts import (
     scope_from_within,
 )
 from cendat.contracts import catalog as C
+from cendat.contracts.query import applicable_clauses
 from cendat.contracts import ids
 from cendat.testing import ReferenceHarness
 
@@ -42,6 +43,7 @@ M = "MarkerTextMarkerTextMarkerTextMarkerText"  # 40 characters
 BAD = M + "!"  # refused as a name, a code, a dataset, a summary level
 LEVEL = M + "\n"  # refused as a level name (not printable)
 ACS5 = ProductRef(dataset="acs/acs5", vintage=2023)
+ACS1 = ProductRef(dataset="acs/acs1", vintage=2023)
 COUNTY = LevelRef(name="county", sumlev="050", requires=("state",))
 
 
@@ -128,6 +130,16 @@ def entry_points(tmp_path):
         "Selection.from_json": lambda: Selection.from_json(dict(sel, **{BAD: 1})),
         "Selection.from_json years": lambda: Selection.from_json(replaced(sel, ("years",), [BAD])),
         "Selection.from_json request": lambda: Selection.from_json(replaced(sel, ("request",), BAD)),
+        "Selection group of a product not selected": lambda: Selection(products=(ACS5,), groups=((ACS1, M),), request="groups"),
+        "Selection variable of a product not selected": lambda: Selection(products=(ACS5,), variables=((ACS1, M),),
+                                                                          request="variables"),
+        "Selection level of a product not selected": lambda: Selection(products=(ACS5,), levels=((ACS1, LevelRef(name=M)),)),
+        # scopes that fit no target
+        "applicable_clauses applies to nothing": lambda: applicable_clauses((Clause(where={M: "10"}),), (COUNTY,)),
+        "applicable_clauses limited to a level": lambda: applicable_clauses(
+            (Clause(where={"state": "10", M: "1"}, levels=(COUNTY,)),), (COUNTY,)),
+        "applicable_clauses with codes": lambda: applicable_clauses(
+            (Clause(where={"state": ["10", "11"], M: ["1", "2"]}),), (COUNTY,)),
         # filters
         "parse_condition column": lambda: parse_condition(f"`{LEVEL}` > 1"),
         "parse_condition operator": lambda: parse_condition(f"{M} ? 1"),
@@ -147,12 +159,20 @@ def entry_points(tmp_path):
         "Filter.bind mismatch": lambda: parse_where([f"{M} > 1"]).bind({M: "string"}),
         "Filter.evaluate missing": lambda: parse_where([f"{M} > 1"]).evaluate({}),
         "Filter.evaluate mismatch": lambda: parse_where([f"{M} > 1"]).evaluate({M: BAD}),
+        "Filter.evaluate text in a number": lambda: parse_where([f"'x' in {M}"]).evaluate({M: 5}),
+        "Filter.bind evaluate text in a number": lambda: parse_where([f"'x' in {M}"]).bind({M: "int"}).evaluate((5,)),
+        "Filter.bind evaluate kind": lambda: parse_where([f"{M} > 1"]).bind({M: "int"}).evaluate(("x",)),
         # catalog functions
         "normalize_years": lambda: C.normalize_years([BAD]),
         "normalize_groups": lambda: C.normalize_groups([BAD.encode()]),
         "normalize_within": lambda: C.normalize_within(COUNTY, {M: "10"}),
         "normalize_within code": lambda: C.normalize_within(COUNTY, {"state": BAD}),
         "compile_patterns": lambda: C.compile_patterns("(" + M),
+        "compile_patterns name": lambda: C.compile_patterns(5, name=M),
+        "compile_patterns refused": lambda: C.compile_patterns(M + "(a|aa)" * 18),
+        "normalize_years huge": lambda: C.normalize_years([10**4400]),
+        "check_search_filters kind": lambda: C.check_search_filters(M, products=None, years=None, groups=None),
+        "check_match_in": lambda: C.check_match_in("variables", M),
         # query files
         "load_query missing": lambda: load_query(tmp_path / M),
         "load_query NUL": lambda: load_query(str(tmp_path / M) + "\0"),

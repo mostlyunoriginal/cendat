@@ -43,6 +43,7 @@ from cendat.contracts import (
     is_name,
     work_id,
 )
+from cendat.contracts.errors import clipped, quoted
 from cendat.contracts.planning import GeometryCapability, PlanningInputs, TargetInputs, check_planning_inputs
 from cendat.contracts.transport import encoded_length
 
@@ -359,6 +360,6 @@ def unsupported_geometry(query: Any, intents: Sequence[Any], inputs: PlanningInp
             target = query.targets[t]
             out.append(Issue(code="geometry.unsupported", field="options", path=("geometry",), product=target.product,
                              level=target.level,
-                             message=f"Boundaries of {target.level.name!r} in {target.product} are not available; "
-                             f"the data of set {t} is returned without them."))
+                             message=f"Boundaries of {quoted(target.level.name)} in {clipped(target.product)} are not available; "
+                             f"the data of set {t:d} is returned without them."))
     return tuple(dict.fromkeys(out))

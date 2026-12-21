@@ -99,24 +99,31 @@ def save_query(query: Query, path: Any, *, overwrite: bool = False) -> None:
             raise _file_error(E.FILE_EXISTS, "Only a file can be replaced; this path holds something else.", target)
     data = query_text(query)
     tmp = target.parent / f".{target.name}.tmp-{secrets.token_hex(4)}"
+    made = False  # the temporary file is removed on failure only once this call made it
     try:
         with open(tmp, "xb") as f:
+            made = True
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, target)
+        made = False
     except OSError as exc:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        _remove_made(tmp, made)
         raise _file_error(E.FILE_DAMAGED, f"The query could not be written ({type(exc).__name__}).", target) from None
     except BaseException:
+        _remove_made(tmp, made)
+        raise
+
+
+def _remove_made(tmp: Any, made: bool) -> None:
+    """Remove the temporary file a writer made; never a file it did not
+    make (one already there under the same name)."""
+    if made:
         try:
             os.unlink(tmp)
         except OSError:
             pass
-        raise
 
 
 def load_query(path: Any) -> Query:

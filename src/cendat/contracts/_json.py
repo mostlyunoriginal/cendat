@@ -310,12 +310,12 @@ class Reader:
         ok = True
         for key in value:
             if key not in required and key not in optional:
-                shown = repr(key) if len(key) <= E.TEXT_SHOWN else E.shown_text(key)
+                shown = E.quoted(key)
                 self.fail(path + (key,), f"Unknown field {shown}.", E.FILE_UNKNOWN_FIELD, key)
                 ok = False
         for key in required:
             if key not in value:
-                self.fail(path + (key,), f"Missing field {key!r}.", E.FILE_MISSING_FIELD, key)
+                self.fail(path + (key,), f"Missing field {E.quoted(key)}.", E.FILE_MISSING_FIELD, key)
                 ok = False
         return value if ok else BAD
 
@@ -374,7 +374,7 @@ class Reader:
         except E.CendatError as exc:
             self.problems.extend(exc.issues, prefix=where)
         except (TypeError, ValueError) as exc:
-            self.fail(where, f"Invalid value: {exc}")
+            self.fail(where, f"Invalid value: {E.clipped(exc)}")
         return BAD
 
     def finish(self, value: Any) -> Any:

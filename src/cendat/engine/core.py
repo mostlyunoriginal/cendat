@@ -200,6 +200,7 @@ from cendat.contracts import (
     new_run_id,
     retry_scope_problems,
 )
+from cendat.contracts.errors import clipped, quoted
 from cendat.contracts.query import planned_columns
 
 from . import credential as K
@@ -515,8 +516,8 @@ class CoreEngine(Engine):
             raise RunStateError(
                 _issue(
                     "retry.incompatible",
-                    f"This result was made by planner policy {version} and capability map {capability}; "
-                    f"this retry would plan by {policy.version} and {self._metadata.capability_version}. Run its query again instead.",
+                    f"This result was made by planner policy {quoted(version)} and capability map {quoted(capability)}; "
+                    f"this retry would plan by {quoted(policy.version)} and {quoted(self._metadata.capability_version)}. Run its query again instead.",
                 )
             )
         settings = dataclasses.replace(settings, plan=policy)
@@ -585,7 +586,7 @@ class CoreEngine(Engine):
                 _issue(
                     "retry.incompatible",
                     "This result cannot be retried: its ledger or its columns ask for what its query does not "
-                    f"({problems[0]}). It can still be read; run its query again instead.",
+                    f"({clipped(problems[0])}). It can still be read; run its query again instead.",
                 )
             )
 

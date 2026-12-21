@@ -488,13 +488,13 @@ class Request:
         if self.product is not None and not isinstance(self.product, ProductRef):
             raise _policy_error("A request's product is a ProductRef.")
         if (self.product is None) != (self.endpoint == "catalog" or tiger_kind):
-            raise _policy_error(f"A {self.endpoint!r} request {'needs' if self.product is None else 'takes no'} product.")
+            raise _policy_error(f"A {E.quoted(self.endpoint)} request {'needs' if self.product is None else 'takes no'} product.")
         if self.group is not None and not is_safe_name(self.group):
             raise _policy_error("A request's group is a plain name, not 'key'.")
         if self.endpoint == "group" and self.group is None:
             raise _policy_error("A 'group' request names its group.")
         if self.group is not None and self.endpoint not in ("group", "data"):
-            raise _policy_error(f"A {self.endpoint!r} request takes no group.")
+            raise _policy_error(f"A {E.quoted(self.endpoint)} request takes no group.")
         get = self.get
         if isinstance(get, str) or not isinstance(get, (tuple, list)):
             raise _policy_error("A request's 'get' is a sequence of names.")
@@ -515,17 +515,17 @@ class Request:
             if not get and self.group is None:
                 raise _policy_error("A 'data' request asks for columns or a group.")
         elif get or for_ is not None or in_:
-            raise _policy_error(f"A {self.endpoint!r} request takes no 'get', 'for' or 'in'.")
+            raise _policy_error(f"A {E.quoted(self.endpoint)} request takes no 'get', 'for' or 'in'.")
         if self.tiger is not None and not isinstance(self.tiger, TigerQuery):
             raise _policy_error("A request's TIGERweb part is a TigerQuery.")
         if tiger_kind != (self.tiger is not None) and self.endpoint != "tiger_services":
-            raise _policy_error(f"A {self.endpoint!r} request {'needs' if tiger_kind else 'takes no'} TIGERweb part.")
+            raise _policy_error(f"A {E.quoted(self.endpoint)} request {'needs' if tiger_kind else 'takes no'} TIGERweb part.")
         if self.endpoint == "tiger_services" and self.tiger is not None:
             raise _policy_error("A 'tiger_services' request takes no TIGERweb part.")
         if self.endpoint in ("tiger_layers", "tiger_count", "tiger_query") and self.tiger.service is None:
-            raise _policy_error(f"A {self.endpoint!r} request names its service.")
+            raise _policy_error(f"A {E.quoted(self.endpoint)} request names its service.")
         if self.endpoint in ("tiger_count", "tiger_query") and self.tiger.layer is None:
-            raise _policy_error(f"A {self.endpoint!r} request names its layer.")
+            raise _policy_error(f"A {E.quoted(self.endpoint)} request names its layer.")
         object.__setattr__(self, "get", tuple(get))
         object.__setattr__(self, "for_", for_)
         object.__setattr__(self, "in_", in_)
@@ -737,11 +737,11 @@ class Work:
         depends_on = _ids(self.depends_on, WORK_ID_RE, "Work.depends_on")
         _require(self.id not in depends_on and self.id != self.parent, "Work cannot depend on or expand from itself")
         if self.kind in ("join", "geometry_join"):
-            _require(self.request is None, f"{self.kind} work sends nothing")
-            _require(len(depends_on) > 0, f"{self.kind} work depends on the work it combines")
+            _require(self.request is None, f"{E.shown_text(self.kind)} work sends nothing")
+            _require(len(depends_on) > 0, f"{E.shown_text(self.kind)} work depends on the work it combines")
         else:
-            _require(isinstance(self.request, Request), f"{self.kind} work carries a Request")
-            _require(self.request.endpoint in _REQUEST_ENDPOINT[self.kind], f"{self.kind} work sends a {_REQUEST_ENDPOINT[self.kind][0]!r} request")
+            _require(isinstance(self.request, Request), f"{E.shown_text(self.kind)} work carries a Request")
+            _require(self.request.endpoint in _REQUEST_ENDPOINT[self.kind], f"{E.shown_text(self.kind)} work sends a {_REQUEST_ENDPOINT[self.kind][0]!r} request")
         _require(isinstance(self.expects, Expectation), "Work.expects is an Expectation")
         may_expand = _tuple(self.may_expand, "Work.may_expand")
         _require(all(isinstance(x, Expansion) for x in may_expand), "Work.may_expand holds Expansion")

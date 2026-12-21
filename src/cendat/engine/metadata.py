@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any, Optional, Protocol
 
 from cendat.contracts import Column, Issue, LevelRecord, Query, SelectionError
+from cendat.contracts.errors import clipped
 from cendat.contracts.planning import GeometryCapability
 
 from .checks import IdentifierLayout
@@ -134,7 +135,7 @@ def unknown_query(query: Query) -> SelectionError:
     ``selection.unknown_product`` issue per target."""
     return SelectionError(
         tuple(
-            Issue(code="selection.unknown_product", message=f"{t.product} is not available to this engine.", field="products",
+            Issue(code="selection.unknown_product", message=f"{clipped(t.product)} is not available to this engine.", field="products",
                   product=t.product)
             for t in query.targets
         )

@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from collections.abc import Iterable, Mapping
 from typing import Any, Generic, Iterator, Optional, TypeVar, Union, overload
 
+from .errors import shown_text
 from .ids import LevelRef, ProductRef, is_code, is_level_name, is_name, mapping_view
 
 DECLARED_TYPES = ("int", "float", "string")
@@ -376,7 +377,7 @@ class Listing(Generic[R]):
         _require(self.kind in LISTING_KINDS, f"Listing.kind must be one of {LISTING_KINDS}")
         records = _tuple(self.records, "Listing.records")
         record_type = _RECORD_TYPE[self.kind]
-        _require(all(isinstance(r, record_type) for r in records), f"a {self.kind} listing holds {record_type.__name__}")
+        _require(all(isinstance(r, record_type) for r in records), f"a {shown_text(self.kind)} listing holds {record_type.__name__}")
         products = _tuple(self.products, "Listing.products")
         _require(all(isinstance(p, ProductRef) for p in products), "Listing.products holds ProductRef")
         _require(

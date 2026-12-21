@@ -214,7 +214,7 @@ def merge_scope(level: LevelRecord, clauses: Sequence, lookup: Callable[[str, tu
                 continue
             state = "empty" if outcome == "empty" else "unresolved"
             if outcome == "failed":
-                reason = E.Issue(code=E.failure_code("lookup_failed"), message=f"The codes of {names[i]} could not be listed.", retryable=True)
+                reason = E.Issue(code=E.failure_code("lookup_failed"), message=f"The codes of {E.shown_text(names[i])} could not be listed.", retryable=True)
             else:
                 reason = issue
             for rest in spread(values[i + 1:]):

@@ -190,7 +190,15 @@ def _normalize_codes(value: Any, problems: E.Problems, path: tuple) -> Any:
             value=value,
         )
         return BAD
-    items = list(value)
+    # read once, and at most one item more than a clause holds, so a long
+    # (or endless) iterable is refused without being read to its end
+    items: list = []
+    for item in value:
+        if len(items) >= MAX_CODES_PER_CLAUSE:
+            problems.add(E.QUERY_TOO_LARGE, f"A clause holds at most {MAX_CODES_PER_CLAUSE:,} codes.", path=path,
+                         value=f"more than {MAX_CODES_PER_CLAUSE:,}")
+            return BAD
+        items.append(item)
     if not items:
         problems.add(E.QUERY_BAD_SCOPE, "A clause value cannot be an empty list.", path=path)
         return BAD
@@ -400,7 +408,7 @@ class Options:
         problems = E.Problems("options")
         for name in ("names", "geoids", "attributes", "geometry"):
             if not isinstance(getattr(self, name), bool):
-                problems.add(E.QUERY_BAD_VALUE, f"Option {name!r} is True or False.", path=(name,), value=getattr(self, name))
+                problems.add(E.QUERY_BAD_VALUE, f"Option {E.quoted(name)} is True or False.", path=(name,), value=getattr(self, name))
         problems.raise_if_any()
 
     def to_json(self) -> dict:
@@ -443,7 +451,7 @@ def check_json_size(document: dict, what: str) -> None:
         raise E.QueryError(
             E.Issue(
                 code=E.QUERY_TOO_LARGE,
-                message=f"A {what}'s JSON is at most {MAX_JSON_BYTES:,} bytes.",
+                message=f"A {E.shown_text(what)}'s JSON is at most {MAX_JSON_BYTES:,} bytes.",
                 value=str(size),
             )
         )
@@ -463,8 +471,9 @@ def _qualified_problems(scope: Sequence, targets: Sequence, problems: E.Problems
             li = clause.levels.index(level)
             problems.add(
                 E.QUERY_BAD_SCOPE,
-                f"Clause {ci} is limited to level {level.name!r} of {', '.join(str(p) for p in products)}, but a clause's level "
-                f"selector applies to that level in every product of the query, and {', '.join(others)} also selects it. "
+                f"Clause {ci} is limited to level {E.quoted(level.name)} of {', '.join(E.clipped(p) for p in products)}, but a "
+                f"clause's level selector applies to that level in every product of the query, and "
+                f"{', '.join(E.clipped(o) for o in others)} also selects it. "
                 "To scope the same level differently in two products or vintages, run two queries.",
                 path=("within", ci, "levels", li),
                 field="within",
@@ -703,9 +712,9 @@ def applicable_clauses(scope: Sequence[Clause], levels: Sequence[LevelRef]) -> t
                     misfit = True
                     problems.add(
                         E.SCOPE_KEY_NOT_IN_HIERARCHY,
-                        f"Clause {ci} {clause.describe()} is limited to level {named.name!r}, "
-                        f"whose hierarchy ({' > '.join(named.hierarchy)}) has no "
-                        f"{', '.join(repr(m) for m in missing)}.",
+                        f"Clause {ci} {E.clipped(clause.describe())} is limited to level {E.quoted(named.name)}, "
+                        f"whose hierarchy ({' > '.join(E.shown_text(h) for h in named.hierarchy)}) has no "
+                        f"{', '.join(E.quoted(m) for m in missing)}.",
                         path=("within", ci, "levels", li),
                         level=named,
                         value=", ".join(missing),
@@ -716,7 +725,7 @@ def applicable_clauses(scope: Sequence[Clause], levels: Sequence[LevelRef]) -> t
         if not hits and not misfit:
             problems.add(
                 E.SCOPE_CLAUSE_APPLIES_TO_NOTHING,
-                f"Clause {ci} {clause.describe()} applies to none of the selected levels: "
+                f"Clause {ci} {E.clipped(clause.describe())} applies to none of the selected levels: "
                 "a clause applies to a level only when every key it names is that level or one of its parents.",
                 path=("within", ci),
                 value=clause.describe(),
@@ -727,8 +736,8 @@ def applicable_clauses(scope: Sequence[Clause], levels: Sequence[LevelRef]) -> t
         hint = _suggest_clause(scope, level)
         problems.add(
             E.SCOPE_LEVEL_UNRESTRICTED,
-            f"No clause of the scope applies to level {level.name!r} (target {ti}); "
-            f"its hierarchy is {' > '.join(level.hierarchy)}.{hint}",
+            f"No clause of the scope applies to level {E.quoted(level.name)} (target {ti:d}); "
+            f"its hierarchy is {' > '.join(E.shown_text(h) for h in level.hierarchy)}.{E.clipped(hint)}",
             path=("within",),
             level=level,
             value=level.name,

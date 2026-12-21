@@ -65,10 +65,10 @@ def test_a_selection_document_with_a_malformed_name_is_refused_when_read():
 
 
 def test_a_selection_has_the_limits_of_a_query():
-    big = Clause(where={"county": [f"{i:05d}" for i in range(Q.MAX_CODES_PER_CLAUSE + 1)]})
+    # a clause too large to read is refused as it is made
     with pytest.raises(QueryError) as info:
-        selection(scope=(big,))
-    assert codes_of(info.value) == ["query.too_large"] and info.value.issues[0].path == ("within", 0)
+        Clause(where={"county": [f"{i:05d}" for i in range(Q.MAX_CODES_PER_CLAUSE + 1)]})
+    assert codes_of(info.value) == ["query.too_large"] and info.value.issues[0].path == ("county",)
     many = tuple((ACS5, f"V{i}") for i in range(Q.MAX_NAMES + 1))
     with pytest.raises(QueryError) as info:
         selection(variables=many, request="variables")

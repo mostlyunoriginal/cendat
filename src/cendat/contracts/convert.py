@@ -132,7 +132,7 @@ def not_available(what: str) -> E.ConversionError:
     return E.ConversionError(
         E.Issue(
             code=E.CONVERT_NOT_AVAILABLE,
-            message=f"{what} is not available in this version; it arrives with its own release. "
+            message=f"{E.shown_text(what)} is not available in this version; it arrives with its own release. "
             "Use to_records() or to_csv(), which need no optional package.",
         )
     )
@@ -142,7 +142,7 @@ def incomplete_error(result: Any, sets: Sequence[int]) -> E.IncompleteResultErro
     return E.IncompleteResultError(
         E.Issue(
             code=E.RESULT_INCOMPLETE,
-            message=f"Set(s) {', '.join(str(i) for i in sets)} lack data that was asked for; pass allow_incomplete=True "
+            message=f"Set(s) {', '.join(f'{i:d}' for i in sets)} lack data that was asked for; pass allow_incomplete=True "
             "to export what arrived.",
         ),
         result=result,

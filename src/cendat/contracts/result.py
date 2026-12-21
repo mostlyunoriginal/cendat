@@ -20,7 +20,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Iterator, Optional, Protocol, Sequence, runtime_checkable
 
 from .convert import ResultExports, ViewExports
-from .errors import FAILURE_KINDS, QUERY_BAD_VALUE, Issue, QueryError, describe_value, is_utf8_text
+from .errors import FAILURE_KINDS, QUERY_BAD_VALUE, Issue, QueryError, describe_value, is_utf8_text, quoted
 from .ids import PARTITION_ID_RE, WORK_ID_RE, LevelRef, ProductRef, mapping_view
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -212,11 +212,11 @@ class Column:
             return None
         labels = {label for _, label in found}
         if len(labels) > 1:
-            codes = ", ".join(repr(c) for c, _ in found)
             raise QueryError(
                 Issue(
                     code=QUERY_BAD_VALUE,
-                    message=f"Codes {codes} of column {self.name!r} all mean {value!r} and have different labels; look the label up by code.",
+                    message=f"Codes {', '.join(quoted(c) for c, _ in found)} of column {quoted(self.name)} "
+                    f"all mean {quoted(value)} and have different labels; look the label up by code.",
                     value=describe_value(value),
                 )
             )

@@ -202,11 +202,11 @@ def test_query_limits(monkeypatch):
         Query(targets=(target(),), scope=NATION * 1001)
     assert codes_of(info.value) == ["query.too_large"]
 
-    big = Clause(where={"county": [f"{i:05d}" for i in range(10_001)]})
+    # a clause reads at most one code more than it holds, and refuses it
     with pytest.raises(QueryError) as info:
-        Query(targets=(target(),), scope=(big,))
+        Clause(where={"county": [f"{i:05d}" for i in range(10_001)]})
     assert codes_of(info.value) == ["query.too_large"]
-    assert info.value.issues[0].path == ("within", 0)
+    assert info.value.issues[0].path == ("county",)
 
     names = [f"V{i}" for i in range(25_001)]
     with pytest.raises(QueryError) as info:

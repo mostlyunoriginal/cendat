@@ -52,16 +52,17 @@ def test_the_parse_of_a_pattern_is_read_as_expected_on_this_python():
     # If a future Python changes its regular-expression parser, this test
     # fails here, before any pattern could be accepted by mistake.
     char = ("CHAR",)
+    a, b, x, y, z = (("LIT", ord(c)) for c in "abxyz")
     assert _regex_nodes(r"\d+") == [("REPEAT", 1, None, "greedy", [char])]
     assert _regex_nodes(r"[a-z]{2,5}?") == [("REPEAT", 2, 5, "lazy", [char])]
-    assert _regex_nodes(r"a*+") == [("REPEAT", 0, None, "possessive", [char])]
-    assert _regex_nodes(r"^.x$") == [("AT",), char, char, ("AT",)]
-    assert _regex_nodes(r"(ab)*") == [("REPEAT", 0, None, "greedy", [("GROUP", [char, char])])]
-    assert _regex_nodes(r"(?>ab)") == [("ATOMIC", [char, char])]
-    assert _regex_nodes(r"(?=a)(?<!b)") == [("LOOK", [char]), ("LOOK", [char])]
-    assert _regex_nodes(r"(?:x|yz)") == [("BRANCH", [[char], [char, char]])]
-    assert _regex_nodes(r"(a)\1") == [("GROUP", [char]), ("BACKREF",)]
-    assert _regex_nodes(r"(a)(?(1)b|c)") == [("GROUP", [char]), ("CONDITIONAL",)]
+    assert _regex_nodes(r"a*+") == [("REPEAT", 0, None, "possessive", [a])]
+    assert _regex_nodes(r"^.x$") == [("AT",), char, x, ("AT",)]
+    assert _regex_nodes(r"(ab)*") == [("REPEAT", 0, None, "greedy", [("GROUP", [a, b])])]
+    assert _regex_nodes(r"(?>ab)") == [("ATOMIC", [a, b])]
+    assert _regex_nodes(r"(?=a)(?<!b)") == [("LOOK", [a]), ("LOOK", [b])]
+    assert _regex_nodes(r"(?:x|yz)") == [("BRANCH", [[x], [y, z]])]
+    assert _regex_nodes(r"(a)\1") == [("GROUP", [a]), ("BACKREF",)]
+    assert _regex_nodes(r"(a)(?(1)b|c)") == [("GROUP", [a]), ("CONDITIONAL",)]
     assert _regex_nodes(r"[^x]\w\s.") == [char, char, char, char]
 
 
@@ -103,9 +104,9 @@ def test_ordinary_patterns_are_accepted(pattern):
         (r"a{1,65}", "larger than 64"),
         (r"a{65,}", "larger than 64"),
         (r"a*b*c*d*", "more than two unbounded"),
-        (r"(?=a*)(?=b*)(?=c*)d*", "more than two unbounded"),
+        (r"(?=a*b)(?=b*c)(?=c*d)d*", "more than two unbounded"),
         (r".*.*.*#", "more than two unbounded"),
-        (r"(?=.*)a+b{2,}", "more than two unbounded"),
+        (r"(?=.*b)a+b{2,}c", "more than two unbounded"),
         (r".*.*a{0,64}#", "too long to match"),
         (r"a?" * 19 + "#", "too long to match"),
     ],
@@ -116,11 +117,13 @@ def test_patterns_that_could_be_slow_are_refused_and_named(pattern, words):
 
 
 def test_the_bounds_are_the_documented_numbers():
-    assert (MATCH_LENGTH, MAX_UNBOUNDED_REPEATS, MAX_REPEAT_COUNT, MAX_PATTERN_WORK) == (512, 2, 64, 2**21)
-    # two unbounded repetitions is a consequence of the work bound: two and
-    # an optional character fit; any third unbounded one does not
-    assert 512 * 512 * 2 * 3 <= MAX_PATTERN_WORK < 512**3 * 3
-    assert pattern_problem(r".*.*x?") is None and pattern_problem(r".*.*.*") is not None
+    assert (MATCH_LENGTH, MAX_UNBOUNDED_REPEATS, MAX_REPEAT_COUNT, MAX_PATTERN_WORK) == (512, 2, 64, 3 * 2**16)
+    # two unbounded repetitions in a row and an optional last character fit
+    # (the last item, with nothing after it, is tried once); a third
+    # unbounded one in a row does not, but one at the very end is never
+    # matched again and does not count
+    assert pattern_problem(r".*.*x?") is None and pattern_problem(r".*.*.*x") is not None
+    assert pattern_problem(r".*.*.*") is None
     doc = compile_patterns.__doc__
     for number in ("at most two", "MAX_REPEAT_COUNT", "MAX_PATTERN_WORK", "MATCH_LENGTH", "(ab)+", 'logic="all"', "Earlier versions"):
         assert number in doc
@@ -147,13 +150,13 @@ def test_the_nested_repetition_that_stalls_python_is_refused_before_anything_is_
 def test_the_slowest_accepted_patterns_finish():
     """The one check that needs a real duration: the bounds are a model of
     how long Python's matcher takes, and only running it can show that the
-    model holds. Each pattern is one of the three slowest the bounds accept
-    (each about 1 s here), run against a field of MATCH_LENGTH characters
-    built to make it backtrack. Each runs in its own child process, all
-    three at once, so that a failure is a timeout rather than a stalled
-    test run; the limit is generous because the point is that matching
-    ends, not how fast."""
-    worst = [r"a{0,64}?a{0,64}?a{0,64}?[^a]", r".*a{0,64}a{0,15}[^a]", r"(?=.*?.*?a??[^a])"]
+    model holds. Each pattern is one of the slowest the bounds accept
+    (each about 150 to 200 ms here), run against a field of MATCH_LENGTH
+    characters built to make it backtrack. Each runs in its own child
+    process, all three at once, so that a failure is a timeout rather than
+    a stalled test run; the limit is generous because the point is that
+    matching ends, not how fast."""
+    worst = [r"a{0,64}?a{0,64}?a{0,6}?[^a]", r".*a?a?a?a?a?a?[^a]", r"(?=a{0,64}a{0,64}a{0,6}[^a])"]
     for pattern in worst:
         assert pattern_problem(pattern) is None, pattern
     code = f"import re, sys; re.compile(sys.argv[1], re.IGNORECASE).search(('a' * 2000)[:{MATCH_LENGTH}])"

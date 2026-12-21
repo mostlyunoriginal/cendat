@@ -72,6 +72,7 @@ from cendat.contracts import (
     RunState,
     RunStateError,
 )
+from cendat.contracts.errors import shown_text
 from cendat.contracts.events import PHASES
 
 from .clock import Clock
@@ -237,7 +238,7 @@ class Run:
             if not ready:
                 raise TimeoutError(f"run {core.run_id} has no plan yet")
             if core.plan is None:
-                raise _bad_state(f"Run {core.run_id} ended {core.state.name} before it had a plan.")
+                raise _bad_state(f"Run {core.run_id} ended {shown_text(core.state.name)} before it had a plan.")
             return core.plan
 
     def result(self, timeout: Optional[float] = None) -> Any:
@@ -362,7 +363,7 @@ class RunControl:
         core = self._core
         with core.cond:
             if not legal_transition(core.state, new):
-                raise _bad_state(f"Run {core.run_id} cannot move from {core.state.name} to {new.name}.")
+                raise _bad_state(f"Run {core.run_id} cannot move from {shown_text(core.state.name)} to {shown_text(new.name)}.")
             for name, value in updates.items():
                 setattr(core, name, value)
             core.state = new
@@ -374,7 +375,7 @@ class RunControl:
         core = self._core
         current = core.state
         if not legal_transition(current, new):
-            raise _bad_state(f"Run {core.run_id} cannot move from {current.name} to {new.name}.")
+            raise _bad_state(f"Run {core.run_id} cannot move from {shown_text(current.name)} to {shown_text(new.name)}.")
         return current
 
     def begin(self, query_digest: str) -> None:
@@ -385,7 +386,7 @@ class RunControl:
         """Move to ``RESOLVING`` or ``EXECUTING`` (use :meth:`planned` for
         ``PLANNED``)."""
         if new in (RunState.PLANNED,) or new.terminal:
-            raise _bad_state(f"Use planned() or finish() to move to {new.name}.")
+            raise _bad_state(f"Use planned() or finish() to move to {shown_text(new.name)}.")
         with self._core.publish:
             self._move(new)
 
@@ -424,7 +425,7 @@ class RunControl:
         ``complete`` and coverage summary (``summary`` is used only for a
         result without coverage)."""
         if not state.terminal:
-            raise _bad_state(f"{state.name} is not a terminal state.")
+            raise _bad_state(f"{shown_text(state.name)} is not a terminal state.")
         if state == RunState.FAILED:
             if not isinstance(error, CendatError) or result is not None:
                 raise ValueError("a failed run has an error and no result")

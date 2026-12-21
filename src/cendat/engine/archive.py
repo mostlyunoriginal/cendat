@@ -154,7 +154,7 @@ from cendat.contracts import (
     load_document,
 )
 from cendat.contracts.coverage import Coverage, WorkRecord, failure_records, read_partition_coverage, read_work_record
-from cendat.contracts.errors import describe_value
+from cendat.contracts.errors import clipped, describe_value, quoted, shown_text
 from cendat.contracts.ids import FRAGMENT_ID_RE, PARTITION_ID_RE, RUN_ID_RE, WORK_ID_RE
 from cendat.contracts.obligations import Resolution, read_resolution
 from cendat.contracts.plan import read_policy
@@ -304,10 +304,10 @@ def _fields(value: Any, where: tuple, required: tuple, optional: tuple = ()) -> 
         raise _malformed(f"{'.'.join(map(str, where)) or 'The manifest'} is an object.", where)
     unknown = [k for k in value if k not in required and k not in optional]
     if unknown:
-        raise QueryFileError(tuple(_issue("file.unknown_field", f"Unknown field {k!r}.", k, where + (k,)) for k in unknown[:20]))
+        raise QueryFileError(tuple(_issue("file.unknown_field", f"Unknown field {quoted(k)}.", k, where + (k,)) for k in unknown[:20]))
     missing = [k for k in required if k not in value]
     if missing:
-        raise QueryFileError(tuple(_issue("file.missing_field", f"Missing field {k!r}.", k, where + (k,)) for k in missing))
+        raise QueryFileError(tuple(_issue("file.missing_field", f"Missing field {quoted(k)}.", k, where + (k,)) for k in missing))
     return value
 
 
@@ -928,13 +928,13 @@ class _Folder:
         try:
             fd = self._open_at(parts) if self.fd is not None else self._open_by_path(parts)
         except FileNotFoundError:
-            raise QueryFileError(_issue("file.not_found", f"{relative} is missing from the archive.", relative)) from None
+            raise QueryFileError(_issue("file.not_found", f"{shown_text(relative)} is missing from the archive.", relative)) from None
         except OSError:
-            raise _damaged(f"{relative} cannot be opened as a plain file of the archive (a link, a folder, or unreadable).", relative) from None
+            raise _damaged(f"{shown_text(relative)} cannot be opened as a plain file of the archive (a link, a folder, or unreadable).", relative) from None
         try:
             info = os.fstat(fd)
             if not stat.S_ISREG(info.st_mode):
-                raise _damaged(f"{relative} is not a plain file.", relative)
+                raise _damaged(f"{shown_text(relative)} is not a plain file.", relative)
         except BaseException:
             os.close(fd)
             raise
@@ -987,10 +987,10 @@ def _read_fd(fd: int, size: int, relative: str) -> bytearray:
         while pos < size:
             got = f.readinto(view[pos:])
             if not got:
-                raise _damaged(f"{relative} is shorter than the manifest says.", relative)
+                raise _damaged(f"{shown_text(relative)} is shorter than the manifest says.", relative)
             pos += got
         if f.read(1):
-            raise _damaged(f"{relative} is longer than the manifest says.", relative)
+            raise _damaged(f"{shown_text(relative)} is longer than the manifest says.", relative)
     view.release()
     return buffer
 
@@ -1286,7 +1286,7 @@ def _section(files: ArchiveFiles, base: memoryview, desc: Any, typecodes: Option
             raise _malformed(f"{where} has a buffer type other than {', '.join(typecodes)}.", (where,), typecode)
         count = _count(desc["count"], where + ".count")
         if count != n:
-            raise _damaged(f"{where} has {count} entries, not {n}.", count)
+            raise _damaged(f"{where} has {count:d} entries, not {n:d}.", count)
         nbytes = count * _ITEMSIZE[typecode]
     else:
         desc = _fields(desc, (where,), ("offset", "length"))
@@ -1378,9 +1378,9 @@ def _load_segment(files: ArchiveFiles, base: memoryview, desc: Any, width: int, 
     n = _count(desc["n_rows"], where + ".n_rows")
     cols = desc["columns"]
     if not isinstance(cols, list) or len(cols) != width:
-        raise _damaged(f"{where} has {len(cols) if isinstance(cols, list) else 'no'} columns, not {width}.")
+        raise _damaged(f"{where} has {len(cols) if isinstance(cols, list) else 'no'} columns, not {width:d}.")
     if width == 0 and n:
-        raise _damaged(f"{where} declares {n} rows and no column to hold them.", n)
+        raise _damaged(f"{where} declares {n:d} rows and no column to hold them.", n)
     if rows and not n:
         raise _damaged(f"{where} holds no rows.")
     columns = tuple(_load_column(files, base, c, n, f"{where}.columns[{j}]", layout) for j, c in enumerate(cols))
@@ -1528,9 +1528,9 @@ def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
                 raise ValueError("bounds are a list")
             feature = Feature(geoid=obj["geoid"], geojson=obj["geojson"], bounds=tuple(bounds))
         except (QueryError, ValueError, TypeError):
-            raise _damaged(f"Feature {k} of {name} is not a usable boundary.", name) from None
+            raise _damaged(f"Feature {k:d} of {name} is not a usable boundary.", name) from None
         if feature.geoid in features:
-            raise _damaged(f"Feature {k} of {name} repeats an identifier.", feature.geoid)
+            raise _damaged(f"Feature {k:d} of {name} repeats an identifier.", feature.geoid)
         features[feature.geoid] = feature
     if k != declared:
         raise _damaged(f"{name} holds fewer features than the manifest says.", name)
@@ -1762,15 +1762,15 @@ def _read_ledger(folder: "_Folder", m: _Manifest) -> None:
     found = {"column_lists": n_lists, **{_COUNT_OF[kind]: len(values) for kind, values in parts.items()}}
     if found != m.ledger:
         differ = next(k for k in _LEDGER_COUNTS if found[k] != m.ledger[k])
-        raise _damaged(f"The ledger holds {found[differ]} record(s) of {differ}, not the {m.ledger[differ]} the manifest says.", differ)
+        raise _damaged(f"The ledger holds {found[differ]:d} record(s) of {differ}, not the {m.ledger[differ]:d} the manifest says.", differ)
     try:
         m.coverage = Coverage(intents=tuple(parts["intent"]), partitions=tuple(parts["partition"]), work=tuple(parts["work"]))
     except ValueError as exc:
         # Well formed, but not what its own work gives: a ledger that does
         # not agree with the shared derivation is a damaged archive.
         if "Coverage is inconsistent" in str(exc):
-            raise _damaged(str(exc)) from None
-        raise _malformed(f"The ledger's records do not make a coverage: {exc}", ("coverage",)) from None
+            raise _damaged(clipped(exc)) from None
+        raise _malformed(f"The ledger's records do not make a coverage: {clipped(exc)}", ("coverage",)) from None
     if m.complete != m.coverage.complete:
         raise _damaged("The archive's completeness does not match its coverage.")
     m.failures = tuple(parts["failure"])
@@ -1846,7 +1846,7 @@ def _load(folder: _Folder, mapped: bool) -> StoredResult:
         problem = _derived_problems(result, plans)
         if problem is not None:
             result.close()
-            raise _damaged(f"The archive is not what its query and evidence give: {problem}.")
+            raise _damaged(f"The archive is not what its query and evidence give: {clipped(problem)}.")
     except BaseException:
         files.close()
         raise

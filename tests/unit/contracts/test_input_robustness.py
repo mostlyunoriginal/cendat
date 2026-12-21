@@ -27,7 +27,7 @@ from cendat.contracts import (
 )
 from cendat.contracts import filters as F
 from cendat.contracts._json import canonical_json, load_document
-from cendat.contracts.catalog import check_search_filters, normalize_years
+from cendat.contracts.catalog import check_search_filters, listing_filters, normalize_years
 from cendat.contracts.query import MAX_JSON_BYTES
 from cendat.testing import ReferenceHarness
 
@@ -238,6 +238,28 @@ def test_years_and_products_of_the_wrong_type_are_query_errors():
         with pytest.raises(QueryError) as info:
             check_search_filters("variables", products=products, years=None, groups=None)
         assert info.value.issues[0].path[0] == "products"
+
+
+@pytest.mark.parametrize("year", [0, -2023, 10_000, 10**4400, -(10**4400)], ids=["0", "-2023", "10000", "4401 digits", "-4401 digits"])
+def test_a_year_outside_1_to_9999_is_a_query_error(year):
+    for years in (year, [year], [2023, year]):
+        with pytest.raises(QueryError) as info:
+            normalize_years(years)
+        assert info.value.codes == ("query.bad_value",) and len(info.value.issues[0].value) <= 80
+    with pytest.raises(QueryError) as info:
+        listing_filters(years=[year])
+    assert info.value.codes == ("query.bad_value",)
+    assert normalize_years([1, 9999]) == frozenset({1, 9999})
+
+
+def test_the_reference_catalog_refuses_a_year_of_thousands_of_digits():
+    h = ReferenceHarness()
+    try:
+        with pytest.raises(QueryError) as info:
+            h.engine.catalog.search("products", years=[10**4400])
+        assert info.value.codes == ("query.bad_value",)
+    finally:
+        h.close()
 
 
 def test_the_reference_catalog_refuses_them_before_reading():

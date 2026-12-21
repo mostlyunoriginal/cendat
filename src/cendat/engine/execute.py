@@ -47,6 +47,7 @@ from cendat.contracts import (
     partition_id,
     work_id,
 )
+from cendat.contracts.errors import quoted, shown_text
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES, failure_records
 from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
 from cendat.contracts.ledger_rules import outermost
@@ -322,7 +323,7 @@ class _Execution:
             n = sum(1 for reason in self.refused_features[target].values() if reason == C.CONFLICTING_SHAPES)
             if n:
                 self._notice(_issue("geometry.conflicting_feature",
-                                    f"{n} identifier(s) of set {target} arrived with two different shapes; "
+                                    f"{n:d} identifier(s) of set {target:d} arrived with two different shapes; "
                                     "their rows have no boundary.", value=str(n)))
 
     def interrupt(self, exc: BaseException) -> None:
@@ -407,7 +408,7 @@ class _Execution:
                 self.chunks[w.id] = (header, [])
             elif p.codes is not ALL:
                 for code in p.codes:
-                    self._notice(_issue("scope.code_returned_nothing", f"Code {code!r} returned nothing; a code typed without its leading zeros is the usual cause.",
+                    self._notice(_issue("scope.code_returned_nothing", f"Code {quoted(code)} returned nothing; a code typed without its leading zeros is the usual cause.",
                                         field="within", value=code))
             return
         nbytes = reply.bytes
@@ -520,7 +521,7 @@ class _Execution:
             return
         if not children:
             if w.kind == "confirm" and p.codes is not ALL:
-                self._notice(_issue("scope.code_recovered", f"Code {', '.join(p.codes)} was missing from a batched reply but returned rows when asked alone.",
+                self._notice(_issue("scope.code_recovered", f"Code {', '.join(shown_text(c) for c in p.codes)} was missing from a batched reply but returned rows when asked alone.",
                                     field="within", value=",".join(p.codes)))
             self._end(ws, "answered", rows=len(rows))
             return
@@ -834,7 +835,7 @@ class _Execution:
             elif columns is not None:
                 columns, fallbacks = effective_columns(tuple(columns), segs)
                 for name, bad in fallbacks:
-                    notices.append(_issue("type.fallback_text", f"Column {name} is read as text: {bad} cell(s) are not numbers.", value=name))
+                    notices.append(_issue("type.fallback_text", f"Column {shown_text(name)} is read as text: {bad:d} cell(s) are not numbers.", value=name))
             frags = tuple(f for pc in own for f in self.fragments.get(pc.id, ()))
             owed = self.intents[i].geometry if i < len(self.intents) else False
             # The set's state is computed from the coverage by the result.

@@ -92,20 +92,24 @@ MAX_PATTERN_LENGTH = 1000
 MAX_PATTERNS = 100
 #: The most values ``years``, ``groups`` or ``products`` holds in one call.
 MAX_FILTER_VALUES = 10_000
+#: The years a vintage given to a search may be.
+MIN_YEAR = 1
+MAX_YEAR = 9999
 #: A search checks its cancel token at least this often, in records.
 CANCEL_EVERY = 256
 #: The characters of a field a pattern is matched against: its first 512.
 MATCH_LENGTH = 512
-#: The most unbounded repetitions (``*``, ``+``, ``{m,}``) one pattern can
-#: have: not a rule of its own but a consequence of :data:`MAX_PATTERN_WORK`
-#: (three always exceed it); a pattern with more is refused with a message
-#: that says so.
+#: The most unbounded repetitions (``*``, ``+``, ``{m,}``) one way through
+#: a pattern can pass (alternatives each count on their own; a repetition
+#: at the very end does not count); a pattern with more is refused with a
+#: message that says so.
 MAX_UNBOUNDED_REPEATS = 2
 #: The largest count a bounded repetition (``{m,n}``, ``{n}``) may name.
 MAX_REPEAT_COUNT = 64
 #: The most matching work one pattern may imply (see
-#: :func:`compile_patterns`).
-MAX_PATTERN_WORK = 2**21
+#: :func:`compile_patterns`), set by measurement so that no accepted
+#: pattern takes more than about 200 ms on one field.
+MAX_PATTERN_WORK = 3 * 2**16
 #: Seconds one :func:`search_records` call may spend matching before it
 #: stops with ``query.pattern_too_slow``.
 SEARCH_TIME_BUDGET = 2.0
@@ -122,8 +126,8 @@ class Cancellable(Protocol):
     def cancelled(self) -> bool: ...
 
 
-def cancelled_error(what: str = "The catalog call was cancelled.") -> E.OperationCancelled:
-    return E.OperationCancelled(E.Issue(code=E.OPERATION_CANCELLED, message=what))
+def cancelled_error(message: str = "The catalog call was cancelled.") -> E.OperationCancelled:
+    return E.OperationCancelled(E.Issue(code=E.OPERATION_CANCELLED, message=message))
 
 
 def check_cancel(cancel: Optional[Cancellable]) -> None:
@@ -161,7 +165,8 @@ def check_match_in(kind: str, match_in: Any) -> str:
     if match_in is None:
         return fields[0]
     if match_in not in fields:
-        raise _bad(E.QUERY_BAD_VALUE, f"match_in for {kind} is one of {', '.join(fields)}.", path=("match_in",), value=match_in)
+        raise _bad(E.QUERY_BAD_VALUE, f"match_in for {E.shown_text(kind)} is one of {', '.join(fields)}.", path=("match_in",),
+                   value=match_in)
     return match_in
 
 
@@ -189,9 +194,9 @@ def _regex_nodes(pattern: str, flags: int = re.IGNORECASE) -> list:
     repetition (``kind`` is ``"greedy"``, ``"lazy"`` or ``"possessive"``),
     ``("GROUP", nodes)``, ``("ATOMIC", nodes)``, ``("BRANCH", [nodes,
     ...])``, ``("LOOK", nodes)``, ``("BACKREF",)``, ``("CONDITIONAL",)``,
-    ``("CHAR",)`` for one character (a literal, ``.``, a class, a class
-    escape), ``("AT",)`` for an anchor, and ``("OTHER", name)`` for
-    anything else. Raises ``re.error`` for an invalid pattern."""
+    ``("LIT", code)`` for a literal character, ``("CHAR",)`` for any
+    other one character (``.``, a class, a class escape), ``("AT",)`` for
+    an anchor, and ``("OTHER", name)`` for anything else. Raises ``re.error`` for an invalid pattern."""
     from re import _constants, _parser  # noqa: PLC0415 - kept in this one function
 
     unbounded = _constants.MAXREPEAT
@@ -205,7 +210,9 @@ def _regex_nodes(pattern: str, flags: int = re.IGNORECASE) -> list:
         if name in repeats:
             low, high, sub = av
             return ("REPEAT", int(low), None if high == unbounded else int(high), repeats[name], nodes(sub))
-        if name in ("LITERAL", "NOT_LITERAL", "ANY", "IN"):
+        if name == "LITERAL":
+            return ("LIT", int(av))
+        if name in ("NOT_LITERAL", "ANY", "IN"):
             return ("CHAR",)
         if name == "AT":
             return ("AT",)
@@ -268,79 +275,283 @@ def _judge(pattern: Any) -> tuple:
         return f"a pattern is at most {MAX_PATTERN_LENGTH} characters", None
     try:
         nodes, compiled = _regex_compiled(pattern)
+        analysed, matched = _habitual_wildcards(pattern, nodes)
+        if matched != pattern:
+            compiled = _regex_compiled(matched)[1]
     except _Invalid as exc:
         return str(exc), None
-    problem = _structure_problem(nodes)
+    problem = _structure_problem(analysed)
     return problem, (compiled if problem is None else None)
+
+
+#: A wildcard written at the start, after any inline flags and an optional
+#: ``^``: ``.*`` or ``.*?``, not followed by another quantifier.
+_LEADING_WILDCARD = re.compile(r"((?:\(\?[aiLmsux]+\))*)(\^?)\.\*\??(?![*+?{])")
+#: A wildcard written at the end, before ``$``: ``.*$`` or ``.*?$``.
+_TRAILING_WILDCARD = re.compile(r"\.\*\??\$\Z")
+
+
+def _habitual_wildcards(pattern: str, nodes: list) -> tuple:
+    """``(nodes to analyse, text to compile)`` for a pattern written with a
+    wildcard at its start or end out of habit, which costs nothing:
+
+    * ``.*X`` (``.*?X``) finds a match exactly when ``X`` does (the
+      wildcard may match nothing), so it is analysed and **matched as**
+      ``X``: matched as written, the wildcard would multiply the work of
+      ``X`` by the length of the field (``.*income.*poverty`` took 22 ms
+      against 0.1 ms for ``income.*poverty`` on one field);
+    * ``^.*X`` is analysed and matched as ``X`` too: a field is matched as
+      one line (:func:`pattern_search`), so the wildcard can reach every
+      place ``X`` could begin;
+    * ``X.*$`` is analysed and **matched as** ``X``: a field is matched as
+      one line (:func:`pattern_search`), so the rest of the line always
+      reaches its end. Matched as written, a field with a line break
+      would make the wildcard scan the rest of the line once for every way
+      ``X`` can match;
+    * ``X.*`` with nothing after needs nothing: a repetition at the very
+      end is tried once.
+
+    A wildcard followed by another repetition (``.*.*x``) is not removed.
+    Every rewrite is checked against the parse of the pattern; when the
+    parse does not agree, the pattern is analysed and matched as written."""
+    try:
+        return _without_habitual_wildcards(pattern, nodes)
+    except Exception:  # noqa: BLE001 - a rewrite that cannot be read is not made
+        return list(nodes), pattern
+
+
+def _without_habitual_wildcards(pattern: str, nodes: list) -> tuple:
+    matched = pattern
+    analysed = list(nodes)
+    lead = _LEADING_WILDCARD.match(pattern)
+    if lead:
+        reduced = lead.group(1) + pattern[lead.end():]  # the inline flags kept, the ``^`` and the wildcard not
+        at = 1 if lead.group(2) else 0
+        rest = _regex_nodes(reduced) if reduced else []
+        if (len(analysed) > at and analysed[at] == ("REPEAT", 0, None, analysed[at][3], [("CHAR",)])
+                and (at == 0 or analysed[0] == ("AT",)) and rest == analysed[at + 1:]
+                and not (rest and rest[0][0] == "REPEAT")):
+            analysed = rest
+            matched = reduced
+    tail = _TRAILING_WILDCARD.search(matched)
+    if tail and not _escaped(matched, tail.start()):
+        reduced = matched[: tail.start()]
+        if (len(analysed) >= 2 and analysed[-1] == ("AT",) and analysed[-2][:3] == ("REPEAT", 0, None)
+                and analysed[-2][4] == [("CHAR",)] and _regex_nodes(reduced) == _regex_nodes(matched)[:-2]):
+            analysed = analysed[:-2]
+            matched = reduced
+    return analysed, matched
+
+
+def _escaped(text: str, index: int) -> bool:
+    """Whether the character at ``index`` is escaped by backslashes."""
+    count = 0
+    while index - count - 1 >= 0 and text[index - count - 1] == "\\":
+        count += 1
+    return count % 2 == 1
+
+
+def _has_repeat(nodes: list) -> bool:
+    for item in nodes:
+        tag = item[0]
+        if tag == "REPEAT":
+            return True
+        if tag in ("GROUP", "ATOMIC", "LOOK") and _has_repeat(item[1]):
+            return True
+        if tag == "BRANCH" and any(_has_repeat(b) for b in item[1]):
+            return True
+    return False
+
+
+# How the matching work of a pattern is counted (see compile_patterns).
+#
+# A part of a pattern is described by the ways the matcher can match it,
+# kept apart by how many unbounded repetitions a way passes through:
+# ``{unbounded: (ways, choices, checks)}``. ``ways`` counts each unbounded
+# repetition as MATCH_LENGTH; ``choices`` is the most places along one way
+# where the matcher chose; ``checks`` the most characters one way must
+# check that no choice accounts for (literal text, a class, the fixed part
+# of a repetition), each a step the matcher repeats for every way.
+_ONE = {0: (1, 0, 0)}
+
+
+def _then(a: dict, b: dict) -> dict:
+    """``a`` followed by ``b``: the ways multiply, choices and checks add."""
+    out: dict = {}
+    for ua, (wa, ca, ka) in a.items():
+        for ub, (wb, cb, kb) in b.items():
+            u = min(ua + ub, MAX_UNBOUNDED_REPEATS + 1)
+            w, c, k = out.get(u, (0, 0, 0))
+            out[u] = (w + wa * wb, max(c, ca + cb), max(k, ka + kb))
+    return out
+
+
+def _either(parts: list, choice: int) -> dict:
+    """One of ``parts``, tried in turn: the ways add. ``choice`` is 1 when
+    something follows, so a way that fails later comes back to choose
+    again, and 0 at the end of the pattern, where the parts are simply
+    tried one after another."""
+    out: dict = {}
+    for part in parts:
+        for u, (w, c, k) in part.items():
+            w0, c0, k0 = out.get(u, (0, 0, 0))
+            out[u] = (w0 + w, max(c0, c + choice), max(k0, k))
+    return out
+
+
+def _period(codes: list) -> int:
+    """The smallest period of a run of literal characters, read without
+    case (ASCII only; 1, the smallest, for any other run). Two places where
+    the run is found in a field are at least this far apart, so it is found
+    at most MATCH_LENGTH / period times."""
+    if not codes or not all(c < 128 for c in codes):
+        return 1
+    text = bytes(codes).decode("ascii").lower()
+    border = [0] * len(text)  # the prefix function: the longest border of each prefix
+    for i in range(1, len(text)):
+        k = border[i - 1]
+        while k and text[i] != text[k]:
+            k = border[k - 1]
+        border[i] = k + (text[i] == text[k])
+    return len(text) - border[-1]
+
+
+def _run_checks(run: list) -> int:
+    """The checks a run of single-character items costs each way: its
+    length; for a run of literal text, its length over its period (a run
+    such as ``household`` is checked deep only where it is found)."""
+    if run and all(code is not None for code in run):
+        return -(-len(run) // _period(run))
+    return len(run)
+
+
+def _ways(items: list, at_end: bool, in_look: bool, alternatives: bool, refused: list) -> dict:
+    """The ways of the sequence ``items`` (see above); a reason it is
+    refused goes to ``refused``. ``at_end``: nothing follows it, so its
+    last item, once matched, is never matched again: a repetition there is
+    tried once. ``alternatives`` False reads an alternation as its
+    costliest branch alone (to tell which part makes a pattern slow)."""
+    out = _ONE
+    run: list = []  # the literal codes (None for a class) of the current run
+    last = len(items) - 1
+    for k, item in enumerate(items):
+        if refused:
+            return out
+        end = at_end and k == last
+        tag = item[0]
+        if tag == "AT":
+            continue
+        if tag in ("CHAR", "LIT"):
+            run.append(item[1] if tag == "LIT" else None)
+            continue
+        if run:
+            out = _then(out, {0: (1, 0, _run_checks(run))})
+            run = []
+        if tag == "REPEAT":
+            _, low, high, _, sub = item
+            if len(sub) == 1 and sub[0][0] in ("CHAR", "LIT"):
+                if low > MAX_REPEAT_COUNT or (high is not None and high > MAX_REPEAT_COUNT):
+                    refused.append(f"a repetition count is larger than {MAX_REPEAT_COUNT}")
+                    return out
+                if end and low == 0:
+                    part = _ONE  # nothing follows, and it can match nothing: it never fails
+                elif end or high == low:
+                    # tried once, but a repetition costs more to try than
+                    # a character of text (the matcher cannot skip ahead)
+                    part = {0: (1, 0, low + _REPEAT_COST)}
+                elif high is None:
+                    part = {1: (MATCH_LENGTH, 1, low)}
+                else:
+                    part = {0: (high - low + 1, 1, low)}
+            elif low == 0 and high == 1 and not _has_repeat(sub):
+                part = _either([_ways(sub, end, in_look, alternatives, refused), _ONE], 0 if end else 1)
+            else:
+                refused.append(
+                    "a repetition (*, +, ?, {m,n}) applies to a group, an alternation or another repetition; it may "
+                    "apply only to one character, '.', a character class such as [A-Z] or a class escape such as \\d"
+                )
+                return out
+        elif tag in ("GROUP", "ATOMIC"):
+            part = _ways(item[1], end, in_look, alternatives, refused)
+        elif tag == "BRANCH":
+            branches = [_ways(b, end, in_look, alternatives, refused) for b in item[1]]
+            part = _either(branches, 0 if end else 1) if alternatives else max(branches, key=lambda b: _work(b, 1))
+        elif tag == "LOOK":
+            if in_look:
+                refused.append("a lookahead or lookbehind is inside another one")
+                return out
+            # what a lookaround holds ends where the lookaround does
+            part = _ways(item[1], True, True, alternatives, refused)
+        elif tag == "BACKREF":
+            refused.append("a backreference (such as \\1 or (?P=name)) is not supported")
+            return out
+        elif tag == "CONDITIONAL":
+            refused.append("a conditional group (such as (?(1)a|b)) is not supported")
+            return out
+        else:
+            refused.append("the pattern uses a construct that is not supported")
+            return out
+        out = _then(out, part)
+    if run:
+        out = _then(out, {0: (1, 0, _run_checks(run))})
+    return out
+
+
+#: The cost of trying one way, in the units of a choice or a check.
+_TRY_COST = 2
+#: The cost of trying a repetition of a fixed count, beyond the characters
+#: it checks, in the same units.
+_REPEAT_COST = 6
+#: 6 / (u + 1)!: unbounded repetitions in a row share the characters of
+#: the field, and a search starts at every one of them, so ``u`` of them
+#: allow MATCH_LENGTH**u / (u + 1)! ways on average, not MATCH_LENGTH**u.
+_SHARE = {0: 6, 1: 3, 2: 1, 3: 0}
+
+
+def _work(ways: dict, starts: int) -> int:
+    """The matching work of ``ways`` (see :func:`compile_patterns`), times
+    6 so that it is a whole number: for each count ``u`` of unbounded
+    repetitions along a way, ways x (choices + checks + :data:`_TRY_COST`)
+    x 6 / (u + 1)!, over ``starts`` (how much a literal start divides the
+    places a search can begin)."""
+    return sum(w * (c + k + _TRY_COST) * _SHARE[u] for u, (w, c, k) in ways.items()) // starts
+
+
+def _starts(nodes: list) -> int:
+    """How much the text a pattern begins with divides the places where a
+    search can begin: the period of a run of literal characters at its
+    start (anchors aside), else 1."""
+    run = []
+    for item in nodes:
+        if item[0] == "LIT":
+            run.append(item[1])
+        elif item[0] != "AT":
+            break
+    return _period(run) if run else 1
 
 
 def _structure_problem(nodes: list) -> Optional[str]:
     """Why the parsed pattern ``nodes`` is refused by the bounds (see
     :func:`compile_patterns`); None when it is accepted."""
-    unbounded = 0
-    variable: list = []
-    problem: list = []
-
-    def walk(items: list, in_look: bool) -> None:
-        nonlocal unbounded
-        for item in items:
-            if problem:
-                return
-            tag = item[0]
-            if tag in ("CHAR", "AT"):
-                continue
-            if tag == "REPEAT":
-                _, low, high, _, sub = item
-                if len(sub) != 1 or sub[0][0] != "CHAR":
-                    problem.append(
-                        "a repetition (*, +, ?, {m,n}) applies to a group, an alternation or another repetition; "
-                        "it may apply only to one character, '.', a character class such as [A-Z] or a class "
-                        "escape such as \\d"
-                    )
-                    return
-                if low > MAX_REPEAT_COUNT or (high is not None and high > MAX_REPEAT_COUNT):
-                    problem.append(f"a repetition count is larger than {MAX_REPEAT_COUNT}")
-                    return
-                if high is None:
-                    unbounded += 1
-                    variable.append(MATCH_LENGTH)
-                elif high > low:
-                    variable.append(high - low + 1)
-            elif tag in ("GROUP", "ATOMIC"):
-                walk(item[1], in_look)
-            elif tag == "BRANCH":
-                for branch in item[1]:
-                    walk(branch, in_look)
-            elif tag == "LOOK":
-                if in_look:
-                    problem.append("a lookahead or lookbehind is inside another one")
-                    return
-                walk(item[1], True)
-            elif tag == "BACKREF":
-                problem.append("a backreference (such as \\1 or (?P=name)) is not supported")
-            elif tag == "CONDITIONAL":
-                problem.append("a conditional group (such as (?(1)a|b)) is not supported")
-            else:
-                problem.append("the pattern uses a construct that is not supported")
-
+    refused: list = []
     try:
-        walk(nodes, False)
+        ways = _ways(nodes, True, False, True, refused)
+        if refused:
+            return refused[0]
+        if MAX_UNBOUNDED_REPEATS + 1 in ways:
+            return ("the pattern has more than two unbounded repetitions (*, +, {m,}) in a row; use fewer wildcards, "
+                    "or give each word as its own pattern with logic='all'")
+        starts = _starts(nodes)
+        if _work(ways, starts) <= 6 * MAX_PATTERN_WORK:
+            return None
+        if _work(_ways(nodes, True, False, False, refused), starts) <= 6 * MAX_PATTERN_WORK:
+            return ("the pattern's alternatives together could take too long to match: it has too many alternatives "
+                    "(a|b) in a row; use fewer alternatives in a row, or give the words as separate patterns with "
+                    "logic=\"any\"")
     except RecursionError:
         return "the pattern is nested too deeply"
-    if problem:
-        return problem[0]
-    if unbounded > MAX_UNBOUNDED_REPEATS:
-        return ("the pattern has more than two unbounded repetitions (*, +, {m,}); use fewer wildcards, or give each "
-                "word as its own pattern with logic='all'")
-    work = len(variable)
-    for choices in variable:
-        work *= choices
-        if work > MAX_PATTERN_WORK:
-            return (
-                "the pattern's repetitions together could take too long to match; use fewer of *, +, ? and "
-                "{m,n}, or narrower counts"
-            )
-    return None
+    return ("the pattern's repetitions together could take too long to match; use fewer of *, +, ? and {m,n}, or "
+            "narrower counts")
 
 
 def bounded_items(values: Iterable, limit: int, *, code: str = E.QUERY_BAD_VALUE, field: Optional[str] = None,
@@ -386,23 +597,41 @@ def compile_patterns(patterns: Any, *, kind: str = "variables", name: str = "pat
     * every repetition (``*``, ``+``, ``?``, ``{m,n}``, greedy or lazy)
       applies to one character: a literal character, ``.``, a character
       class (``[A-Z]``) or a class escape (``\\d``, ``\\w``, ``\\s``); never
-      to a group, an alternation or another repetition. So
-      ``(median|mean).*income`` and ``^B19\\d{3}_\\d+E$`` are accepted, and
-      ``(ab)+``, ``(a|b)*`` and ``(\\w+\\s?)+`` are refused;
+      to a group, an alternation or another repetition, except that a
+      group holding no repetition may be optional (``(?:household )?``).
+      So ``(median|mean).*income`` and ``^B19\\d{3}_\\d+E$`` are accepted,
+      and ``(ab)+``, ``(a|b)*`` and ``(\\w+\\s?)+`` are refused;
     * a count in ``{m,n}`` is at most :data:`MAX_REPEAT_COUNT`, and a
       lookahead or lookbehind is not inside another;
-    * **the work bound:** the repetitions whose count can vary, lookarounds
-      included, together imply at most :data:`MAX_PATTERN_WORK` (2**21)
-      units of work. Each such repetition allows a number of counts:
-      ``n - m + 1`` for ``{m,n}``, 2 for ``?``, and :data:`MATCH_LENGTH`
-      (512) for an unbounded one (``*``, ``+``, ``{m,}``). Multiply those
-      numbers together, then by how many such repetitions there are.
-      Fixed counts (``\\d{3}``) cost nothing.
+    * **at most two unbounded repetitions** (``*``, ``+``, ``{m,}``) **in a
+      row**: alternatives each count on their own, and a repetition at the
+      very end of the pattern (or of a lookaround) does not count;
+    * **the work bound:** the number of ways the matcher can try, counted
+      from the pattern's structure, is at most :data:`MAX_PATTERN_WORK`.
+      A repetition whose count can vary gives as many ways as it has
+      counts (``n - m + 1`` for ``{m,n}``, 2 for ``?``, :data:`MATCH_LENGTH`
+      for an unbounded one); an optional group gives its own ways and one
+      more; an alternation gives the sum of its branches' ways. A sequence
+      multiplies the ways of its parts, so eighteen two-way alternations in
+      a row give 2**18 ways, while alternatives at the end of a pattern are
+      simply tried in turn: three branches cost three times one. Each way
+      is then weighed by what trying it costs: the choices along it, the
+      characters it checks (a run of literal text such as ``household``
+      counts its length over its period, a fixed count such as ``\\d{3}``
+      its count and a little more), and a constant. Unbounded repetitions
+      in a row share the field, so ``u`` of them count MATCH_LENGTH**u /
+      (u + 1)! ways; and literal text at the start of the pattern divides
+      the work by its period, because it can begin at only so many places.
+      A repetition at the very end of the pattern is tried once.
 
-    A consequence of the work bound is that **a pattern has at most two
-    unbounded repetitions** (three cost 512 x 512 x 512 x 3, far over the
-    bound; two and an optional character, 512 x 512 x 2 x 3, fit), and
-    that a pattern with two of them has room for little else that varies.
+    The bound was set by measurement: for every kind of construct, the
+    costliest pattern it accepts takes at most about 200 ms on one field
+    of MATCH_LENGTH characters built to make the matcher backtrack.
+    ``median.*household.*income`` and ``median.*income|mean.*income`` are
+    far inside it; ``.*.*x`` (two wildcards and nothing to start from),
+    ``.*.*.*x`` and eighteen ``(a|aa)`` in a row are refused, the last with
+    advice to use fewer alternatives in a row or give the words as
+    separate patterns with ``logic="any"``.
 
     To find several words in a given order when a pattern is refused, use
     fewer wildcards (``median.*household.*income`` has two, and is
@@ -410,9 +639,15 @@ def compile_patterns(patterns: Any, *, kind: str = "variables", name: str = "pat
     (``["median", "household", "income"]``: every word, in any order),
     then read the order from the results.
 
+    A wildcard written out of habit at the start (``.*income``,
+    ``^.*income``) or the end (``income.*``, ``income.*$``) costs nothing:
+    it is left out when the pattern is weighed and when it is matched, which
+    gives the same answer (see ``_habitual_wildcards``). A wildcard
+    followed by another (``.*.*x``) is not left out.
+
     A pattern is matched against the first :data:`MATCH_LENGTH`
-    characters of a field (:func:`pattern_search`). Earlier versions
-    accepted any regular expression."""
+    characters of a field, read as one line (:func:`pattern_search`).
+    Earlier versions accepted any regular expression."""
     if isinstance(patterns, CompiledPatterns):
         return patterns
     field = _FIELD_OF_KIND.get(kind)
@@ -422,7 +657,8 @@ def compile_patterns(patterns: Any, *, kind: str = "variables", name: str = "pat
     if single:
         items: Any = (patterns,)
     elif isinstance(patterns, (bytes, bytearray)) or not isinstance(patterns, Iterable):
-        raise _bad(E.QUERY_BAD_PATTERN, f"{name} is a text or a list of texts.", field=field, path=(name,), value=patterns)
+        raise _bad(E.QUERY_BAD_PATTERN, f"{E.shown_text(name)} is a text or a list of texts.", field=field, path=(name,),
+                   value=patterns)
     else:
         items = bounded_items(patterns, MAX_PATTERNS, code=E.QUERY_BAD_PATTERN, field=field, path=(name,),
                               message=f"A search takes at most {MAX_PATTERNS} patterns.")
@@ -433,7 +669,7 @@ def compile_patterns(patterns: Any, *, kind: str = "variables", name: str = "pat
         problem, compiled = _judge(p)
         if problem is not None:
             value = len(p) if isinstance(p, str) and len(p) > MAX_PATTERN_LENGTH else p
-            raise _bad(E.QUERY_BAD_PATTERN, f"This pattern is refused: {problem}.", field=field, path=where, value=value)
+            raise _bad(E.QUERY_BAD_PATTERN, f"This pattern is refused: {E.clipped(problem)}.", field=field, path=where, value=value)
         out.append(compiled)
         texts.append(p)
     return CompiledPatterns(out, texts)
@@ -441,8 +677,12 @@ def compile_patterns(patterns: Any, *, kind: str = "variables", name: str = "pat
 
 def pattern_search(regex: Any, text: str) -> bool:
     """Whether compiled ``regex`` is found in the first
-    :data:`MATCH_LENGTH` characters of ``text``."""
-    return regex.search(text[:MATCH_LENGTH]) is not None
+    :data:`MATCH_LENGTH` characters of ``text``, read as one line: a line
+    break counts as a space."""
+    # A field is read as one line: a line break in it counts as a space (the
+    # catalog's fields are single lines), so ``X.*$`` and ``^.*X`` ask what
+    # ``X`` asks (see _habitual_wildcards).
+    return regex.search(text[:MATCH_LENGTH].replace("\n", " ")) is not None
 
 
 class SearchDeadline:
@@ -530,16 +770,24 @@ def listing_filters(*, patterns: Any = None, logic: Any = "all", match_in: Optio
 
 def normalize_years(years: Any) -> frozenset:
     """``years`` (a vintage, or an iterable of vintages, read once) as a
-    set of whole numbers."""
-    if isinstance(years, int) and not isinstance(years, bool):
-        return frozenset({years})
-    if isinstance(years, (str, bytes, bytearray)) or not isinstance(years, Iterable):
+    set of whole numbers from :data:`MIN_YEAR` to :data:`MAX_YEAR`."""
+    single = isinstance(years, int) and not isinstance(years, bool)
+    if single:
+        out = [years]
+    elif isinstance(years, (str, bytes, bytearray)) or not isinstance(years, Iterable):
         raise _bad(E.QUERY_BAD_VALUE, "years is a vintage or a list of vintages.", field="years", path=("years",), value=years)
-    out = bounded_items(years, MAX_FILTER_VALUES, field="years", path=("years",),
-                        message=f"years holds at most {MAX_FILTER_VALUES:,} vintages.")
+    else:
+        out = bounded_items(years, MAX_FILTER_VALUES, field="years", path=("years",),
+                            message=f"years holds at most {MAX_FILTER_VALUES:,} vintages.")
     for i, y in enumerate(out):
+        where = ("years",) if single else ("years", i)
         if not isinstance(y, int) or isinstance(y, bool):
-            raise _bad(E.QUERY_BAD_VALUE, "years holds whole numbers.", field="years", path=("years", i), value=y)
+            raise _bad(E.QUERY_BAD_VALUE, "years holds whole numbers.", field="years", path=where, value=y)
+        if not MIN_YEAR <= y <= MAX_YEAR:
+            # a whole number of thousands of digits cannot even be written out
+            shown = y if -10**12 < y < 10**12 else f"a whole number of about {int(y.bit_length() * 0.30103):,} digits"
+            raise _bad(E.QUERY_BAD_VALUE, f"A vintage is a year from {MIN_YEAR} to {MAX_YEAR}.", field="years", path=where,
+                       value=shown)
     return frozenset(out)
 
 
@@ -579,7 +827,8 @@ def check_search_filters(kind: str, *, products: Any, years: Any, groups: Any) -
     if isinstance(products, ProductRef):
         products = (products,)
     if products is None or isinstance(products, (str, bytes, bytearray)) or not isinstance(products, Iterable):
-        raise _bad(E.QUERY_BAD_VALUE, f"Listing {kind} needs the products to list them for.", field="products", path=("products",),
+        raise _bad(E.QUERY_BAD_VALUE, f"Listing {E.shown_text(kind)} needs the products to list them for.", field="products",
+                   path=("products",),
                    value=None if products is None else products)
     products = tuple(bounded_items(products, MAX_FILTER_VALUES, field="products", path=("products",),
                                    message=f"products holds at most {MAX_FILTER_VALUES:,} products."))
@@ -597,7 +846,10 @@ def normalize_within(level: LevelRef, within: Any) -> tuple:
     parent name to one code, a list of codes or ``"*"``; None means no
     constraint. A name that is not a parent of the level is
     ``ScopeError`` (``scope.key_not_in_hierarchy``); a value that is not a
-    code, a list of codes or ``"*"`` is ``QueryError``."""
+    code, a list of codes or ``"*"`` is ``QueryError``. A list (any
+    iterable) of codes is read once, and at most one item more than a
+    clause holds (:data:`~.query.MAX_CODES_PER_CLAUSE`): one more is
+    ``QueryError`` (``query.too_large``)."""
     from .query import _normalize_where  # the same reading as a clause's
 
     if within is None or (isinstance(within, dict) and not within):
@@ -611,8 +863,8 @@ def normalize_within(level: LevelRef, within: Any) -> tuple:
             tuple(
                 E.Issue(
                     code=E.SCOPE_KEY_NOT_IN_HIERARCHY,
-                    message=f"This name is not a parent of level {level.name!r}, whose parents are "
-                    f"{', '.join(repr(r) for r in level.requires) or 'none'}.",
+                    message=f"This name is not a parent of level {E.quoted(level.name)}, whose parents are "
+                    f"{', '.join(E.quoted(r) for r in level.requires) or 'none'}.",
                     field="within",
                     path=("within", E.shown_text(name)),
                     level=level,

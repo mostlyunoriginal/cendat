@@ -178,7 +178,7 @@ def check_planning_inputs(inputs: PlanningInputs, query: Query, columns: Sequenc
         unusable = [b for b in entry.batching if b not in USABLE_SHAPES]
         if unusable:
             issues.append(_limit(E.SETTINGS_OUT_OF_RANGE,
-                                 f"Target {i}: batching shape {unusable[0]!r} is not available; a request serves one partition.",
+                                 f"Target {i}: batching shape {E.quoted(unusable[0])} is not available; a request serves one partition.",
                                  ("plan", "batch_inner_parent"), value=unusable[0]))
         if isinstance(target.measures, Group):
             continue  # one group(NAME) item, whatever the group holds
@@ -188,18 +188,18 @@ def check_planning_inputs(inputs: PlanningInputs, query: Query, columns: Sequenc
             continue
         if not entry.chunking:
             issues.append(_limit(E.PLAN_TOO_MANY_COLUMNS,
-                                 f"Target {i} asks for {len(get)} columns, more than one request carries ({limit}), and "
-                                 f"{target.product} is not qualified for asking in chunks.", ("targets", i), field="targets",
+                                 f"Target {i} asks for {len(get)} columns, more than one request carries ({limit:d}), and "
+                                 f"{E.clipped(target.product)} is not qualified for asking in chunks.", ("targets", i), field="targets",
                                  value=len(get)))
             continue
         key = [c for c in entry.join_key if c not in geography]
         missing = [c for c in entry.join_key if c not in columns[i]]
         if missing:
-            issues.append(_limit(E.SETTINGS_OUT_OF_RANGE, f"Target {i}: the join key column {missing[0]!r} is not among its columns.",
+            issues.append(_limit(E.SETTINGS_OUT_OF_RANGE, f"Target {i}: the join key column {E.quoted(missing[0])} is not among its columns.",
                                  ("plan", "max_columns"), value=missing[0]))
         elif limit - len(key) < 1:
             issues.append(_limit(E.SETTINGS_OUT_OF_RANGE,
-                                 f"The column limit of {limit} is too small: each chunk of target {i} repeats its key columns "
-                                 f"({', '.join(key)}), which leaves no room for any other column.", ("plan", "max_columns"), value=limit))
+                                 f"The column limit of {limit:d} is too small: each chunk of target {i} repeats its key columns "
+                                 f"({', '.join(E.shown_text(k) for k in key)}), which leaves no room for any other column.", ("plan", "max_columns"), value=limit))
     if issues:
         raise E.PlanLimitError(tuple(issues))

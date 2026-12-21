@@ -84,8 +84,9 @@ def write_csv(owner: Any, view: Any, path: Any, *, typed: bool, context: bool, s
     """Write ``view`` to ``path`` as CSV (rules in
     :mod:`cendat.contracts.convert`): to a temporary file beside it, moved
     into place when complete."""
-    for value, name in ((typed, "typed"), (context, "context"), (spreadsheet_safe, "spreadsheet_safe")):
-        _flag(value, name)
+    _flag(typed, "typed")
+    _flag(context, "context")
+    _flag(spreadsheet_safe, "spreadsheet_safe")
     check_complete(owner, view, allow_incomplete)
     target = Path(os.fspath(path)).absolute()
     if not target.parent.is_dir():
@@ -95,8 +96,10 @@ def write_csv(owner: Any, view: Any, path: Any, *, typed: bool, context: bool, s
     keys, indices = _chosen(view, context)
     tmp = target.parent / f".{target.name}.tmp-{secrets.token_hex(4)}"
     n = 0
+    made = False  # the temporary file is removed on failure only once this call made it
     try:
         with open(tmp, "x", encoding="utf-8", newline="") as f:
+            made = True
             writer = csv.writer(f, lineterminator="\r\n")
             writer.writerow([spreadsheet_cell(k) for k in keys] if spreadsheet_safe else keys)
             for row in _rows(view, indices, typed, cancel, owner):
@@ -108,14 +111,16 @@ def write_csv(owner: Any, view: Any, path: Any, *, typed: bool, context: bool, s
             raise OperationCancelled(Issue(code="operation.cancelled", message="The export was cancelled."))
         try:
             os.replace(tmp, target)
+            made = False
         except OSError as exc:
             raise _failed(f"The CSV file could not be put in place ({type(exc).__name__}); is it open in another program?",
                           target) from None
     except BaseException as exc:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if made:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         if isinstance(exc, OSError):
             raise _failed(f"The CSV file could not be written ({type(exc).__name__}).", target) from None
         raise
