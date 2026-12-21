@@ -149,8 +149,11 @@ def _files() -> list:
 
 class Source:
     def __init__(self, texts: dict):
-        """``texts``: module path (``contracts/x.py``) -> source text."""
-        self.trees, self.texts = {}, dict(texts)
+        """``texts``: module path (``contracts/x.py``) -> source text. A key
+        is read as a path whatever its separator (``contracts\\x.py`` on
+        Windows), and kept in its POSIX form."""
+        self.trees = {}
+        self.texts = {pathlib.PureWindowsPath(module).as_posix(): text for module, text in texts.items()}
         self.functions: dict = {}  # module -> name -> [Function]
         self.methods: dict = {}  # name -> [Function]
         self.imports: dict = {}  # module -> local name -> (module, name)
@@ -166,7 +169,7 @@ class Source:
 
     @classmethod
     def of_package(cls) -> "Source":
-        return cls({str(p.relative_to(SRC)): p.read_text(encoding="utf-8") for p in _files()})
+        return cls({p.relative_to(SRC).as_posix(): p.read_text(encoding="utf-8") for p in _files()})
 
     def _index(self, module, tree):
         self.functions[module], self.imports[module], self.aliases[module] = {}, {}, {}
@@ -529,6 +532,34 @@ def _chain(function):
 def test_no_message_interpolates_an_unshortened_value():
     found = unsafe_messages(Source.of_package())
     assert found == [], "\n" + "\n".join(f"{m}:{line}: {text}" for m, line, text in found)
+
+
+def test_module_keys_are_posix_paths():
+    """A module key is the POSIX form of the module's path on every
+    platform: the check reads a key as a ``/``-separated path."""
+    source = Source.of_package()
+    expected = {p.relative_to(SRC).as_posix() for p in _files()}
+    assert set(source.texts) == expected
+    assert not [key for key in source.texts if "\\" in key]
+
+
+def test_the_check_does_not_depend_on_the_separator_of_its_keys():
+    """Keys built the way a Windows machine builds them (``contracts\\x.py``)
+    give exactly the findings the POSIX keys give: the analysis reads its
+    keys as paths whatever their separator."""
+    texts = {p.relative_to(SRC).as_posix(): p.read_text(encoding="utf-8") for p in _files()}
+    # one finding of a known kind, so the two are not compared empty
+    texts["engine/sample.py"] = "def f(item):\n    return Issue(code='x', message=f'No column {item!r}.')\n"
+    windows = {key.replace("/", "\\"): text for key, text in texts.items()}
+    assert all("\\" in key for key in windows)
+    as_posix = unsafe_messages(Source(texts))
+    as_windows = unsafe_messages(Source(windows))
+    assert as_posix == [("engine/sample.py", 2, "f'No column {item!r}.'")]
+    normalised = sorted({(pathlib.PureWindowsPath(m).as_posix(), line,
+                          text.replace("\\", "/")) for m, line, text in as_windows})
+    assert normalised == as_posix, "\n" + "\n".join(f"{m}:{line}: {text}" for m, line, text in as_windows)
+    # and the two report alike, with no backslash in what either shows
+    assert as_windows == as_posix
 
 
 # --------------------------------------------------------------------------
