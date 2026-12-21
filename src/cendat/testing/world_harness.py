@@ -8,7 +8,8 @@ returns an :class:`~cendat.engine.Engine` that sends every request through
 :class:`~cendat.testing.world.World`, the fake services over it
 (:class:`~cendat.testing.fake_api.FakeCensusAPI`), the transport every
 engine it makes shares (:class:`~cendat.testing.transport.FakeTransport`:
-faults, barriers and the trace), the wire that counts sends, a
+faults, barriers and the trace; or another transport of that kind, given
+as ``transport``), the wire that counts sends, a
 :class:`~cendat.engine.clock.VirtualClock`, and the expected answers
 (:func:`~cendat.testing.world.expected_answer`).
 
@@ -58,16 +59,22 @@ class WorldHarness:
     """The acceptance harness of the engine ``factory`` makes (see the
     module docstring). ``settings`` are the settings of :attr:`engine`;
     ``row_order`` the fake services' order of rows (``"server"`` or
-    ``"reverse"``); ``service`` the fake services' other arguments
+    ``"reverse"``); ``transport`` makes the transport every engine shares,
+    called as ``transport(api, wire=..., clock=..., echo_text=...)``
+    (:class:`~cendat.testing.transport.FakeTransport` by default; it is a
+    ``FakeTransport`` or a subclass, whose faults, barriers and trace the
+    harness uses); ``service`` the fake services' other arguments
     (``max_url_bytes``, ``max_records``)."""
 
     def __init__(self, factory: EngineFactory, *, world: Optional[World] = None, settings: EngineSettings = EngineSettings(),
-                 row_order: str = "server", **service: Any) -> None:
+                 row_order: str = "server", transport: Callable[..., FakeTransport] = FakeTransport, **service: Any) -> None:
         self.world = world or World()
         self.clock = VirtualClock()
         self.wire = Wire()
         self.api = FakeCensusAPI(self.world, row_order=row_order, **service)
-        self.transport = FakeTransport(self.api, wire=self.wire, clock=self.clock, echo_text=TEST_KEY)
+        self.transport = transport(self.api, wire=self.wire, clock=self.clock, echo_text=TEST_KEY)
+        if not isinstance(self.transport, FakeTransport):
+            raise TypeError("transport makes a FakeTransport (or a subclass of it)")
         self._factory = factory
         self._engines: list = []
         self._queries: dict = {}
@@ -147,5 +154,8 @@ class WorldHarness:
 
     def close(self) -> None:
         self._lift()
-        for engine in list(self._engines):
-            engine.close()
+        try:
+            for engine in list(self._engines):
+                engine.close()
+        finally:
+            self.transport.close()

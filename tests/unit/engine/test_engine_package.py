@@ -128,19 +128,28 @@ def test_the_engine_runs_without_the_test_kit_in_a_fresh_interpreter():
     assert "core" in modules and out.stdout.strip() == "[]"
 
 
+#: The one module of the engine that imports the HTTP library: the transport.
+HTTP_MODULES = {"http.py"}
+
+
 @pytest.mark.parametrize("path", ENGINE, ids=lambda p: p.name)
 def test_the_engine_imports_only_the_standard_library_and_the_contracts(path):
+    """And ``requests``, in the transport alone."""
     stdlib = set(sys.stdlib_module_names)
     for module, level in _imports(path):
         if level:
             assert level == 1, f"{path.name} imports from outside its package"
             continue
         top = module.split(".")[0]
+        if path.name in HTTP_MODULES and top == "requests":
+            continue
         assert top in stdlib or module == "cendat.contracts" or module.startswith("cendat.contracts."), f"{path.name} imports {module}"
 
 
 @pytest.mark.parametrize("path", TESTING, ids=lambda p: p.name)
 def test_the_testing_package_imports_only_the_standard_library_the_contracts_and_the_engine(path):
+    """And, in its adapter of the fake services, ``requests`` and the
+    ``urllib3`` it carries (to build a real response)."""
     stdlib = set(sys.stdlib_module_names)
     allowed = ("cendat.contracts", "cendat.engine")
     for module, level in _imports(path):
@@ -148,7 +157,17 @@ def test_the_testing_package_imports_only_the_standard_library_the_contracts_and
             assert level == 1, f"{path.name} imports from outside its package"
             continue
         top = module.split(".")[0]
+        if path.name in HTTP_MODULES and top in ("requests", "urllib3"):
+            continue
         assert top in stdlib or any(module == a or module.startswith(a + ".") for a in allowed), f"{path.name} imports {module}"
+
+
+def test_only_the_transport_and_its_test_adapter_import_the_http_library():
+    for path in ENGINE + TESTING:
+        tops = {module.split(".")[0] for module, level in _imports(path) if not level}
+        assert not (tops & {"requests", "urllib3"}) or path.name in HTTP_MODULES, path
+    engine_http = {module.split(".")[0] for module, level in _imports(Path(engine.__file__).parent / "http.py") if not level}
+    assert "requests" in engine_http and "urllib3" not in engine_http
 
 
 @pytest.mark.parametrize("path", ENGINE + TESTING, ids=lambda p: f"{p.parent.name}/{p.name}")
@@ -207,11 +226,12 @@ def test_only_the_public_surface_of_the_contracts_is_imported(path):
 
 
 #: What a front end needs, and nothing else: since the interface package,
-#: also what exports and tabulation return and reading a saved query; and
-#: the reader of its own files in a saved result, with their name rule.
+#: also what exports and tabulation return and reading a saved query; the
+#: reader of its own files in a saved result, with their name rule; and the
+#: transport over HTTP.
 EXPORTED = {
     "ArchiveInfo", "Budgets", "CancelToken", "Column", "Credential", "Engine", "EngineSettings", "EventCallback",
-    "ExportInfo", "FailureRecord", "Feature", "Fragment", "GeometrySet", "Page", "PartitionRetry", "PlanPolicy", "Result",
+    "ExportInfo", "FailureRecord", "Feature", "Fragment", "GeometrySet", "HttpTransport", "Page", "PartitionRetry", "PlanPolicy", "Result",
     "ResultSet", "RetryEligibility", "RetrySelector", "Run", "RunSettings", "RunState", "TableView", "Tabulation",
     "app_name_problem", "archive_info", "load_query", "load_result", "read_app_files", "retry_eligibility",
 }  # fmt: skip

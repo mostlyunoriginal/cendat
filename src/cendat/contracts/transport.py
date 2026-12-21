@@ -48,32 +48,41 @@ order; the first row that matches decides:
 ====  ==================================================  =======================================
 1     no reply: connection error, no-bytes timeout,       ``retryable``, ``connection_error``
       hard deadline
-2     the reply passed the ceiling on reply bytes         ``final``, ``reply_too_large``
-3     the reply holds a key the engine holds, by          ``final``, ``credential_echo``
-      :func:`cendat.engine.credential.reply_echoes`
-4    the API's invalid-key answer                        ``key_refused``, ``invalid_key``
-5     any other 3xx (redirects are never followed)        ``final``, ``redirect``
-6     a batched request that is too long for the          ``too_long`` (subdivide, do not resend)
+2     no reply: the service's certificate could not be    ``final``, ``certificate_unverified``
+      verified (trying again cannot cure it; other
+      trouble with the secure connection is row 1)
+3     the reply passed the ceiling on reply bytes         ``final``, ``reply_too_large``
+4     the reply holds a key the engine holds, by          ``final``, ``credential_echo``
+      :func:`cendat.engine.credential.reply_echoes`;
+      never the API's refusal of a key, which repeats
+      the key it refuses and is row 5 (see below)
+5     the API's invalid-key answer                        ``key_refused``, ``invalid_key``
+6     any other 3xx (redirects are never followed)        ``final``, ``redirect``
+7     a batched request that is too long for the          ``too_long`` (subdivide, do not resend)
       service: HTTP 414, or over :data:`OVER_LONG_URL`
       bytes and an HTML 400 or an HTTP 520
-7     HTTP 429, 500, 502, 503, 504, 520 to 524            ``retryable``, ``server_error``; the wait
+8     HTTP 429, 500, 502, 503, 504, 520 to 524            ``retryable``, ``server_error``; the wait
                                                           the service asked for, capped
-8     HTTP 204 (no content, so no header)                 ``empty``
-9     HTTP 200 whose body is the API's error object       ``final``, ``error_object``
-10    HTTP 200 with the expected JSON: a table (a         ``table`` or ``document``
+9     HTTP 204 (no content, so no header)                 ``empty``
+10    HTTP 200 whose body is the API's error object       ``final``, ``error_object``
+11    HTTP 200 with the expected JSON: a table (a         ``table`` or ``document``
       header and any number of rows, none included)
       or a document
-11   HTTP 200 that is not the expected JSON              ``retryable``, ``malformed_reply``
-12    HTTP 400 or 404 whose body is the API's error text  ``final``, ``error_object``
-13    any other status                                    ``final``, ``unexpected_status``
+12    HTTP 200 that is not the expected JSON              ``retryable``, ``malformed_reply``
+13    HTTP 400 or 404 whose body is the API's error text  ``final``, ``error_object``
+14    any other status                                    ``final``, ``unexpected_status``
 ====  ==================================================  =======================================
 
 Every transport decides by the same function from the bytes it observed:
 :func:`cendat.engine.replies.decode_reply` reads the status, headers and
 body, finds what the body is, looks for every held key, and applies this
-table. A body that parses as JSON a reply cannot hold (a number that is
+table. The API's refusal of a key (its key-error header, or a redirect to
+its key page) is recognised from the status and headers before the reply is
+searched for a key, and is never ``echoed_key``: it repeats the key it
+refuses (in a cookie holding the request's URL), and is row 5, with nothing
+of it kept. A body that parses as JSON a reply cannot hold (a number that is
 not finite, nesting deeper than a reply may have, a text that is not
-Unicode text) is not the expected JSON: row 11 on HTTP 200. Any status
+Unicode text) is not the expected JSON: row 12 on HTTP 200. Any status
 number gives an outcome (row 13 for one this table does not name).
 
 **Empty answers.** Only HTTP 204 is ``empty``. An HTTP 200 table with a
@@ -299,9 +308,13 @@ class SendContext:
     * ``max_reply_bytes``: the ceiling on the reply body, after
       decompression, enforced while reading (``reply_too_large``).
     * ``cancel``: a token with a ``cancelled`` flag. It is checked before the
-      send and while the transport waits for a slot or a throttle pause; a
-      send already on the wire is not interrupted, and keeps its slot until
-      it returns or reaches its deadline.
+      send and while the transport waits for a slot or a throttle pause. A
+      transport may also stop reading a reply when the token is set, and
+      then returns the failed reply :func:`classify` gives for a send without
+      a complete reply; it need not: a send already on the wire may run to
+      its end. Either way the send keeps its slot until it returns or
+      reaches its deadline, and the engine gives a reply that comes after
+      the cancel no authority over the run.
     """
 
     credential: Any = None
@@ -386,7 +399,7 @@ class Transport(Protocol):
 # --------------------------------------------------------------------------
 
 #: What went wrong before any reply arrived.
-SEND_ERRORS = ("connection", "timeout", "deadline", "too_large")
+SEND_ERRORS = ("connection", "timeout", "deadline", "certificate", "too_large")
 #: What a reply's body was found to be.
 BODY_KINDS = ("table", "document", "error_object", "error_text", "html", "other")
 
@@ -396,7 +409,8 @@ class SendFacts:
     """What was observed of one send, for :func:`classify`.
 
     ``error`` is set when no complete reply arrived: ``connection``,
-    ``timeout`` (no bytes for ``timeout`` seconds), ``deadline`` or
+    ``timeout`` (no bytes for ``timeout`` seconds), ``deadline``,
+    ``certificate`` (the service's certificate could not be verified) or
     ``too_large`` (the body passed the ceiling). Otherwise ``status`` is the
     HTTP status and ``body`` what the body was found to be: a table, a
     header and any number of rows, none included (``table``), a JSON
@@ -406,7 +420,8 @@ class SendFacts:
     success must be. ``invalid_key`` is the API's invalid-key answer (a
     redirect to its error page, its error header, or the page itself);
     ``echoed_key`` that the reply holds a key the engine holds, by
-    :func:`cendat.engine.credential.reply_echoes`.
+    :func:`cendat.engine.credential.reply_echoes` (never set for the API's
+    refusal of a key, which repeats the key it refuses).
     ``url_bytes`` and ``batched`` (the request asks for more than one code
     at its level) decide whether a failure means the URL was too long.
     ``retry_after`` is the wait the service asked for, in seconds.
@@ -469,6 +484,8 @@ def classify(facts: SendFacts) -> Classification:
         raise TypeError("facts is a SendFacts")
     if facts.error in ("connection", "timeout", "deadline"):
         return Classification(outcome="retryable", kind="connection_error", retry_after=_wait(facts.retry_after))
+    if facts.error == "certificate":
+        return Classification(outcome="final", kind="certificate_unverified")
     if facts.error == "too_large":
         return Classification(outcome="final", kind="reply_too_large")
     if facts.echoed_key:

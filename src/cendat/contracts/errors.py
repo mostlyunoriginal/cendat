@@ -128,6 +128,7 @@ FAILURE_KINDS = frozenset(
         "server_error",
         "unexpected_status",
         "cancelled",
+        "certificate_unverified",
         "chunk_join_failed",
         "code_unconfirmed",
         "credential_echo",

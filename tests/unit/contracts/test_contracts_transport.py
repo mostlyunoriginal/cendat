@@ -148,6 +148,7 @@ def test_the_length_with_a_key_counts_exactly_what_the_key_adds_to_data_requests
         (SendFacts(error="connection"), "retryable", "connection_error"),
         (SendFacts(error="timeout"), "retryable", "connection_error"),
         (SendFacts(error="deadline"), "retryable", "connection_error"),
+        (SendFacts(error="certificate"), "final", "certificate_unverified"),
         (SendFacts(error="too_large"), "final", "reply_too_large"),
         # the key in a reply is refused before anything else is read of it
         (SendFacts(status=200, body="table", echoed_key=True, invalid_key=True), "final", "credential_echo"),

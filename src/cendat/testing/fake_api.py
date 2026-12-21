@@ -19,7 +19,14 @@ Behaviour                                                Answer                 
 =======================================================  ==========================================  ============================================================
 data request without a key (any dataset, even one that   HTTP 302, ``Location:`` ``.../data/``       measured against the live service, 2026-12-20;
 does not exist: the key is checked first)                ``missing_key.html``, no body; header       recorded ``api_data_2023_acs_acs5_a1e0c529a6.json``
-                                                         ``x-datawebapi-keyerror: 1``
+                                                         ``x-datawebapi-keyerror: 1``; and           (the cookie assumed, as on the answer below)
+                                                         ``Set-Cookie: originalReferer=`` the
+                                                         request's URL
+data request with a key the service does not know        HTTP 302, ``Location:`` ``.../data/``       measured against the live service, 2026-12-21 (a made-up
+(``accepted_keys``; by default every key is known)       ``invalid_key.html``, no body; header       key of the right shape): the refusal repeats the key it
+                                                         ``x-datawebapi-keyerror: 1``; and           refuses
+                                                         ``Set-Cookie: originalReferer=`` the
+                                                         request's URL, the key included
 a dataset or vintage that does not exist (data or        HTTP 404, ``text/html``, a 427-byte page    measured against the live service, 2026-12-20
 metadata)                                                titled "HTTP Status 404 – Not Found"
 an unknown variable                                      400 ``error: unknown variable 'NAME'``      measured against the live service, 2026-12-20
@@ -115,6 +122,7 @@ __all__ = [
     "Received",
     "TIGER_HOST",
     "TIGER_MAX_RECORDS",
+    "key_refusal",
 ]
 
 API_HOST = "api.census.gov"
@@ -218,6 +226,15 @@ def _tiger_error(code: int, message: str) -> HttpResponse:
     return _ok({"error": {"code": code, "message": message, "details": []}})
 
 
+def key_refusal(url: str, page: str = "invalid_key") -> HttpResponse:
+    """The service's refusal of a key, as measured: HTTP 302 to its key page
+    (``missing_key`` or ``invalid_key``), its key-error header, no body, and
+    a cookie holding the request's URL as sent (``url``: with the key, when
+    one was sent)."""
+    return HttpResponse(302, (("Location", f"https://api.census.gov/data/{page}.html"), ("x-datawebapi-keyerror", "1"),
+                              ("Set-Cookie", f"originalReferer={url}")), b"")
+
+
 def _codes(text: str) -> Any:
     if text == "*":
         return ALL
@@ -253,10 +270,15 @@ class FakeCensusAPI:
     independent of each other, so an engine that pairs the rows of two
     replies by position is seen. Calling the object answers an
     :class:`HttpRequest` with an :class:`HttpResponse`; it holds no state
-    and is safe from any thread."""
+    and is safe from any thread. ``accepted_keys`` are the keys the service
+    knows (text); a data request with any other key is refused as the live
+    service refuses an unknown key. By default (None) every key is known."""
 
     def __init__(self, world: World, *, row_order: str = "server", max_url_bytes: int = MAX_URL_BYTES,
-                 max_records: int = TIGER_MAX_RECORDS, order_seed: int = 0) -> None:
+                 max_records: int = TIGER_MAX_RECORDS, order_seed: int = 0, accepted_keys: Any = None) -> None:
+        if accepted_keys is not None and (isinstance(accepted_keys, str) or not all(isinstance(k, str) for k in accepted_keys)):
+            raise ValueError("accepted_keys is a collection of keys as text, or None")
+        self.accepted_keys = None if accepted_keys is None else frozenset(accepted_keys)
         if row_order not in ("server", "reverse"):
             raise ValueError("row_order is 'server' or 'reverse'")
         if not isinstance(order_seed, int) or isinstance(order_seed, bool):
@@ -383,7 +405,7 @@ class FakeCensusAPI:
         if len(values) != len(received.params):
             return _error_text(400, "a parameter is given twice")
         if received.endpoint == "data":
-            return self._data(received, values)
+            return self._data(received, values, request.url)
         if received.endpoint == "metadata":
             return self._metadata(parts.path, received)
         if received.endpoint in ("tiger_query", "tiger_count"):
@@ -394,12 +416,14 @@ class FakeCensusAPI:
 
     # -- data ----------------------------------------------------------------
 
-    def _data(self, r: Received, values: dict) -> HttpResponse:
+    def _data(self, r: Received, values: dict, url: str = "") -> HttpResponse:
         world = self.world
         product = r.product
-        if not values.get("key"):  # the key is checked before the dataset
-            return HttpResponse(302, (("Location", "https://api.census.gov/data/missing_key.html"),
-                                      ("x-datawebapi-keyerror", "1")), b"")
+        key = values.get("key")
+        if not key:  # the key is checked before the dataset
+            return key_refusal(url, "missing_key")
+        if self.accepted_keys is not None and key not in self.accepted_keys:
+            return key_refusal(url, "invalid_key")
         if world.kind(product) is None:
             return _not_found()
         get = values.get("get")

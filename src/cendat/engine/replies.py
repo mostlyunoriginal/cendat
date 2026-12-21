@@ -34,7 +34,10 @@ A body that is ``other`` where a table or a document was expected is a
 **The invalid-key answer** (:func:`is_invalid_key`): a redirect whose
 ``Location`` names the API's missing-key or invalid-key page, a response
 with the API's key-error header (``x-datawebapi-keyerror``), or that page
-itself (an HTML page titled "Missing Key" or "Invalid Key").
+itself (an HTML page titled "Missing Key" or "Invalid Key"). The first two,
+the API's refusal (:func:`is_key_refusal`), are recognised before the reply
+is searched for a key, because the refusal repeats the key it refuses
+(:func:`decode_reply`).
 
 Failure reasons are newly written here; nothing of the body or the URL is
 repeated in them. This module is internal to engines.
@@ -53,7 +56,8 @@ from cendat.contracts.transport import SendFacts, classify
 
 from .credential import reply_echoes
 
-__all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "body_kind", "decode_reply", "header_value", "is_invalid_key", "reply_bytes"]
+__all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "body_kind", "decode_reply", "header_value", "is_invalid_key", "is_key_refusal",
+           "reply_bytes"]
 
 #: The header the API sets on its answer to a missing or invalid key.
 KEY_ERROR_HEADER = "x-datawebapi-keyerror"
@@ -213,10 +217,12 @@ def body_kind(body: bytes) -> tuple:
     return "other", parsed
 
 
-def is_invalid_key(status: Optional[int], headers: Any, body: bytes) -> bool:
-    """Whether a response is the API's answer to a missing or invalid key
-    (see the module docstring). ``headers`` as :func:`decode_reply` takes
-    them."""
+def is_key_refusal(status: Optional[int], headers: Any) -> bool:
+    """Whether a response is the API's own refusal of a key, recognised by
+    its status and headers alone: the key-error header
+    (``x-datawebapi-keyerror``), or a redirect whose ``Location`` names the
+    API's missing-key or invalid-key page. ``headers`` as
+    :func:`decode_reply` takes them."""
     if not _is_pairs(headers):
         headers = _headers(headers)
     if header_value(headers, KEY_ERROR_HEADER) is not None:
@@ -225,6 +231,17 @@ def is_invalid_key(status: Optional[int], headers: Any, body: bytes) -> bool:
         location = (header_value(headers, "location") or "").lower()
         if any(page in location for page in _KEY_PAGES):
             return True
+    return False
+
+
+def is_invalid_key(status: Optional[int], headers: Any, body: bytes) -> bool:
+    """Whether a response is the API's answer to a missing or invalid key
+    (see the module docstring): its refusal (:func:`is_key_refusal`), or
+    the key page itself. ``headers`` as :func:`decode_reply` takes them."""
+    if not _is_pairs(headers):
+        headers = _headers(headers)
+    if is_key_refusal(status, headers):
+        return True
     # Read tolerantly: the window's edge may cut a character in two.
     text = body[:_TITLE_WINDOW].decode("utf-8", "replace") if body else None
     return bool(text) and text.lstrip().startswith("<") and _KEY_TITLE.search(text) is not None
@@ -243,6 +260,8 @@ def _retry_after(headers: Any) -> Optional[float]:
 
 _REASONS = {
     "connection_error": "No complete reply arrived: the connection failed or timed out.",
+    "certificate_unverified": ("No reply: the service's certificate could not be verified. cendat never turns certificate "
+                               "verification off; the usual cause is a network that inspects encrypted traffic."),
     "reply_too_large": "The reply passed the ceiling on reply bytes.",
     "credential_echo": "The reply contained the API key; it was refused.",
     "invalid_key": "The API refused the key.",
@@ -277,7 +296,7 @@ def decode_reply(
     ``status``, ``headers`` (a mapping or ``(name, value)`` pairs) and
     ``body`` (bytes, as read) describe the response; ``error`` is set
     instead when no complete reply arrived (``connection``, ``timeout``,
-    ``deadline``, ``too_large``, as
+    ``deadline``, ``certificate``, ``too_large``, as
     :class:`~cendat.contracts.transport.SendFacts` names them).
     ``expects`` is ``"table"`` or ``"document"``; ``credentials`` every
     credential to look for; ``url_bytes`` and ``batched`` describe the
@@ -290,6 +309,25 @@ def decode_reply(
     The headers are read once, first, into a tuple of text pairs, so a
     one-shot iterator is read as a list is (an item that is not a pair is
     skipped).
+
+    **The refused key comes first.** The API's own refusal of a key is
+    recognised before the reply is searched for a key
+    (:func:`is_key_refusal`: its key-error header, or a redirect to its
+    missing-key or invalid-key page), and a reply so recognised is
+    ``key_refused`` whether or not it repeats a key. The order matters
+    because the refusal does repeat the key it refuses: measured against the
+    live service on 2026-12-21, the answer to an unknown key is an HTTP 302
+    to ``invalid_key.html`` with ``X-DataWebAPI-KeyError: 1``, no body, and
+    ``Set-Cookie: originalReferer=`` followed by the request's own URL, the
+    key included. Searched first, that reply would be refused as an echo,
+    the user told that a reply repeated the key instead of that the key was
+    refused, and the engine's rule that a refused key stops every further
+    keyed send would never apply. Nothing of a refusal is kept: the reply
+    holds its status and a reason written here, and no header, location or
+    cookie of it. Every other reply that repeats a key held is
+    ``credential_echo``: a redirect elsewhere, and the key page itself
+    when it repeats a key (it is recognised by its body, which is searched
+    first).
 
     **Programming errors raise at once**, before anything else is read:
     ``TypeError`` for headers that are not iterable (or are text or bytes),
@@ -312,12 +350,16 @@ def decode_reply(
     kind, parsed = body_kind(body)
     if status == 204:
         kind = None
-    echoed = bool(keys) and reply_echoes(keys, body=body, parsed=parsed, headers=pairs)
+    # The API's refusal of a key repeats the key it refuses (in a cookie
+    # holding the request's URL): it is the refused key, not an echo. See
+    # "The refused key comes first" above.
+    refused = is_key_refusal(status, pairs)
+    echoed = not refused and bool(keys) and reply_echoes(keys, body=body, parsed=parsed, headers=pairs)
     facts = SendFacts(
         status=status,
         body=kind,
         expects=expects,
-        invalid_key=is_invalid_key(status, pairs, body),
+        invalid_key=refused or is_invalid_key(status, pairs, body),
         echoed_key=echoed,
         url_bytes=url_bytes,
         batched=batched,

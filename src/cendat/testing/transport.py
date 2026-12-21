@@ -22,6 +22,11 @@ the production decoder, with scripted faults and a trace.
    :func:`cendat.engine.replies.decode_reply`, looking for every
    credential the context holds when the response arrives.
 
+A transport that carries the request itself (over HTTP, through
+:mod:`cendat.testing.http`) uses the same services, faults and trace through
+:meth:`FakeTransport.serve` (steps 2 and 3, the holds included) and
+:meth:`FakeTransport.record_reply`.
+
 Sends are counted on a :class:`~cendat.engine.inflight.Wire` while inside
 ``send``. A send held by ``stall`` or ``hold_reply`` waits at the fault's
 gate until the fault is lifted, or until the send's own deadline
@@ -44,12 +49,12 @@ from cendat.contracts.transport import request_url
 from cendat.engine.replies import decode_reply
 from cendat.engine.inflight import Wire, hold
 
-from .fake_api import FakeCensusAPI, HttpRequest, HttpResponse, Received
+from .fake_api import FakeCensusAPI, HttpRequest, HttpResponse, Received, key_refusal
 from .harness import TEST_KEY, Fault, Sent
 from .scenario import Gate
 from .world import LEVELS
 
-__all__ = ["FakeTransport", "FaultControl"]
+__all__ = ["FakeTransport", "FaultControl", "Served", "request_kind"]
 
 _KINDS = {"metadata": "metadata", "lookup": "lookup", "data": "data", "confirm": "data", "geometry_count": "geometry",
           "geometry_page": "geometry"}
@@ -101,7 +106,23 @@ class FaultControl:
         self.gate.release()
 
 
-def _kind(received: Received, trace: Any) -> str:
+@dataclasses.dataclass(frozen=True)
+class Served:
+    """What :meth:`FakeTransport.serve` did with one send: the trace's
+    ``index`` of it, what the service read (``received``), and the
+    ``response``, or ``error`` (``"deadline"``) when it was held past the
+    send's deadline and no response came."""
+
+    index: int
+    received: Received
+    response: Optional[HttpResponse]
+    error: Optional[str] = None
+
+
+def request_kind(received: Received, trace: Any) -> str:
+    """The kind of a request (:data:`~cendat.testing.harness.REQUEST_KINDS`)
+    as the trace records it: what the send's ``trace`` says its work is,
+    else what the request reads as."""
     if trace is not None and trace.kind in _KINDS:
         return _KINDS[trace.kind]
     if received.endpoint in ("tiger_query", "tiger_count"):
@@ -181,11 +202,29 @@ class FakeTransport:
         credential = getattr(context, "credential", None)
         key = credential.reveal() if request.keyed and credential is not None else None
         full = url + (f"&key={key}" if key else "")
-        http = HttpRequest(full)
+        wire = self.wire
+        wire.enter()
+        try:
+            served = self.serve(HttpRequest(full), context)
+            return self._deliver(served.index, served.response, request, served.received, full, context, error=served.error)
+        finally:
+            wire.exit()
+
+    def serve(self, http: HttpRequest, context: Any) -> "Served":
+        """The services' side of one send, for a transport that carries the
+        request itself (over HTTP, say): read the request as the service
+        would, record it in the trace with the send's
+        :class:`~cendat.contracts.transport.SendTrace` (from ``context``),
+        and answer it truthfully or as the first matching fault says,
+        holding it at the fault's gate where the fault holds. Returns a
+        :class:`Served`: the trace's index of the send, what the service
+        read, and the response, or ``error="deadline"`` when the send was
+        held past its own deadline on the clock. Record the reply the send
+        came to with :meth:`record_reply`."""
         received = self.api.receive(http)
         trace = getattr(context, "trace", None)
         sent = Sent(
-            _kind(received, trace), received.product, received.level, received.path, received.codes, received.columns,
+            request_kind(received, trace), received.product, received.level, received.path, received.codes, received.columns,
             received.keyed, vintage=received.vintage, run=None if trace is None else trace.run,
             work=None if trace is None else trace.work, attempt=None if trace is None else trace.attempt, url=received.url,
             sent_at=self._now(), endpoint=received.endpoint, for_=received.for_, in_=received.in_,
@@ -199,21 +238,30 @@ class FakeTransport:
                 sent = dataclasses.replace(sent, fault=control.fault.behavior)
             index = len(self._sends)
             self._sends.append(sent)
-        wire = self.wire
-        wire.enter()
-        try:
-            behavior = None if control is None else control.fault.behavior
-            if behavior == "stall" and not self._hold(control.gate, context, started):
-                return self._deliver(index, None, request, received, full, context, error="deadline")
-            if behavior in (None, "stall", "hold_reply"):
-                response = truth
-            else:
-                response = self._fault_response(control.fault, sent, received, truth)
-            if behavior == "hold_reply" and not self._hold(control.gate, context, started):
-                return self._deliver(index, None, request, received, full, context, error="deadline")
-            return self._deliver(index, response, request, received, full, context)
-        finally:
-            wire.exit()
+        behavior = None if control is None else control.fault.behavior
+        if behavior == "stall" and not self._hold(control.gate, context, started):
+            return Served(index, received, None, "deadline")
+        if behavior in (None, "stall", "hold_reply"):
+            response = truth
+        elif behavior == "refuse_key":
+            # As the live service refuses a key: its cookie repeats the
+            # request's URL as sent, the key included.
+            response = key_refusal(http.url)
+        else:
+            response = self._fault_response(control.fault, sent, received, truth)
+        if behavior == "hold_reply" and not self._hold(control.gate, context, started):
+            return Served(index, received, None, "deadline")
+        return Served(index, received, response, None)
+
+    def record_reply(self, index: int, reply: Reply) -> None:
+        """Record in the trace the reply the send at ``index`` came to: its
+        status, size, table or document, and when it was delivered."""
+        table = (tuple(reply.table.header), tuple(reply.table.rows)) if reply.outcome == "table" else None
+        document = reply.document if reply.outcome == "document" else None
+        with self._lock:
+            sent = self._sends[index]
+            self._sends[index] = dataclasses.replace(sent, status=reply.status, nbytes=reply.bytes, reply=table, document=document,
+                                                     answered_at=self._now())
 
     def _hold(self, gate: Gate, context: Any, started: float) -> bool:
         """Hold a send at ``gate`` until it is released (True), or until the
@@ -234,12 +282,7 @@ class FakeTransport:
                 error, body = "too_large", body[:ceiling]
         reply = decode_reply(status=status, headers=headers, body=body, expects=expects, credentials=context.credentials,
                              url_bytes=len(full.encode("utf-8")), batched=batched, error=error)
-        table = (tuple(reply.table.header), tuple(reply.table.rows)) if reply.outcome == "table" else None
-        document = reply.document if reply.outcome == "document" else None
-        with self._lock:
-            sent = self._sends[index]
-            self._sends[index] = dataclasses.replace(sent, status=reply.status, nbytes=reply.bytes, reply=table, document=document,
-                                                     answered_at=self._now())
+        self.record_reply(index, reply)
         return reply
 
     # -- choosing and applying a fault -----------------------------------------
@@ -289,7 +332,7 @@ class FakeTransport:
         if behavior == "fail":
             return HttpResponse(503, (), b"")
         if behavior == "refuse_key":
-            return HttpResponse(302, (("Location", "https://api.census.gov/data/invalid_key.html"), ("x-datawebapi-keyerror", "1")), b"")
+            return key_refusal(received.url)  # the URL as sent is put in by serve()
         if behavior == "too_long":
             return HttpResponse(414, (), b"")
         if behavior == "empty":

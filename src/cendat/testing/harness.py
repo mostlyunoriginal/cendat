@@ -89,7 +89,9 @@ answers instead of the truth, each something a misbehaving service sends:
 ``repeat_row``    the true table with its first row twice
 ``echo_key``      a reply containing :meth:`AcceptanceHarness.key_text`:
                   the true answer with one text replaced by one holding it
-``refuse_key``    the API's invalid-key answer (HTTP 302 with its header)
+``refuse_key``    the API's invalid-key answer (HTTP 302 with its header,
+                  and the cookie that repeats the request's URL, key
+                  included, as the live service sends it)
 ``too_long``      what an over-long URL produces (HTTP 414)
 ``empty``         HTTP 204
 ``oversized``     a well-formed body of ``Fault.size`` bytes (to pass a small
