@@ -54,6 +54,7 @@ from cendat.contracts import (
     Clause,
     Feature,
     Group,
+    LevelRecord,
     LevelRef,
     Options,
     ProductRef,
@@ -70,9 +71,14 @@ MICRO = ProductRef(dataset="test/micro", vintage=2023)
 #: A product with many tracts, for paging and the combined view.
 LARGE_2022 = ProductRef(dataset="test/large", vintage=2022)
 LARGE_2023 = ProductRef(dataset="test/large", vintage=2023)
+#: An aggregate product whose tracts need their county named (no parent of
+#: a tract may stay a wildcard, as a block group's tract must be named in
+#: the real service): an engine lists the counties before it asks for
+#: their tracts.
+LISTED = ProductRef(dataset="test/listed", vintage=2023)
 #: Every product of the world, and its kind.
 PRODUCTS = {ACS5_2022: "aggregate", ACS5_2023: "aggregate", MICRO: "microdata", LARGE_2022: "aggregate",
-            LARGE_2023: "aggregate"}
+            LARGE_2023: "aggregate", LISTED: "aggregate"}
 
 STATE = LevelRef(name="state", sumlev="040", requires=())
 COUNTY = LevelRef(name="county", sumlev="050", requires=("state",))
@@ -105,6 +111,8 @@ CASE_NAMES = (
     "tracts",
     "tracts_two_states",
     "tracts_nowhere",
+    "tracts_open",
+    "tracts_named",
     "asserted",
     "wide",
     "many",
@@ -140,18 +148,22 @@ class World:
     ``geography`` maps a state to its counties and each county to its
     tracts. ``large_tracts`` is the number of tracts in each of eight
     counties of state ``06`` in the large products. ``wildcard`` names, per
-    level, the parents the API lets stay a wildcard (a county under every
-    state); every other parent must be named. ``product_wildcard`` overrides
-    it for one product's levels: the microdata product lets no parent of a
-    county stay open, so its level records differ from the aggregate
-    products' (:meth:`wildcards`)."""
+    level, the parents the API lets stay a wildcard; every other parent must
+    be named. By default it is what ACS 5-year 2023 says of its levels
+    (recorded ``api_data_2023_acs_acs5_geography_json_525bb63284.json``: a
+    county under every state, a tract under every county of a named state).
+    ``product_wildcard`` overrides it for one product's levels: the
+    microdata product lets no parent of a county stay open, and the listed
+    product (:data:`LISTED`) no parent of a tract. Each product's level
+    records (:meth:`level_record`) are the one statement of these rules:
+    the fake services enforce them and the engines' catalog reads them."""
 
     geography: dict = field(default_factory=lambda: GEOGRAPHY)
     large_tracts: int = 1875
     repeated: frozenset = REPEATED
     no_boundary: frozenset = NO_BOUNDARY
-    wildcard: dict = field(default_factory=lambda: {"state": (), "county": ("state",), "tract": ()})
-    product_wildcard: dict = field(default_factory=lambda: {MICRO: {"county": ()}})
+    wildcard: dict = field(default_factory=lambda: {"state": (), "county": ("state",), "tract": ("county",)})
+    product_wildcard: dict = field(default_factory=lambda: {MICRO: {"county": ()}, LISTED: {"tract": ()}})
     _cache: dict = field(default_factory=dict, compare=False, repr=False)
 
     def _cached(self, key: tuple, make: Any) -> Any:
@@ -192,6 +204,8 @@ class World:
             return SERIES[:8]
         if product.dataset == "test/micro":
             return MICRO_MEASURES
+        if product == LISTED:
+            return POPULATION
         return ()
 
     @staticmethod
@@ -213,6 +227,14 @@ class World:
         """The parents of ``level`` that ``product`` lets stay a wildcard."""
         own = self.product_wildcard.get(product, {})
         return tuple(own[level]) if level in own else tuple(self.wildcard.get(level, ()))
+
+    def level_record(self, product: ProductRef, level: str) -> LevelRecord:
+        """The record of one level of a product: its parents and those it
+        lets stay a wildcard, as its geography metadata states them. The
+        fake services enforce it; the engines' catalog is made from it."""
+        wild = self.wildcards(product, level)
+        return LevelRecord(product=product, level=LEVELS[level], wildcard=wild,
+                           optional_with_wildcard_for=wild[-1] if wild else None)
 
     def has_variable(self, product: ProductRef, name: str) -> bool:
         return name in self.variables(product) or name in self.identifiers(product)
@@ -493,9 +515,15 @@ def case_query(name: str) -> Query:
     * ``counties_listed``: listed counties, among them ``999``, which does
       not exist;
     * ``batches``: listed counties under three states, one batch each;
-    * ``tracts``: every tract of state 44, its counties listed first;
-    * ``tracts_two_states``: every tract of states 10 and 44;
-    * ``tracts_nowhere``: the tracts of state 99, which has none;
+    * ``tracts``: every tract of state 44 in the listed product, its
+      counties listed first;
+    * ``tracts_two_states``: every tract of states 10 and 44, likewise;
+    * ``tracts_nowhere``: the tracts of state 99, which has none, likewise;
+    * ``tracts_open``: every tract of state 44 in ACS 5-year 2023, whose
+      tracts let the county stay a wildcard;
+    * ``tracts_named``: tract ``000100`` of every county of state 44 in ACS
+      5-year 2023 (a code under a wildcard parent is refused, so the
+      counties are listed);
     * ``asserted``: every county of state 10, and county 003 of it named
       again (an assertion);
     * ``wide``: seven measures of the counties of state 10, for runs whose
@@ -530,12 +558,17 @@ def case_query(name: str) -> Query:
         )
         return Query(targets=(_target(ACS5_2023, COUNTY),), scope=scope, options=names)
     if name == "tracts":
-        return Query(targets=(_target(ACS5_2023, TRACT, ("B01001_001E",)),), scope=(Clause(where={"state": "44"}),), options=names)
+        return Query(targets=(_target(LISTED, TRACT, ("B01001_001E",)),), scope=(Clause(where={"state": "44"}),), options=names)
     if name == "tracts_two_states":
-        return Query(targets=(_target(ACS5_2023, TRACT, ("B01001_001E",)),), scope=(Clause(where={"state": ["10", "44"]}),),
+        return Query(targets=(_target(LISTED, TRACT, ("B01001_001E",)),), scope=(Clause(where={"state": ["10", "44"]}),),
                      options=names)
     if name == "tracts_nowhere":
-        return Query(targets=(_target(ACS5_2023, TRACT, ("B01001_001E",)),), scope=(Clause(where={"state": "99"}),), options=names)
+        return Query(targets=(_target(LISTED, TRACT, ("B01001_001E",)),), scope=(Clause(where={"state": "99"}),), options=names)
+    if name == "tracts_open":
+        return Query(targets=(_target(ACS5_2023, TRACT, ("B01001_001E",)),), scope=(Clause(where={"state": "44"}),), options=names)
+    if name == "tracts_named":
+        return Query(targets=(_target(ACS5_2023, TRACT, ("B01001_001E",)),),
+                     scope=(Clause(where={"state": "44", "tract": "000100"}),), options=names)
     if name == "asserted":
         scope = (Clause(where={"state": "10"}), Clause(where={"state": "10", "county": "003"}))
         return Query(targets=(_target(ACS5_2023, COUNTY),), scope=scope, options=names)

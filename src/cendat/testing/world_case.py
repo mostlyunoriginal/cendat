@@ -19,12 +19,12 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from cendat.contracts import Column, Group, LevelRecord, ProductRecord, Query, VariableRecord
+from cendat.contracts import Column, Group, ProductRecord, Query, VariableRecord
 from cendat.contracts.planning import GeometryCapability
 from cendat.engine.checks import IdentifierLayout
 
 from .scenario import Case, Scenario
-from .world import LEVELS, World
+from .world import World
 
 __all__ = ["ColumnsOnly", "boundary_capability", "world_case", "world_scenario"]
 
@@ -104,7 +104,7 @@ def world_case(world: World, query: Query, name: str = "case") -> Case:
         columns.append(cols)
         offered = tuple(world.variables(target.product)) + tuple(world.identifiers(target.product))
         universes.append(ColumnsOnly(offered + tuple(target.level.hierarchy)))
-        levels.append(world.wildcards(target.product, target.level.name))
+        levels.append(world.level_record(target.product, target.level.name).wildcard)
         layouts.append(IdentifierLayout(f"{target.level.sumlev}0000US", tuple(target.level.hierarchy)))
         capabilities.append(boundary_capability(world, target))
         # Microdata rows are not unique by place: such a product is not
@@ -118,8 +118,7 @@ def world_scenario(world: World) -> Scenario:
     """The reference engine's catalog over ``world``: its metadata records,
     and a case for each query when it is first run."""
     products = tuple(ProductRecord.make(ref=p, title=f"Test product {p.dataset}", kind=world.kind(p)) for p in world.products)
-    levels = tuple(LevelRecord(product=p, level=LEVELS[name], wildcard=world.wildcards(p, name))
-                   for p in world.products for name in world.levels_of(p))
+    levels = tuple(world.level_record(p, name) for p in world.products for name in world.levels_of(p))
     variables = []
     for p in world.products:
         member_of = {m: g for g, members in world.groups(p).items() for m in members}

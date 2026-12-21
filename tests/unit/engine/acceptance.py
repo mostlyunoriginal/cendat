@@ -21,7 +21,10 @@ from a result's own ledger.
   expected rows of those places, repeats included; no other row is held;
 * columns: the expected names, in order;
 * boundaries: every boundary held is a true one; the rows lacking one are
-  those the coverage counts;
+  those the coverage counts; a lookup by identifier gives the boundary of
+  that identifier, in its shape, for every identifier of the set, and None
+  for one that has none (:func:`check_feature_lookup`, which counts in
+  :data:`CHECKS_RUN` whether it ran: only where boundaries were asked for);
 * completeness: ``complete`` exactly when nothing is unresolved, with no
   failures; at the end of a scenario, exactly when the world allows it;
 * row order (a complete result): each leaf's rows one block, the blocks in
@@ -32,20 +35,39 @@ from a result's own ledger.
 
 **What every run is checked for against the trace** (:func:`check_requests`,
 :func:`check_trace`), the harness's record of what went on the wire, which
-the engine cannot write:
+the engine cannot write. The transport reads each request off the wire as
+the service would (endpoint, product, vintage, ``for``, ``in``, the ordered
+``get``); the engine's account of a send (its kind, run, work and attempt)
+only says which unit of work it claims the send for:
 
-* requests: every request the run sent asks for a product and level (for
-  boundaries, the vintage and level of a layer) of a target of its query,
-  and every code it names exists in the world or is named by the query;
-* trace: every work record's attempts are the sends the trace shows for
-  that work, one for one, with the same status and size; a work item that
-  settled something settled it from the reply the trace shows for it (its
-  rows, its codes, its features).
+* requests: every request the run sent is one its query permits, by what
+  it is on the wire: metadata of a product the query names, belonging to
+  no work; a data request belonging to a unit of work, for a product and
+  level of a target, asking only for the target's variables (or group) and
+  the identifiers its options ask for, the variables in the query's order
+  (a lookup: identifiers only, of a parent level); a boundary request
+  belonging to a unit of work, when boundaries are asked for; every code
+  it names existing in the world or named by the query. Nothing else;
+* trace: every send of a run the result records is of a work item it
+  records; every work record's attempts are the sends the trace shows for
+  that work, one for one: the n-th send is attempt n by the engine's
+  account and on record, the request sent is exactly the request on
+  record (URL, product, predicate, projection), the status and bytes are
+  the send's (a cancelled attempt is the last and records no reply); a
+  work item that settled something settled it from the reply the trace
+  shows for it (its rows, its codes, its features).
 
 **Events** (:func:`check_events`) of every run, in full, once it has ended.
 
 **Retries** (:func:`check_retry_sends`): every request a retry sends asks
-only for what was outstanding, and nothing outstanding is left unasked.
+only for what was outstanding, and nothing outstanding is left unasked; a
+data request is for the targets whose columns it asks for (two targets of
+one product and level differ by their variables).
+
+**Rows** are compared as multisets everywhere: a microdata place's
+identical rows count separately. The fake services order each reply's
+rows by a hash of the request, so two chunks of columns of one partition
+come in independent orders and a join by position is seen.
 
 A failed check raises :class:`AcceptanceFailure` naming the check.
 
@@ -66,6 +88,7 @@ import threading
 from cendat.contracts import (
     ALL,
     Clause,
+    Group,
     AttemptFinished,
     CendatError,
     EventsDropped,
@@ -84,6 +107,7 @@ from cendat.contracts import (
     WorkAdded,
     WorkFinished,
     event_problems,
+    request_url,
 )
 from cendat.engine import (
     Budgets,
@@ -352,24 +376,78 @@ def _named_codes(query, name: str) -> set:
     return out
 
 
+#: The identifier columns a query may ask for besides its measures.
+IDENTIFIER_COLUMNS = ("NAME", "GEO_ID")
+
+
+def permitted_columns(query, t: int) -> tuple:
+    """What a data request for target ``t`` may name in ``get``, read from
+    the query alone, in order: its variables (or its group), then ``NAME``
+    when the options ask for names and ``GEO_ID`` when they ask for
+    identifiers or boundaries."""
+    target = query.targets[t]
+    options = query.options
+    out = [f"group({target.measures.name})"] if isinstance(target.measures, Group) else list(target.measures.names)
+    if options.names:
+        out.append("NAME")
+    if options.geoids or options.geometry:
+        out.append("GEO_ID")
+    return tuple(dict.fromkeys(out))
+
+
+def projection_fits(get, permitted) -> bool:
+    """Whether a ``get`` asks only for what is permitted, each name once,
+    the measures in the query's order (identifiers may stand anywhere: a
+    chunk of columns repeats them to be joined on)."""
+    get = tuple(get)
+    if not get or len(set(get)) != len(get) or not set(get) <= set(permitted):
+        return False
+    measures = [g for g in get if g not in IDENTIFIER_COLUMNS]
+    return _subsequence(measures, [p for p in permitted if p not in IDENTIFIER_COLUMNS])
+
+
 def check_requests(h, tracked) -> None:
-    """Every request the run sent is one its query can explain: a product
-    and level (for boundaries: a vintage and level) of one of its targets,
-    every code it names existing in the world or named by the query. A
-    request that matches nothing is reported, not skipped."""
+    """Every request the run sent, as the transport read it off the wire,
+    is one its query permits (see the module docstring): a metadata request
+    for a product the query names, belonging to no work; a data request
+    belonging to a unit of work, for a product and level of a target, its
+    ``get`` within what the query asks for (a lookup: identifiers of a
+    parent level); a boundary request belonging to a unit of work, when
+    boundaries are asked for; every code named existing in the world or
+    named by the query. The endpoint decides what a request is, not the
+    engine's account of it. A request that matches nothing is reported,
+    not skipped."""
     query = tracked.query
+    products = {t.product for t in query.targets}
     for sent in tracked.sends:
-        if sent.kind == "metadata":
+        what = f"run {tracked.id}: a {sent.endpoint} request (by the engine's account {sent.kind!r}, work {sent.work})"
+        if sent.endpoint == "metadata":
+            expect(sent.kind == "metadata" and sent.work is None, "requests", f"{what} belongs to work: {sent.url[:160]}")
+            expect(sent.product in products, "requests",
+                   f"{what} asks for the metadata of a product the query does not name: {sent.url[:160]}")
             continue
+        if sent.endpoint == "data":
+            expect(sent.kind in ("lookup", "data") and sent.work is not None, "requests",
+                   f"{what} belongs to no unit of work: {sent.url[:160]}")
+        elif sent.endpoint in ("tiger_query", "tiger_count"):
+            expect(sent.kind == "geometry" and sent.work is not None, "requests",
+                   f"{what} belongs to no unit of work: {sent.url[:160]}")
+        else:
+            expect(False, "requests", f"{what} is for nothing a query needs: {sent.url[:160]}")
         fits = []
-        for t in query.targets:
+        for i, t in enumerate(query.targets):
             names = tuple(t.level.hierarchy)
             if sent.kind == "geometry":
                 if query.options.geometry and sent.vintage == t.product.vintage and sent.level == t.level.name:
                     fits.append(t)
-            elif sent.product == t.product and sent.level in (names if sent.kind == "lookup" else (t.level.name,)):
+            elif sent.kind == "lookup":
+                if sent.product == t.product and sent.level in names[:-1] and sent.columns \
+                        and set(sent.columns) <= set(IDENTIFIER_COLUMNS):
+                    fits.append(t)
+            elif sent.product == t.product and sent.level == t.level.name and projection_fits(sent.columns,
+                                                                                              permitted_columns(query, i)):
                 fits.append(t)
-        expect(fits, "requests", f"run {tracked.id}: a {sent.kind} request for no target of its query: {sent.url[:160]}")
+        expect(fits, "requests", f"{what} is for no target of its query (product, level or columns): {sent.url[:160]}")
         explained = False
         for t in fits:
             names = tuple(t.level.hierarchy)
@@ -380,7 +458,7 @@ def check_requests(h, tracked) -> None:
                    for n, c in asked if n in names):
                 explained = True
                 break
-        expect(explained, "requests", f"run {tracked.id}: a {sent.kind} request names codes that exist nowhere: {sent.url[:160]}")
+        expect(explained, "requests", f"{what} names codes that exist nowhere: {sent.url[:160]}")
 
 
 def counts_only(sent) -> bool:
@@ -397,14 +475,35 @@ def _reply_codes(sent, level: str) -> set:
     return {row[k] for row in sent.reply[1]}
 
 
+def _same_request(sent, request) -> bool:
+    """Whether the send, as the service read it, is the request on record:
+    the same URL, and for a data request the same product, predicate
+    (``for``, ``in``) and ``get``, in order."""
+    if sent.url != request_url(request):
+        return False
+    if request.endpoint != "data":
+        return True
+    get = ((f"group({request.group})",) if request.group is not None else ()) + tuple(request.get)
+    return (sent.endpoint == "data" and sent.product == request.product and tuple(sent.columns) == get
+            and sent.for_ == tuple(request.for_) and tuple(sent.in_) == tuple(tuple(p) for p in request.in_))
+
+
 def check_trace(result, trace) -> None:
-    """The result's work records against the trace: each record's attempts
-    are the sends of its work, one for one, with the same status and bytes;
-    a record that settled something settled it from the reply the trace
+    """The result's work records against the trace: every send the trace
+    gives a run of the result is of a work item the result records; each
+    record's attempts are the sends of its work, one for one: the n-th send
+    is attempt n by the engine's account and on record, the request sent is
+    the request on record, and each attempt records the status and bytes
+    of its send (a cancelled attempt is the last and records no reply); a
+    record that settled something settled it from the reply the trace
     shows for its last attempt."""
+    runs = {r.run for r in result.coverage.work}
+    recorded = {(r.run, r.work.id) for r in result.coverage.work}
     by = collections.defaultdict(list)
     for sent in trace:
-        if sent.run is not None and sent.work is not None:
+        if sent.run in runs and sent.work is not None:
+            expect((sent.run, sent.work) in recorded, "trace",
+                   f"run {sent.run} sent for work {sent.work}, which the result does not record: {sent.url[:160]}")
             by[(sent.run, sent.work)].append(sent)
     parts = {pc.id: pc.partition for pc in result.coverage.partitions}
     # A chunk of columns holds its reply whole; its join drops carved rows.
@@ -416,12 +515,18 @@ def check_trace(result, trace) -> None:
         who = f"work {record.work.id} of run {record.run}"
         expect(len(sends) == len(record.attempts), "trace",
                f"{who}: {len(record.attempts)} attempts on record, {len(sends)} sends in the trace")
-        for attempt, sent in zip(record.attempts, sends):
+        for n, (attempt, sent) in enumerate(zip(record.attempts, sends), 1):
+            expect(sent.attempt == n == attempt.n, "trace",
+                   f"{who}: its send {n} is attempt {sent.attempt} by the engine's account, attempt {attempt.n} on record")
+            expect(_same_request(sent, record.work.request), "trace",
+                   f"{who}: attempt {n} sent {sent.url[:160]}; on record {request_url(record.work.request)[:160]}")
             if attempt.outcome == "cancelled":
+                expect(n == len(record.attempts) and attempt.status is None and attempt.bytes is None, "trace",
+                       f"{who}: cancelled attempt {n} is not the last, or records a reply")
                 continue
             expect(attempt.status == sent.status, "trace",
                    f"{who}: attempt {attempt.n} records status {attempt.status}, the trace {sent.status}")
-            if attempt.bytes is not None:
+            if attempt.bytes is not None or attempt.outcome in ("ok", "empty"):
                 expect(attempt.bytes == sent.nbytes, "trace",
                        f"{who}: attempt {attempt.n} records {attempt.bytes} bytes, the trace {sent.nbytes}")
         if record.state not in ("answered", "empty", "expanded") or not sends:
@@ -681,10 +786,21 @@ def check_same_order(a, b) -> None:
         expect(same, "row-order", "one query run twice gave its rows in different orders")
 
 
+#: How often each check that can only run on some results ran, and how
+#: often it did not and why: ``(check, "ran")`` or ``(check, reason)``.
+CHECKS_RUN: collections.Counter = collections.Counter()
+#: An identifier no place of the world has.
+ABSENT_GEOID = "9990000US99999999999"
+
+
 def check_boundaries(result, te) -> None:
     s = result.sets[te.target]
-    if not te.geometry or s.columns is None:
-        expect(s.geometry is None or not te.geometry, "boundaries", f"set {te.target} holds boundaries not asked for")
+    if not te.geometry:
+        expect(s.geometry is None, "boundaries", f"set {te.target} holds boundaries not asked for")
+        check_feature_lookup(result, te)
+        return
+    if s.columns is None:
+        check_feature_lookup(result, te)
         return
     g = s.geometry
     expect(g is not None, "boundaries", f"set {te.target} owes boundaries and holds none")
@@ -703,6 +819,40 @@ def check_boundaries(result, te) -> None:
             lacking += 1
     counted = result.coverage.for_target(te.target).rows_without_geometry
     expect(lacking == counted, "boundaries", f"set {te.target}: {lacking} rows lack a boundary, coverage says {counted}")
+    check_feature_lookup(result, te)
+
+
+def check_feature_lookup(result, te) -> bool:
+    """A lookup of a boundary by identifier returns the boundary of that
+    identifier, in that place's shape in the world, for every identifier of
+    the set's rows and of its boundaries; and None for an identifier that
+    has none. Runs only when boundaries were asked for and the set holds
+    rows; whether it ran, or why not, is counted in :data:`CHECKS_RUN`
+    (and returned)."""
+    s = result.sets[te.target]
+    if not te.geometry:
+        CHECKS_RUN["feature-lookup", "no boundaries asked for"] += 1
+        return False
+    if s.columns is None or s.geometry is None:
+        CHECKS_RUN["feature-lookup", "no rows or no boundaries held"] += 1
+        return False
+    g = s.geometry
+    held = {f.geoid for f in g.features()}
+    identifiers = held | {x for x in (s.geoid(row) for row in range(s.n_rows)) if x is not None}
+    for geoid in sorted(identifiers):
+        f = g.feature(geoid)
+        if geoid not in held:
+            expect(f is None, "boundaries", f"set {te.target}: feature({geoid}) gives {getattr(f, 'geoid', f)}, which is not held")
+            continue
+        expect(f is not None and f.geoid == geoid, "boundaries",
+               f"set {te.target}: feature({geoid}) gives the boundary of {getattr(f, 'geoid', None)}")
+        expect(json.loads(f.geojson) == te.boundaries[geoid][0], "boundaries",
+               f"set {te.target}: feature({geoid}) is not that place's shape")
+    for absent in (ABSENT_GEOID, *sorted(te.geoids - held)[:3]):
+        f = g.feature(absent)
+        expect(f is None, "boundaries", f"set {te.target}: feature({absent}) gives {getattr(f, 'geoid', f)}, which is not held")
+    CHECKS_RUN["feature-lookup", "ran"] += 1
+    return True
 
 
 def _bounds_of(geometry) -> tuple:
@@ -786,6 +936,7 @@ def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceed
     are planned before the data is known); a lookup lists a level
     under the pattern of a leaf whose data was outstanding."""
     chosen_ids = None if which.partitions is None else _descendants(before, which.partitions)
+    owed = {}
     for te in expected.targets:
         own = [pc for pc in leaves(before, te) if chosen_ids is None or pc.id in chosen_ids]
         existing = {row_place(r, te) for r in te.rows}
@@ -799,34 +950,52 @@ def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceed
                     geo_leaves.append((pc, extent & existing))
             elif pc.data == "answered" and which.what in ("all", "geometry") and extent & lacking:
                 geo_leaves.append((pc, extent & lacking))
-        data_out = set().union(*(e for _, e in data_leaves)) & te.places
-        geo_out = set().union(*(e & lacking for pc, e in geo_leaves if pc.data == "answered"))
-        data_cover, lookup_cover, geo_cover = set(), set(), set()
-        for sent in sends:
-            asked = send_places(sent, te)
-            if not asked:
+        owed[te.target] = (existing, lacking, data_leaves, geo_leaves)
+    data_cover = collections.defaultdict(set)
+    lookup_cover = collections.defaultdict(set)
+    geo_cover = collections.defaultdict(set)
+    for sent in sends:
+        asked = {te.target: send_places(sent, te) for te in expected.targets}
+        touched = [te for te in expected.targets if asked[te.target]]
+        if not touched:
+            continue
+        if sent.kind == "data":
+            # A data request is for the targets whose columns it asks for (two
+            # targets of one product and level differ by their variables).
+            mine = [te for te in touched if projection_fits(sent.columns, permitted_columns(expected.query, te.target))]
+            mine = mine or touched
+            fits = [te for te in mine
+                    if any(asked[te.target] <= _base_places(pc.partition, te) and not _carved_out(sent, pc.partition, te)
+                           for pc, _ in owed[te.target][2])]
+            expect(fits, "retry-sends", f"set {mine[0].target}: a retry asked again for "
+                                        f"{sorted(asked[mine[0].target] & mine[0].places)[:3]}")
+            for te in fits:
+                data_cover[te.target] |= asked[te.target]
+        elif sent.kind == "lookup":
+            under = [te for te in touched if any(all(dict(pc.partition.path).get(n, ALL) in (ALL, c) for n, c in sent.path)
+                                                 for pc, _ in owed[te.target][2])]
+            expect(under, "retry-sends", f"set {touched[0].target}: a retry listed a branch with nothing outstanding ({sent.path})")
+            for te in touched:
+                lookup_cover[te.target] |= asked[te.target]
+        elif sent.kind == "geometry" and not counts_only(sent):
+            rows = [te for te in touched if asked[te.target] & owed[te.target][0]]
+            if not rows:
                 continue
-            if sent.kind == "data":
-                fits = any(asked <= _base_places(pc.partition, te) and not _carved_out(sent, pc.partition, te)
-                           for pc, _ in data_leaves)
-                expect(fits, "retry-sends", f"set {te.target}: a retry asked again for {sorted(asked & te.places)[:3]}")
-                data_cover |= asked
-            elif sent.kind == "lookup":
-                under = any(all(dict(pc.partition.path).get(n, ALL) in (ALL, c) for n, c in sent.path) for pc, _ in data_leaves)
-                expect(under, "retry-sends", f"set {te.target}: a retry listed a branch with nothing outstanding ({sent.path})")
-                lookup_cover |= asked
-            elif sent.kind == "geometry" and not counts_only(sent):
-                rows = asked & existing
-                if not rows:
-                    continue
-                fits = any(asked <= _base_places(pc.partition, te) and not _carved_out(sent, pc.partition, te)
-                           for pc, _ in geo_leaves)
-                expect(fits, "retry-sends", f"set {te.target}: a retry asked again for boundaries of {sorted(rows)[:3]}")
-                geo_cover |= asked
-        if proceeds:
-            skipped = {p for p in data_out - data_cover if p in existing or p not in lookup_cover}
+            fits = [te for te in rows
+                    if any(asked[te.target] <= _base_places(pc.partition, te) and not _carved_out(sent, pc.partition, te)
+                           for pc, _ in owed[te.target][3])]
+            expect(fits, "retry-sends", f"set {rows[0].target}: a retry asked again for boundaries of "
+                                        f"{sorted(asked[rows[0].target] & owed[rows[0].target][0])[:3]}")
+            for te in fits:
+                geo_cover[te.target] |= asked[te.target]
+    if proceeds:
+        for te in expected.targets:
+            existing, lacking, data_leaves, geo_leaves = owed[te.target]
+            data_out = set().union(*(e for _, e in data_leaves)) & te.places
+            geo_out = set().union(*(e & lacking for pc, e in geo_leaves if pc.data == "answered"))
+            skipped = {p for p in data_out - data_cover[te.target] if p in existing or p not in lookup_cover[te.target]}
             expect(not skipped, "retry-sends", f"set {te.target}: a retry left {sorted(skipped)[:3]} unasked")
-            skipped = geo_out - geo_cover
+            skipped = geo_out - geo_cover[te.target]
             expect(not skipped, "retry-sends", f"set {te.target}: a retry left the boundaries of {sorted(skipped)[:3]} unasked")
 
 
@@ -950,7 +1119,8 @@ def exercise_complete_cases(h, tmp_path) -> None:
     repeated microdata rows count separately, and a lookup that finds
     nothing settles its branch as empty."""
     s = Session(h)
-    for name in ("counties", "counties_listed", "tracts_two_states", "asserted", "micro", "group", "many"):
+    for name in ("counties", "counties_listed", "tracts_two_states", "tracts_open", "tracts_named", "asserted", "micro",
+                 "group", "many"):
         first, _ = run_case(s, name, final=True)
         second, _ = run_case(s, name, final=True)
         check_same_order(first, second)
@@ -1010,7 +1180,7 @@ def exercise_boundaries(h, tmp_path) -> None:
     leaves its row without one, and a retry asks only for that one."""
     s = Session(h)
     geo, _ = run_case(s, "geometry", final=True)
-    link(geo)
+    link(geo, h.expected("geometry"))
     gap, _ = run_case(s, "boundary_gap", final=True)
     ex = h.expected("boundary_gap")
     expect(gap.data_complete and not gap.complete, "boundaries", "a boundary that does not exist")
@@ -1021,8 +1191,12 @@ def exercise_boundaries(h, tmp_path) -> None:
     check_result(again, ex, final=True)
 
 
-def link(result) -> None:
-    """Every row with a boundary links to it, and every boundary to its rows."""
+def link(result, expected=None) -> None:
+    """Every row with a boundary links to it, and every boundary to its
+    rows; with ``expected``, a lookup by identifier gives each row's own
+    boundary (:func:`check_feature_lookup`, which must run)."""
+    for te in expected.targets if expected is not None else ():
+        expect(check_feature_lookup(result, te), "boundaries", f"set {te.target}: the lookup by identifier was not checked")
     for i, s in enumerate(result.sets):
         g = s.geometry
         expect(g is not None, "links", f"set {i} has no boundaries")
@@ -1489,6 +1663,44 @@ def exercise_key_set_during_a_run(h, tmp_path) -> None:
     recover(s, first, ex, tmp_path / "keyed")
 
 
+def exercise_chunks_joined_by_place(h, tmp_path) -> None:
+    """Partitions asked for in chunks of columns, three or more rows to a
+    partition, whose chunks the service answers in different orders of
+    rows: the joined rows are the expected rows (a join that paired rows by
+    position would not be)."""
+    s = Session(h)
+    for name, settings in (("wide", RunSettings(plan=PlanPolicy(max_columns=3))), ("many", None)):
+        result, tracked = run_case(s, name, settings=settings, final=True)
+        te = h.expected(name).targets[0]
+        joins = [r for r in result.coverage.work if r.work.kind == "join" and r.state == "answered"]
+        expect(joins, "join", f"{name}: no partition was asked for in chunks")
+        orders = collections.defaultdict(set)
+        for x in tracked.sends:
+            if x.kind == "data" and x.reply is not None and len(x.reply[1]) >= 3:
+                at = [list(x.reply[0]).index(n) for n in te.hierarchy]
+                orders[(x.for_, x.in_)].add(tuple(tuple(r[q] for q in at) for r in x.reply[1]))
+        expect(any(len(o) > 1 for o in orders.values()), "join",
+               f"{name}: the chunks of no partition came in different orders of rows, so a join by position would pass")
+
+
+def exercise_retry_the_second_of_two_targets(h, tmp_path) -> None:
+    """Two targets of one product and level with different variables: the
+    second target's requests fail; a retry asks only for the second
+    target's missing part (the first is complete) and completes."""
+    s = Session(h)
+    base = h.query("counties")
+    target = base.targets[0]
+    first = dataclasses.replace(target, measures=dataclasses.replace(target.measures, names=("B01001_001E",)))
+    second = dataclasses.replace(target, measures=dataclasses.replace(target.measures, names=("B01001_002E",)))
+    name = "counties_two_targets"
+    h.add_case(name, dataclasses.replace(base, targets=(first, second)))
+    ex = h.expected(name)
+    fail = h.inject(Fault("data", "fail", columns=("B01001_002E",)))
+    before, tracked = run_case(s, name, settings=RunSettings(retries=0), withheld={1: ex.targets[1].places})
+    expect(not any(pc.unresolved for pc in leaves(before, ex.targets[0])), "missing", "the first target is not complete")
+    recover(s, before, ex, tmp_path / "second", lift=[fail])
+
+
 def exercise_join_fails_then_retry(h, tmp_path) -> None:
     s = Session(h)
     name = "wide"
@@ -1939,7 +2151,7 @@ def exercise_app_shaped(h, tmp_path) -> None:
             has = n in te.columns
             expect(present[n][k] == has, "view", f"row {k}: present({n}) is {present[n][k]}")
             expect(row[4 + q] == (own[te.columns.index(n)] if has else None), "view", f"row {k}: cell {n}")
-    link(result)
+    link(result, ex)
     loaded = save_and_load(result, tmp_path / "app")
     loaded.close()
     product = ex.targets[0].product

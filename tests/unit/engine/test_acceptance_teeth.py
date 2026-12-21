@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import re
 import sys
 import threading
 from pathlib import Path
@@ -20,7 +21,10 @@ from pathlib import Path
 import pytest
 
 from cendat import engine as engine_package
-from cendat.contracts import Feature, FailureRecord, Issue, Progress, RunFinished, RunSettings
+from cendat.contracts import ALL, Feature, FailureRecord, Issue, ProductRef, Progress, RunFinished, RunSettings
+from cendat.contracts.plan import ReplyTable, Request
+from cendat.contracts.transport import request_url
+from cendat.testing import transport as transport_module
 from cendat.engine import archive as archive_module
 from cendat.engine import checks as checks_module
 from cendat.engine import credential as credential_module
@@ -427,6 +431,172 @@ def drops_one_more_row_than_a_carve_out_explains(mp):
     mp.setattr(execute_module._Execution, "_settle_rows", wrong)
 
 
+# -- Wrong engines at the transport: what leaves the engine, and what it
+# -- makes of a reply. The engine is not patched; its transport is wrapped.
+
+
+def _wrap_the_transport(mp, request=None, context=None, reply=None):
+    """Every send passes through ``request`` (the request as the engine
+    sends it), ``context`` (who the engine says the send belongs to) and
+    ``reply`` (the reply as the engine reads it); each returns a
+    replacement, or None to leave it."""
+    send = transport_module.FakeTransport.send
+
+    def wrong(self, req, ctx):
+        if request is not None:
+            req = request(req) or req
+        if context is not None:
+            ctx = context(ctx) or ctx
+        out = send(self, req, ctx)
+        if reply is not None:
+            out = reply(req, out) or out
+        return out
+
+    mp.setattr(transport_module.FakeTransport, "send", wrong)
+
+
+def sends_a_data_request_for_every_metadata_request(mp):
+    """Every geography metadata request goes out as a data request: the
+    counties of state 72 in ACS 5-year 2023."""
+    other = Request(endpoint="data", product=ProductRef(dataset="acs/acs5", vintage=2023), get=("NAME",),
+                    for_=("county", ALL), in_=(("state", ("72",)),))
+    _wrap_the_transport(mp, request=lambda r: other if r.endpoint == "geography" else None)
+
+
+def asks_for_the_metadata_of_another_product(mp):
+    """Every geography metadata request is for a product no query of the
+    scenario names."""
+    other = ProductRef(dataset="test/large", vintage=2022)
+    _wrap_the_transport(mp, request=lambda r: dataclasses.replace(r, product=other) if r.endpoint == "geography" else None)
+
+
+def asks_for_names_it_drops(mp):
+    """``NAME`` is added to every data request that has room for it and
+    lacks it, and the column is dropped from the reply before the engine
+    reads it."""
+    added = set()
+
+    def request(r):
+        if r.endpoint == "data" and r.group is None and "NAME" not in r.get and len(r.get) < 50:
+            out = dataclasses.replace(r, get=tuple(r.get) + ("NAME",))
+            added.add(request_url(out))
+            return out
+        return None
+
+    def reply(r, out):
+        if request_url(r) not in added or out.table is None or "NAME" not in out.table.header:
+            return None
+        k = list(out.table.header).index("NAME")
+        table = ReplyTable(header=tuple(h for i, h in enumerate(out.table.header) if i != k),
+                           rows=tuple(tuple(c for i, c in enumerate(row) if i != k) for row in out.table.rows))
+        return dataclasses.replace(out, table=table)
+
+    _wrap_the_transport(mp, request=request, reply=reply)
+
+
+def says_every_retry_is_attempt_one(mp):
+    """Every send is described to the transport as attempt 1 of its work."""
+
+    def context(ctx):
+        if ctx.trace is not None and ctx.trace.attempt != 1:
+            return dataclasses.replace(ctx, trace=dataclasses.replace(ctx.trace, attempt=1))
+        return None
+
+    _wrap_the_transport(mp, context=context)
+
+
+def joins_chunks_by_row_position(mp):
+    """The chunks of columns of a partition are joined row by row, in the
+    order each reply gave them, instead of by geography."""
+    join = execute_module._join_rows
+
+    def wrong(replies, target):
+        out = join(replies, target)
+        if isinstance(out, str):
+            return out
+        header = []
+        sources = []
+        for k, (_wid, h, _rows) in enumerate(replies):
+            for i, name in enumerate(h):
+                if name not in header:
+                    header.append(name)
+                    sources.append((k, i))
+        rows = [tuple(replies[k][2][j][i] for k, i in sources) for j in range(len(replies[0][2]))]
+        return header, rows
+
+    mp.setattr(execute_module, "_join_rows", wrong)
+
+
+def looks_up_the_first_boundary_for_every_identifier(mp):
+    """``geometry.feature(id)`` returns the first boundary held whenever
+    the one asked for is held."""
+
+    def wrong(self, geoid):
+        if geoid not in self._features:
+            return None
+        return next(iter(self._features.values()))
+
+    mp.setattr(store_module.StoredGeometry, "feature", wrong)
+
+
+def _forged_county(sent):
+    """The send as it would read had it asked for county 003 where it asked
+    for 001."""
+    swap = {"001": "003"}
+
+    def predicate(m):
+        return m.group(1) + ",".join(swap.get(c, c) for c in m.group(2).split(","))
+
+    url = re.sub(r"(for=county(?:%3A|:))([0-9,*]+)", predicate, sent.url)
+    codes = tuple(sorted({swap.get(c, c) for c in sent.codes}))
+    out = dataclasses.replace(sent, url=url, codes=codes)
+    if getattr(sent, "for_", None) is not None:
+        out = dataclasses.replace(out, for_=(sent.for_[0], tuple(swap.get(c, c) for c in sent.for_[1])))
+    return out
+
+
+def reports_a_send_for_county_003_it_made_for_001(mp):
+    """The trace the harness reports says county 003 where the send asked
+    for county 001 (and not for 003): the record of a send that did not
+    happen as recorded."""
+    sends = transport_module.FakeTransport.sends
+
+    def forged(self, *args, **kwargs):
+        return tuple(_forged_county(s) if s.kind == "data" and s.level == "county" and isinstance(s.codes, tuple)
+                     and "001" in s.codes and "003" not in s.codes else s for s in sends(self, *args, **kwargs))
+
+    mp.setattr(transport_module.FakeTransport, "sends", forged)
+
+
+def records_a_request_it_did_not_send(mp):
+    """The ledger says the first data request of every run asked for a
+    column called ``UNASKED``; the request sent asked for what the plan
+    said."""
+    records = execute_module._Execution._records
+
+    def wrong(self):
+        out = list(records(self))
+        for k, r in enumerate(out):
+            if r.work.kind == "data" and r.work.request is not None and r.run == self.ctx.run_id:
+                forged = dataclasses.replace(r.work.request, get=("UNASKED",))
+                out[k] = dataclasses.replace(r, work=dataclasses.replace(r.work, request=forged))
+                break
+        return out
+
+    mp.setattr(execute_module._Execution, "_records", wrong)
+
+
+def merges_identical_microdata_rows(mp):
+    """Identical rows of one reply are kept once (a microdata place's
+    repeated observations collapse)."""
+    settle = execute_module._Execution._settle_rows
+
+    def wrong(self, ws, p, header, rows, nbytes):
+        return settle(self, ws, p, header, list(dict.fromkeys(tuple(r) for r in rows)), nbytes)
+
+    mp.setattr(execute_module._Execution, "_settle_rows", wrong)
+
+
 #: The checks of the trace, which a wrong engine may be run without, to
 #: show that the checks of the result catch it too.
 TRACE_CHECKS = ("check_trace", "check_requests")
@@ -476,6 +646,20 @@ WRONG_ENGINES = [
     (redacts_only_the_message, A.exercise_key_set_during_a_run, "key"),
     (drops_an_asserted_code_when_a_listing_fails, A.exercise_listing_fails_under_a_broader_clause, "rows"),
     (reads_a_sets_state_from_the_manifest, A.exercise_saved_state_is_not_authority, "export"),
+    # What left the engine, matched to the plan's work and to what the
+    # query permits; attempts, the join and lookups by identifier.
+    (sends_a_data_request_for_every_metadata_request, A.exercise_complete_cases, "requests"),
+    (asks_for_the_metadata_of_another_product, A.exercise_complete_cases, "requests"),
+    (asks_for_names_it_drops, A.exercise_join_fails_then_retry, "requests"),
+    (asks_for_names_it_drops, A.exercise_chunks_joined_by_place, "requests"),
+    (says_every_retry_is_attempt_one, A.exercise_malformed_replies, "trace"),
+    (joins_chunks_by_row_position, A.exercise_complete_cases, "rows"),
+    (joins_chunks_by_row_position, A.exercise_chunks_joined_by_place, "rows"),
+    (looks_up_the_first_boundary_for_every_identifier, A.exercise_boundaries, "boundaries"),
+    (reports_a_send_for_county_003_it_made_for_001, A.exercise_missing_code_confirmed_empty, "trace"),
+    (records_a_request_it_did_not_send, A.exercise_complete_cases, "trace"),
+    (merges_identical_microdata_rows, A.exercise_complete_cases, "trace"),
+    (merges_identical_microdata_rows, A.exercise_complete_cases, "rows", TRACE_CHECKS),
 ]
 
 

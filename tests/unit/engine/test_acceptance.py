@@ -43,6 +43,8 @@ SCENARIOS = [
     A.exercise_key_set_during_a_run,
     A.exercise_header_only_replies,
     A.exercise_join_fails_then_retry,
+    A.exercise_chunks_joined_by_place,
+    A.exercise_retry_the_second_of_two_targets,
     A.exercise_chunk_fails_then_retry,
     A.exercise_listing_fails_under_a_broader_clause,
     # A saved result is evidence, not authority.

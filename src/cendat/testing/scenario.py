@@ -271,7 +271,8 @@ class TableUniverse:
 class SyntheticUniverse:
     """A large universe generated on demand: ``levels`` are the geography
     names, outermost first, ``fanout`` how many codes each has under its
-    parent; ``value(i, name)`` gives a measure cell for row ``i``."""
+    parent; ``value(i, name)`` gives a measure cell for row ``i``; ``top``
+    the codes of the first level (each once, one per ``fanout[0]``)."""
 
     def __init__(self, levels: Sequence[str], fanout: Sequence[int], measures: Sequence[str], *,
                  value: Optional[Callable[[int, str], Optional[str]]] = None, geoid_prefix: Optional[str] = None,
@@ -279,6 +280,10 @@ class SyntheticUniverse:
         self.levels = tuple(levels)
         self.top = tuple(top) if top is not None else None
         self.fanout = tuple(fanout)
+        if self.top is not None and (len(set(self.top)) != len(self.top) or not self.fanout or len(self.top) != self.fanout[0]):
+            # A repeated code would answer a wildcard with each place twice
+            # and an explicit selection of that code once.
+            raise ValueError("top names each code of the first level once, as many as fanout[0]")
         self.measures = tuple(measures)
         self.geoid_prefix = geoid_prefix
         self.with_names = names

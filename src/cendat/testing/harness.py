@@ -257,7 +257,12 @@ class Sent:
     ``document`` a document's parsed JSON (None otherwise). ``endpoint`` is
     what the service read the request as: ``data``, ``metadata``,
     ``tiger_query`` (a boundary page), ``tiger_count`` (a count of
-    boundaries, which fetches none), ``tiger_meta`` or ``unknown``."""
+    boundaries, which fetches none), ``tiger_meta`` or ``unknown``.
+    ``for_`` and ``in_`` are a data request's predicate exactly as the
+    service read it (``(level, codes)``, ``((parent, codes), ...)``, codes
+    in the request's order, ``ALL`` for ``*``); ``columns`` its ``get``, in
+    order. ``kind`` and the trace are the engine's account of the send;
+    ``endpoint`` and everything else the request's own."""
 
     kind: str
     product: Optional[ProductRef]
@@ -279,6 +284,8 @@ class Sent:
     answered_at: Optional[float] = None
     document: Any = None
     endpoint: str = "unknown"
+    for_: Any = None
+    in_: tuple = ()
 
     @property
     def counts_only(self) -> bool:
@@ -338,8 +345,9 @@ class AcceptanceHarness(Protocol):
       instead, and one that cannot raises ``NotImplementedError``.
     * :meth:`sends`: the trace: every send made so far by every engine of
       the harness, in the order they were submitted, as :class:`Sent`. The
-      fake services answer rows in an order of their own (not sorted), so
-      that an engine that reorders them is seen.
+      fake services answer rows in an order of their own (not sorted), one
+      for each request, so that an engine that reorders them, or pairs the
+      rows of two replies by position, is seen.
     * :meth:`in_flight`: how many sends are on the wire now: submitted and
       not yet returned, a cancelled send that has not returned included.
     * :meth:`peak_in_flight`: the most sends on the wire at once since the

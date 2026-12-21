@@ -37,8 +37,13 @@ no ``get`` or no ``for``                                 400 ``error: missing '.
 a concrete code under a list of parent codes, or under   400 ``error: wildcard mismatch in           measured against the live service, 2026-12-19
 a wildcard parent                                        geography hierarchy``
 a concrete code with a parent left out                   400 ``error: ambiguous geography``          measured against the live service, 2026-12-19
+which parents a level lets stay a wildcard               the level's record                          recorded ``api_data_2023_acs_acs5_geography_json_
+(``World.level_record``), enforced by the same record    (``wildcard`` in ``geography.json``)        525bb63284.json``: ACS 5-year 2023 tracts let the
+the engines' catalog is made from                                                                    county stay open under a named state, measured
+                                                                                                     against the live service, 2026-12-20 (the lookup
+                                                                                                     ``*_3b4551e9ae.json`` shows its columns)
 a wildcard parent the level does not let stay open       400 ``error: wildcard not allowed for       measured against the live service, 2026-12-19
-(``World.wildcards``)                                    'NAME'``
+                                                         'NAME'``
 a parent left out that the level does not let stay open  400 ``error: ambiguous geography``          measured against the live service, 2026-12-19 (block
                                                                                                      groups)
 a code the world does not hold, in a list                dropped; a repeated code gives one row      measured against the live service, 2026-12-19
@@ -47,8 +52,9 @@ a request matching nothing                               HTTP 204, no body      
 columns                                                  the ``get`` items in order, then the        measured against the live service, 2026-12-19;
                                                          geography (all parents, then the level)     recorded ``api_data_2023_acs_acs5_d908d4bb1a.json``
 a group                                                  its members, sorted by name                 measured against the live service, 2026-12-19
-row order                                                the service's own (here a hash order)       measured against the live service, 2026-12-19 (the
-                                                                                                     order itself assumed)
+row order                                                the service's own: here a hash order of     measured against the live service, 2026-12-19 (the
+                                                         the request and ``order_seed``, so two      order itself assumed; that two requests may order
+                                                         requests (two chunks of columns) differ     their rows differently is assumed)
 a microdata place                                        as many identical rows as it holds          measured against the live service, 2026-12-19 (the
                                                                                                      counts assumed)
 a URL longer than ``max_url_bytes`` (default             HTTP 400, an HTML page                      measured against the live service, 2026-12-19: 4,594
@@ -58,10 +64,13 @@ metadata shapes (``data.json``, ``geography.json``,      as recorded            
 ``groups/{NAME}.json``)                                                                              ``*_groups_json_*`` files
 ``optionalWithWCFor``                                    written in ``geography.json``, never        assumed
                                                          enforced
-TIGERweb page size: at most ``max_records`` features     ``exceededTransferLimit`` when more remain  measured against the live service, 2026-12-20;
-(default :data:`TIGER_MAX_RECORDS`, 100,000)                                                         recorded ``tigerweb_arcgis_rest_services_TIGERweb_
-                                                                                                     tigerWMS_ACS2023_MapServer_d1a3bc3323.json``
-                                                                                                     (``maxRecordCount``)
+TIGERweb page size: at most ``max_records`` features     ``exceededTransferLimit`` when more remain  the service's limit (``maxRecordCount``, 100,000)
+(default :data:`TIGER_MAX_RECORDS`, 100,000). The                                                    measured against the live service, 2026-12-20;
+engine's own default page is far smaller: 1,000                                                      recorded ``tigerweb_arcgis_rest_services_TIGERweb_
+(``PlanPolicy.page_size``); a request matching more                                                  tigerWMS_ACS2023_MapServer_d1a3bc3323.json``
+features than its page gets one page of them
+several pages of one ordered query                       each page the next ``resultRecordCount``    assumed, not measured: the fake's pages are stable
+                                                         features in ``orderByFields`` order         with or without an ordering field
 a count-only query                                       ``{"count": n}``                            measured against the live service, 2026-12-20; recorded
                                                                                                      ``tigerweb_s_rest_services_TIGERweb_tigerWMS_
                                                                                                      ACS2023_MapServer_82_query_429916ba32.json``
@@ -168,7 +177,10 @@ class Received:
     request names them (a list of codes reads as ``ALL``: it covers more
     than one); ``codes`` the codes at the level (``ALL`` for a wildcard),
     sorted; ``columns`` the ``get`` items; ``keyed`` whether a key was sent;
-    ``service`` and ``layer`` for TIGERweb; ``url`` the URL without the key."""
+    ``service`` and ``layer`` for TIGERweb; ``url`` the URL without the key;
+    ``for_`` and ``in_`` a data request's predicate exactly as written:
+    ``(level, codes)`` and ``((parent, codes), ...)``, the codes in the
+    order the request gives them (``ALL`` for ``*``)."""
 
     endpoint: str
     url: str
@@ -182,6 +194,8 @@ class Received:
     service: Optional[str] = None
     layer: Optional[int] = None
     params: tuple = field(default=(), repr=False)
+    for_: Any = None
+    in_: tuple = ()
 
 
 def _json(value: Any) -> bytes:
@@ -232,14 +246,22 @@ class FakeCensusAPI:
 
     ``row_order`` is ``"server"`` (the service's own order) or
     ``"reverse"`` (the reverse of it), to show that an engine depends on
-    no particular order of the rows in a reply. Calling the object answers
-    an :class:`HttpRequest` with an :class:`HttpResponse`; it holds no
-    state and is safe from any thread."""
+    no particular order of the rows in a reply. The service's own order is
+    a hash order of each request, seeded with ``order_seed``: one request
+    always gets its rows in one order, and two requests that differ (two
+    chunks of columns of one partition, say) get theirs in orders
+    independent of each other, so an engine that pairs the rows of two
+    replies by position is seen. Calling the object answers an
+    :class:`HttpRequest` with an :class:`HttpResponse`; it holds no state
+    and is safe from any thread."""
 
     def __init__(self, world: World, *, row_order: str = "server", max_url_bytes: int = MAX_URL_BYTES,
-                 max_records: int = TIGER_MAX_RECORDS) -> None:
+                 max_records: int = TIGER_MAX_RECORDS, order_seed: int = 0) -> None:
         if row_order not in ("server", "reverse"):
             raise ValueError("row_order is 'server' or 'reverse'")
+        if not isinstance(order_seed, int) or isinstance(order_seed, bool):
+            raise ValueError("order_seed is a whole number")
+        self.order_seed = order_seed
         if not (isinstance(max_url_bytes, int) and max_url_bytes > 0 and isinstance(max_records, int) and max_records > 0):
             raise ValueError("max_url_bytes and max_records are positive whole numbers")
         self.world = world
@@ -267,7 +289,7 @@ class FakeCensusAPI:
             if suffix is not None:
                 return Received("metadata", bare, product=product, vintage=product.vintage, keyed=keyed, params=params)
             columns = tuple(values.get("get", "").split(",")) if values.get("get") else ()
-            level, codes, own = None, None, ()
+            level, codes, own, exact = None, None, (), ()
             predicate = _split_predicate(values.get("for", ""))
             if predicate is not None:
                 level, codes = predicate
@@ -277,8 +299,9 @@ class FakeCensusAPI:
                 if parsed is not None:
                     name, value = parsed
                     own += ((name, ALL if value is ALL or len(value) != 1 else value[0]),)
+                    exact += (parsed,)
             return Received("data", bare, product=product, vintage=product.vintage, level=level, path=own, codes=codes,
-                            columns=columns, keyed=keyed, params=params)
+                            columns=columns, keyed=keyed, params=params, for_=predicate, in_=exact)
         if host == API_HOST and path == "/data.json":
             return Received("metadata", bare, keyed=keyed, params=params)
         if host == TIGER_HOST and path.startswith(TIGER_ROOT):
@@ -405,7 +428,10 @@ class FakeCensusAPI:
         level, codes = predicate
         if level not in world.levels_of(product):
             return _error_text(400, "unknown/unsupported geography hierarchy")
-        parents = LEVELS[level].requires
+        # The level's record is the one statement of its rules: which
+        # parents it requires and which may stay a wildcard.
+        record = world.level_record(product, level)
+        parents = record.level.requires
         given: dict = {}
         if values.get("in"):
             for item in values["in"].split(" "):
@@ -413,7 +439,7 @@ class FakeCensusAPI:
                 if parsed is None or parsed[0] not in parents or parsed[0] in given:
                     return _error_text(400, "unknown/unsupported geography hierarchy")
                 given[parsed[0]] = parsed[1]
-        wildcards = world.wildcards(product, level)
+        wildcards = record.wildcard
         loose = omitted = False
         for name in parents:
             value = given.get(name)
@@ -428,7 +454,7 @@ class FakeCensusAPI:
                 loose = len(set(value)) > 1
         if codes is not ALL and loose:
             return _error_text(400, "ambiguous geography" if omitted else "wildcard mismatch in geography hierarchy")
-        places = self._select(product, level, [given.get(n) for n in parents], codes)
+        places = self._select(product, level, [given.get(n) for n in parents], codes, order=r.url)
         if not places:
             return HttpResponse(204, (), b"")
         hierarchy = LEVELS[level].hierarchy
@@ -439,9 +465,10 @@ class FakeCensusAPI:
             table.extend([row] * world.copies(product, place))
         return _ok(table)
 
-    def _select(self, product: ProductRef, level: str, parents: list, codes: Any) -> list:
+    def _select(self, product: ProductRef, level: str, parents: list, codes: Any, *, order: str = "") -> list:
         """The places of ``level`` under the parents' codes (None or ALL:
-        any) with one of ``codes`` (ALL: any), in the service's order."""
+        any) with one of ``codes`` (ALL: any), in the service's order for
+        the request ``order`` (its URL without the key)."""
         wanted = parents + [codes]
         found = []
 
@@ -458,7 +485,8 @@ class FakeCensusAPI:
                     walk(node[code], depth + 1, here)
 
         walk(self.world.tree(product), 0, ())
-        found.sort(key=lambda p: zlib.crc32("/".join(p).encode("utf-8")))
+        salt = f"{self.order_seed}|{order}|"
+        found.sort(key=lambda p: (zlib.crc32((salt + "/".join(p)).encode("utf-8")), p))
         if self.row_order == "reverse":
             found.reverse()
         return found
@@ -492,14 +520,14 @@ class FakeCensusAPI:
         if tail == "geography.json":
             fips = []
             for name in world.levels_of(product):
-                level = LEVELS[name]
+                record = world.level_record(product, name)
+                level = record.level
                 entry: dict = {"geoLevelDisplay": level.sumlev, "name": name, "referenceDate": f"{product.vintage}-01-01"}
                 if level.requires:
                     entry["requires"] = list(level.requires)
-                wild = list(world.wildcards(product, name))
-                if wild:
-                    entry["wildcard"] = wild
-                    entry["optionalWithWCFor"] = wild[-1]
+                if record.wildcard:
+                    entry["wildcard"] = list(record.wildcard)
+                    entry["optionalWithWCFor"] = record.optional_with_wildcard_for
                 fips.append(entry)
             return _ok({"fips": fips})
         if tail == "variables.json":

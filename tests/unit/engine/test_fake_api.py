@@ -17,7 +17,7 @@ from cendat.contracts import Clause, Group, Options, Query, Target, Variables
 from cendat.testing import FakeCensusAPI, HttpRequest, World
 from cendat.testing import fake_api as fake_module
 from cendat.testing import world as world_module
-from cendat.testing.world import ACS5_2022, ACS5_2023, COUNTY, MICRO, TRACT, expected_answer
+from cendat.testing.world import ACS5_2022, ACS5_2023, COUNTY, LISTED, MICRO, TRACT, expected_answer
 
 API = "https://api.census.gov/data"
 TIGER = "https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb"
@@ -67,10 +67,13 @@ def test_parents_follow_the_service_rules(api):
     assert error(data(api, ACS5_2023, "get=NAME&for=county:001&in=state:10,44")) == (400, "error: wildcard mismatch in geography hierarchy")
     assert error(data(api, ACS5_2023, "get=NAME&for=county:001&in=state:*")) == (400, "error: wildcard mismatch in geography hierarchy")
     assert error(data(api, ACS5_2023, "get=NAME&for=county:001")) == (400, "error: ambiguous geography")
-    # This world lets no parent of a tract stay a wildcard.
-    assert error(data(api, ACS5_2023, "get=NAME&for=tract:*&in=state:44")) == (400, "error: ambiguous geography")
-    assert error(data(api, ACS5_2023, "get=NAME&for=tract:*&in=state:44 county:*")) == (400, "error: wildcard not allowed for 'county'")
-    assert len(table(data(api, ACS5_2023, "get=NAME&for=tract:*&in=state:44 county:001,007"))) == 1 + 4
+    # The listed product lets no parent of a tract stay a wildcard.
+    assert error(data(api, LISTED, "get=NAME&for=tract:*&in=state:44")) == (400, "error: ambiguous geography")
+    assert error(data(api, LISTED, "get=NAME&for=tract:*&in=state:44 county:*")) == (400, "error: wildcard not allowed for 'county'")
+    assert len(table(data(api, LISTED, "get=NAME&for=tract:*&in=state:44 county:001,007"))) == 1 + 4
+    # ACS 5-year 2023 lets the county stay a wildcard under a named state (measured).
+    assert len(table(data(api, ACS5_2023, "get=NAME&for=tract:*&in=state:44"))) == 1 + 7
+    assert len(table(data(api, ACS5_2023, "get=NAME&for=tract:*&in=state:44 county:*"))) == 1 + 7
     assert error(data(api, ACS5_2023, "get=NAME&for=tract:*&in=county:001"))[0] == 400
     assert error(data(api, ACS5_2023, "get=NAME&for=place:*"))[0] == 400
 
@@ -165,7 +168,10 @@ def test_metadata_endpoints_are_served_from_the_same_facts(api):
     levels = table(get(api, f"{API}/2023/acs/acs5/geography.json"))["fips"]
     county = next(x for x in levels if x["name"] == "county")
     assert county["requires"] == ["state"] and county["wildcard"] == ["state"] and county["geoLevelDisplay"] == "050"
-    assert "wildcard" not in next(x for x in levels if x["name"] == "tract")
+    tract = next(x for x in levels if x["name"] == "tract")
+    assert tract["wildcard"] == ["county"] and tract["optionalWithWCFor"] == "county"  # as recorded
+    listed = table(get(api, f"{API}/2023/test/listed/geography.json"))["fips"]
+    assert "wildcard" not in next(x for x in listed if x["name"] == "tract")
     variables = table(get(api, f"{API}/2023/acs/acs5/variables.json"))["variables"]
     assert variables["B01001_001E"]["group"] == "B01001" and variables["B00001_001E"]["group"] == "N/A"
     assert "B01001_003E" not in table(get(api, f"{API}/2022/acs/acs5/variables.json"))["variables"]

@@ -187,7 +187,7 @@ class FakeTransport:
             _kind(received, trace), received.product, received.level, received.path, received.codes, received.columns,
             received.keyed, vintage=received.vintage, run=None if trace is None else trace.run,
             work=None if trace is None else trace.work, attempt=None if trace is None else trace.attempt, url=received.url,
-            sent_at=self._now(), endpoint=received.endpoint,
+            sent_at=self._now(), endpoint=received.endpoint, for_=received.for_, in_=received.in_,
         )
         truth = self.api(http)
         started = self.clock.monotonic() if self.clock is not None else 0.0

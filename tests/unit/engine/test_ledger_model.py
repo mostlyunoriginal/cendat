@@ -97,6 +97,9 @@ LEVELS = {
     "county": LevelRecord(product=ACS5, level=COUNTY, wildcard=("state",)),
 }
 RUNS = [f"r-{k:016x}" for k in range(1, 40)]
+#: The variable the model's query asks for, and so the one its data
+#: requests name.
+VARIABLE = "B01001_001E"
 
 
 # --------------------------------------------------------------------------
@@ -193,7 +196,7 @@ class Model:
         self.work = []
         self.records = []  # every record, in the order the runs made them
         self.clauses = self.random_clauses()
-        self.query = Query(targets=(Target(product=ACS5, level=self.record.level, measures=Variables(names=("A",))),),
+        self.query = Query(targets=(Target(product=ACS5, level=self.record.level, measures=Variables(names=(VARIABLE,))),),
                            scope=tuple(c for _, c in self.clauses), options=Options())
         self.points = universe(self.clauses, level)
         self.expected = brute_force(self.clauses, level, self.points)
@@ -435,7 +438,7 @@ class Model:
         if state == "reply":
             state, returned = self.reply(leaf)
         wid = self.new_work_id()
-        request = Request(endpoint="data", product=ACS5, get=("B01001_001E",), for_=(self.record.level.name, leaf.codes),
+        request = Request(endpoint="data", product=ACS5, get=(VARIABLE,), for_=(self.record.level.name, leaf.codes),
                           in_=tuple((n, ALL if c is ALL else (c,)) for n, c in leaf.path))
         work = Work(id=wid, kind="data", partitions=(leaf.id,), request=request,
                     expects=Expectation(path=leaf.path, codes=leaf.codes))
