@@ -6,7 +6,9 @@ What a front end needs, and nothing else:
   :data:`EventCallback` is the type of its ``on_event``.
 * :class:`Run` and :class:`RunState`: the handle of one run and its states.
 * :class:`Credential` and :class:`CancelToken`.
-* :func:`load_result` and :func:`archive_info` for saved results.
+* :func:`load_result` and :func:`archive_info` for saved results;
+  :func:`read_app_files` for a front end's own files kept in one, and
+  :func:`app_name_problem`, the rule their names follow.
 * The settings and the result interfaces, re-exported from
   :mod:`cendat.contracts`: :class:`EngineSettings`, :class:`RunSettings`,
   :class:`Budgets`, :class:`PlanPolicy`, :class:`RetrySelector`;
@@ -64,7 +66,7 @@ from cendat.contracts import (
     retry_eligibility,
 )
 
-from .archive import archive_info, load_result
+from .archive import app_name_problem, archive_info, load_result, read_app_files
 from .base import Engine, EventCallback
 from .credential import CancelToken, Credential
 from .run import Run
@@ -95,8 +97,10 @@ __all__ = [
     "RunState",
     "TableView",
     "Tabulation",
+    "app_name_problem",
     "archive_info",
     "load_query",
     "load_result",
+    "read_app_files",
     "retry_eligibility",
 ]

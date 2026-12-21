@@ -95,7 +95,7 @@ def synthetic(tmp_path, name="s", texts=None):
     leaf = Partition(id="p000001", target=0, clauses=(0,), path=(("state", "10"),), codes=ALL)
     request = P.data_request(q.targets[0], leaf.path, ALL, ("B01001_001E", "NAME"))
     record = WorkRecord(work=Work(id="w000001", kind="data", partitions=("p000001",), request=request,
-                                  expects=Expectation(path=leaf.path, codes=ALL)),
+                                  expects=Expectation(columns=tuple(c.name for c in cols), path=leaf.path, codes=ALL)),
                         state="answered", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="ok", rows=300),), rows=300)
     coverage = ledger.build_coverage(intents_for(q), [leaf], [record], rows={"p000001": 300})
     from datetime import datetime, timezone

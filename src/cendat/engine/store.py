@@ -66,6 +66,7 @@ from cendat.contracts import (
     RunStateError,
     fragment_id,
 )
+from cendat.contracts.ids import is_code
 from cendat.contracts.errors import describe_value, quoted, shown_text
 from cendat.contracts.convert import not_available
 from cendat.contracts.retry import retry_eligibility
@@ -355,7 +356,22 @@ def _try_ints(cells: Sequence) -> Any:
 
 def encode_column(cells: Sequence) -> Any:
     """Encode one column of cells (``str`` or ``None``) in the smallest of the
-    three layouts."""
+    three layouts, its buffers read-only (:func:`_read_only`)."""
+    return _read_only(_encode(cells))
+
+
+def _read_only(column: Any) -> Any:
+    """``column`` with every buffer it holds read-only: an encoded column is
+    sealed storage that results (a retry's and its parent's) may share, so
+    nothing they hand out can write to it. Integers are held as a read-only
+    view of their array; text is ``bytes`` already."""
+    for name, buffer in column.buffers():
+        if not isinstance(buffer, bytes):
+            setattr(column, name, memoryview(buffer).toreadonly())
+    return column
+
+
+def _encode(cells: Sequence) -> Any:
     n = len(cells)
     probe = cells[:2048]
     distinct_probe = len(set(probe))
@@ -405,7 +421,7 @@ class Segment:
     sealed; one made by :meth:`open` grows by :meth:`append` until
     :meth:`seal` encodes its columns, and never changes after that."""
 
-    __slots__ = ("columns", "n_rows", "partition", "work", "_bad", "holder", "sealed")
+    __slots__ = ("columns", "n_rows", "partition", "work", "_bad", "holder", "sealed", "__weakref__")
 
     def __init__(self, columns: tuple, n_rows: int, partition: Optional[str] = None, work: Optional[str] = None,
                  holder: Any = None) -> None:
@@ -602,12 +618,66 @@ class SegmentBuilder:
         return piece
 
     def seal(self) -> None:
-        """Seal the open segment, if any."""
-        segment, self.open = self.open, None
+        """Seal the open segment, if any. The builder keeps hold of it until
+        its columns are encoded: if encoding fails (out of memory, say), the
+        segment is still the builder's open segment, and sealing again
+        finishes it, so the pieces that point at it are never left pointing
+        at a segment nobody will seal."""
+        segment = self.open
         if segment is None:
             return
         segment.seal()
+        self.open = None
         self.sealed_bytes += segment.nbytes
+
+
+def open_segment_problems(sets: Sequence) -> list:
+    """A problem for each piece or fragment of ``sets`` whose segment was
+    never sealed: a result that holds one may not be published (its
+    storage would still be writable and in the open layout)."""
+    out = []
+    for i, s in enumerate(sets):
+        for p in s.pieces:
+            if not p.segment.sealed:
+                out.append(f"set {i}: the rows of {p.partition} are in a segment that was never sealed")
+        for f in s.fragments:
+            if not f.segment.sealed:
+                out.append(f"set {i}: fragment {f.id} is in a segment that was never sealed")
+    return out
+
+
+def geography_problems(sets: Sequence) -> list:
+    """``(partition id, problem)`` for each piece or fragment of ``sets``
+    holding a geography cell that is not a code of the library's grammar
+    (:func:`cendat.contracts.ids.is_code`: never null, empty or blank). A
+    result holding one is not published with it (its leaf's rows are set
+    aside, as for rows that disagree with the ledger) and could not be
+    saved: the loader refuses such a cell. A dictionary column whose values
+    are all codes is checked by its values alone, once however many pieces
+    share it; any other column cell by cell."""
+    codes_only: dict = {}  # id of a dictionary column: whether all its values are codes
+
+    def bad(column: Any, first: int, stop: int) -> bool:
+        if isinstance(column, DictColumn):
+            known = codes_only.get(id(column))
+            if known is None:
+                known = codes_only[id(column)] = all(is_code(v) for v in column.values)
+            if known:
+                return False
+        return not all(is_code(c) for c in column.cells(first, stop))
+
+    out = []
+    for s in sets:
+        geo = [c.index for c in s.columns or () if c.role == "geography"]
+        for piece in s.pieces:
+            j = next((j for j in geo if bad(piece.segment.columns[j], piece.first, piece.first + piece.n_rows)), None)
+            if j is not None:
+                out.append((piece.partition, f"a {s.columns[j].name} cell of {piece.partition} is not a geography code"))
+        for f in s.fragments:
+            c = next((c for c in f.columns if c.role == "geography" and bad(f.segment.columns[c.index], 0, f.n_rows)), None)
+            if c is not None:
+                out.append((f.partition, f"a {c.name} cell of fragment {f.id} is not a geography code"))
+    return out
 
 
 def retained_of(pieces: Any) -> int:
@@ -776,15 +846,23 @@ class StoredFragment:
     rows, views or exports. Once a result holds it, reading it is guarded
     like every other read of that result."""
 
-    __slots__ = ("id", "work_id", "partition", "columns", "segment", "_owner")
+    __slots__ = ("id", "work_id", "partition", "columns", "segment", "_owner", "_released_rows")
 
     def __init__(self, work_id: str, partition: str, columns: tuple, segment: Segment, *, id: Optional[str] = None) -> None:
         self.id = fragment_id(work_id) if id is None else id
         self.work_id = work_id
         self.partition = partition
         self.columns = columns
-        self.segment = segment
+        self.segment: Any = segment
         self._owner: Any = None
+        self._released_rows: Optional[int] = None
+
+    def _release(self) -> None:
+        """Let go of the rows (the result that holds this fragment was
+        closed and released); its row count stays, reading raises."""
+        if self.segment is not None:
+            self._released_rows = self.segment.n_rows
+            self.segment = None
 
     def _bind(self, owner: Any) -> "StoredFragment":
         """This fragment as held by ``owner``: itself when no result holds it
@@ -801,7 +879,8 @@ class StoredFragment:
 
     @property
     def n_rows(self) -> int:
-        return self.segment.n_rows
+        segment = self.segment
+        return segment.n_rows if segment is not None else (self._released_rows or 0)
 
     def page(self, start: int, stop: int) -> Page:
         with _reading_of(self._owner):
@@ -843,7 +922,9 @@ class StoredGeometry:
             if g is not None and g in features:
                 matched += 1
                 used[g] = features[g]
-        self._features = used
+        self._features: Optional[dict] = used
+        #: How many of the features given no row uses (they are dropped).
+        self.unused = len(features) - len(used)
         self.n_features = len(used)
         self.matched_rows = matched
         self.unmatched_rows = len(ids) - matched
@@ -853,13 +934,26 @@ class StoredGeometry:
         else:
             self.bounds = None
 
+    def _held(self) -> dict:
+        features = self._features
+        if features is None:
+            raise _closed_error()
+        return features
+
     def feature(self, geoid: str) -> Optional[Feature]:
-        return self._features.get(geoid)
+        return self._held().get(geoid)
 
     def features(self) -> Iterator[Feature]:
-        return iter(tuple(self._features.values()))
+        return iter(tuple(self._held().values()))
+
+    def _release(self) -> None:
+        """Let go of the features (their result was closed and released);
+        the counts and bounds stay, reading a feature raises."""
+        self._features = None
+        self._index = None
 
     def rows(self, geoid: str) -> tuple:
+        self._held()
         if self._index is None:
             index: dict = {}
             for i, g in enumerate(self._set._geoids()):
@@ -945,6 +1039,20 @@ class StoredSet:
 
     def __repr__(self) -> str:
         return f"ResultSet({self.target.product}, {self.target.level.name}, rows={self.n_rows}, state={self.state})"
+
+    def _release(self) -> None:
+        """Let go of the rows, the fragments' rows and the features (the
+        result that holds the set was closed and released): the counts
+        stay, so the set still says what it held; reading raises through
+        the result."""
+        n = self._rows.n_rows
+        self._rows = _Rows(())
+        self._rows.n_rows = n
+        for f in self.fragments:
+            f._release()
+        self._geoid_cache = None
+        if self.geometry is not None:
+            self.geometry._release()
 
     def _read(self) -> Any:
         """Guard one read: the owning result cannot release its storage
@@ -1508,6 +1616,13 @@ class StoredResult(Leasable):
         if self._closed and not self._released and self._readers == 0 and self._leases == 0:
             self._released = True
             holders, self._holders = self._holders, []
+            # Nothing reads or leases the rows any more: let go of them, so
+            # that a closed result kept by the caller holds no memory and
+            # ``retained_bytes`` (0) is true. Rows shared with a retry stay
+            # alive through the retry's own pieces.
+            self._segment_index = None
+            for s in self.sets:
+                s._release()
             return holders
         return []
 
@@ -1675,10 +1790,13 @@ class StoredResult(Leasable):
 
     # -- saving --------------------------------------------------------------
 
-    def save(self, folder: Any, *, overwrite: bool = False) -> Any:
+    def save(self, folder: Any, *, overwrite: bool = False, app_files: Any = None) -> Any:
+        """Save the result (:func:`cendat.engine.archive.save_result`);
+        ``app_files`` are a front end's own files, never interpreted and
+        never searched for a key."""
         from .archive import save_result
 
-        return save_result(self, folder, overwrite=overwrite)
+        return save_result(self, folder, overwrite=overwrite, app_files=app_files)
 
     def estimate_archive_bytes(self) -> int:
         from .archive import estimate_archive_bytes

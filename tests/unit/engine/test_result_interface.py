@@ -261,3 +261,103 @@ def test_a_type_checker_accepts_the_interfaces_on_values_typed_by_them(tmp_path)
     code, out = mypy(tmp_path, ASSIGN)
     assert code == 1 and 'Property "policy" defined in "Result" is read-only' in out, out
     assert 'Property "retained_bytes" defined in "Result" is read-only' in out, out
+
+
+#: Each concrete class assigned to the interface it implements. A protocol
+#: that declares a plain attribute where the class has a read-only property
+#: (or a nested type the class does not give) fails here, where a value
+#: already typed by the protocol would not.
+CONCRETE = '''
+from typing import Iterator, Optional
+
+from cendat.engine import Fragment, GeometrySet, Result, ResultSet, Run, TableView
+from cendat.engine.store import StoredFragment, StoredGeometry, StoredResult, StoredSet, StoredView
+
+
+def run_result(run: Run) -> Result:
+    finished: Result = run.result(timeout=1.0)  # typed: no cast
+    return finished
+
+
+def assign(r: StoredResult, s: StoredSet, v: StoredView, g: StoredGeometry, f: StoredFragment) -> None:
+    result: Result = r
+    rows: ResultSet = s
+    view: TableView = v
+    geometry: GeometrySet = g
+    fragment: Fragment = f
+    first: ResultSet = r[0]
+    each: Iterator[ResultSet] = iter(r)
+    stacked: TableView = r.view()
+    checked: Result = r.raise_for_incomplete()
+    held: Optional[GeometrySet] = s.geometry
+    print(result, rows, view, geometry, fragment, first, each, stacked, checked, held)
+'''
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mypy") is None, reason="mypy is not installed")
+def test_a_type_checker_accepts_each_concrete_class_as_its_interface(tmp_path):
+    code, out = mypy(tmp_path, CONCRETE)
+    assert code == 0, out
+
+
+@pytest.mark.parametrize("protocol", ["Result", "ResultSet", "TableView", "GeometrySet", "Fragment"])
+def test_every_value_an_interface_declares_is_read_only(protocol):
+    """A front end reads these; none is declared as a plain attribute it
+    could be expected to assign."""
+    import cendat.engine as engine
+
+    cls = getattr(engine, protocol)
+    for name in sorted(_declared_values(cls)):
+        prop = inspect.getattr_static(cls, name)
+        assert isinstance(prop, property) and prop.fset is None, f"{protocol}.{name}"
+
+
+def _every_kind(r):
+    """The result, a set, a view, the set's boundaries and a fragment."""
+    s = r[0]
+    return {"Result": r, "ResultSet": s, "TableView": r.view(),
+            "GeometrySet": s.geometry, "Fragment": s.fragments[0] if s.fragments else None}
+
+
+@pytest.mark.parametrize("state", ["open", "closed_kept_by_a_lease", "released"])
+def test_the_runtime_checks_hold_open_and_closed(state):
+    import cendat.engine as engine
+    from cendat.engine.store import StoredFragment
+    from cendat.engine.store import Segment, StoredSet
+
+    from .test_store import COLUMNS, TARGET, feature, make_set, rows
+
+    seg = Segment.from_rows(rows("10", 2), range(7), partition="p000001", work="w000009")
+    frag = StoredFragment("w000009", "p000001", COLUMNS, seg)
+    s = StoredSet(target=TARGET, columns=COLUMNS, segments=make_set().segments, fragments=(frag,),
+                  features={"0500000US10000": feature("0500000US10000", 1)})
+    r = result_of([s])
+    found = _every_kind(r)  # held by the caller from before the close
+    lease = None
+    if state == "closed_kept_by_a_lease":
+        lease = r.lease()
+        r.close()
+    elif state == "released":
+        r.close()
+    for name, value in found.items():
+        assert value is not None and isinstance(value, getattr(engine, name)), (state, name)
+    if lease is not None:
+        lease.release()
+
+
+NOT_ANY = '''
+from cendat.engine import Run
+
+
+def wrong(run: Run) -> None:
+    held: int = run.result()
+    print(held)
+'''
+
+
+@pytest.mark.skipif(importlib.util.find_spec("mypy") is None, reason="mypy is not installed")
+def test_a_runs_result_is_typed_as_a_result_not_any(tmp_path):
+    """Assigning ``Any`` to anything compiles; a typed result does not
+    compile where it is not one."""
+    code, out = mypy(tmp_path, NOT_ANY)
+    assert code == 1 and 'expression has type "Result", variable has type "int"' in out, out

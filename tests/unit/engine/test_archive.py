@@ -158,8 +158,9 @@ def test_a_failed_save_leaves_nothing_behind(engine, tmp_path, monkeypatch):
         raise OSError("disk full")
 
     monkeypatch.setattr(A, "_write_file", boom)
-    with pytest.raises(OSError):
+    with pytest.raises(QueryFileError) as info:  # the library's error, not a bare OSError
         result.save(tmp_path / "a")
+    assert info.value.codes == ("file.damaged",) and "OSError" in str(info.value)
     assert os.listdir(tmp_path) == []
 
 
@@ -175,10 +176,11 @@ def test_a_failed_swap_puts_the_old_archive_back(engine, tmp_path, monkeypatch):
             raise OSError("in use")
         return real(src, dst)
 
-    monkeypatch.setattr(A.os, "rename", flaky)
-    with pytest.raises(OSError):
+    monkeypatch.setattr(A, "_rename", flaky)
+    with pytest.raises(QueryFileError) as info:
         result.save(tmp_path / "a", overwrite=True)
-    monkeypatch.setattr(A.os, "rename", real)
+    assert info.value.codes == ("file.damaged",) and "back where it was" in str(info.value)
+    monkeypatch.setattr(A, "_rename", real)
     assert sorted(os.listdir(tmp_path)) == ["a"]
     assert archive_info(tmp_path / "a").n_rows == sum(s.n_rows for s in result.sets)
 
@@ -259,11 +261,17 @@ def test_retrying_a_loaded_result_recompiles_from_the_query_and_the_ledger(engin
     case = engine.cases[0]
     result = run(engine, case)
     result.save(tmp_path / "a")
-    # Tamper with a stored request: it is history and is never sent again.
-    with Edit(tmp_path / "a") as e:
+    # A stored request that does not ask for its set's columns disagrees
+    # with the folder itself, and is refused.
+    shutil.copytree(tmp_path / "a", tmp_path / "t")
+    with Edit(tmp_path / "t") as e:
         for w in e.ledger["work"]:
             if w["work"]["request"] and w["work"]["request"]["endpoint"] == "data":
                 w["work"]["request"]["get"] = ["TAMPERED"]
+    with pytest.raises(QueryFileError) as info:
+        load_result(tmp_path / "t")
+    assert info.value.codes == ("file.damaged",) and "asks for" in str(info.value)
+    # The requests are history: a retry re-makes its plan from the query.
     with load_result(tmp_path / "a") as loaded:
         before = len(engine.sent)
         child = engine.retry(loaded).result(timeout=10)
@@ -449,7 +457,7 @@ def test_text_and_integer_buffers_are_checked(engine, tmp_path):
     leaf = Partition(id="p000001", target=0, clauses=(0,), path=(("state", "10"),), codes=ALL)
     request = P.data_request(q.targets[0], leaf.path, ALL, ("B01001_001E", "NAME"))
     record = WorkRecord(work=Work(id="w000001", kind="data", partitions=("p000001",), request=request,
-                                  expects=Expectation(path=leaf.path, codes=ALL)),
+                                  expects=Expectation(columns=tuple(c.name for c in cols), path=leaf.path, codes=ALL)),
                         state="answered", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="ok", rows=300),), rows=300)
     coverage = ledger.build_coverage(intents_for(q), [leaf], [record], rows={"p000001": 300})
     from cendat.contracts import Resolution
@@ -557,7 +565,7 @@ def test_a_directory_where_a_data_file_should_be_is_damage(saved):
 def test_archive_info_reads_the_manifest_only(saved):
     os.remove(saved / "sets" / "0000.bin")
     info = archive_info(saved)
-    assert info.schema == 1 and info.path == str(saved) and info.bytes_on_disk > 0
+    assert info.schema == 2 and info.path == str(saved) and info.bytes_on_disk > 0
     assert info.created_at.utcoffset().total_seconds() == 0
 
 

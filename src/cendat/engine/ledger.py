@@ -99,6 +99,13 @@ NOT_RETRYABLE = _NOT_RETRYABLE
 # --------------------------------------------------------------------------
 
 
+def failure_status(attempts: Sequence) -> Optional[int]:
+    """The status a work item's failure records: that of the last attempt
+    that has one, or None. The one rule: the engine records a failure by
+    it, and the loader of a saved result checks a failure against it."""
+    return next((a.status for a in reversed(attempts) if a.status is not None), None)
+
+
 def _child_key(pid: str) -> tuple:
     return tuple(int(x) for x in pid[1:].split("."))
 

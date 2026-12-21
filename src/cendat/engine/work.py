@@ -24,6 +24,7 @@ from cendat.contracts import (
 from cendat.contracts.transport import request_params, request_path
 
 from . import credential as K
+from .ledger import failure_status
 
 
 class _Cancelled(Exception):
@@ -150,7 +151,7 @@ def _failure(ws: _WorkState, kind: str, reason: str, *, status: Optional[int] = 
         url = request_path(request)
         product = request.product
     if status is None:
-        status = next((a.status for a in reversed(ws.attempts) if a.status is not None), None)
+        status = failure_status(ws.attempts)
     record = FailureRecord(
         stage=_stage(w.kind),
         kind=kind,

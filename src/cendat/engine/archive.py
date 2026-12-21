@@ -48,19 +48,29 @@ An archive is a folder::
                          layout's lists)
     geometry/0000.jsonl  one file per set with boundaries: one feature per
                          line (identifier, bounds, GeoJSON text)
+    app/NAME             a front end's own files (at most
+                         :data:`MAX_APP_FILES`, :data:`MAX_APP_BYTES` in all;
+                         names by :func:`app_name_problem`), listed in the
+                         inventory and checked like every other file, never
+                         interpreted, and never searched for a key: the
+                         front end answers for what it puts there
 
 Nothing else belongs in an archive folder.
 
 **Versions.** The manifest's ``schema`` is the version of this whole format
 (manifest fields, file layout, buffer encodings); this module writes
-:data:`ARCHIVE_SCHEMA` (1). A reader given an archive whose schema is
+:data:`ARCHIVE_SCHEMA` (2: the ledger in its own file, each set's layout at
+the end of its data file, and the ``app`` folder). A reader given an
+archive whose schema is
 
 * **equal** to its own reads it as written;
 * **older** migrates the manifest one version at a time with the functions
   registered in :data:`ARCHIVE_MIGRATIONS` (``{version: function(manifest)
   -> manifest of version + 1}``), then reads it; an older schema with no
-  registered migration is refused with ``file.malformed``. Version 1 is the
-  first, so none is registered yet;
+  registered migration is refused with ``file.malformed``. Schema 1 was
+  written only by development versions (:data:`DEVELOPMENT_SCHEMAS`, in two
+  layouts that shared the number), never released: it is refused with a
+  message that says so, and no migration is registered;
 * **newer** refuses it with ``file.newer_schema``, reading nothing else.
 
 Any change to what is written, beyond a field written only when set that
@@ -72,13 +82,18 @@ so an unintended change of format shows up as a difference.
 
 **Writing** goes to a temporary sibling folder that is renamed into place
 when complete. A result the loader would refuse (over one of the limits
-below) is refused before anything is published. ``overwrite=True`` replaces
-an existing folder only if it is an archive beyond doubt (see
-:func:`is_archive_folder`: its manifest parses in full and its inventory is
-exactly the files present); otherwise it refuses and leaves everything in
-place. The old archive is renamed aside, the new one renamed into place,
-and the old one's own files are deleted one by one; anything else found in
-it leaves it in place as a leftover. A temporary or set-aside
+below, or a geography cell that is not a code) is refused before anything
+is published. ``overwrite=True`` replaces an existing folder only if it is
+an archive beyond doubt (see :func:`is_archive_folder`: its manifest
+parses in full and its inventory is exactly the files present, ``app/``
+included); otherwise it refuses and leaves everything in place. The new
+archive is written in full first; then the old one is renamed aside, the
+new one renamed into place, and only then are the old one's own files
+deleted one by one (anything else found in it leaves it in place as a
+leftover). If the new one cannot be put in place, the old one is renamed
+back; if that fails too it stays where it was set aside and the error
+names it: the set-aside folder is never deleted on a failure. A path that
+cannot name a folder (an embedded NUL character) is ``file.not_found``. A temporary or set-aside
 sibling left by an interrupted save is ignored by :func:`load_result` and
 reported by :func:`archive_info`, and by the "not found" error when the
 archive itself is missing.
@@ -110,6 +125,13 @@ saved query owes from the query and the saved resolution evidence
 ledger that is not that computation, a split without its evidence, an
 outcome that is not the one its work and rows give, intents that are not
 the query's, a set's state, failures or counts other than those derived,
+whatever the folder says twice or could compute disagreeing with itself (a
+column's occurrence, which is computed from the order of the columns; a
+fragment id held twice; a work record whose request and expectation do not
+ask for its set's columns, whose settling attempt counted other rows, or
+whose failure has another status than its attempt; a feature whose stored
+bounds are not its rings'; features the rows do not use; a geography cell
+that is not a code),
 columns other than the query's, a fragment that is not a chunk on record,
 and rows that do not fit their leaves (:func:`cendat.engine.ledger.result_problems`).
 What is derived is not trusted: a set's state and the result's
@@ -140,7 +162,7 @@ import threading
 from array import array
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
 from cendat.contracts import (
     ArchiveInfo,
@@ -161,7 +183,9 @@ from cendat.contracts.plan import read_policy
 from cendat.contracts.query import MAX_TARGETS, read_issue, read_part, read_query_part
 from cendat.contracts.result import MAX_GEOJSON_CHARS, read_column, read_failure
 
-from .ledger import result_problems
+from . import planner as P
+from .checks import lookup_columns
+from .ledger import failure_status, result_problems
 from .store import (
     DICT_MAX,
     INT32_NULL,
@@ -175,12 +199,16 @@ from .store import (
     StoredSet,
     TextColumn,
     encode_column,
+    geography_problems,
 )
 
-ARCHIVE_SCHEMA = 1
+ARCHIVE_SCHEMA = 2
 #: Migrations of older manifests: ``{version: function(manifest) ->
 #: manifest of version + 1}``.
 ARCHIVE_MIGRATIONS: dict = {}
+#: Schemas written only by development versions, never released: refused
+#: with a message that says so.
+DEVELOPMENT_SCHEMAS = frozenset({1})
 ARCHIVE_KIND = "cendat-result"
 MANIFEST = "manifest.json"
 LEDGER = "ledger.jsonl"
@@ -225,8 +253,19 @@ MAX_FEATURES = 10_000_000
 #: The distinct values of a dictionary column, as the store makes them.
 MAX_DICT_VALUES = DICT_MAX
 
-_FILE_RE = re.compile(r"(sets/[0-9]{4,6}\.bin|geometry/[0-9]{4,6}\.jsonl|ledger\.jsonl)")
-_ENTRY_RE = {"sets": re.compile(r"[0-9]{4,6}\.bin"), "geometry": re.compile(r"[0-9]{4,6}\.jsonl")}
+#: The folder of a front end's own files, and the grammar of their names:
+#: letters, digits, ``.``, ``_`` and ``-``, no leading dot, at most 64
+#: characters (see :func:`app_name_problem`).
+APP = "app"
+_APP_NAME = r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}"
+_APP_NAME_RE = re.compile(_APP_NAME)
+#: At most this many files in ``app/``, and this many bytes in all.
+MAX_APP_FILES = 16
+MAX_APP_BYTES = 1024 * 1024
+#: Names Windows reserves for devices, whatever follows a dot.
+_RESERVED = frozenset({"CON", "PRN", "AUX", "NUL", *(f"COM{k}" for k in range(1, 10)), *(f"LPT{k}" for k in range(1, 10))})
+_FILE_RE = re.compile(r"(sets/[0-9]{4,6}\.bin|geometry/[0-9]{4,6}\.jsonl|ledger\.jsonl|app/" + _APP_NAME + ")")
+_ENTRY_RE = {"sets": re.compile(r"[0-9]{4,6}\.bin"), "geometry": re.compile(r"[0-9]{4,6}\.jsonl"), APP: _APP_NAME_RE}
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _ITEMSIZE = {"B": 1, "H": 2, "I": 4, "Q": 8, "i": 4, "q": 8}
@@ -250,6 +289,13 @@ _LISTS = (("request", "get"), ("expects", "columns"))
 _SET_FIELDS = ("target", "columns", "state", "n_rows", "file", "segments", "ranges", "fragments", "fragment_rows", "geometry")
 _LAYOUT_FIELDS = ("segments", "partitions", "works", "ranges", "fragments")
 _CHUNK = 1 << 20
+
+# The file operations a save makes, looked up here when they are made, so a
+# test can make one fail (a seam: nothing else replaces them).
+_mkdir = os.mkdir
+_rename = os.rename
+_remove = os.remove
+_rmdir = os.rmdir
 
 # Opening without following links, relative to a folder's handle.
 _O_BINARY = getattr(os, "O_BINARY", 0)
@@ -289,7 +335,10 @@ def _parse_time(value: Any, where: str) -> datetime:
         raise _malformed(f"{where} is a time written as ISO 8601 text.", (where,), value) from None
     if parsed.utcoffset() is None:
         raise _malformed(f"{where} names its time zone.", (where,), value)
-    return parsed.astimezone(timezone.utc)
+    try:
+        return parsed.astimezone(timezone.utc)
+    except OverflowError:  # year 1 with a positive offset, say: before the first UTC time there is
+        raise _damaged(f"{where} is a time that cannot be expressed in UTC.", value) from None
 
 
 def _count(value: Any, where: str) -> int:
@@ -649,22 +698,95 @@ class _HashingFile:
         self.digest.update(data)
 
 
-def save_result(result: StoredResult, folder: Any, *, overwrite: bool = False, created_at: Optional[datetime] = None) -> ArchiveInfo:
+def save_result(result: StoredResult, folder: Any, *, overwrite: bool = False, created_at: Optional[datetime] = None,
+                app_files: Optional[Mapping] = None) -> ArchiveInfo:
     """Write ``result`` to ``folder`` (see the module docstring).
 
     ``created_at`` (a UTC time) is the time the manifest records, now by
     default; a fixed time makes the archive byte-stable for golden tests.
 
+    ``app_files`` (``{name: bytes}``) are a front end's own files, written
+    to the folder's ``app/`` and listed in the inventory with their lengths
+    and checksums like every other file; they are never read or
+    interpreted by the library, and **nothing in them is searched for a
+    key**: the caller is responsible for what it puts there. Names follow
+    :func:`app_name_problem`; at most :data:`MAX_APP_FILES` files and
+    :data:`MAX_APP_BYTES` bytes in all (``query.bad_value`` or
+    ``query.too_large`` otherwise, before anything is written). They are
+    read back with :func:`read_app_files`.
+
     An existing folder raises ``QueryFileError`` (``file.exists``) unless
     ``overwrite``; with ``overwrite`` it is replaced only if
     :func:`is_archive_folder` recognises it, and is otherwise refused with
     the same code and left untouched. A result past the loader's limits is
-    refused (``query.too_large``) and nothing is published."""
+    refused (``query.too_large``) and nothing is published.
+
+    **Replacing.** The new archive is written beside the old one; the old
+    one is then moved aside, the new one moved into place, and only then
+    are the old one's files deleted. If the new one cannot be put in place
+    the old one is moved back; if that fails too it is left where it was
+    moved to, and the error (``file.damaged``) names that folder (its whole
+    path is the error's ``aside`` attribute). At no
+    moment after this function returns or raises is the old result lost
+    without the new one in its place: the folder set aside is never
+    deleted on a failure. A failure to write is ``QueryFileError``
+    (``file.damaged``), never a bare ``OSError``."""
     if created_at is not None and (not isinstance(created_at, datetime) or created_at.utcoffset() is None
                                    or created_at.utcoffset().total_seconds() != 0):
         raise ValueError("created_at is a UTC datetime")
+    apps = _app_files_arg(app_files)
     with result._reading():  # a concurrent close cannot release the rows mid-way
-        return _save(result, folder, overwrite, created_at)
+        return _save(result, folder, overwrite, created_at, apps)
+
+
+def app_name_problem(name: Any) -> Optional[str]:
+    """Why ``name`` cannot name a front end's file in a saved result, or
+    None: letters, digits, ``.``, ``_`` and ``-`` (ASCII), no leading dot,
+    at most 64 characters, not ending in a dot, and not a name Windows
+    keeps for a device (``CON``, ``NUL``, ``COM1`` ... with any
+    extension)."""
+    if not isinstance(name, str) or _APP_NAME_RE.fullmatch(name) is None:
+        return "a name of letters, digits, '.', '_' and '-', not beginning with a dot, of at most 64 characters"
+    if name.endswith("."):
+        return "a name that does not end with a dot"
+    if name.split(".")[0].upper() in _RESERVED:
+        return "a name that is not one Windows keeps for a device"
+    return None
+
+
+def _app_files_arg(app_files: Any) -> dict:
+    """``app_files`` checked: ``{name: bytes}``, names unique ignoring case
+    (as Windows and macOS compare them)."""
+    if app_files is None:
+        return {}
+    if not isinstance(app_files, Mapping):
+        raise QueryError(Issue(code="query.bad_value", field="file", path=("app_files",), message="app_files is a mapping of names to bytes.",
+                               value=describe_value(type(app_files).__name__)))
+    out: dict = {}
+    folded: set = set()
+    total = 0
+    for name, data in app_files.items():
+        problem = app_name_problem(name)
+        if problem is not None:
+            raise QueryError(Issue(code="query.bad_value", field="file", path=("app_files",), message=f"A front end's file needs {problem}.",
+                                   value=describe_value(name)))
+        if name.lower() in folded:
+            raise QueryError(Issue(code="query.bad_value", field="file", path=("app_files",),
+                                   message="Two of the front end's files have names that differ only in case.", value=describe_value(name)))
+        folded.add(name.lower())
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise QueryError(Issue(code="query.bad_value", field="file", path=("app_files",), message="A front end's file is bytes.",
+                                   value=describe_value(type(data).__name__)))
+        data = bytes(data)
+        total += len(data)
+        out[name] = data
+        if len(out) > MAX_APP_FILES:
+            raise QueryError(Issue(code="query.too_large", field="file", path=("app_files",),
+                                   message=f"A saved result holds at most {MAX_APP_FILES} of a front end's files.", value=str(len(out))))
+    if total > MAX_APP_BYTES:
+        raise QueryError(Issue(code="query.too_large", field="file", path=("app_files",),
+                               message=f"A front end's files hold at most {MAX_APP_BYTES:,} bytes in all.", value=str(total)))
+    return out
 
 
 def _check_publishable(result: StoredResult) -> None:
@@ -677,10 +799,19 @@ def _check_publishable(result: StoredResult) -> None:
     n_files = sum((1 if _has_data(s) else 0) + (1 if s.geometry is not None else 0) for s in result.sets)
     if n_files > MAX_FILES:
         raise _too_large(f"This result needs more files than an archive holds ({MAX_FILES:,}).", n_files)
+    for i, s in enumerate(result.sets):
+        problem = _geography_problem(s)
+        if problem is not None:
+            raise QueryFileError(_issue("file.malformed", f"Set {i} cannot be saved, because it would not load: {clipped(problem)}."))
 
 
-def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Optional[datetime] = None) -> ArchiveInfo:
-    target = Path(os.fspath(folder)).absolute()
+def _write_error(what: str, exc: BaseException, path: Any) -> QueryFileError:
+    return QueryFileError(_issue("file.damaged", f"{what} ({type(exc).__name__}).", str(path)))
+
+
+def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Optional[datetime] = None,
+          app_files: Optional[dict] = None) -> ArchiveInfo:
+    target = _folder_path(folder)
     parent = target.parent
     if not parent.is_dir():
         raise QueryFileError(_issue("file.not_found", "The folder to save in does not exist.", str(parent)))
@@ -701,68 +832,120 @@ def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Option
     _check_publishable(result)
     token = secrets.token_hex(4)
     tmp = parent / f".{target.name}.tmp-{token}"
-    tmp.mkdir()
     try:
-        (tmp / "sets").mkdir()
-        (tmp / "geometry").mkdir()
-        with open(tmp / LEDGER, "wb") as handle:
-            sink = _LedgerFile(handle)
-            ledger = _ledger_records(result, sink)
-            handle.flush()
-            os.fsync(handle.fileno())
-        files = [{"path": LEDGER, "bytes": sink.size, "sha256": sink.digest.hexdigest()}]
-        sets = []
-        data_bytes = geometry_bytes = 0
-        for i, s in enumerate(result.sets):
-            counts = None
-            data_file = geometry_file = None
-            if _has_data(s):
-                data_file = f"sets/{i:04d}.bin"
-                with open(tmp / data_file, "wb") as handle:
-                    hashing = _HashingFile(handle)
-                    writer = _Writer(hashing)
-                    counts, _layout = _set_layout(s, writer)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                data_bytes += writer.pos
-                if data_bytes > MAX_DATA_BYTES:
-                    raise _too_large(f"This result's data files would pass {MAX_DATA_BYTES:,} bytes.", data_bytes)
-                files.append({"path": data_file, "bytes": writer.pos, "sha256": hashing.digest.hexdigest()})
-            if s.geometry is not None:
-                geometry_file = f"geometry/{i:04d}.jsonl"
-                lines = _feature_lines(s)
-                longest = max(map(len, lines), default=0)
-                if longest > MAX_GEOMETRY_LINE:
-                    raise _too_large(f"A feature of set {i} is longer than an archive holds ({MAX_GEOMETRY_LINE:,} bytes).", longest)
-                size, digest = _write_file(tmp / geometry_file, lines)
-                geometry_bytes += size
-                if geometry_bytes > MAX_GEOMETRY_BYTES:
-                    raise _too_large(f"This result's boundaries would pass {MAX_GEOMETRY_BYTES:,} bytes.", geometry_bytes)
-                files.append({"path": geometry_file, "bytes": size, "sha256": digest})
-            sets.append(_set_entry(i, s, counts, data_file, geometry_file))
-        manifest = _manifest(result, ledger, sets, files, created_at or datetime.now(timezone.utc))
-        text = _json(manifest)
-        if len(text) > MAX_MANIFEST_BYTES:
-            raise _too_large(f"This result's manifest would pass {MAX_MANIFEST_BYTES:,} bytes.", len(text))
-        _write_file(tmp / MANIFEST, [text])
+        _mkdir(tmp)
+    except OSError as exc:
+        raise _write_error("The folder to write the archive in could not be made", exc, tmp) from None
+    try:
+        try:
+            _write_archive(result, tmp, created_at, app_files or {})
+        except OSError as exc:
+            raise _write_error("The archive could not be written", exc, target) from None
         if exists:
-            old = parent / f".{target.name}.old-{token}"
-            os.rename(target, old)
-            try:
-                os.rename(tmp, target)
-            except OSError:
-                os.rename(old, target)
-                raise
-            _remove_archive(old, old_entries)
+            _replace(tmp, target, parent / f".{target.name}.old-{token}", old_entries)
         else:
             try:
-                os.rename(tmp, target)
+                _rename(tmp, target)
             except OSError:
                 raise QueryFileError(_issue("file.exists", "The archive folder appeared while saving; nothing was replaced.", str(target))) from None
     except BaseException:
         _remove_archive(tmp, None)
         raise
     return archive_info(target)
+
+
+def _replace(tmp: Path, target: Path, old: Path, old_entries: list) -> None:
+    """Put the new archive ``tmp`` in the place of the old one at
+    ``target``: the old one moved aside to ``old``, the new one moved in,
+    then the old one's files deleted. A failure leaves the old archive at
+    ``target`` (moved back) or, if it cannot be moved back, at ``old``,
+    which the error names; ``old`` is never deleted on a failure."""
+    try:
+        _rename(target, old)
+    except OSError as exc:
+        raise _write_error("The archive could not be replaced: the old one could not be moved aside, and is unchanged",
+                           exc, target) from None
+    try:
+        _rename(tmp, target)
+    except BaseException as exc:
+        try:
+            _rename(old, target)
+        except BaseException:
+            # A message keeps no long text a caller gave (the folder's name
+            # is one): it names the folder by what this save chose, beside
+            # the path the caller passed; the whole path is the error's
+            # ``aside``.
+            error = QueryFileError(_issue(
+                "file.damaged",
+                f"The archive could not be replaced ({type(exc).__name__}), and the old one could not be moved back: "
+                f"it is now beside where it was, in the folder named '.', the archive folder's name and "
+                f"{quoted(_aside_suffix(old))}. Nothing was deleted.",
+                old.name,
+            ))
+            error.aside = str(old)
+            raise error from None
+        if not isinstance(exc, OSError):
+            raise
+        raise _write_error("The archive could not be replaced: the new one could not be put in place; "
+                           "the old one is back where it was", exc, target) from None
+    _remove_archive(old, old_entries)  # what cannot be deleted stays, reported as a leftover
+
+
+def _aside_suffix(old: Path) -> str:
+    """The end of a set-aside folder's name that a save chose:
+    ``.old-`` and its token."""
+    return old.name[old.name.rindex(".old-"):]
+
+
+def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetime], app_files: dict) -> None:
+    """Write every file of the archive into the folder ``tmp``."""
+    _mkdir(tmp / "sets")
+    _mkdir(tmp / "geometry")
+    with open(tmp / LEDGER, "wb") as handle:
+        sink = _LedgerFile(handle)
+        ledger = _ledger_records(result, sink)
+        handle.flush()
+        os.fsync(handle.fileno())
+    files = [{"path": LEDGER, "bytes": sink.size, "sha256": sink.digest.hexdigest()}]
+    sets = []
+    data_bytes = geometry_bytes = 0
+    for i, s in enumerate(result.sets):
+        counts = None
+        data_file = geometry_file = None
+        if _has_data(s):
+            data_file = f"sets/{i:04d}.bin"
+            with open(tmp / data_file, "wb") as handle:
+                hashing = _HashingFile(handle)
+                writer = _Writer(hashing)
+                counts, _layout = _set_layout(s, writer)
+                handle.flush()
+                os.fsync(handle.fileno())
+            data_bytes += writer.pos
+            if data_bytes > MAX_DATA_BYTES:
+                raise _too_large(f"This result's data files would pass {MAX_DATA_BYTES:,} bytes.", data_bytes)
+            files.append({"path": data_file, "bytes": writer.pos, "sha256": hashing.digest.hexdigest()})
+        if s.geometry is not None:
+            geometry_file = f"geometry/{i:04d}.jsonl"
+            lines = _feature_lines(s)
+            longest = max(map(len, lines), default=0)
+            if longest > MAX_GEOMETRY_LINE:
+                raise _too_large(f"A feature of set {i} is longer than an archive holds ({MAX_GEOMETRY_LINE:,} bytes).", longest)
+            size, digest = _write_file(tmp / geometry_file, lines)
+            geometry_bytes += size
+            if geometry_bytes > MAX_GEOMETRY_BYTES:
+                raise _too_large(f"This result's boundaries would pass {MAX_GEOMETRY_BYTES:,} bytes.", geometry_bytes)
+            files.append({"path": geometry_file, "bytes": size, "sha256": digest})
+        sets.append(_set_entry(i, s, counts, data_file, geometry_file))
+    if app_files:
+        _mkdir(tmp / APP)
+        for name, data in app_files.items():
+            size, digest = _write_file(tmp / APP / name, [data])
+            files.append({"path": f"{APP}/{name}", "bytes": size, "sha256": digest})
+    manifest = _manifest(result, ledger, sets, files, created_at or datetime.now(timezone.utc))
+    text = _json(manifest)
+    if len(text) > MAX_MANIFEST_BYTES:
+        raise _too_large(f"This result's manifest would pass {MAX_MANIFEST_BYTES:,} bytes.", len(text))
+    _write_file(tmp / MANIFEST, [text])
 
 
 def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
@@ -773,9 +956,11 @@ def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
     plain file within the manifest limit) of this format's kind and schema
     that parses in full, as the loader reads it, and nothing that the
     archive format does not itself create: besides the manifest, only a
-    plain file ``ledger.jsonl`` and the folders ``sets`` and ``geometry``
-    (not links), holding only plain files named ``NNNN.bin`` and
-    ``NNNN.jsonl``, exactly the files its inventory lists. The other files
+    plain file ``ledger.jsonl`` and the folders ``sets``, ``geometry`` and
+    ``app`` (not links), holding only plain files named ``NNNN.bin``,
+    ``NNNN.jsonl`` and front-end names (:func:`app_name_problem`), exactly
+    the files its inventory lists: a file under ``app/`` it does not list
+    makes the folder not an archive, as any stray file does. The other files
     are not read and their checksums are not verified: an archive whose
     ledger or data files were damaged can still be replaced; one whose
     manifest cannot be read, or lists other files than those present,
@@ -840,13 +1025,13 @@ def _remove_archive(folder: Path, known: Optional[list]) -> None:
         target = folder / name
         try:
             if name in _ENTRY_RE:
-                os.rmdir(target)
+                _rmdir(target)
             elif stat.S_ISREG(os.lstat(target).st_mode):
-                os.remove(target)
+                _remove(target)
         except OSError:
             pass
     try:
-        os.rmdir(folder)
+        _rmdir(folder)
     except OSError:
         pass
 
@@ -872,8 +1057,21 @@ def _leftovers(folder: Path) -> tuple:
     return tuple(str(folder.parent / n) for n in names if pattern.fullmatch(n))
 
 
+def _folder_path(folder: Any) -> Path:
+    """``folder`` as an absolute path, or ``QueryFileError``
+    (``file.not_found``) when it cannot name a folder (the wrong type, an
+    embedded NUL character), as :func:`~cendat.contracts.load_query` does."""
+    try:
+        text = os.fsdecode(os.fspath(folder))
+    except (TypeError, ValueError, UnicodeError):
+        raise QueryFileError(_issue("file.not_found", "An archive's path is text or a path.", type(folder).__name__)) from None
+    if not text or "\0" in text:
+        raise QueryFileError(_issue("file.not_found", "This path cannot name a folder.", text))
+    return Path(text).absolute()
+
+
 def _check_folder(folder: Any) -> Path:
-    path = Path(os.fspath(folder)).absolute()
+    path = _folder_path(folder)
     try:
         info = os.lstat(path)
     except FileNotFoundError:
@@ -1033,6 +1231,10 @@ def _read_manifest(folder: _Folder) -> tuple:
         )
     while schema < ARCHIVE_SCHEMA:
         migrate = ARCHIVE_MIGRATIONS.get(schema)
+        if migrate is None and schema in DEVELOPMENT_SCHEMAS:
+            raise _malformed(f"This folder was saved by a development version of cendat (archive schema {schema}, never "
+                             "released), and this version cannot read it: run its query again to save it anew.",
+                             ("schema",), schema)
         if migrate is None:
             raise _malformed(f"The archive's schema {schema} is older than this version can read.", ("schema",), schema)
         document = migrate(document)
@@ -1050,16 +1252,21 @@ def _inventory(document: dict) -> dict:
     """The inventory, checked for shape and limits: ``{path: (bytes,
     sha256)}`` in listed order."""
     inventory = _list(document["files"], ("files",))
-    if len(inventory) > MAX_FILES + 1:
-        raise _too_large(f"An archive has at most {MAX_FILES:,} data files and its ledger.", len(inventory))
+    if len(inventory) > MAX_FILES + 1 + MAX_APP_FILES:
+        raise _too_large(f"An archive has at most {MAX_FILES:,} data files, its ledger and {MAX_APP_FILES} of a front end's files.",
+                         len(inventory))
     known: dict = {}
-    data_bytes = geometry_bytes = 0
+    data_bytes = geometry_bytes = app_bytes = 0
     n_files = 0
+    folded: set = set()
     for k, entry in enumerate(inventory):
         entry = _fields(entry, ("files", k), ("path", "bytes", "sha256"))
         name = entry["path"]
         if not isinstance(name, str) or _FILE_RE.fullmatch(name) is None:
-            raise _malformed("An archive file is named ledger.jsonl, sets/NNNN.bin or geometry/NNNN.jsonl.", ("files", k, "path"), name)
+            raise _malformed("An archive file is named ledger.jsonl, sets/NNNN.bin, geometry/NNNN.jsonl or app/NAME.",
+                             ("files", k, "path"), name)
+        if name.startswith(APP + "/") and app_name_problem(name[len(APP) + 1:]) is not None:
+            raise _malformed("A front end's file in an archive has a plain name.", ("files", k, "path"), name)
         size = _count(entry["bytes"], "files.bytes")
         digest = entry["sha256"]
         if not isinstance(digest, str) or _SHA_RE.fullmatch(digest) is None:
@@ -1069,6 +1276,14 @@ def _inventory(document: dict) -> dict:
         if name == LEDGER:
             if size > MAX_LEDGER_BYTES:
                 raise _too_large(f"An archive's ledger holds at most {MAX_LEDGER_BYTES:,} bytes.", size)
+        elif name.startswith(APP + "/"):
+            if name.lower() in folded:
+                raise _malformed("Two of a front end's files differ only in case.", ("files", k, "path"), name)
+            folded.add(name.lower())
+            app_bytes += size
+            if len(folded) > MAX_APP_FILES or app_bytes > MAX_APP_BYTES:
+                raise _too_large(f"An archive holds at most {MAX_APP_FILES} of a front end's files, "
+                                 f"{MAX_APP_BYTES:,} bytes in all.", name)
         else:
             n_files += 1
             if name.startswith("sets/"):
@@ -1095,6 +1310,18 @@ class _Plan:
                  "features")
 
 
+def _occurrence_problem(columns: tuple) -> Optional[str]:
+    """Why the columns' occurrences are not the ones their order gives (the
+    first of a name is 1, the next 2, ...), or None: an occurrence is
+    derived, never read."""
+    seen: dict = {}
+    for c in columns:
+        seen[c.name] = seen.get(c.name, 0) + 1
+        if c.occurrence != seen[c.name]:
+            return f"column {c.index} is occurrence {c.occurrence} of its name, but its place makes it {seen[c.name]}"
+    return None
+
+
 def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
     sets_doc = _list(document["sets"], ("sets",))
     if len(sets_doc) != n_targets:
@@ -1113,6 +1340,8 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
             raise _damaged("A set's columns are numbered in order.")
         if p.columns is not None and len({(c.name, c.occurrence) for c in p.columns}) != len(p.columns):
             raise _damaged("A set names a column and occurrence twice.")
+        if p.columns is not None and _occurrence_problem(p.columns):
+            raise _damaged(f"Set {i}: {clipped(_occurrence_problem(p.columns))}.")
         p.state = entry["state"]
         if p.state not in ("data", "empty", "partial", "unresolved"):
             raise _malformed("A set's state is data, empty, partial or unresolved.", ("sets", i, "state"), p.state)
@@ -1155,7 +1384,7 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
         raise _too_large(f"An archive holds at most {MAX_ROWS:,} rows.", rows)
     if features > MAX_FEATURES:
         raise _too_large(f"An archive holds at most {MAX_FEATURES:,} features.", features)
-    unused = [n for n in known if n not in referenced]
+    unused = [n for n in known if n not in referenced and not n.startswith(APP + "/")]
     if unused:
         raise _damaged("The inventory lists a file no set uses.", unused[0])
     if _count(document["n_rows"], "n_rows") != sum(p.n_rows for p in plans):
@@ -1486,6 +1715,8 @@ def _load_data(files: ArchiveFiles, folder: "_Folder", i: int, p: Any, known: di
         )
         if [c.index for c in fcols] != list(range(len(fcols))):
             raise _damaged("A fragment's columns are numbered in order.")
+        if _occurrence_problem(fcols):
+            raise _damaged(f"A fragment of set {i}: {clipped(_occurrence_problem(fcols))}.")
         fid, work, partition = fd["id"], fd["work"], fd["partition"]
         if (
             not isinstance(fid, str) or FRAGMENT_ID_RE.fullmatch(fid) is None
@@ -1529,6 +1760,9 @@ def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
             feature = Feature(geoid=obj["geoid"], geojson=obj["geojson"], bounds=tuple(bounds))
         except (QueryError, ValueError, TypeError):
             raise _damaged(f"Feature {k:d} of {name} is not a usable boundary.", name) from None
+        # The bounds are computed from the rings; the stored ones must agree.
+        if tuple(float(b) for b in bounds) != feature.bounds:
+            raise _damaged(f"Feature {k:d} of {name} has bounds other than its rings give.", feature.geoid)
         if feature.geoid in features:
             raise _damaged(f"Feature {k:d} of {name} repeats an identifier.", feature.geoid)
         features[feature.geoid] = feature
@@ -1777,6 +2011,91 @@ def _read_ledger(folder: "_Folder", m: _Manifest) -> None:
     m.notices = tuple(parts["notice"])
 
 
+def _geography_problem(rows_set: StoredSet) -> Optional[str]:
+    """The first of :func:`cendat.engine.store.geography_problems` for one
+    set, or None."""
+    problems = geography_problems([rows_set])
+    return problems[0][1] if problems else None
+
+
+def _attempt_status(record: WorkRecord) -> Optional[int]:
+    """The status of the attempt a work record's failure describes, by the
+    engine's one rule (:func:`cendat.engine.ledger.failure_status`)."""
+    return failure_status(record.attempts)
+
+
+def _work_problem(record: WorkRecord, target: Any, names: Optional[tuple], joined: set, excluding: bool) -> Optional[str]:
+    """Why a work record disagrees with itself or with its set, or None.
+
+    * a data or confirmation request asks for the set's columns: unchunked,
+      its ``get`` is the set's columns without the geography
+      (:func:`cendat.engine.planner.get_names`) and its expectation the
+      set's columns, in order; a chunk (a request a join depends on) asks
+      for some of them and expects exactly what it asks for, then the
+      geography (:func:`cendat.engine.planner.geography_names`); a group
+      asks for no names and expects the set's columns;
+    * a lookup expects the columns its request makes the reply hold
+      (:func:`cendat.engine.checks.lookup_columns`);
+    * a join expects the set's columns;
+    * the attempt that settled the work (its last, when it was answered or
+      found nothing) counted the rows the work did (or more, where the
+      partition carves rows out for others);
+    * its failure's status is the status of the attempt it describes."""
+    w = record.work
+    if record.failure is not None and record.failure.status != _attempt_status(record):
+        return f"the failure of {w.id} has status {record.failure.status}, but its attempt had {_attempt_status(record)}"
+    last = record.attempts[-1] if record.attempts else None
+    if (record.state in ("answered", "empty", "expanded") and record.rows is not None and last is not None
+            and last.outcome in ("ok", "empty") and last.rows is not None
+            and (last.rows < record.rows if excluding else last.rows != record.rows)):
+        return f"{w.id} counted {record.rows} row(s), but the attempt that settled it counted {last.rows}"
+    req = w.request
+    expected = tuple(w.expects.columns)
+    if w.kind == "lookup" and req is not None:
+        if expected != lookup_columns(req):
+            return f"{w.id} expects other columns than its lookup asks for"
+        return None
+    if names is None:
+        return None
+    if w.kind == "join":
+        return None if expected == names else f"{w.id} expects other columns than its set's"
+    if w.kind not in ("data", "confirm") or req is None or req.endpoint != "data":
+        return None
+    if req.group is not None:
+        return None if not req.get and expected == names else f"{w.id} asks for a group but not the set's columns"
+    get = tuple(req.get)
+    if expected == names:
+        return None if get == P.get_names(target, names) else f"{w.id} asks for other columns than its set's, in its order"
+    own = set(P.get_names(target, names))
+    if (w.id in joined and len(set(get)) == len(get) and all(n in own for n in get)
+            and expected == get + P.geography_names(target)):
+        return None
+    return f"{w.id} asks for or expects other columns than its set's"
+
+
+def _ledger_problem(coverage: Any, query: Any, plans: list, failures: tuple) -> Optional[str]:
+    """The first work record (or top-level failure) that disagrees with
+    itself or its set (:func:`_work_problem`), or None."""
+    by_id = {pc.id: pc.partition for pc in coverage.partitions}
+    joined = {d for r in coverage.work if r.work.kind == "join" for d in r.work.depends_on}
+    records = {r.work.id: r for r in coverage.work}
+    for record in coverage.work:
+        parts = [by_id[pid] for pid in record.work.partitions if pid in by_id]
+        if not parts or not 0 <= parts[0].target < len(plans):
+            continue
+        i = parts[0].target
+        columns = plans[i].columns
+        names = None if columns is None else tuple(c.name for c in columns)
+        problem = _work_problem(record, query.targets[i], names, joined, any(p.excluding for p in parts))
+        if problem is not None:
+            return problem
+    for f in failures:
+        record = records.get(f.work_id) if f.work_id is not None else None
+        if record is not None and f.status != _attempt_status(record):
+            return f"the failure of {f.work_id} has status {f.status}, but its attempt had {_attempt_status(record)}"
+    return None
+
+
 def _failure_key(record: Any) -> tuple:
     return (record.kind, record.work_id)
 
@@ -1795,11 +2114,35 @@ def _derived_problems(result: StoredResult, plans: list) -> Optional[str]:
     return problems[0][1] if problems else None
 
 
+def _stored_problem(result: StoredResult, plans: list) -> Optional[str]:
+    """What the folder says of its stored rows, fragments and features that
+    they do not agree with: every feature the folder holds is one some row
+    uses (so it retains as many as it declares); every geography cell is a
+    code; every fragment id appears once."""
+    ids: set = set()
+    for i, (s, p) in enumerate(zip(result.sets, plans)):
+        if s.geometry is not None and s.geometry.unused:
+            return (f"set {i} declares {p.features} feature(s), but its rows use {s.geometry.n_features}: "
+                    f"{s.geometry.unused} belong to no row")
+        problem = _geography_problem(s)
+        if problem is not None:
+            return f"set {i}: {problem}"
+        for f in s.fragments:
+            if f.id in ids:
+                return f"fragment {f.id} appears twice"
+            ids.add(f.id)
+    return None
+
+
 def _load(folder: _Folder, mapped: bool) -> StoredResult:
     document, _size = _read_manifest(folder)
     m = _parse_manifest(document)
     _read_ledger(folder, m)
     query, coverage, known, plans = m.query, m.coverage, m.known, m.plans
+    problem = _ledger_problem(coverage, query, plans, m.failures)
+    if problem is not None:
+        raise _damaged(f"The archive's ledger does not agree with itself: {clipped(problem)}.")
+    _read_app(folder, known)  # checked like every file of the inventory; not kept
 
     # The ids the index names, as the ledger holds them (one string each).
     leaves = {pc.id: pc.id for pc in coverage.partitions if pc.is_leaf}
@@ -1843,7 +2186,7 @@ def _load(folder: _Folder, mapped: bool) -> StoredResult:
             holders=(files,),
             resolution=m.resolution,
         )
-        problem = _derived_problems(result, plans)
+        problem = _derived_problems(result, plans) or _stored_problem(result, plans)
         if problem is not None:
             result.close()
             raise _damaged(f"The archive is not what its query and evidence give: {clipped(problem)}.")
@@ -1858,6 +2201,46 @@ def _load(folder: _Folder, mapped: bool) -> StoredResult:
 # --------------------------------------------------------------------------
 # What an archive says about itself
 # --------------------------------------------------------------------------
+
+
+def _read_app(folder: _Folder, known: dict) -> dict:
+    """``{name: bytes}`` of the front end's files the inventory lists, each
+    opened once and checked for its length and checksum through that
+    handle."""
+    out = {}
+    for name, (size, digest) in known.items():
+        if not name.startswith(APP + "/"):
+            continue
+        fd, info = folder.open(name)
+        try:
+            if info.st_size != size:
+                raise _damaged("A front end's file has another length than the manifest says.", name)
+            data = bytes(_read_fd(fd, size, name))
+        finally:
+            os.close(fd)
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise _damaged("A front end's file's checksum does not match the manifest.", name)
+        out[name[len(APP) + 1:]] = data
+    return out
+
+
+def read_app_files(folder: Any) -> dict:
+    """The front end's own files of a saved result (written by
+    ``save_result(..., app_files=...)``), ``{name: bytes}`` in the order
+    they were given, each checked against the inventory's length and
+    checksum. The library never interprets them and **searches nothing in
+    them for a key**: the front end is responsible for what it puts there.
+    Errors are the loader's (:func:`load_result`): ``file.not_found``,
+    ``file.damaged``, and the manifest's own codes."""
+    path = _check_folder(folder)
+    try:
+        with _Folder(path) as handle:
+            document, _size = _read_manifest(handle)
+            return _read_app(handle, _inventory(document))
+    except QueryFileError as exc:
+        raise _as_archive_error(exc) from None
+    except OSError as exc:
+        raise _damaged("The archive could not be read.", type(exc).__name__) from exc
 
 
 def archive_info(folder: Any) -> ArchiveInfo:
@@ -1915,5 +2298,6 @@ def archive_info(folder: Any) -> ArchiveInfo:
         missing_files=tuple(missing),
         resized_files=tuple(resized),
         unlisted_files=tuple(unlisted),
+        app_files=tuple((name[len(APP) + 1:], size) for name, (size, _digest) in known.items() if name.startswith(APP + "/")),
     )
 

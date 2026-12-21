@@ -67,6 +67,7 @@ from cendat.contracts import (
     PhaseChanged,
     Plan,
     PlanReady,
+    Result,
     RunFinished,
     RunStarted,
     RunState,
@@ -241,7 +242,7 @@ class Run:
                 raise _bad_state(f"Run {core.run_id} ended {shown_text(core.state.name)} before it had a plan.")
             return core.plan
 
-    def result(self, timeout: Optional[float] = None) -> Any:
+    def result(self, timeout: Optional[float] = None) -> Result:
         """The result, once the run has ended; ``TimeoutError`` when
         ``timeout`` passes first. Does not wait for the callback to receive
         ``RunFinished``.

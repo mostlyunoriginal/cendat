@@ -377,10 +377,11 @@ def geojson_problem(text: Any) -> Optional[str]:
 
 
 def boundary_bounds(rings: list) -> tuple:
-    """``(min x, min y, max x, max y)`` of the rings of a boundary."""
+    """``(min x, min y, max x, max y)`` of the rings of a boundary, as
+    floats: the one way a feature's bounds are computed."""
     xs = [p[0] for ring in rings for p in ring]
     ys = [p[1] for ring in rings for p in ring]
-    return (min(xs), min(ys), max(xs), max(ys))
+    return (float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys)))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -388,19 +389,34 @@ class Feature:
     """One boundary: its identifier, its geometry as GeoJSON text (EPSG:4326,
     longitude then latitude) and its bounds. The geometry follows the one
     rule for a boundary (:func:`boundary_rings`): anything else raises
-    ``ValueError``."""
+    ``ValueError``.
+
+    **The bounds are computed from the rings** (:func:`boundary_bounds`, the
+    one function the reply checks and the saved-result loader use too).
+    ``bounds`` may be left out; a value given is checked for its shape (four
+    finite numbers, min <= max) and the computed bounds are kept. The
+    loader refuses a saved feature whose stored bounds differ from its
+    rings'."""
 
     geoid: str
     geojson: str
-    bounds: tuple
+    bounds: Optional[tuple] = None
 
     def __post_init__(self) -> None:
         _require(is_utf8_text(self.geoid) and self.geoid != "", "Feature.geoid is non-empty text")
         _require(is_utf8_text(self.geojson) and self.geojson != "", "Feature.geojson is non-empty text")
         _require(len(self.geojson) <= MAX_GEOJSON_CHARS, f"Feature.geojson is at most {MAX_GEOJSON_CHARS:,} characters")
-        problem = geojson_problem(self.geojson)
-        _require(problem is None, f"Feature.geojson is a boundary: {problem}")
-        object.__setattr__(self, "bounds", _bounds(self.bounds, "Feature.bounds"))
+        rings = parse_boundary(self.geojson)
+        if isinstance(rings, str):
+            # :func:`geojson_problem` is the judge of a boundary and gives
+            # the reason (the text is parsed a second time only when it is
+            # refused).
+            problem = geojson_problem(self.geojson)
+            _require(problem is None, f"Feature.geojson is a boundary: {problem}")
+        given = None if self.bounds is None else _bounds(self.bounds, "Feature.bounds")
+        computed = boundary_bounds(rings) if not isinstance(rings, str) else given
+        _require(computed is not None, "Feature.bounds cannot be computed from the geometry")
+        object.__setattr__(self, "bounds", computed)
 
     def geometry(self) -> Any:
         """A fresh, parsed copy of the geometry object."""
@@ -577,6 +593,9 @@ class ArchiveInfo:
     missing_files: tuple = ()
     resized_files: tuple = ()
     unlisted_files: tuple = ()
+    #: A front end's own files in the folder's ``app/``, as the inventory
+    #: lists them: ``(name, bytes)`` pairs.
+    app_files: tuple = ()
 
     def __post_init__(self) -> None:
         from .query import Query
@@ -596,6 +615,12 @@ class ArchiveInfo:
             paths = tuple(getattr(self, name)) if isinstance(getattr(self, name), list) else getattr(self, name)
             _require(isinstance(paths, tuple) and all(isinstance(x, str) for x in paths), f"ArchiveInfo.{name} holds paths")
             object.__setattr__(self, name, paths)
+        apps = tuple(tuple(p) for p in self.app_files) if isinstance(self.app_files, (list, tuple)) else self.app_files
+        _require(
+            isinstance(apps, tuple) and all(len(p) == 2 and isinstance(p[0], str) and _is_int(p[1]) and p[1] >= 0 for p in apps),
+            "ArchiveInfo.app_files holds (name, bytes) pairs",
+        )
+        object.__setattr__(self, "app_files", apps)
         _require(
             self.inventory_matches == (not (self.missing_files or self.resized_files or self.unlisted_files)),
             "ArchiveInfo.inventory_matches is true exactly when no file is missing, resized or unlisted",
@@ -706,11 +731,23 @@ def read_failure(r: Any, value: Any, path: tuple) -> Any:
 class GeometrySet(Protocol):
     """The boundaries of one result set, indexed by row identifier."""
 
-    crs: str
-    n_features: int
-    matched_rows: int
-    unmatched_rows: int
-    bounds: Optional[tuple]
+    @property
+    def crs(self) -> str: ...
+
+    @property
+    def n_features(self) -> int: ...
+
+    @property
+    def matched_rows(self) -> int: ...
+
+    @property
+    def unmatched_rows(self) -> int: ...
+
+    @property
+    def bounds(self) -> Optional[tuple]:
+        """``(min x, min y, max x, max y)`` of the features some row uses (the
+        union of their bounds), or None when there are none."""
+        ...
 
     def feature(self, geoid: str) -> Optional[Feature]: ...
 
@@ -730,11 +767,20 @@ class Fragment(Protocol):
     ``id`` is stable across saving and loading; a join names the kept
     fragments it combines by these ids."""
 
-    id: str
-    work_id: str
-    partition: str
-    columns: tuple
-    n_rows: int
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def work_id(self) -> str: ...
+
+    @property
+    def partition(self) -> str: ...
+
+    @property
+    def columns(self) -> tuple: ...
+
+    @property
+    def n_rows(self) -> int: ...
 
     def page(self, start: int, stop: int) -> Page: ...
 
@@ -752,16 +798,28 @@ class TableView(ViewExports, Protocol):
     ``desc``, then the union of the sets' columns in first-seen order.
     """
 
-    columns: tuple
-    n_rows: int
-    #: The result sets the view stacks, by index in the result, in order.
-    set_indices: tuple
-    #: The state of each stacked set (``data``, ``empty``, ``partial`` or
-    #: ``unresolved``), in the order of :attr:`set_indices`.
-    set_states: tuple
-    #: The stacked sets whose schema was never learned: they contribute no
-    #: rows (a set with a schema and no rows is not listed).
-    unlearned_sets: tuple
+    @property
+    def columns(self) -> tuple: ...
+
+    @property
+    def n_rows(self) -> int: ...
+
+    @property
+    def set_indices(self) -> tuple:
+        """The result sets the view stacks, by index in the result, in order."""
+        ...
+
+    @property
+    def set_states(self) -> tuple:
+        """The state of each stacked set (``data``, ``empty``, ``partial`` or
+        ``unresolved``), in the order of :attr:`set_indices`."""
+        ...
+
+    @property
+    def unlearned_sets(self) -> tuple:
+        """The stacked sets whose schema was never learned: they contribute no
+        rows (a set with a schema and no rows is not listed)."""
+        ...
 
     def page(self, start: int, stop: int, *, columns: Optional[Sequence] = None, typed: bool = False) -> Page: ...
 
@@ -789,16 +847,30 @@ class TableView(ViewExports, Protocol):
 class ResultSet(Protocol):
     """The rows answering one target."""
 
-    target: "Target"
-    columns: Optional[tuple]
-    n_rows: int
-    fragments: tuple
-    state: str
-    geometry: Optional[GeometrySet]
-    #: False only when the set's columns were never learned (``columns`` is
-    #: None and reading raises); a learned schema with no rows is True with
-    #: ``n_rows == 0``.
-    schema_learned: bool
+    @property
+    def target(self) -> "Target": ...
+
+    @property
+    def columns(self) -> Optional[tuple]: ...
+
+    @property
+    def n_rows(self) -> int: ...
+
+    @property
+    def fragments(self) -> tuple: ...
+
+    @property
+    def state(self) -> str: ...
+
+    @property
+    def geometry(self) -> Optional[GeometrySet]: ...
+
+    @property
+    def schema_learned(self) -> bool:
+        """False only when the set's columns were never learned (``columns`` is
+        None and reading raises); a learned schema with no rows is True with
+        ``n_rows == 0``."""
+        ...
 
     def geoid(self, row: int) -> Optional[str]: ...
 
@@ -822,24 +894,56 @@ class Result(ResultExports, Protocol):
     An ``isinstance`` check against it asks for every one of them. What
     else an engine's result offers is the engine's own."""
 
-    run_id: str
-    parent_run_id: Optional[str]
-    query: "Query"
-    plan_digest: Optional[str]
-    catalog_generation: int
-    started_at: datetime
-    finished_at: datetime
-    sets: tuple
-    coverage: "Coverage"
-    #: What made the result: a retry by a different planner policy or
-    #: capability map is refused.
-    policy_version: int
-    capability_version: int
-    complete: bool
-    data_complete: bool
-    failures: tuple
-    notices: tuple
-    column_names: tuple
+    @property
+    def run_id(self) -> str: ...
+
+    @property
+    def parent_run_id(self) -> Optional[str]: ...
+
+    @property
+    def query(self) -> "Query": ...
+
+    @property
+    def plan_digest(self) -> Optional[str]: ...
+
+    @property
+    def catalog_generation(self) -> int: ...
+
+    @property
+    def started_at(self) -> datetime: ...
+
+    @property
+    def finished_at(self) -> datetime: ...
+
+    @property
+    def sets(self) -> tuple: ...
+
+    @property
+    def coverage(self) -> "Coverage": ...
+
+    @property
+    def policy_version(self) -> int:
+        """What made the result: a retry by a different planner policy or
+        capability map is refused."""
+        ...
+
+    @property
+    def capability_version(self) -> int: ...
+
+    @property
+    def complete(self) -> bool: ...
+
+    @property
+    def data_complete(self) -> bool: ...
+
+    @property
+    def failures(self) -> tuple: ...
+
+    @property
+    def notices(self) -> tuple: ...
+
+    @property
+    def column_names(self) -> tuple: ...
 
     @property
     def policy(self) -> "PlanPolicy":
@@ -876,8 +980,29 @@ class Result(ResultExports, Protocol):
 
     def view(self, sets: Optional[Sequence[int]] = None) -> TableView: ...
 
-    def save(self, folder: Any, *, overwrite: bool = False) -> ArchiveInfo: ...
+    def save(self, folder: Any, *, overwrite: bool = False, app_files: Optional[Mapping] = None) -> ArchiveInfo:
+        """Save the result to ``folder``; ``app_files`` (``{name: bytes}``)
+        are a front end's own files, kept in the folder's ``app/``, never
+        interpreted and never searched for a key by the library."""
+        ...
 
     def estimate_archive_bytes(self) -> int: ...
 
     def close(self) -> None: ...
+
+
+def _annotate_values(*protocols: type) -> None:
+    """List every value a protocol declares as a read-only property in its
+    annotations too, with the property's return type: earlier versions
+    declared these values as annotated attributes, and code that reads a
+    protocol's annotations (as some introspection does) still finds them.
+    A type checker reads the properties."""
+    for protocol in protocols:
+        annotations = dict(protocol.__dict__.get("__annotations__", {}))
+        for name, value in vars(protocol).items():
+            if isinstance(value, property) and value.fget is not None and name not in annotations:
+                annotations[name] = value.fget.__annotations__.get("return", Any)
+        protocol.__annotations__ = annotations
+
+
+_annotate_values(GeometrySet, Fragment, TableView, ResultSet, Result)

@@ -62,6 +62,8 @@ from .store import (
     StoredResult,
     StoredSet,
     effective_columns,
+    geography_problems,
+    open_segment_problems,
     retained_of,
 )
 from .replies import reply_bytes
@@ -732,18 +734,32 @@ class _Execution:
         disagree ends unresolved with an ``exception`` failure naming the
         check and its rows are not published; the result so rebuilt is
         checked again, whole, and a second disagreement is an internal
-        error. ``safe``: every measure is read as text, without checking
-        its cells (for a second attempt after the first failed).
+        error. Every segment the result's pieces and fragments use must be
+        sealed (:func:`cendat.engine.store.open_segment_problems`): one that
+        is not is an internal error, so the result follows the rule for a
+        result that cannot be assembled. ``safe``: every measure is read as
+        text, without checking its cells (for a second attempt after the
+        first failed).
 
         A result with every obligation met is ``COMPLETED`` even if a cancel
         arrived: nothing was left to cancel."""
         result = self._build(started_at, finished_at, digest, {}, safe)
         try:
+            # Published storage is sealed storage, on every path that comes
+            # here (normal, measures as text, the empty placeholder, a
+            # cancelled run, a retry that shares its parent's pieces).
+            unsealed = open_segment_problems(result.sets)
+            if unsealed:
+                self._log_mismatch("rows in a segment that was never sealed", unsealed)
+                raise _Internal("the run's result holds a segment that was never sealed")
             mismatch = L.ledger_problems(result)
             if mismatch:
                 self._log_mismatch("a ledger that is not what its query owes", mismatch)
                 raise _Internal("the run's ledger is not what its query owes")
-            problems = L.rows_problems(result)
+            # A geography cell that is not a code (a blank one, say) is set
+            # aside with its leaf, like rows that disagree with the ledger:
+            # what is published can always be saved and loaded again.
+            problems = L.rows_problems(result) + tuple(geography_problems(result.sets))
             if problems:
                 leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
                 broken: dict = {}
@@ -754,7 +770,8 @@ class _Execution:
                 self._log_mismatch("rows that disagree with its ledger", [m for _, m in problems])
                 result.close()
                 result = self._build(started_at, finished_at, digest, broken, safe)
-                again = L.result_problems(result)
+                again = (L.result_problems(result) + tuple((None, m) for m in open_segment_problems(result.sets))
+                         + tuple(geography_problems(result.sets)))
                 if again:
                     self._log_mismatch("a rebuilt result that still disagrees with its ledger", [m for _, m in again])
                     raise _Internal("the run's rebuilt result still disagrees with its ledger")
