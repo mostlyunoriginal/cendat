@@ -416,3 +416,63 @@ def test_a_credential_like_an_identifier_cannot_be_made():
     with pytest.raises(CredentialError):
         Credential("1400000us44001000100")
     assert len(TEST_KEY) >= 32
+
+
+# --------------------------------------------------------------------------
+# A code in a reply is a code
+# --------------------------------------------------------------------------
+
+COUNTY_HEADER = ("B01001_001E", "B01001_002E", "NAME", "GEO_ID", "state", "county")
+NOT_CODES = ("   ", " ", "\t", " 001", "\n001", "0" * 21, "00\x001", "001\n", "-01", "é01", "0/1")
+
+
+def _county_expectation(county=ALL, layout=True):
+    return C.ReplyExpectation(columns=COUNTY_HEADER, level="county", parents=("state",),
+                              asked=(("state", ("10",)), ("county", county)), sumlev="050",
+                              layout=C.IdentifierLayout("0500000US", ("state", "county")) if layout else None)
+
+
+@pytest.mark.parametrize("code", NOT_CODES)
+def test_a_data_reply_whose_code_is_not_a_code_is_malformed_even_with_a_matching_identifier(code):
+    good = ("1", "2", "C1", "0500000US10001", "10", "001")
+    for layout in (True, False):
+        out = C.check_table(COUNTY_HEADER, [good, ("4", "5", "X", "0500000US10" + code, "10", code)], _county_expectation(layout=layout))
+        assert isinstance(out, C.ReplyProblem) and out.kind == "malformed_reply", (code, layout)
+        parent = C.check_table(COUNTY_HEADER, [("4", "5", "X", "0500000US" + code + "001", code, "001")],
+                               C.ReplyExpectation(columns=COUNTY_HEADER, level="county", parents=("state",)))
+        assert isinstance(parent, C.ReplyProblem) and parent.kind == "malformed_reply", code
+    assert isinstance(C.check_table(COUNTY_HEADER, [good, ("4", "5", "X", "0500000US10 01", "10", " 01".strip() + " ")],
+                                    _county_expectation(layout=False)), C.Checked)  # a trailing space is in the grammar
+
+
+@pytest.mark.parametrize("code", NOT_CODES)
+def test_a_lookup_reply_whose_code_is_not_a_code_is_malformed(code):
+    wildcard = lookup_request("county", (("state", ALL),))
+    header = ("NAME", "state", "county")
+    out = C.check_lookup(header, [("a", "10", "001"), ("b", "10", code)], wildcard)
+    assert isinstance(out, C.ReplyProblem) and out.kind == "malformed_reply", code
+    out = C.check_lookup(header, [("a", code, "001")], wildcard)
+    assert isinstance(out, C.ReplyProblem) and out.kind == "malformed_reply", code
+
+
+def test_a_lookup_with_explicit_codes_in_its_for_accepts_only_those_codes():
+    states = Request(endpoint="data", product=ACS, get=("NAME",), for_=("state", ("10",)), in_=())
+    out = C.check_lookup(("NAME", "state"), [("Rhode Island", "44")], states)
+    assert isinstance(out, C.ReplyProblem) and out.kind == "malformed_reply" and "state" in out.reason
+    assert C.check_lookup(("NAME", "state"), [("Delaware", "10")], states) == ("10",)
+    assert C.check_lookup(("NAME", "state"), [], states) == ()
+    counties = Request(endpoint="data", product=ACS, get=("NAME",), for_=("county", ("001", "003")), in_=(("state", ("44",)),))
+    header = ("NAME", "state", "county")
+    assert C.check_lookup(header, [("a", "44", "001"), ("b", "44", "003")], counties) == ("001", "003")
+    assert C.check_lookup(header, [("a", "44", "001"), ("b", "44", "005")], counties).kind == "malformed_reply"
+
+
+def test_a_wildcard_reply_whose_code_is_blank_never_completes_a_run(make):
+    """The reply comes every time it is asked for (a malformed reply is sent again)."""
+    case = county_case({"10": ["001", "003"]})
+    blank = Rows(COUNTY_HEADER, (("1", "2", "C1", "0500000US10001", "10", "001"), ("2", "3", "C3", "0500000US10003", "10", "003"),
+                                 ("4", "5", "X", "0500000US10   ", "10", "   ")))
+    case.on("data", *[blank] * 8)
+    result = make(case).start(case.query).result(timeout=30)
+    assert not result.complete
+    assert {f["kind"] for f in result.failures} == {"malformed_reply"}

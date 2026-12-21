@@ -21,7 +21,15 @@ a test transport turn the same bytes into the same reply.
   or null; the API's error object when it is a mapping with an ``error``
   member (the data API's, and TIGERweb's, which comes with HTTP 200); a
   document when it is any other mapping; anything else is ``other``;
-* anything else, text that is not UTF-8 included: ``other``.
+* anything else is ``other``: text that is not UTF-8, JSON that does not
+  parse, and JSON a reply cannot hold: a number that is not finite
+  (``NaN``, ``Infinity``, ``1e400``) or has more digits than the
+  interpreter converts, nesting deeper than :data:`MAX_REPLY_DEPTH`, or a
+  text (a cell, a column name, a mapping key, any string) that is not
+  Unicode text (a lone surrogate written as ``\\ud800``).
+
+A body that is ``other`` where a table or a document was expected is a
+``malformed_reply`` (:func:`~cendat.contracts.transport.classify`).
 
 **The invalid-key answer** (:func:`is_invalid_key`): a redirect whose
 ``Location`` names the API's missing-key or invalid-key page, a response
@@ -37,6 +45,7 @@ from __future__ import annotations
 import json
 import math
 import re
+from collections.abc import Mapping
 from typing import Any, Iterable, Optional
 
 from cendat.contracts import FailureInfo, Reply, ReplyTable
@@ -44,7 +53,7 @@ from cendat.contracts.transport import SendFacts, classify
 
 from .credential import reply_echoes
 
-__all__ = ["KEY_ERROR_HEADER", "body_kind", "decode_reply", "header_value", "is_invalid_key", "reply_bytes"]
+__all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "body_kind", "decode_reply", "header_value", "is_invalid_key", "reply_bytes"]
 
 #: The header the API sets on its answer to a missing or invalid key.
 KEY_ERROR_HEADER = "x-datawebapi-keyerror"
@@ -54,27 +63,58 @@ _KEY_TITLE = re.compile(r"<title>\s*(missing|invalid)\s+key\s*</title>", re.IGNO
 _TITLE_WINDOW = 4096
 
 
+def _header_text(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("latin-1")
+    return str(value)
+
+
 def _headers(headers: Any) -> tuple:
+    """``headers`` read once into a tuple of ``(name, value)`` text pairs
+    (bytes read as Latin-1). None is no headers; a mapping gives its items;
+    any other iterable is read item by item, and an item that is not a pair
+    is skipped. Anything that is not iterable, and text or bytes (a header
+    block is not pairs), raises ``TypeError``: a programming error."""
     if headers is None:
         return ()
-    items = headers.items() if hasattr(headers, "items") else headers
+    if isinstance(headers, (str, bytes, bytearray)):
+        raise TypeError("headers are a mapping or (name, value) pairs, not text")
+    if isinstance(headers, Mapping) or callable(getattr(headers, "items", None)):
+        items = headers.items()
+    else:
+        items = headers
+    try:
+        iterator = iter(items)
+    except TypeError:
+        raise TypeError("headers are a mapping or (name, value) pairs") from None
     out = []
-    for item in items:
+    for item in iterator:
+        if isinstance(item, (str, bytes, bytearray)):
+            continue
         try:
             name, value = item
         except (TypeError, ValueError):
             continue
-        out.append((str(name), str(value)))
+        out.append((_header_text(name), _header_text(value)))
     return tuple(out)
 
 
 def header_value(headers: Any, name: str) -> Optional[str]:
-    """The value of the header ``name`` (any letter case), or None."""
+    """The value of the header ``name`` (any letter case), or None.
+    ``headers`` as :func:`decode_reply` takes them."""
     wanted = name.lower()
-    for key, value in _headers(headers):
+    for key, value in headers if _is_pairs(headers) else _headers(headers):
         if key.lower() == wanted:
             return value
     return None
+
+
+def _is_pairs(headers: Any) -> bool:
+    """Whether ``headers`` is already what :func:`_headers` makes."""
+    return isinstance(headers, tuple) and all(
+        isinstance(p, tuple) and len(p) == 2 and isinstance(p[0], str) and isinstance(p[1], str) for p in headers)
 
 
 def _text(body: bytes) -> Optional[str]:
@@ -99,11 +139,52 @@ def _is_table(value: Any) -> bool:
     return True
 
 
+#: The deepest nesting a reply's JSON may have: what a
+#: :class:`~cendat.contracts.Reply` document can hold
+#: (:func:`cendat.contracts._json.freeze_json`).
+MAX_REPLY_DEPTH = 200
+_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _finite(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("a JSON number in a reply is finite")
+    return number
+
+
+def _constant(name: str) -> Any:
+    raise ValueError("NaN and Infinity are not JSON")
+
+
+def _holdable(value: Any) -> bool:
+    """Whether parsed JSON is something a reply can hold: nested at most
+    :data:`MAX_REPLY_DEPTH` deep, and every text (mapping keys included)
+    Unicode text. Read without recursion."""
+    stack = [(value, 0)]
+    while stack:
+        item, depth = stack.pop()
+        if depth > MAX_REPLY_DEPTH:
+            return False
+        if isinstance(item, str):
+            if _SURROGATE.search(item) is not None:
+                return False
+        elif isinstance(item, list):
+            stack.extend((v, depth + 1) for v in item)
+        elif isinstance(item, dict):
+            for k, v in item.items():
+                if _SURROGATE.search(k) is not None:
+                    return False
+                stack.append((v, depth + 1))
+    return True
+
+
 def body_kind(body: bytes) -> tuple:
     """``(kind, parsed)``: what a body is found to be (see the module
     docstring) and its parsed JSON (None unless it parsed). ``kind`` is
     None for no body, else one of
-    :data:`~cendat.contracts.transport.BODY_KINDS`."""
+    :data:`~cendat.contracts.transport.BODY_KINDS`. Never raises for any
+    bytes."""
     if not body:
         return None, None
     text = _text(body)
@@ -117,9 +198,14 @@ def body_kind(body: bytes) -> tuple:
     if head[:5].lower() == "error":
         return "error_text", None
     try:
-        parsed = json.loads(text)
+        # ValueError: not JSON, a number that is not finite, or an integer
+        # longer than the interpreter converts; RecursionError: nesting
+        # deeper than the parser goes.
+        parsed = json.loads(text, parse_float=_finite, parse_constant=_constant)
     except (ValueError, RecursionError):
         return "other", None
+    if not _holdable(parsed):
+        return "other", parsed
     if isinstance(parsed, list):
         return ("table" if _is_table(parsed) else "other"), parsed
     if isinstance(parsed, dict):
@@ -129,14 +215,18 @@ def body_kind(body: bytes) -> tuple:
 
 def is_invalid_key(status: Optional[int], headers: Any, body: bytes) -> bool:
     """Whether a response is the API's answer to a missing or invalid key
-    (see the module docstring)."""
+    (see the module docstring). ``headers`` as :func:`decode_reply` takes
+    them."""
+    if not _is_pairs(headers):
+        headers = _headers(headers)
     if header_value(headers, KEY_ERROR_HEADER) is not None:
         return True
     if status is not None and 300 <= status < 400:
         location = (header_value(headers, "location") or "").lower()
         if any(page in location for page in _KEY_PAGES):
             return True
-    text = _text(body[:_TITLE_WINDOW]) if body else None
+    # Read tolerantly: the window's edge may cut a character in two.
+    text = body[:_TITLE_WINDOW].decode("utf-8", "replace") if body else None
     return bool(text) and text.lstrip().startswith("<") and _KEY_TITLE.search(text) is not None
 
 
@@ -191,10 +281,27 @@ def decode_reply(
     :class:`~cendat.contracts.transport.SendFacts` names them).
     ``expects`` is ``"table"`` or ``"document"``; ``credentials`` every
     credential to look for; ``url_bytes`` and ``batched`` describe the
-    request, for recognizing a URL that was too long. Never raises for any
-    status, headers or body."""
+    request, for recognizing a URL that was too long.
+
+    **Never raises for what a server sends**: any status number, any
+    headers and any body bytes give a :class:`~cendat.contracts.Reply`,
+    and a body that cannot be used is a reported problem
+    (``malformed_reply``, or what else applies; see :func:`body_kind`).
+    The headers are read once, first, into a tuple of text pairs, so a
+    one-shot iterator is read as a list is (an item that is not a pair is
+    skipped).
+
+    **Programming errors raise at once**, before anything else is read:
+    ``TypeError`` for headers that are not iterable (or are text or bytes),
+    a body that is not bytes, or a status that is not a whole number (or
+    None with ``error`` set); ``ValueError`` for an ``expects``, ``error``
+    or ``url_bytes`` that :class:`~cendat.contracts.transport.SendFacts`
+    refuses."""
+    pairs = _headers(headers)
     if not isinstance(body, (bytes, bytearray)):
         raise TypeError("body is bytes")
+    if error is None and (not isinstance(status, int) or isinstance(status, bool)):
+        raise TypeError("status is the HTTP status, a whole number, unless error is set")
     body = bytes(body)
     seconds = float(seconds) if isinstance(seconds, (int, float)) and math.isfinite(seconds) and seconds >= 0 else 0.0
     keys = tuple(credentials or ())
@@ -205,16 +312,16 @@ def decode_reply(
     kind, parsed = body_kind(body)
     if status == 204:
         kind = None
-    echoed = bool(keys) and reply_echoes(keys, body=body, parsed=parsed, headers=_headers(headers))
+    echoed = bool(keys) and reply_echoes(keys, body=body, parsed=parsed, headers=pairs)
     facts = SendFacts(
         status=status,
         body=kind,
         expects=expects,
-        invalid_key=is_invalid_key(status, headers, body),
+        invalid_key=is_invalid_key(status, pairs, body),
         echoed_key=echoed,
         url_bytes=url_bytes,
         batched=batched,
-        retry_after=_retry_after(headers),
+        retry_after=_retry_after(pairs),
     )
     verdict = classify(facts)
     common = {"bytes": len(body), "seconds": seconds}

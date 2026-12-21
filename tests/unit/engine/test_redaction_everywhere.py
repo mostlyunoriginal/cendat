@@ -449,3 +449,201 @@ def test_retry_after_a_refused_key_in_a_new_engine_sends_once_more(tmp_path):
         loaded.close()
     finally:
         fresh.close()
+
+
+# --------------------------------------------------------------------------
+# One recogniser: every form the echo check finds is redacted
+# --------------------------------------------------------------------------
+
+
+def _json_unescape(text):
+    import re as _re
+
+    simple = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    return _re.sub(r'\\(?:u([0-9A-Fa-f]{4})|(["\\/bfnrt]))',
+                   lambda m: chr(int(m.group(1), 16)) if m.group(1) else simple[m.group(2)], text)
+
+
+def _decodings(text, depth=6):
+    """``text`` and everything reached from it by undoing percent-encoding,
+    HTML references or JSON escapes, one at a time, up to ``depth`` times:
+    the test's own decoders, independent of the module's."""
+    import html as _html
+    import urllib.parse as _parse
+
+    seen = {text}
+    frontier = [text]
+    for _ in range(depth):
+        nxt = []
+        for t in frontier:
+            for undo in (_parse.unquote, _html.unescape, _json_unescape):
+                try:
+                    new = undo(t)
+                except ValueError:
+                    continue
+                if new not in seen:
+                    seen.add(new)
+                    nxt.append(new)
+        frontier = nxt
+    return seen
+
+
+def _all_texts(value, depth=0):
+    """Every text in a published value: dataclass fields, sequences,
+    mappings (keys included), and the text of anything else."""
+    if isinstance(value, str):
+        yield value
+    elif depth > 200 or value is None or isinstance(value, (bool, int, float)):
+        return
+    elif dataclasses.is_dataclass(value) and not isinstance(value, type):
+        for f in dataclasses.fields(value):
+            yield from _all_texts(getattr(value, f.name), depth + 1)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            yield from _all_texts(item, depth + 1)
+    elif hasattr(value, "items"):
+        for k, v in value.items():
+            yield from _all_texts(k, depth + 1)
+            yield from _all_texts(v, depth + 1)
+
+
+def recoverable(value, key) -> bool:
+    """Whether the key can be read back from anything in ``value`` by
+    undoing encodings, as a reader of the published text could."""
+    k = key.lower()
+    return any(k in d.lower() for t in _all_texts(value) for d in _decodings(t))
+
+
+def _echo_representations():
+    """The representations the echo tests use: fixed forms of TEST_KEY,
+    then generated ones (a mixed layer under up to two whole layers, with
+    hostile neighbours), each ``(key, text)``."""
+    from .test_echo_alternatives import representations
+
+    pct = lambda t: "".join(f"%{ord(ch):02X}" for ch in t)  # noqa: E731
+    dec = lambda t: "".join(f"&#{ord(ch)};" for ch in t)  # noqa: E731
+    hx = lambda t: "".join(f"&#x{ord(ch):x};" for ch in t)  # noqa: E731
+    js = lambda t: "".join(f"\\u{ord(ch):04x}" for ch in t)  # noqa: E731
+    k = TEST_KEY
+    fixed = [k, k.upper(), pct(k), pct(pct(k)), dec(k), hx(k), js(js(k)), dec(pct(k)), pct(hx(k)), js(pct(dec(k))),
+             "100%" + k[:4] + dec(k[4:]), "%" + k[:6] + pct(k[6:])]
+    out = [(TEST_KEY, f) for f in fixed]
+    out += [(key, text) for key, text, _ in representations(seed=20261221, cases=60)]
+    return out
+
+
+def _places(key_text):
+    """The key's representation in an issue, a notice, a failure record
+    inside a coverage's work record, a plan warning and an event."""
+    from cendat.contracts import Notice, PlanReady, RetryScheduled
+
+    issue = Issue(code="engine.internal", message=f"Something said {key_text} here.")
+    base = dict(run_id="r-" + "0" * 16, seq=1, at=0.0)
+    failure = FailureRecord(stage="data", kind="malformed_reply", reason=f"bad {key_text}", url="https://api.census.gov/data/x",
+                            params=(("get", f"NAME,{key_text}"),), work_id="w000001")
+    work = c.WorkRecord(work=_plain_work(), state="failed", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="fatal"),),
+                        failure=failure)
+    return {
+        "issue": issue,
+        "notice": Notice(**base, issue=issue),
+        "failure-in-coverage": work,
+        "plan-warning": PlanReady(**base, intents=1, work=1, requests_exact=1, requests_estimated=1, warnings=(issue,)),
+        "event": RetryScheduled(**base, work_id="w000001", attempt=1, delay=1.0, reason=f"server_error {key_text}"),
+    }
+
+
+def test_every_representation_the_echo_check_finds_is_redacted_in_every_place():
+    leaks, seen = [], 0
+    for key, text in _echo_representations():
+        r = redactor(key)
+        for place, record in _places(text).items():
+            if not recoverable(record, key):
+                continue  # this checker cannot read the key back even unredacted
+            seen += 1
+            out = redact_record(record, r.redact)
+            if recoverable(out, key) or r.occurs_in(repr(out)):
+                leaks.append((place, text[:60]))
+    assert seen >= 200, seen
+    assert not leaks, leaks[:5]
+
+
+def test_a_text_holding_a_key_found_only_after_decoding_is_withheld_whole():
+    r = redactor()
+    dec = "".join(f"&#{ord(ch)};" for ch in TEST_KEY)
+    twice = "".join(f"%25{ord(ch):02X}" for ch in TEST_KEY)
+    assert r.redact(f"plain {TEST_KEY} kept") == "plain [redacted] kept"
+    assert r.redact(f"single {dec} layer") == "single [redacted] layer"
+    out = r.redact(f"twice {twice} encoded")
+    assert out == K.WITHHELD and not recoverable(out, TEST_KEY)
+
+
+def test_a_plan_warning_holding_an_encoded_key_is_redacted():
+    from cendat.engine.run import redacted_plan
+
+    from .helpers import simple_plan
+
+    twice = "".join(f"%25{ord(ch):02X}" for ch in TEST_KEY)
+    plan = dataclasses.replace(simple_plan(), warnings=(Issue(code="geometry.unsupported", message=f"No boundaries for {twice}."),))
+    out = redacted_plan(plan, redactor().redact)
+    assert not recoverable(out.warnings, TEST_KEY) and out.warnings[0].code == "geometry.unsupported"
+
+
+def test_a_callback_exception_holding_an_encoded_key_is_logged_without_it(caplog):
+    import logging
+
+    r = redactor()
+    for text in (TEST_KEY, "".join(f"&#{ord(ch)};" for ch in TEST_KEY), "".join(f"%25{ord(ch):02X}" for ch in TEST_KEY),
+                 "100%" + TEST_KEY[:4] + "".join(f"&#{ord(ch)};" for ch in TEST_KEY[4:])):
+        caplog.clear()
+
+        def callback(event, text=text):
+            raise RuntimeError(f"the callback saw {text}")
+
+        d = EventDispatcher("r-" + "0" * 16, callback, redact=r.redact)
+        try:
+            from cendat.contracts import RunFinished
+
+            with caplog.at_level(logging.ERROR):
+                d.emit(RunFinished(run_id="r-" + "0" * 16, seq=1, at=0.0, state=RunState.COMPLETED, complete=True))
+                assert d.join(10)
+        finally:
+            d.close()
+            d.join(10)
+        logged = [rec.getMessage() for rec in caplog.records]
+        assert logged and not recoverable(logged, TEST_KEY), text[:40]
+
+
+def test_a_value_nested_deeper_than_the_limit_is_withheld_not_passed_through():
+    r = redactor()
+    for text in (TEST_KEY, "".join(f"%25{ord(ch):02X}" for ch in TEST_KEY), "harmless"):
+        value = [text]
+        for _ in range(70):
+            value = [value]
+        out = redact_record(value, r.redact)
+        assert not recoverable(out, TEST_KEY)
+        depth, inner = 0, out
+        while isinstance(inner, list):
+            inner, depth = inner[0], depth + 1
+        assert inner in (K.WITHHELD, "harmless") and depth <= 70
+    deep = {"a": None}
+    node = deep
+    for _ in range(70):
+        node["a"] = {"a": None}
+        node = node["a"]
+    node["a"] = f"x {TEST_KEY}"
+    assert not recoverable(redact_record(deep, r.redact), TEST_KEY)
+
+
+def test_bytes_and_bytearray_values_are_redacted_like_text_and_keep_their_type():
+    r = redactor()
+    twice = "".join(f"%25{ord(ch):02X}" for ch in TEST_KEY)
+    for kind in (bytes, bytearray):
+        plain = kind(f"x {TEST_KEY} y".encode())
+        out = redact_record({"a": [plain]}, r.redact)["a"][0]
+        assert type(out) is kind and out == kind(b"x [redacted] y")
+        withheld = redact_record((kind(twice.encode()), kind(b"\xff" + TEST_KEY.encode())), r.redact)
+        assert [type(x) for x in withheld] == [kind, kind]
+        assert not recoverable([x.decode("utf-8", "replace") for x in withheld], TEST_KEY)
+        clean = kind(b"nothing \xff secret")
+        assert redact_record(clean, r.redact) is clean
+    assert "pass" in redact_record.__doc__ and "through" in redact_record.__doc__

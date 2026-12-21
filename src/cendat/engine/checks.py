@@ -9,7 +9,8 @@ and the reason; a reply that fails a check is not used.
   (``malformed_reply``); the expected columns and no others, as a set of
   exact names, a repeated name holding equal values in every row, and the
   level's own column and each parent's column present
-  (``schema_mismatch``); no null or empty geography code
+  (``schema_mismatch``); every geography code a code by the library's
+  grammar (:func:`cendat.contracts.is_code`), never null, empty or blank
   (``malformed_reply``); every returned code asked for, at the target and at
   each explicit parent, compared exactly (``schema_mismatch``); and where the
   level has a summary level, each ``GEO_ID`` begins with it, and where an
@@ -23,8 +24,10 @@ and the reason; a reply that fails a check is not used.
   against the request that asked for them: exactly the columns the request
   asks for (each name of its ``get``, such as ``NAME``, one column for each
   parent it names, and the level's own column), none missing and no
-  other; every parent code one the request asked for; no null or empty
-  code; each row's whole key (every parent's code, then the level's) once,
+  other; every code, of each parent and of the level, a code by the
+  library's grammar (never null, empty or blank) and, where the request
+  names explicit codes (in its ``in`` or its ``for``), one of them; each
+  row's whole key (every parent's code, then the level's) once,
   so a code may repeat only under different parents, as under a wildcard
   parent. It returns the distinct codes, sorted. A header with no rows is
   checked the same way. Any failure is ``malformed_reply``.
@@ -46,8 +49,8 @@ and the reason; a reply that fails a check is not used.
 :class:`ReplyProblem` (a reason, for a feature).
 
 **Which problems are re-sent.** A reply that is not a well-formed table
-(``malformed_reply``: a bad shape, a null or empty geography code, any
-malformed lookup) follows the same rule as a timeout or a 5xx: the work item
+(``malformed_reply``: a bad shape, a geography code that is not a code,
+any malformed lookup) follows the same rule as a timeout or a 5xx: the work item
 sends again within its one retry budget, and fails only when the budget is
 spent. A reply that is well formed but wrong (``schema_mismatch``,
 ``level_mismatch``) is final at once: asking again will not change what the
@@ -62,7 +65,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
-from cendat.contracts import ALL, Feature, Request
+from cendat.contracts import ALL, Feature, Request, is_code
 from cendat.contracts.result import BOUNDARY_TYPES, MIN_RING_POSITIONS, boundary_bounds, parse_boundary
 
 __all__ = [
@@ -191,6 +194,18 @@ def _repeats_agree(header: tuple, rows: tuple) -> Optional[ReplyProblem]:
     return None
 
 
+def _code_problem(code: Any, what: str) -> Optional[ReplyProblem]:
+    """A ``malformed_reply`` for a geography code that is null, empty, or
+    not a code by the library's grammar
+    (:func:`cendat.contracts.is_code`: a letter or digit, then up to 19
+    letters, digits, ``-``, ``_``, ``.`` or spaces); None for a code."""
+    if code is None or code == "":
+        return ReplyProblem("malformed_reply", f"{what} is null or empty.")
+    if not is_code(code):
+        return ReplyProblem("malformed_reply", f"{what} is not a geography code.")
+    return None
+
+
 def check_table(header: Any, rows: Any, expected: ReplyExpectation) -> Any:
     """A data or confirmation reply checked against ``expected``: a
     :class:`Checked` with its rows, or the first :class:`ReplyProblem` (see
@@ -221,8 +236,9 @@ def check_table(header: Any, rows: Any, expected: ReplyExpectation) -> Any:
     for name in geography:
         k = position[name]
         for r in rows:
-            if r[k] is None or r[k] == "":
-                return ReplyProblem("malformed_reply", f"A {name} code is null or empty.")
+            problem = _code_problem(r[k], f"A {name} code")
+            if problem is not None:
+                return problem
     for name, codes in expected.asked:
         if codes is ALL or name not in position:
             continue
@@ -287,18 +303,18 @@ def check_lookup(header: Any, rows: Any, request: Request) -> Any:
     problem = _repeats_agree(header, rows)
     if problem is not None:
         return ReplyProblem("malformed_reply", problem.reason)
-    for name, codes in request.in_:
+    for name, codes in tuple(request.in_) + (request.for_,):
         q = header.index(name)
         allowed = None if codes is ALL else set(codes)
         for r in rows:
             if r[q] is None or r[q] == "":
                 return ReplyProblem("malformed_reply", f"The lookup's reply holds a null or empty {name} code.")
+            if not is_code(r[q]):
+                return ReplyProblem("malformed_reply", f"The lookup's reply holds a {name} code that is not a geography code.")
             if allowed is not None and r[q] not in allowed:
                 return ReplyProblem("malformed_reply", f"The lookup's reply holds a {name} code that was not asked for.")
     k = header.index(level)
     codes = [r[k] for r in rows]
-    if any(c is None or c == "" for c in codes):
-        return ReplyProblem("malformed_reply", f"The lookup's reply holds a null or empty {level} code.")
     # A row is named by its whole key, every parent and then the level: a
     # code may repeat under different parents (a wildcard parent), never
     # under the same ones.

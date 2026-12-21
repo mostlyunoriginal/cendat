@@ -22,7 +22,20 @@ anything nested in them): every text field, at any depth, mapping keys
 included.
 
 :func:`reply_echoes` is the one check of a reply for a key (see its
-docstring for exactly what it finds, and what it does not).
+docstring for exactly what it finds, and what it does not). Redaction and
+:meth:`Credential.occurs_in` use the same recognition: a text is redacted
+exactly when the check would find a key in it. A key written plainly or
+in one layer of encoding is cut out (``[redacted]``); a text in which a key
+is found only after decoding is replaced whole (:data:`WITHHELD`).
+
+**What this module keeps of a key.** Per live :class:`Credential`, one
+entry in a private registry: the key, the key in lower case and the
+compiled pattern that finds it in one layer of encoding. The entry is
+dropped when the credential object is collected (it is held by weak
+reference), and nothing else here keeps the key or anything built from
+it: the pattern is compiled outside the regular-expression module's
+cache, recognition keeps nothing between calls, and a :class:`Redactor`
+holds credential objects only while they are held.
 
 **What is not covered.** The checks and the redaction look for the keys
 held *when* a reply arrives or a record is published or stored. A key set
@@ -60,35 +73,63 @@ REDACTED = "[redacted]"
 
 
 class _Secret:
-    """What a credential holds, kept outside the credential object itself."""
+    """What a credential holds, kept outside the credential object itself:
+    the key, the key in lower case, and the pattern that finds it written in
+    a single layer of encoding (:func:`_matcher`)."""
 
-    __slots__ = ("key", "pattern")
+    __slots__ = ("key", "lower", "pattern")
 
     def __init__(self, key: str) -> None:
         self.key = key
-        self.pattern = _pattern(key)
+        self.lower = key.lower()
+        self.pattern = _matcher(key)
 
 
 # The values live here, keyed by the credential object, so that nothing
-# reachable from the object (slots, state, reduction) carries them.
+# reachable from the object (slots, state, reduction) carries them. The
+# entry, and with it the key and its pattern, goes when the credential
+# object is collected; nothing else in this module keeps either (the
+# pattern is compiled outside the regular-expression module's cache, see
+# :func:`_compile_private`).
 _SECRETS: "weakref.WeakKeyDictionary[Credential, _Secret]" = weakref.WeakKeyDictionary()
 _SECRETS_LOCK = threading.Lock()
 
 
-def _pattern(key: str) -> "re.Pattern[str]":
-    """A pattern matching ``key`` in any letter case, each character written
-    plainly, percent-encoded (either hex case) or as a JSON ``\\u00XX``
-    escape, in any mix. Its cost is linear in the text searched (at most the
-    key's length of steps per position)."""
-    parts = []
-    for ch in key:
-        forms = {ch.lower(), ch.upper()}
-        alternatives = [re.escape(ch)]
-        for c in sorted(forms):
-            alternatives.append(f"%{ord(c):02x}")
-            alternatives.append(f"\\\\u00{ord(c):02x}")
-        parts.append("(?:" + "|".join(alternatives) + ")")
-    return re.compile("".join(parts), re.IGNORECASE)
+def _compile_private(source: str, flags: int) -> "re.Pattern[str]":
+    """``source`` compiled without entering the regular-expression module's
+    cache, which would otherwise keep a pattern made from a key (and so the
+    key) alive after the credential is gone. ``re.compile`` is
+    ``re._compiler.compile`` plus that cache on every supported Python;
+    where the compiler is not found, the pattern is compiled through
+    ``re.compile`` and the cache is emptied."""
+    compiler = getattr(getattr(re, "_compiler", None), "compile", None)
+    if compiler is not None:
+        return compiler(source, flags)
+    pattern = re.compile(source, flags)  # pragma: no cover - other interpreters
+    re.purge()  # pragma: no cover
+    return pattern  # pragma: no cover
+
+
+def _char_forms(ch: str) -> str:
+    """Every way one character of a key is written in a single layer, as one
+    pattern: plainly (any letter case), percent-encoded, as a JSON
+    ``\\u00XX`` escape, or as an HTML decimal or hexadecimal reference (any
+    number of leading zeros, the semicolon optional), for either letter
+    case."""
+    codes = sorted({ord(ch.lower()), ord(ch.upper())})
+    hexa = "|".join(f"{c:02x}" for c in codes)
+    return (f"(?:{re.escape(ch)}|%(?:{hexa})|\\\\u00(?:{hexa})"
+            f"|&\\#(?:0*(?:{'|'.join(str(c) for c in codes)})|x0*(?:{'|'.join(f'{c:x}' for c in codes)}));?)")
+
+
+def _matcher(key: str) -> "re.Pattern[str]":
+    """A pattern matching ``key`` in any letter case with each character
+    written in any of its :func:`_char_forms`, in any mix: the key under one
+    layer of encoding that may differ from character to character. It is
+    matched at every position, so text before the key never changes what
+    is found. Its cost is linear in the text searched (at most the key's
+    length of steps per position)."""
+    return _compile_private("".join(_char_forms(ch) for ch in key), re.IGNORECASE)
 
 
 def _text_of(data: Any) -> Optional[str]:
@@ -202,21 +243,26 @@ class Credential:
         return hmac.new(bytes(salt), self._secret().key.encode("ascii"), hashlib.sha256).digest()
 
     def occurs_in(self, data: Any) -> bool:
-        """Whether the key appears in ``data`` (text or bytes) in any letter
-        case, plainly, percent-encoded (every byte or some, either hex case)
-        or as JSON ``\\u`` escapes, in any mix."""
+        """Whether the key is in ``data`` (text, or bytes read as Latin-1),
+        by the one recognition :func:`reply_echoes` makes: in any letter
+        case, each character plain or one escape, under up to
+        :data:`ECHO_ROUNDS` layers of percent-encoding, HTML character
+        references and JSON escapes."""
         text = _text_of(data)
         if text is None:
             return False
-        return self._secret().pattern.search(text) is not None
+        secret = self._secret()
+        return _long_text(text, [secret], _overlap(len(secret.key)))
 
     def redact(self, text: Any) -> Any:
-        """``text`` with every occurrence of the key, in every form
-        :meth:`occurs_in` finds, replaced by ``[redacted]``. Anything that is
-        not text is returned unchanged."""
+        """``text`` with the key removed (:func:`_redact_text`): each
+        occurrence written plainly or in one layer replaced by
+        ``[redacted]``; a text in which the key is still found after that
+        (it was under more layers) replaced whole by :data:`WITHHELD`.
+        Anything that is not text is returned unchanged."""
         if not isinstance(text, str):
             return text
-        return self._secret().pattern.sub(REDACTED, text)
+        return _redact_text(text, [self._secret()])
 
 
 class Redactor:
@@ -269,20 +315,27 @@ class Redactor:
         with self._lock:
             return [entry[0] for entry in self._held.values()]
 
+    def _secrets(self) -> list:
+        return [c._secret() for c in self._credentials()]
+
     def credentials(self) -> tuple:
         """Every credential held now: what a reply is checked against
         (:func:`reply_echoes`) and what text is redacted against."""
         return tuple(self._credentials())
 
     def redact(self, text: Any) -> Any:
-        """``text`` redacted against every credential held."""
+        """``text`` redacted against every credential held
+        (:func:`_redact_text`: a key in plain or one-layer form is replaced
+        by ``[redacted]``; a text in which a key is found only after
+        decoding is replaced whole by :data:`WITHHELD`)."""
         if not isinstance(text, str):
             return text
-        for credential in self._credentials():
-            text = credential.redact(text)
-        return text
+        secrets = self._secrets()
+        return _redact_text(text, secrets) if secrets else text
 
     def occurs_in(self, data: Any) -> bool:
+        """Whether any credential held is in ``data``, by the recognition
+        :meth:`Credential.occurs_in` makes."""
         return any(c.occurs_in(data) for c in self._credentials())
 
     def echoed(self, *, body: Any = None, parsed: Any = None, headers: Any = None) -> bool:
@@ -305,19 +358,24 @@ class Redactor:
 # A reply that repeats a key
 # --------------------------------------------------------------------------
 
-#: How many rounds of undoing percent-encoding, HTML character references and
-#: JSON string escapes :func:`reply_echoes` makes.
+#: How many encodings, one after another, recognition undoes at most; so
+#: the key under up to this many layers of encoding is found (see
+#: :func:`reply_echoes`).
 ECHO_ROUNDS = 3
+#: What replaces a whole text in which a key is found only after decoding,
+#: where the key's exact place cannot be cut out.
+WITHHELD = "[text withheld]"
 
 _JSON_ESCAPE_RE = re.compile(r'\\(?:u([0-9A-Fa-f]{4})|(["\\/bfnrt]))')
 _JSON_SIMPLE = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
 _BOM_UTF8 = b"\xef\xbb\xbf"
+#: HTML character references, as :func:`html.unescape` reads them.
+_CHARREF_RE = re.compile(r"&(#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[^\t\n\f <&#;]{1,32};?)")
+#: More significant digits than any code point has, in either base.
+_CHARREF_DIGITS = 8
 
 
 def _json_unescape(text: str) -> str:
-    if "\\" not in text:
-        return text
-
     def one(m: "re.Match[str]") -> str:
         if m.group(1) is not None:
             return chr(int(m.group(1), 16))
@@ -327,14 +385,47 @@ def _json_unescape(text: str) -> str:
 
 
 def _percent_decode(text: str) -> str:
-    return unquote(text, encoding="utf-8", errors="replace") if "%" in text else text
+    """Percent-encoding undone as UTF-8; a malformed or partial escape (``%``,
+    ``%4``, ``%zz``) stays as it is, and bytes that are not UTF-8 become
+    U+FFFD. Never raises."""
+    return unquote(text, encoding="utf-8", errors="replace")
+
+
+def _charref(m: "re.Match[str]") -> str:
+    body = m.group(1)
+    if body[0] != "#":
+        return html.unescape(m.group(0))  # a named reference: short by the pattern
+    hexadecimal = body[1] in "xX"
+    digits = body[2 if hexadecimal else 1:].rstrip(";").lstrip("0") or "0"
+    if len(digits) > _CHARREF_DIGITS:
+        return "\ufffd"  # beyond any code point: what html.unescape gives for one
+    return html.unescape(("&#x" if hexadecimal else "&#") + digits + ";")
+
+
+#: A decimal reference that might meet the interpreter's limit on the
+#: digits of an integer it converts from text (4300 by default, never set
+#: below 640; hexadecimal is not limited).
+_LONG_DECIMAL_REF_RE = re.compile(r"&#[0-9]{600}")
 
 
 def _html_decode(text: str) -> str:
-    return html.unescape(text) if "&" in text else text
+    """HTML character references undone exactly as :func:`html.unescape`
+    undoes them, but for a reference of any length: where a decimal
+    reference has 600 digits or more, each reference is read by its
+    significant digits, never raising for the interpreter's limit on
+    integer digits."""
+    if _LONG_DECIMAL_REF_RE.search(text) is None:
+        return html.unescape(text)
+    return _CHARREF_RE.sub(_charref, text)
 
 
-_UNDO = (_percent_decode, _html_decode, _json_unescape)
+#: The decoders recognition applies, each with what a text must hold for
+#: it to change anything: a decoder is applied only where that is found.
+_UNDO = (
+    (re.compile(r"%[0-9A-Fa-f]{2}"), _percent_decode),
+    (re.compile(r"&[#A-Za-z]"), _html_decode),
+    (re.compile(r'\\[u"\\/bfnrt]'), _json_unescape),
+)
 
 
 #: How many characters one encoding layer may turn one character into, at
@@ -349,9 +440,12 @@ ECHO_WINDOW = 1024 * 1024
 
 def _overlap(longest_key: int) -> int:
     """Characters a window must share with the next so that a key in its
-    most expanded accepted form (:data:`ECHO_ROUNDS` layers, each
-    :data:`ECHO_EXPANSION` times longer), written in UTF-16, lies whole
-    inside one window."""
+    most expanded promised form (:data:`ECHO_ROUNDS` layers in all, each
+    at most :data:`ECHO_EXPANSION` characters for one), written in UTF-16,
+    lies whole inside one window. Considering every decoding instead of one
+    sequence does not change it: each candidate is the window's own text
+    under at most :data:`ECHO_ROUNDS` decoders, so a form that lies whole in
+    a window is found in it."""
     return 2 * longest_key * ECHO_EXPANSION ** ECHO_ROUNDS
 
 
@@ -374,7 +468,7 @@ def _windows(length: int, window: int, overlap: int) -> Iterable:
         start += step
 
 
-def _body_texts(raw: Any, keys: list, overlap: int) -> bool:
+def _body_texts(raw: Any, secrets: list, overlap: int) -> bool:
     """Whether a key is in a raw body, read in windows: as UTF-8, or UTF-16
     when the body begins with a byte-order mark, and with every NUL byte
     removed. One window's texts at a time."""
@@ -391,17 +485,17 @@ def _body_texts(raw: Any, keys: list, overlap: int) -> bool:
     window = _window(overlap)
     for start, stop in _windows(length - first, window, overlap):
         chunk = bytes(view[first + start:first + stop])
-        if _found(chunk.decode(codec, errors="replace"), keys):
+        if _found(chunk.decode(codec, errors="replace"), secrets):
             return True
-        if b"\x00" in chunk and _found(chunk.replace(b"\x00", b"").decode("utf-8", errors="replace"), keys):
+        if b"\x00" in chunk and _found(chunk.replace(b"\x00", b"").decode("utf-8", errors="replace"), secrets):
             return True
         del chunk
     return False
 
 
-def _long_text(text: str, keys: list, overlap: int) -> bool:
+def _long_text(text: str, secrets: list, overlap: int) -> bool:
     window = _window(overlap)
-    return any(_found(text[start:stop], keys) for start, stop in _windows(len(text), window, overlap))
+    return any(_found(text[start:stop], secrets) for start, stop in _windows(len(text), window, overlap))
 
 
 def _texts(value: Any) -> Iterable:
@@ -420,7 +514,7 @@ def _texts(value: Any) -> Iterable:
             stack.extend(item)
 
 
-def _parsed_texts(texts: Iterable, keys: list, overlap: int) -> bool:
+def _parsed_texts(texts: Iterable, secrets: list, overlap: int) -> bool:
     """Whether a key is in any of ``texts``. Short texts are scanned
     together, a window's worth at a time (joined by NUL, which no key
     holds); a long one is scanned in windows of its own."""
@@ -429,41 +523,144 @@ def _parsed_texts(texts: Iterable, keys: list, overlap: int) -> bool:
     size = 0
     for text in texts:
         if not isinstance(text, str):
-            if _body_texts(text, keys, overlap):
+            if _body_texts(text, secrets, overlap):
                 return True
             continue
         if len(text) > window:
-            if _long_text(text, keys, overlap):
+            if _long_text(text, secrets, overlap):
                 return True
             continue
         batch.append(text)
         size += len(text) + 1
         if size >= window:
-            if _found("\x00".join(batch), keys):
+            if _found("\x00".join(batch), secrets):
                 return True
             batch, size = [], 0
-    return bool(batch) and _found("\x00".join(batch), keys)
+    return bool(batch) and _found("\x00".join(batch), secrets)
 
 
-def _found(text: str, keys: list) -> bool:
-    """Whether any of ``keys`` (lower case) is in ``text``, or in what
-    undoing up to :data:`ECHO_ROUNDS` rounds of encoding makes of it, in
-    any letter case."""
-    current = text
-    if any(k in current.lower() for k in keys):
-        return True
-    for _ in range(ECHO_ROUNDS):
-        changed = False
-        for undo in _UNDO:
-            undone = undo(current)
-            if undone != current:
-                current = undone
-                changed = True
-                if any(k in current.lower() for k in keys):
-                    return True
-        if not changed:
-            return False
+def _matches(text: str, secrets: list, escapes: bool = True) -> bool:
+    """Whether any key is in ``text``: with each character plain or one
+    escape (:func:`_matcher`) when ``escapes``, else plainly. A text without
+    ``%``, ``&`` or ``\\`` holds no escape, and is searched for the key
+    itself."""
+    if escapes and ("%" in text or "&" in text or "\\" in text):
+        return any(s.pattern.search(text) is not None for s in secrets)
+    lower = text.lower()
+    return any(s.lower in lower for s in secrets)
+
+
+def _digest(text: str) -> bytes:
+    return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=16).digest()
+
+
+#: The characters every form of a key inside the boundary is made of:
+#: letters and digits, and those of the escapes (``%XX``, ``&#NN;``,
+#: ``&#xNN;``, ``&name;``, ``\\u00XX``, ``\\\\``). Each layer writes each
+#: character it encodes with these alone, so a key under up to three layers
+#: lies inside one unbroken run of them, at least as long as the key.
+_KEY_FORM_RUN = re.compile(r"(?<![A-Za-z0-9%&#;\\])[A-Za-z0-9%&#;\\]{" + str(MIN_KEY_LENGTH) + ",}")
+
+
+#: The same characters as a byte table: 1 for each, 0 for any other byte
+#: (every byte of a character outside ASCII is 0).
+_KEY_FORM_BYTES = bytes(1 if chr(b) in "%&#;\\" or chr(b).isascii() and chr(b).isalnum() else 0 for b in range(256))
+
+
+#: How much of a text :func:`_has_run` marks at a time.
+_RUN_SLICE = 64 * 1024
+
+
+def _has_run(text: str, length: int) -> bool:
+    """Whether ``text`` holds a run of :data:`_KEY_FORM_RUN` characters at
+    least ``length`` long: each slice of :data:`_RUN_SLICE` characters
+    (sharing ``length`` with the next, so every run of that length begins
+    whole in one) is marked byte by byte and searched for ``length`` marks
+    in a row."""
+    want = b"\x01" * length
+    for start in range(0, max(1, len(text)), _RUN_SLICE):
+        piece = text[start:start + _RUN_SLICE + length].encode("utf-8", "surrogatepass")
+        if want in piece.translate(_KEY_FORM_BYTES):
+            return True
     return False
+
+
+def _found(text: str, secrets: list) -> bool:
+    """Whether any key is in ``text`` (:func:`_search`), looking only where
+    one could be: in each unbroken run of the characters of
+    :data:`_KEY_FORM_RUN` at least as long as the shortest key. Anything
+    else (a space, a quote, a comma, a letter outside ASCII) ends a run and
+    belongs to no form of a key, and no escape spans it, so every decoder
+    gives the same within a run as within the whole text. An ordinary
+    reply, made of names and codes, holds few such runs, and only they are
+    decoded."""
+    shortest = min(len(s.key) for s in secrets)
+    if not _has_run(text, shortest):
+        return False  # the common case, decided at the speed of a byte scan
+    for run in _KEY_FORM_RUN.finditer(text):
+        if run.end() - run.start() >= shortest and _search(run.group(), secrets):
+            return True
+    return False
+
+
+def _search(text: str, secrets: list) -> bool:
+    """Whether any key is in ``text``, or in a text reached from it by
+    undoing one encoding at a time, at most :data:`ECHO_ROUNDS` times. In a
+    text reached by fewer than :data:`ECHO_ROUNDS` decoders the key may be
+    written with each character plain or one escape (:func:`_matcher`, one
+    more layer); in one reached by :data:`ECHO_ROUNDS` it must be plain, so
+    no more than three layers are ever undone.
+
+    The three decoders are alternatives, not a pipeline: every decoder is
+    applied to every text considered, and a text is never replaced by its
+    decoded form, so a decoder that destroys a match (a ``%`` before a key
+    that begins with two hex digits) cannot hide one another decoder would
+    find. At most 1 + 3 + 9 + 27 texts are considered, fewer after
+    duplicates (recognised by digest) are dropped; a decoder is applied
+    only where its character is present, so a text without ``%``, ``&`` or
+    ``\\`` is considered once. The walk is depth first, so at most
+    :data:`ECHO_ROUNDS` + 1 decoded texts are alive at once."""
+    if _matches(text, secrets):
+        return True
+    if not ("%" in text or "&" in text or "\\" in text):
+        return False
+    explored: dict = {_digest(text): ECHO_ROUNDS}
+    stack = [(text, ECHO_ROUNDS, iter(_UNDO))]
+    while stack:
+        current, left, undo = stack[-1]
+        step = next(undo, None)
+        if step is None:
+            stack.pop()
+            continue
+        trigger, decode = step
+        if trigger.search(current) is None:
+            continue
+        decoded = decode(current)
+        if decoded == current:
+            continue
+        mark = _digest(decoded)
+        if explored.get(mark, -1) >= left - 1:
+            continue
+        explored[mark] = left - 1
+        if _matches(decoded, secrets, escapes=left > 1):
+            return True
+        if left > 1:
+            stack.append((decoded, left - 1, iter(_UNDO)))
+    return False
+
+
+def _redact_text(text: str, secrets: list) -> str:
+    """``text`` with every key in ``secrets`` removed: each occurrence
+    written plainly or under one layer (:func:`_matcher`) is replaced by
+    ``[redacted]``; if a key is still recognised in what remains (it was
+    found only after decoding, so its exact place cannot be cut out), the
+    whole text is replaced by :data:`WITHHELD`. One recognition with
+    :func:`reply_echoes`: a text is redacted exactly when that would find a
+    key in it."""
+    for secret in secrets:
+        text = secret.pattern.sub(REDACTED, text)
+    overlap = _overlap(max(len(s.key) for s in secrets))
+    return WITHHELD if _long_text(text, secrets, overlap) else text
 
 
 def reply_echoes(credentials: Iterable, *, body: Any = None, parsed: Any = None, headers: Any = None) -> bool:
@@ -473,19 +670,30 @@ def reply_echoes(credentials: Iterable, *, body: Any = None, parsed: Any = None,
     ``body`` is the raw reply body (bytes, or text), ``parsed`` what it was
     parsed into (any nesting of mappings, sequences and text), ``headers``
     the response headers (a mapping or ``(name, value)`` pairs); each may
-    be None. Each key is looked for, in any letter case, in:
+    be None. Each key is looked for in:
 
     * the raw body read as UTF-8, or as UTF-16 when it begins with a
       byte-order mark, and the raw body with every NUL byte removed (which
       finds a key written in UTF-16 without a mark);
     * every text of ``parsed``, mapping keys included;
-    * every header name and value;
+    * every header name and value.
 
-    each as it is and after undoing, in this order and repeated for up to
-    :data:`ECHO_ROUNDS` rounds: percent-encoding, HTML character references
-    (named, decimal and hexadecimal), JSON string escapes (``\\uXXXX`` and
-    the one-character escapes). So the key written plainly, or wrapped in
-    up to three layers of any mix of those encodings, is found.
+    **What is found.** In each of those texts, and in every text reached
+    from it by undoing one encoding at a time, at most :data:`ECHO_ROUNDS`
+    (three) times, each undone over the whole text: percent-encoding (as
+    UTF-8), HTML character references (named, decimal and hexadecimal) and
+    JSON string escapes (``\\uXXXX`` and the one-character escapes), the
+    key is looked for in any letter case with each of its characters
+    written plainly or as one escape of those kinds (percent, ``\\u00XX``,
+    ``&#NN;`` or ``&#xNN;``), in any mix. Every decoder is tried on every
+    text considered; none replaces another's result. So the key is found
+    under up to three layers of encoding, where the innermost layer may
+    encode each character its own way (or leave it plain) and each other
+    layer is one of the three encodings applied to every character of what
+    it encodes, whatever text stands before or after it, with one
+    exception: a backslash just before an outer layer of JSON escapes
+    escapes that layer's first backslash, and the text then says something
+    else (an escaped backslash and the letter ``u``).
 
     **That list is the promise.** A key in any other form is not detected:
     base64 or any other binary-to-text encoding, compression, encryption,
@@ -495,33 +703,33 @@ def reply_echoes(credentials: Iterable, *, body: Any = None, parsed: Any = None,
     **Memory.** A long body, or a long text, is read in windows of
     :data:`ECHO_WINDOW` (larger only when a key's longest form needs it),
     each sharing with the next enough to hold the key in its most expanded
-    accepted form (each layer at most :data:`ECHO_EXPANSION` characters for
-    one; written in UTF-16). Short texts are read together, a window at a
-    time. What the check builds is a small multiple of one window, however
-    large the reply. A form longer than that overlap (a character reference
-    padded with many leading zeros, say) is found only when it does not
-    cross a window edge."""
-    keys = []
+    promised form (three layers, each at most :data:`ECHO_EXPANSION`
+    characters for one; written in UTF-16). Short texts are read together,
+    a window at a time. What the check builds is a small multiple of one
+    window, however large the reply. A form longer than that overlap (a
+    character reference padded with many leading zeros, say) is found only
+    when it does not cross a window edge."""
+    secrets = []
     for credential in credentials:
         if credential is None:
             continue
         if not isinstance(credential, Credential):
             raise TypeError("reply_echoes() checks Credential values")
-        keys.append(credential._secret().key.lower())
-    if not keys:
+        secrets.append(credential._secret())
+    if not secrets:
         return False
-    overlap = _overlap(max(len(k) for k in keys))
+    overlap = _overlap(max(len(s.key) for s in secrets))
     if body is not None:
         if isinstance(body, str):
-            if _long_text(body, keys, overlap):
+            if _long_text(body, secrets, overlap):
                 return True
-        elif _body_texts(body, keys, overlap):
+        elif _body_texts(body, secrets, overlap):
             return True
-    if parsed is not None and _parsed_texts(_texts(parsed), keys, overlap):
+    if parsed is not None and _parsed_texts(_texts(parsed), secrets, overlap):
         return True
     if headers is not None:
         pairs = headers.items() if isinstance(headers, Mapping) else headers
-        if _parsed_texts(_texts(list(pairs)), keys, overlap):
+        if _parsed_texts(_texts(list(pairs)), secrets, overlap):
             return True
     return False
 
@@ -531,7 +739,10 @@ def reply_echoes(credentials: Iterable, *, body: Any = None, parsed: Any = None,
 # --------------------------------------------------------------------------
 
 _UNREDACTABLE = object()
-_ATOMS = (bool, int, float, complex, bytes, enum.Enum, type(None))
+#: How deep :func:`redact_record` descends; anything deeper than this, other
+#: than a number, a flag or None, is replaced by :data:`WITHHELD`.
+REDACT_DEPTH = 64
+_ATOMS = (bool, int, float, complex, enum.Enum, type(None))
 
 
 def _rewrite(value: Any, redact: Callable[[Any], Any], depth: int) -> tuple:
@@ -540,8 +751,18 @@ def _rewrite(value: Any, redact: Callable[[Any], Any], depth: int) -> tuple:
     if isinstance(value, str):
         new = redact(value)
         return new, new != value
-    if isinstance(value, _ATOMS) or depth > 64:
+    if isinstance(value, (bytes, bytearray)):
+        # Read as UTF-8 (with replacement) for the check; what is rewritten
+        # keeps its type.
+        text = bytes(value).decode("utf-8", "replace")
+        new = redact(text)
+        if new == text:
+            return value, False
+        return type(value)(new.encode("utf-8")), True
+    if isinstance(value, _ATOMS):
         return value, False
+    if depth > REDACT_DEPTH:
+        return WITHHELD, True
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         changes = {}
         for f in dataclasses.fields(value):
@@ -595,6 +816,16 @@ def redact_record(value: Any, redact: Callable[[Any], Any]) -> Any:
     its holder, or left out of a sequence. A ``ValueError`` is raised only
     when ``value`` itself cannot be rebuilt: the caller must then not
     publish it.
+
+    ``bytes`` and ``bytearray`` values are read as UTF-8 (with replacement)
+    and redacted like text; a rewritten one keeps its type. Any other
+    object that is neither a dataclass nor a tuple, list or mapping (and
+    not a number, a flag, an enumeration member or None) passes through as
+    it is, unread.
+
+    It descends :data:`REDACT_DEPTH` levels. Anything deeper (other than a
+    number, a flag or None) is replaced by :data:`WITHHELD`, whether or not
+    it holds a key: it is never passed through unread.
 
     The one helper every place that publishes or stores a record uses: the
     engine's failures, notices, coverage, a failed run's issues and every

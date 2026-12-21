@@ -71,7 +71,10 @@ order; the first row that matches decides:
 Every transport decides by the same function from the bytes it observed:
 :func:`cendat.engine.replies.decode_reply` reads the status, headers and
 body, finds what the body is, looks for every held key, and applies this
-table.
+table. A body that parses as JSON a reply cannot hold (a number that is
+not finite, nesting deeper than a reply may have, a text that is not
+Unicode text) is not the expected JSON: row 11 on HTTP 200. Any status
+number gives an outcome (row 13 for one this table does not name).
 
 **Empty answers.** Only HTTP 204 is ``empty``. An HTTP 200 table with a
 header and no data rows is a ``table`` reply with zero rows: the
