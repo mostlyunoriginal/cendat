@@ -55,7 +55,10 @@ class _Driver:
     :meth:`run` is the whole body of the thread. Whatever happens in it, the
     run reaches exactly one terminal state before the thread ends (see the
     module docstring); the lease on a retried parent is released, and the
-    run's credential dropped from the engine's redactor, on every path."""
+    run's credential dropped from the engine's redactor, on every path.
+    ``activity`` is the run's entry on the engine's register (set by the
+    engine before the thread starts): the thread marks it running when it
+    begins, and ends it as its very last act."""
 
     def __init__(self, engine: CoreEngine, control: RunControl, query: Any, settings: RunSettings,
                  credential: Optional[Credential], *, plan: Optional[Plan], resolution: Optional[_Resolution],
@@ -74,10 +77,13 @@ class _Driver:
         self.needs = needs
         self.lease = lease
         self.release_credential: Any = lambda: None
+        self.activity: Any = None
         self.started_at = engine.clock.now()
         self.ctx: Optional[_Context] = None
 
     def run(self) -> None:
+        if self.activity is not None:
+            self.activity.running()
         try:
             try:
                 self._body()
@@ -89,6 +95,8 @@ class _Driver:
                 self.release_credential()
             except BaseException:  # noqa: BLE001
                 pass
+            if self.activity is not None:
+                self.activity.end()  # the thread's last act
 
     def _body(self) -> None:
         control = self.control

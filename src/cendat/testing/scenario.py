@@ -133,10 +133,17 @@ class Features:
 
 class Gate:
     """A point where a run waits until the test releases it or the run is
-    cancelled. :meth:`wait_entered` lets a test act at exactly that point."""
+    cancelled. :meth:`wait_entered` lets a test act at exactly that point.
 
-    def __init__(self, name: str = "gate") -> None:
+    By default a hold ends by itself after a real-time safety net (the
+    ``timeout`` of :meth:`enter`), so a test that forgets to release cannot
+    hang. ``safety_net=False`` removes it: the hold lasts until
+    :meth:`release`, as a send that never returns would; the test must
+    release it itself."""
+
+    def __init__(self, name: str = "gate", *, safety_net: bool = True) -> None:
         self.name = name
+        self.safety_net = safety_net
         self._lock = threading.Lock()
         self._entered = threading.Event()
         self._released = threading.Event()
@@ -169,9 +176,12 @@ class Gate:
         for w in wakers:
             w.set()
 
-    def enter(self, cancel: Any, timeout: float = 30.0) -> bool:
-        """Hold the calling run until released (True) or cancelled (False).
-        ``timeout`` is a safety net for a test that forgets to release."""
+    def enter(self, cancel: Any, timeout: float = 30.0, until: Optional[Callable[[], bool]] = None) -> bool:
+        """Hold the caller until released (True), or until ``cancel`` (a
+        token with ``cancelled`` and ``on_cancel``, or None) is cancelled or
+        ``until()`` becomes true (False; ``until`` is looked at every few
+        milliseconds, for a deadline on an injected clock). ``timeout`` is a
+        safety net, in real seconds, for a test that forgets to release."""
         wake = threading.Event()
         with self._lock:
             self.entries += 1
@@ -184,9 +194,11 @@ class Gate:
             # The flag is also read directly: a cancel whose callbacks are
             # delayed (another callback blocks) still ends the wait.
             waited = 0.0
-            while not wake.wait(0.05) and waited < timeout:
+            while not wake.wait(0.05) and (waited < timeout or not self.safety_net):
                 waited += 0.05
                 if cancel is not None and cancel.cancelled:
+                    break
+                if until is not None and until():
                     break
         finally:
             remove()
@@ -197,11 +209,18 @@ class Gate:
 
 @dataclass(frozen=True)
 class Stall:
-    """Wait at ``gate`` until released, then answer with ``then``; or end
-    the attempt cancelled when the run is cancelled first."""
+    """Hold the send at ``gate`` until released, then answer with ``then``.
+
+    By default the transport drops the held send when its run is cancelled
+    (it returns at once, a connection error the run never reads: the run
+    has stopped waiting). With ``ignore_cancel`` the send stays on the wire
+    until the gate is released, whatever happens to its run, as a stuck
+    connection would: the engine must keep its place and report it until
+    it returns."""
 
     gate: Gate
     then: Any = Auto()
+    ignore_cancel: bool = False
 
 
 OUTCOMES = (Auto, Rows, Drop, Empty, EmptyTable, Retryable, Fatal, TooLong, InternalError, MissingFeatures, Features, Stall)

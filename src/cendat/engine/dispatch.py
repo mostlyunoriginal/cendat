@@ -91,6 +91,10 @@ def _identity(text: Any) -> Any:
     return text
 
 
+#: The exit hook has run.
+_EXITED: Any = object()
+
+
 def _quietly(fn: Callable[[], None]) -> None:
     try:
         fn()
@@ -130,6 +134,7 @@ class EventDispatcher:
         name: Optional[str] = None,
         redact: Optional[Callable[[Any], Any]] = None,
         start: bool = True,
+        on_exit: Optional[Callable[[], None]] = None,
     ) -> None:
         if (redact or _identity)(run_id) != run_id:
             raise ValueError("a run id never holds an API key")
@@ -159,6 +164,7 @@ class EventDispatcher:
         self._stopped = threading.Event()
         self._stop_reason: Optional[str] = None
         self._on_stop: list = []
+        self._on_exit = on_exit
         self._started = False
         # Counters, readable at any time (approximate while the run goes on).
         self.emitted = 0
@@ -179,12 +185,39 @@ class EventDispatcher:
 
     def start(self) -> None:
         """Start the delivery thread. Safe to repeat; nothing without a
-        callback, or once delivery has been stopped."""
+        callback, or once delivery has been stopped. A thread that cannot be
+        started stops delivery (``error``: the stop callbacks and the exit
+        hook run), and the error is raised."""
         with self._cond:
             if self._thread is None or self._started or self._stopped.is_set():
                 return
             self._started = True
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            with self._cond:
+                self._started = False
+            self._stop("error")
+            self._exit()
+            raise
+
+    def on_exit(self, fn: Callable[[], None]) -> None:
+        """Call ``fn`` once, as the last act of the delivery thread, or when
+        delivery stops without a thread ever having run (never started, or a
+        start that failed); at once if that has already happened. For an
+        engine that registers the delivery thread and must know when it
+        truly ends."""
+        with self._cond:
+            if self._on_exit is not _EXITED:
+                self._on_exit = fn
+                return
+        _quietly(fn)
+
+    def _exit(self) -> None:
+        with self._cond:
+            fn, self._on_exit = self._on_exit, _EXITED
+        if fn is not None and fn is not _EXITED:
+            _quietly(fn)
 
     def _redacted(self, event: Event) -> Event:
         """``event`` with every text field redacted. It can always be
@@ -262,6 +295,7 @@ class EventDispatcher:
             unstarted = not self._started
         if unstarted:
             self._stop("closed")
+            self._exit()
 
     def shutdown(self, reason: str = "closed") -> None:
         """Stop delivering at once: queued events are discarded."""
@@ -271,24 +305,32 @@ class EventDispatcher:
             self._cond.notify()
             unstarted = not self._started
         self._stop(reason, force=unstarted)
+        if unstarted:
+            self._exit()
 
     def _stop(self, reason: str, *, force: bool = True) -> None:
+        # Taking the stop callbacks and marking delivery stopped are one
+        # decision under the lock, so a callback registered at any moment
+        # is either taken here or called at once by when_stopped().
         with self._cond:
             if self._stop_reason is None:
                 self._stop_reason = reason
-            if force:
-                self._disabled = self._closed = True
-                self._clear()
-                callbacks, self._on_stop = self._on_stop, []
-        if force:
+            if not force:
+                return
+            self._disabled = self._closed = True
+            self._clear()
+            callbacks, self._on_stop = self._on_stop, []
             self._stopped.set()
-            for fn in callbacks:
-                _quietly(fn)
+        for fn in callbacks:
+            _quietly(fn)
 
     def when_stopped(self, fn: Callable[[], None]) -> None:
-        """Call ``fn`` once delivery has stopped (at once if it has): for
-        what must outlive every event delivered, such as the credentials the
-        log of a failing callback is redacted against."""
+        """Call ``fn`` exactly once, once delivery has stopped (at once if it
+        has): for what must outlive every event delivered, such as the
+        credentials the log of a failing callback is redacted against.
+        Registration and the stop are one decision: a callback registered
+        before delivery stops is called by the stop, one registered after
+        is called here."""
         with self._cond:
             if not self._stopped.is_set():
                 self._on_stop.append(fn)
@@ -391,7 +433,10 @@ class EventDispatcher:
         except BaseException:  # noqa: BLE001 - delivery ends; the run goes on
             reason = "error"
         finally:
-            self._stop(reason)
+            try:
+                self._stop(reason)
+            finally:
+                self._exit()  # the thread's last act
 
     def _loop(self) -> str:
         while True:

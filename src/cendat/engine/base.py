@@ -105,22 +105,26 @@ class Engine(abc.ABC):
 
     @abc.abstractmethod
     def close(self, timeout: float = 5.0) -> tuple:
-        """Cancel the engine's runs and previews, wait up to ``timeout``
-        seconds for every thread the engine started (run threads and event
-        delivery threads, of runs that already ended too) and every
-        :meth:`plan` call in progress, and release what it holds, credentials
-        included.
+        """Stop admitting work, cancel the engine's runs and previews, wait up
+        to ``timeout`` seconds for everything the engine owns to end, and
+        release what it holds, credentials included.
 
+        What the engine owns: run threads, event delivery (of runs that
+        already ended too), :meth:`plan` calls in progress, sends on the wire
+        (a send whose run was cancelled, or that passed its deadline, until
+        it really returns), and the threads the engine started for itself.
         The deadline is fixed before anything else; cancel callbacks never
-        consume it. The calling thread is never waited for, so an event
-        callback may close the engine. Returns the names of what it gave up
-        on when the timeout passed: threads still alive (they are daemon
-        threads) and ``cendat-plan-<run id>`` for a :meth:`plan` call still
-        in progress; empty when everything has ended. Safe to repeat. After
-        it, :meth:`start`, :meth:`plan`, :meth:`retry` and
-        :meth:`set_credential` raise ``RunStateError`` (``run.bad_state``),
-        and a :meth:`plan` call it interrupted raises the same instead of
-        returning a plan."""
+        consume it, and nothing waits for the calling thread's own activity,
+        so an event callback may close the engine.
+
+        Returns the names of everything still outstanding at the deadline
+        (the calling thread's own activity aside); empty only when nothing
+        is. The engine stays closing until everything has ended: a second
+        call reports what is outstanding then, and reports nothing only once
+        it has ended. From the moment it is called, :meth:`start`,
+        :meth:`plan`, :meth:`retry` and :meth:`set_credential` raise
+        ``RunStateError`` (``run.bad_state``), and a :meth:`plan` call that
+        has not returned its plan by then raises the same instead."""
 
     def __enter__(self) -> "Engine":
         return self

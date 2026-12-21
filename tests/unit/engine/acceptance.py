@@ -1888,11 +1888,11 @@ def exercise_two_runs_share_the_limit(h, tmp_path) -> None:
     is held, the other run sends nothing; both finish, each stream whole."""
     s = Session(h)
     engine = h.make_engine(EngineSettings(max_in_flight=1))
+    hold_a = h.inject(Fault("data", "stall", product=h.expected("counties").targets[0].product, level="county",
+                            path={"state": "44"}))
+    hold_b = h.inject(Fault("data", "stall", level="tract"))
     try:
         h.peak_in_flight(reset=True)
-        hold_a = h.inject(Fault("data", "stall", product=h.expected("counties").targets[0].product, level="county",
-                                path={"state": "44"}))
-        hold_b = h.inject(Fault("data", "stall", level="tract"))
         ta = s.start(h.query("counties"), engine=engine)
         expect(hold_a.wait_entered(WAIT), "boundary", "run A never sent")
         expect(h.in_flight() == 1, "shared-limit", f"{h.in_flight()} sends in flight while A holds the only place")
@@ -1910,6 +1910,9 @@ def exercise_two_runs_share_the_limit(h, tmp_path) -> None:
         check_result(rb, h.expected("tracts"), final=True)
         expect(ra.run_id != rb.run_id, "events", "two runs with one id")
     finally:
+        # A held send keeps the engine from closing until it returns.
+        hold_a.lift()
+        hold_b.lift()
         engine.close()
 
 
@@ -2015,6 +2018,29 @@ def exercise_cancelled_send_keeps_its_place(h, tmp_path) -> None:
         engine.close()
 
 
+def exercise_send_past_its_deadline(h, tmp_path) -> None:
+    """A send held on the wire past its run's deadline (on the harness's
+    clock) is given up on as a timeout: the run goes on by its retry rules
+    and ends complete without waiting for the hold, and what the held send
+    returns afterwards changes nothing."""
+    s = Session(h)
+    hold = h.inject(Fault("data", "stall", level="county", path={"state": "44"}, times=1))
+    try:
+        tracked = s.start(h.query("counties"), settings=RunSettings(timeout=1.0, deadline=1.0))
+        expect(hold.wait_entered(WAIT), "boundary", "the run never sent")
+        expect(not tracked.run.wait(QUIET), "deadline", "the run ended while its send was held within its deadline")
+        h.advance_clock(30.0)
+        result = s.finish(tracked)
+        check_result(result, h.expected("counties"), final=True)
+        timed = [a for r in result.coverage.work for a in r.attempts if a.kind == "connection_error"]
+        expect(len(timed) == 1 and timed[0].status is None, "deadline", f"attempts given up at the deadline: {timed}")
+        hold.lift()
+        expect(tracked.recorder.wait_for(lambda e: isinstance(e, RunFinished), WAIT), "events", "no RunFinished")
+        check_result(tracked.run.result(timeout=WAIT), h.expected("counties"), final=True)
+    finally:
+        hold.lift()
+
+
 def exercise_callbacks(h, tmp_path) -> None:
     """A callback that raises, always or once, and one that blocks, never
     break or stall a run."""
@@ -2063,7 +2089,10 @@ def exercise_callbacks(h, tmp_path) -> None:
 
 def exercise_close_during_run_and_preview(h, tmp_path) -> None:
     """close() during a run cancels it; close() during a preview interrupts
-    it; a closed engine refuses later calls."""
+    it; a closed engine refuses later calls. close() tells the truth: while
+    a send is held on the wire it reports something outstanding, every
+    time it is called, and once the send has returned it reports
+    nothing."""
     s = Session(h)
     q = h.query("counties")
     engine = h.make_engine()
@@ -2071,15 +2100,21 @@ def exercise_close_during_run_and_preview(h, tmp_path) -> None:
     try:
         tracked = s.start(q, engine=engine)
         expect(hold.wait_entered(WAIT), "boundary", "the run never sent")
-        left = engine.close()
-        expect(not left, "close", f"close() gave up on {left}")
+        left = engine.close(QUIET)
+        expect(left, "close", "close() reported nothing outstanding while a send was held on the wire")
         expect(tracked.run.state == RunState.CANCELLED, "close", "close() did not cancel the run")
+        expect(h.in_flight() == 1, "close", f"{h.in_flight()} sends on the wire while one is held")
+        again = engine.close(QUIET)
+        expect(again, "close", "a second close() reported nothing outstanding while the send was still held")
         check_result(s.finish(tracked), h.expected("counties"))
         try:
             engine.start(q)
             raise AcceptanceFailure("close", "a closed engine started a run")
         except RunStateError:
             pass
+        hold.lift()
+        left = engine.close(WAIT)
+        expect(not left, "close", f"close() gave up on {left} after the held send returned")
     finally:
         hold.lift()
     engine = h.make_engine()
@@ -2089,11 +2124,15 @@ def exercise_close_during_run_and_preview(h, tmp_path) -> None:
     helper.start()
     try:
         expect(hold.wait_entered(WAIT), "boundary", "the preview never asked for metadata")
-        left = engine.close()
+        left = engine.close(QUIET)
         helper.join(WAIT)
-        expect(not helper.is_alive() and not left, "close", f"close() gave up on {left}")
+        expect(not helper.is_alive(), "close", "a preview interrupted by close() did not return")
+        expect(left, "close", "close() reported nothing outstanding while the preview's send was held on the wire")
         expect(outcome and isinstance(outcome[0], (RunStateError, OperationCancelled)), "close",
                f"a preview interrupted by close() returned {outcome}")
+        hold.lift()
+        left = engine.close(WAIT)
+        expect(not left, "close", f"close() gave up on {left} after the held send returned")
     finally:
         hold.lift()
         helper.join(WAIT)

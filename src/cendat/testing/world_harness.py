@@ -18,25 +18,21 @@ generic factory does not exist to qualify a second engine: it keeps the
 exercise honest, by running it with nothing of the engine but its
 constructor, so the exercise cannot lean on the engine's internals.
 
-Two scenarios need hooks only the test kit's own engine has, and this
-harness does not offer them:
+Holding a send and moving the clock need nothing of the engine. A barrier
+holds a send inside the transport's ``send`` until it is lifted, or until
+the send's own deadline passes on the harness's clock, as a real transport's
+hard deadline would end it; a cancel does not interrupt it. An engine whose
+run is cancelled while one of its sends is held must stop waiting for it
+and keep it in its own account until it returns, as it must on a real wire;
+:meth:`in_flight` is the transport's count of sends inside ``send``, so it
+counts such a send whatever engine made it. :meth:`advance_clock` moves the
+:class:`~cendat.engine.clock.VirtualClock` every engine is given.
 
-* the catalog hold (``exercise_slow_catalog``): :meth:`hold_catalog` needs
-  the engine's own catalog, which is not fetched through the transport; it
-  raises ``NotImplementedError`` here
-  (:class:`~cendat.testing.ReferenceHarness` offers it);
-* the lingering send (``exercise_cancelled_send_keeps_its_place``, and
-  every scenario that cancels a run while one of its sends is held): the
-  transport hands a held send back at once, still counted on the wire,
-  only to an engine whose cancel token can take it over (a ``linger``
-  method: this engine's, see ``cendat.engine.inflight.hold``). Another
-  engine's run waits on the held send until the hold is lifted or the
-  send's deadline passes, as it would on a real wire, and those scenarios,
-  which expect a cancelled run to end at once, fail for it.
-
-The hooks are not built for other engines: the interface they would need
-(how a barrier, the clock and a lingering send are reached) is not
-specified yet.
+One scenario needs a hook only the test kit's own engine has: the catalog
+hold (``exercise_slow_catalog``). :meth:`hold_catalog` needs the engine's
+own catalog, which is not fetched through the transport; it raises
+``NotImplementedError`` here (:class:`~cendat.testing.ReferenceHarness`
+offers it).
 """
 
 from __future__ import annotations
@@ -153,4 +149,3 @@ class WorldHarness:
         self._lift()
         for engine in list(self._engines):
             engine.close()
-        self.wire.reap()

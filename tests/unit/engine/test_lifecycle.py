@@ -412,7 +412,10 @@ def test_a_closed_result_or_one_without_a_lease_is_refused_for_retry(make):
 # --------------------------------------------------------------------------
 
 
-def test_close_waits_for_a_launch_in_progress_and_never_joins_before_start(make, monkeypatch):
+def test_close_reports_a_launch_whose_thread_is_slow_to_start_and_never_joins_before_start(make, monkeypatch):
+    """A run is registered before its thread is started, outside every lock:
+    a close() meanwhile is not held up by the start, returns at its own
+    deadline naming the run, and the run, once started, ends cancelled."""
     case = county_case(THREE)
     e = make(case)
     entered, go = threading.Event(), threading.Event()
@@ -429,14 +432,20 @@ def test_close_waits_for_a_launch_in_progress_and_never_joins_before_start(make,
     runs, closed = [], []
     launcher = real(target=lambda: runs.append(e.start(case.query)))
     launcher.start()
-    assert entered.wait(5)
-    closer = real(target=lambda: closed.append(e.close(10)))
-    closer.start()
-    assert not any(closed)  # close waits on the launch, it does not race it
-    go.set()
-    launcher.join(10)
-    closer.join(10)
-    assert closed == [()] and runs and ended(runs[0]).state.terminal
+    try:
+        assert entered.wait(5)
+        closer = real(target=lambda: closed.append(e.close(0.05)))
+        closer.start()
+        closer.join(5)
+        assert not closer.is_alive() and not go.is_set()  # close() returned while the start was still held
+        (left,) = closed
+        assert len(left) == 1 and left[0].startswith("cendat-run-")
+        assert e.supervisor.state == "closing"
+    finally:
+        go.set()
+        launcher.join(10)
+    assert runs and ended(runs[0]).state == RunState.CANCELLED
+    assert e.close(10) == () and e.supervisor.state == "closed"
 
 
 def test_a_launch_that_finds_the_engine_closed_starts_nothing(make):
@@ -501,7 +510,9 @@ def test_a_cancelled_preview_raises_operation_cancelled(make):
     assert gate.wait_entered(5)
     token.cancel()
     t.join(10)
-    assert isinstance(out[0], OperationCancelled) and e._previews == {}
+    assert isinstance(out[0], OperationCancelled)
+    # The preview has ended; its dropped send leaves the register when it returns.
+    assert e.supervisor.wait_until(lambda state, activities: not activities, 5)
 
 
 def test_close_reports_a_preview_it_gave_up_on(make):
@@ -708,23 +719,34 @@ def test_a_launch_or_preview_that_loses_the_race_to_close_leaves_no_thread(make,
     assert not [t for t in threading.enumerate() if t.name.startswith("cendat-events-") and t.is_alive()]
 
 
-def test_a_run_thread_that_cannot_start_is_unregistered_and_its_events_end(make, monkeypatch):
+@pytest.mark.parametrize("which", ["cendat-run-", "cendat-events-"])
+def test_a_run_whose_thread_cannot_start_fails_and_leaves_nothing_registered(make, monkeypatch, which):
+    """A start that fails ends the run FAILED with the engine's internal
+    error, ends its entries on the register and releases its key; its events
+    still end with RunFinished when their own thread could start."""
     case = county_case(THREE)
     e = make(case)
     real = threading.Thread
 
     class NoStart(real):
         def start(self):
-            if self.name.startswith("cendat-run-"):
+            if self.name.startswith(which):
                 raise RuntimeError("can't start new thread")
             super().start()
 
     monkeypatch.setattr(core_module.threading, "Thread", NoStart)
-    with pytest.raises(RuntimeError):
-        e.start(case.query, on_event=Events())
-    assert e.runs() == () and e.redactor.count == 1
+    events = Events()
+    run = e.start(case.query, on_event=events)
+    assert ended(run).state == RunState.FAILED
+    with pytest.raises(CendatError) as info:
+        run.result()
+    assert info.value.codes == ("engine.internal",) and "RuntimeError" in str(info.value)
+    if which == "cendat-run-":
+        assert events.finished.wait(5) and events.events[-1].state == RunState.FAILED
+    assert e.supervisor.wait_until(lambda state, activities: not activities, 5)
+    assert e.redactor.count == 1
     monkeypatch.setattr(core_module.threading, "Thread", real)
-    assert e.close(5) == ()
+    assert e.close(5) == () and e.close(5) == ()
 
 
 def test_a_progress_set_aside_is_delivered_when_the_stream_closes():

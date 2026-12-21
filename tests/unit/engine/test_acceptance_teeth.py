@@ -15,7 +15,6 @@ import ast
 import dataclasses
 import re
 import sys
-import threading
 from pathlib import Path
 
 import pytest
@@ -34,7 +33,7 @@ from cendat.engine import store as store_module
 from cendat.testing import ReferenceEngine, ReferenceHarness
 from cendat.engine import driver as driver_module
 from cendat.engine import execute as execute_module
-from cendat.engine import inflight as inflight_module
+from cendat.engine import supervisor as supervisor_module
 from cendat.engine import resolve as resolve_module
 from cendat.testing import harness as harness_interface
 
@@ -117,19 +116,15 @@ def exceeds_the_shared_limit(mp):
 
     def wrong(self, *args, **kwargs):
         init(self, *args, **kwargs)
-        self._in_flight = threading.BoundedSemaphore(1_000)
+        self._supervisor._send_limit = 1_000
 
     mp.setattr(ReferenceEngine, "__init__", wrong)
 
 
 def frees_a_cancelled_sends_place_at_once(mp):
-    linger = inflight_module.Wire.linger
-
-    def wrong(self, gate, clock, deadline, release):
-        release()
-        linger(self, gate, clock, deadline, lambda: None)
-
-    mp.setattr(inflight_module.Wire, "linger", wrong)
+    # A send its run stopped waiting for leaves the register at once, while
+    # it is still on the wire.
+    mp.setattr(supervisor_module.Activity, "linger", lambda self: self.end())
 
 
 def _wrap_callbacks(mp, wrap):

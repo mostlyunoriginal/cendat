@@ -24,12 +24,14 @@ from cendat.contracts import (
     Attempt,
     AttemptFinished,
     FAILURE_KINDS,
+    FailureInfo,
     Issue,
     MetadataUnavailableError,
     Group,
     Plan,
     PlanLimitError,
     PlanPolicy,
+    Reply,
     Request,
     Resolution,
     ResolutionListing,
@@ -46,7 +48,6 @@ from . import credential as K
 from . import planner as P
 from .credential import CancelToken, Credential
 from .run import redacted_plan
-from .inflight import _SendToken
 from .metadata import IDENTIFIERS, QueryFacts
 from .work import (
     SendDefect,
@@ -62,6 +63,14 @@ from .work import (
 )
 
 MAX_RETRY_WAIT = 120.0
+
+#: What an attempt comes to when its send passed the run's deadline
+#: (``RunSettings.deadline``, on the engine's clock) before it returned: a
+#: timeout, retried by the work's ordinary rules. The send lingers until it
+#: returns, and what it returns then is discarded.
+_PAST_DEADLINE = Reply(outcome="retryable", failure=FailureInfo(
+    kind="connection_error", retryable=True,
+    reason="No reply came within the send's deadline; the engine stopped waiting for it."))
 
 
 class _Resolution:
@@ -152,6 +161,22 @@ def _intents(query: Any) -> tuple:
     return intents_for(query)
 
 
+class _Call:
+    """One ``Transport.send``, made on the send's own thread: the engine's
+    observer (when there is one) is told what the send is for on that same
+    thread, just before it."""
+
+    __slots__ = ("transport", "request", "context", "observe", "what")
+
+    def __init__(self, transport: Any, request: Any, context: Any, observe: Any, what: tuple) -> None:
+        self.transport, self.request, self.context, self.observe, self.what = transport, request, context, observe, what
+
+    def __call__(self) -> Any:
+        if self.observe is not None:
+            self.observe(*self.what)
+        return self.transport.send(self.request, self.context)
+
+
 class _Context:
     """What one run (or planning call) sends, and how it records attempts."""
 
@@ -229,17 +254,6 @@ class _Context:
         if self.cancel.cancelled:
             raise _Cancelled()
 
-    def _acquire(self) -> None:
-        sem = self.engine._in_flight
-        wire = self.engine.wire
-        while True:
-            # A cancelled send whose reply came, or whose deadline passed,
-            # gives its place back first.
-            wire.reap()
-            if sem.acquire(timeout=0.05):
-                return
-            self.checkpoint()
-
     def attempt(self, ws: Optional[_WorkState], outcome: str, *, status: Optional[int] = None, kind: Optional[str] = None,
                 rows: Optional[int] = None, nbytes: Optional[int] = None, started: float = 0.0,
                 wait: Optional[float] = None) -> None:
@@ -287,12 +301,14 @@ class _Context:
         while True:
             n += 1
             self.checkpoint()
-            self._acquire()
-            token = _SendToken(self.cancel, self.engine.wire, self.clock, self.engine._in_flight.release)
+            attempt_no = len(ws.attempts) + 1 if ws is not None else n
+            name = f"cendat-send-{self.run_id}-{'metadata' if ws is None else ws.work.id}-{attempt_no}"
+            # A place under the engine's limit is a send on its register,
+            # taken before Transport.send is entered and held until it returns.
+            activity = self.engine._take_place(name, self.run_id, self.cancel)
             try:
                 self.checkpoint()
                 started = self.clock.monotonic()
-                token.deadline = started + self.settings.deadline
                 if ws is not None:
                     self.engine._log(
                         SentRequest(self.run_id, ws.work.id, ws.work.kind, target, path, codes,
@@ -303,27 +319,33 @@ class _Context:
                     timeout=self.settings.timeout,
                     deadline=self.settings.deadline,
                     max_reply_bytes=self.settings.budgets.reply_bytes,
-                    cancel=token,
+                    cancel=self.cancel,
                     held=self.keys,
-                    trace=SendTrace(run=self.run_id, work=None if ws is None else ws.work.id, attempt=len(ws.attempts) + 1
-                                    if ws is not None else n, kind=trace_kind),
+                    trace=SendTrace(run=self.run_id, work=None if ws is None else ws.work.id, attempt=attempt_no,
+                                    kind=trace_kind),
                 )
-                if self.observe is not None:
-                    self.observe(kind, target, path, codes, chunk)
-                try:
-                    reply = transport.send(request, context)
-                except SendDefect as exc:
-                    raise _Internal(str(exc)) from None
-            finally:
-                if not token.lingering:
-                    self.engine._in_flight.release()
-            if token.lingering:
-                # The run stops now, but the send is on the wire: it keeps its
-                # place under the shared limit until its reply comes or its
-                # deadline passes, so the limit is never exceeded. No reply
-                # reached the run: no bytes.
+            except BaseException:
+                activity.end()  # never sent
+                raise
+            call = _Call(transport, request, context, self.observe, (kind, target, path, codes, chunk))
+            try:
+                verdict, value = self.engine._carry(activity, call, self.cancel, started + self.settings.deadline,
+                                                    self.credential)
+            except RuntimeError as exc:  # its thread could not be started: nothing was sent
+                raise _Internal(str(exc)) from None
+            if verdict == "raised":
+                if isinstance(value, SendDefect):
+                    raise _Internal(str(value)) from None
+                raise value
+            if verdict == "cancelled":
+                # The run stops now; the send lingers on the register, holding
+                # its place, until it returns. No reply reached the run: no
+                # bytes.
                 self.attempt(ws, "cancelled", started=started)
                 raise _Cancelled()
+            # Past its deadline the send is given up on as a timeout (it
+            # lingers until it returns); otherwise the reply is the run's.
+            reply = value if verdict == "reply" else _PAST_DEADLINE
             # Every reply body is counted once, here, as it arrives: used,
             # failed or refused (by a check here, or a budget later).
             self.received_bytes += reply.bytes

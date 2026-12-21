@@ -39,7 +39,11 @@ What it is told and what it answers from:
   :class:`~cendat.testing.Drop`, :class:`~cendat.testing.MissingFeatures`
   and :class:`~cendat.testing.Features` as the answer less, or exactly,
   what they name; :class:`~cendat.testing.Stall` holds the send at its
-  gate; :class:`~cendat.testing.InternalError` cannot be sent by any
+  gate (until released; by default the send is dropped, a connection
+  error, when its run is cancelled meanwhile, and with ``ignore_cancel`` it
+  stays until released whatever happens to its run). The send is counted
+  on :attr:`ScenarioTransport.wire` while it is inside ``send``; the engine
+  keeps its own account. :class:`~cendat.testing.InternalError` cannot be sent by any
   service: it raises :class:`InjectedInternalError`, a
   :class:`~cendat.engine.work.SendDefect`, which stands for a defect in the
   engine's own send path.
@@ -85,8 +89,8 @@ __all__ = ["ABANDONED", "InjectedInternalError", "OTHER_SHAPE", "ScenarioTranspo
 #: usable boundary unlike any the builders make.
 OTHER_SHAPE = '{"type":"Polygon","coordinates":[[[-179,-89],[-178,-89],[-178,-88],[-179,-88],[-179,-89]]]}'
 
-#: What a test transport returns for a send whose run was cancelled while
-#: it was held, once the send lingers on the wire without its caller.
+#: What a test transport returns for a held send it drops because the
+#: send's run was cancelled (the run has stopped waiting for it).
 ABANDONED = Reply(outcome="retryable", failure=FailureInfo(kind="connection_error", retryable=True,
                                                           reason="The run was cancelled while the send was on the wire."))
 
@@ -146,8 +150,9 @@ class _Note:
 
 class ScenarioTransport:
     """A transport answering from a scenario's cases (see the module
-    docstring). ``wire`` counts its sends; ``clock`` measures a held send's
-    deadline."""
+    docstring). ``wire`` counts its sends while they are inside ``send``;
+    ``clock`` is kept for callers (a scripted stall holds until it is
+    released: the engine, not this transport, enforces a run's deadline)."""
 
     def __init__(self, *, wire: Optional[Wire] = None, clock: Any = None) -> None:
         self.wire = wire if wire is not None else Wire()
@@ -172,24 +177,19 @@ class ScenarioTransport:
             raise RuntimeError("a scenario transport is told what each send is for before it is sent")
         wire = self.wire
         wire.enter()
-        on_wire = True
         try:
             outcome = note.case.next_outcome(note.kind, note.target, note.path, note.codes, note.chunk, request=request)
-            started = self.clock.monotonic() if self.clock is not None else 0.0
             while isinstance(outcome, Stall):
-                verdict = hold(outcome.gate, context, self.clock, started)
-                if verdict == "lingering":
-                    on_wire = False  # the wire's count ends when the send stops lingering
-                    return ABANDONED
-                if verdict == "deadline":
-                    return _failed("retryable", "connection_error", "The send passed its deadline.")
+                # No clock: a scripted stall holds until released (the engine
+                # enforces the run's deadline itself).
+                if hold(outcome.gate, context, None, 0.0, drop_on_cancel=not outcome.ignore_cancel) == "cancelled":
+                    return ABANDONED  # dropped: its run was cancelled
                 outcome = outcome.then
             if isinstance(outcome, InternalError):
                 raise InjectedInternalError(outcome.message)
             return self._reply(note, request, outcome, context)
         finally:
-            if on_wire:
-                wire.exit()
+            wire.exit()
 
     # -- replies -------------------------------------------------------------
 

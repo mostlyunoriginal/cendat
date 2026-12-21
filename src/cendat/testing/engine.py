@@ -44,9 +44,10 @@ class ReferenceEngine(CoreEngine):
     ``clock`` defaults to a :class:`~cendat.engine.clock.VirtualClock`;
     ``dispatcher_options`` are passed to every run's
     :class:`~cendat.engine.dispatch.EventDispatcher` (capacity, pacing);
-    ``wire`` counts the sends on the wire
-    (:class:`~cendat.engine.inflight.Wire`), shared with other engines when
-    given (by default the wire of the transport, when it has one);
+    ``wire`` is the count its scripted transport keeps of the sends inside
+    ``send`` (:class:`~cendat.engine.inflight.Wire`; the engine's own
+    account is its register, :attr:`CoreEngine.supervisor`), shared when
+    given; it is used only when no ``transport`` is given;
     ``run_ids`` makes each new run identifier (random by default; a fixed
     sequence makes a result byte-stable, for golden archives);
     ``transport`` is the :class:`~cendat.contracts.transport.Transport`
@@ -69,7 +70,7 @@ class ReferenceEngine(CoreEngine):
         #: :class:`~cendat.engine.work.SentRequest` per attempt).
         self.sent: list = []
         super().__init__(ScenarioMetadata(scenario), ScenarioCatalog(scenario), transport, credential, settings=settings,
-                         clock=clock, dispatcher_options=dispatcher_options, wire=wire, run_ids=run_ids)
+                         clock=clock, dispatcher_options=dispatcher_options, run_ids=run_ids)
 
     @property
     def catalog(self) -> ScenarioCatalog:

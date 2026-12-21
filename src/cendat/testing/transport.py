@@ -22,12 +22,14 @@ the production decoder, with scripted faults and a trace.
    :func:`cendat.engine.replies.decode_reply`, looking for every
    credential the context holds when the response arrives.
 
-Sends are counted on a :class:`~cendat.testing.wire.Wire` while inside
+Sends are counted on a :class:`~cendat.engine.inflight.Wire` while inside
 ``send``. A send held by ``stall`` or ``hold_reply`` waits at the fault's
-gate; when its run is cancelled meanwhile, an engine whose cancel token can
-take the send over (``linger``) gets it back at once and the send stays on
-the wire until the gate is released or its deadline passes; any other
-engine waits, as it would on a real wire.
+gate until the fault is lifted, or until the send's own deadline
+(``SendContext.deadline``) passes on the clock, when it is answered as a
+real transport's hard deadline is (``connection_error``). A cancel never
+interrupts it: it is a send on the wire. An engine that stops waiting for
+it (its run was cancelled, or it gave up at its deadline) must keep it in
+its account until it returns; nothing here helps or hinders that.
 """
 
 from __future__ import annotations
@@ -45,7 +47,6 @@ from cendat.engine.inflight import Wire, hold
 from .fake_api import FakeCensusAPI, HttpRequest, HttpResponse, Received
 from .harness import TEST_KEY, Fault, Sent
 from .scenario import Gate
-from .scenario_transport import ABANDONED
 from .world import LEVELS
 
 __all__ = ["FakeTransport", "FaultControl"]
@@ -128,7 +129,7 @@ class FakeTransport:
     """The transport over the fake services (see the module docstring).
 
     ``api`` answers each request; ``wire`` counts the sends on the wire
-    (shared with the engines, which keep a lingering send's place);
+    (shared by the transports that count together);
     ``clock`` times the trace and a held send's deadline; ``echo_text`` is
     the key text an ``echo_key`` fault repeats."""
 
@@ -200,31 +201,25 @@ class FakeTransport:
             self._sends.append(sent)
         wire = self.wire
         wire.enter()
-        on_wire = True
         try:
             behavior = None if control is None else control.fault.behavior
-            if behavior == "stall":
-                verdict = hold(control.gate, context, self.clock, started)
-                if verdict == "lingering":
-                    on_wire = False
-                    return ABANDONED
-                if verdict == "deadline":
-                    return self._deliver(index, None, request, received, full, context, error="deadline")
+            if behavior == "stall" and not self._hold(control.gate, context, started):
+                return self._deliver(index, None, request, received, full, context, error="deadline")
             if behavior in (None, "stall", "hold_reply"):
                 response = truth
             else:
                 response = self._fault_response(control.fault, sent, received, truth)
-            if behavior == "hold_reply":
-                verdict = hold(control.gate, context, self.clock, started)
-                if verdict == "lingering":
-                    on_wire = False
-                    return ABANDONED
-                if verdict == "deadline":
-                    return self._deliver(index, None, request, received, full, context, error="deadline")
+            if behavior == "hold_reply" and not self._hold(control.gate, context, started):
+                return self._deliver(index, None, request, received, full, context, error="deadline")
             return self._deliver(index, response, request, received, full, context)
         finally:
-            if on_wire:
-                wire.exit()
+            wire.exit()
+
+    def _hold(self, gate: Gate, context: Any, started: float) -> bool:
+        """Hold a send at ``gate`` until it is released (True), or until the
+        send's deadline passes on the clock (False: a real transport's hard
+        deadline). A cancel does not interrupt a send on the wire."""
+        return hold(gate, context, self.clock, started) == "released"
 
     def _deliver(self, index: int, response: Optional[HttpResponse], request: Any, received: Received, full: str, context: Any,
                  error: Optional[str] = None) -> Reply:

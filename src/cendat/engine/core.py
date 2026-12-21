@@ -72,14 +72,19 @@ a failed attempt's too. Rows the engine makes itself (a join of chunks) are
 not a reply and are not counted; they are measured as their JSON table
 (:func:`cendat.engine.replies.reply_bytes`) only for the budgets.
 
-**In flight.** Each attempt takes a place under the engine's shared limit
-(``EngineSettings.max_in_flight``) and is counted on the transport's
-:class:`~cendat.engine.inflight.Wire` while it is inside ``send``. A send a
-transport holds when its run is cancelled may be handed to the send's
-cancel token (``linger``): the run ends, but the send keeps its place, and
-stays on the wire, until its gate is released (its reply comes, and is
-discarded) or its run's ``RunSettings.deadline`` passes on the engine's
-clock, so the shared limit is never exceeded.
+**In flight.** Each attempt is a send on the engine's register
+(:mod:`cendat.engine.supervisor`) from before ``Transport.send`` is entered
+until it returns or raises, and that register's count of sends is what the
+engine's shared limit (``EngineSettings.max_in_flight``) is checked
+against: an attempt waits for a place while every one is held. The send
+runs on a thread of its own (:func:`cendat.engine.inflight.carry`) while
+the run waits for it. A run that is cancelled stops waiting at once (the
+attempt is ``cancelled``); a send that has been on the wire for the run's
+``RunSettings.deadline`` on the engine's clock is given up on as a timeout
+(``connection_error``, retried by the work's ordinary rules). Either way
+the send *lingers*: it keeps its place, and is reported by ``close()``,
+until it really returns; what it returns then is discarded. One timer per
+engine (:class:`cendat.engine.inflight.Watch`) notices the deadlines.
 
 **Replies** come from the transport as :class:`~cendat.contracts.Reply`
 values (a reply repeating a held key is already refused there), and go
@@ -135,16 +140,30 @@ as to a first run. A cancel keeps the chunks that arrived as fragments, and a
 cancel while listing again keeps the parent's ledger, history and
 provenance.
 
-**Lifecycle.** One engine lock orders launches, previews and ``close()``. A
-run is registered and its threads (run and event delivery) are started while
-the lock is held, so ``close()`` sees either no trace of a launch or a launch
-whose threads have started; a launch that finds the engine closed starts
-nothing. A preview (:meth:`CoreEngine.plan`) registers itself the same
-way, with a cancel token of its own that ``close()`` cancels; a plan
-finished after ``close()`` is refused. ``close()`` fixes its deadline first,
-sets every cancel flag at once, runs their callbacks on a helper thread so a
-blocking callback cannot consume the timeout, then waits for every run
-thread, preview and delivery thread except the calling one.
+**Lifecycle.** One supervisor per engine
+(:class:`~cendat.engine.supervisor.Supervisor`; open, closing, closed)
+holds the register of everything the engine owns while it works: run
+threads, event delivery, previews, sends (lingering ones included), its
+timer and the cancel-callback helper. Admission is one decision:
+``start``, ``retry`` and ``plan`` register what they need and are admitted
+in one step while the engine is open, and are refused (``run.bad_state``)
+once ``close()`` has begun, as is ``set_credential``. Threads are started
+after registration, outside every lock: a start that is slow leaves its
+entry for ``close()`` to report, and one that fails ends the run ``FAILED``
+(``engine.internal``) and its entries with it. A preview's plan is returned
+only through one decision taken while the engine is still open (a close
+that began first wins: ``run.bad_state``). Each activity ends itself when
+it truly ends: the last act of its thread, the return of its send or of its
+``plan()`` call. ``close()`` fixes its deadline first, stops admission,
+releases the engine's own key (nothing more can be sent with it), sets every
+cancel flag at once, runs their callbacks on a registered helper so a
+blocking callback cannot consume the timeout, then waits, without holding
+any lock, for the register to empty, never for the caller's own activity.
+It returns the names of everything still registered at its deadline; the
+register survives, so a later ``close()`` reports what is outstanding then,
+and the engine is closed only once the register is empty. A run's key is
+held for redaction until its thread and its delivery have ended, and a
+send's until it returns.
 
 **Run threads.** A run thread always reaches exactly one terminal state.
 Before execution, any error ends the run ``FAILED``. Once execution has
@@ -229,10 +248,11 @@ from .store import (
     lease_result,
 )
 from .driver import _Driver
-from .inflight import Wire
+from .inflight import Watch, carry
 from .metadata import MetadataSource, QueryFacts
 from .resolve import _Context, _Resolution
-from .work import SentRequest, _CancelledBeforePlan, _internal_error, _issue
+from .supervisor import Activity, Supervisor, SupervisorClosing
+from .work import SentRequest, _Cancelled, _CancelledBeforePlan, _internal_error, _issue
 
 logger = logging.getLogger("cendat.engine")
 
@@ -240,6 +260,9 @@ logger = logging.getLogger("cendat.engine")
 FINGERPRINTS_KEPT = 1024
 #: How many plans (from plan() and from runs of a query) start() can run.
 PLANS_KEPT = 64
+#: How long, in seconds, plan() waits for its event delivery to finish
+#: before it returns.
+PREVIEW_DELIVERY_WAIT = 5.0
 
 
 class _Emitter:
@@ -270,17 +293,13 @@ class CoreEngine(Engine):
     every request goes through. ``clock`` defaults to a
     :class:`~cendat.engine.clock.VirtualClock`; ``dispatcher_options`` are
     passed to every run's :class:`~cendat.engine.dispatch.EventDispatcher`
-    (capacity, pacing); ``wire`` counts the sends in flight
-    (:class:`~cendat.engine.inflight.Wire`), shared with other engines when
-    given (by default the wire of the transport, when it has one);
-    ``run_ids`` makes each new run identifier (random by default; a fixed
+    (capacity, pacing); ``run_ids`` makes each new run identifier (random by default; a fixed
     sequence makes a result byte-stable, for golden archives).
     """
 
     def __init__(self, metadata: MetadataSource, catalog: Any, transport: Any, credential: Optional[Credential] = None, *,
                  settings: EngineSettings = EngineSettings(), clock: Optional[Clock] = None,
-                 dispatcher_options: Optional[dict] = None, wire: Optional[Wire] = None,
-                 run_ids: Optional[Any] = None) -> None:
+                 dispatcher_options: Optional[dict] = None, run_ids: Optional[Any] = None) -> None:
         if credential is not None and not isinstance(credential, Credential):
             raise TypeError("credential is a Credential or None")
         if not isinstance(settings, EngineSettings):
@@ -291,23 +310,19 @@ class CoreEngine(Engine):
         self._credential = credential
         self._settings = settings
         self._clock = clock or VirtualClock()
+        clock = self._clock
         self._catalog = catalog
-        self._lock = threading.Lock()
-        self._closed = False
-        self._runs: dict = {}
-        self._previews: dict = {}  # planning calls in progress, by run id
-        self._threads: list = []  # every thread started, until it has ended
+        self._lock = threading.Lock()  # credentials, plans, fingerprints, the runs listed
+        #: Everything the engine owns while it works, and admission.
+        self._supervisor = Supervisor(settings.max_in_flight)
+        #: Notices a send's deadline on the engine's clock.
+        self._watch = Watch(clock, self._supervisor)
+        self._runs: dict = {}  # run id -> (control, its run activity)
         self._plans: list = []
         self._redactor = Redactor()
         self._release_current = self._redactor.hold(credential)
         self._salt = secrets.token_bytes(32)
         self._fingerprints: OrderedDict = OrderedDict()  # run id -> key fingerprint (or None)
-        self._in_flight = threading.BoundedSemaphore(settings.max_in_flight)
-        #: The sends on the wire (see :class:`~cendat.engine.inflight.Wire`);
-        #: shared with other engines when given.
-        if wire is None:
-            wire = getattr(transport, "wire", None)
-        self.wire = wire if isinstance(wire, Wire) else Wire()
         #: Every request goes through this transport's ``send``.
         self._transport = transport
         self._dispatcher_options = dict(dispatcher_options or {})
@@ -328,11 +343,25 @@ class CoreEngine(Engine):
         """The transport every request goes through."""
         return self._transport
 
+    @property
+    def supervisor(self) -> Supervisor:
+        """The register of everything the engine owns while it works
+        (:class:`~cendat.engine.supervisor.Supervisor`): for tests and
+        diagnostics."""
+        return self._supervisor
+
+    def in_flight(self) -> int:
+        """How many sends are on the engine's register now, lingering ones
+        included: the count its limit is checked against."""
+        return self._supervisor.count("send")
+
     def set_credential(self, credential: Optional[Credential]) -> None:
         if credential is not None and not isinstance(credential, Credential):
             raise TypeError("credential is a Credential or None")
         with self._lock:
-            if self._closed:
+            # Read under the lock close() releases the key under: a key set
+            # here is either refused or released by close().
+            if not self._supervisor.is_open:
                 raise _closed_engine()
             self._release_current()
             self._credential = credential
@@ -344,7 +373,9 @@ class CoreEngine(Engine):
         return self._redactor
 
     def _check_open(self) -> None:
-        if self._closed:
+        """A first, early refusal; admission itself is the supervisor's one
+        decision (:meth:`Supervisor.admit`)."""
+        if not self._supervisor.is_open:
             raise _closed_engine()
 
     def _fingerprint(self, credential: Optional[Credential]) -> Optional[bytes]:
@@ -415,6 +446,11 @@ class CoreEngine(Engine):
 
     def plan(self, query: Any, *, settings: RunSettings = RunSettings(), cancel: Optional[CancelToken] = None,
              on_event: Any = None) -> Plan:
+        """Resolve ``query`` and return its plan (see
+        :meth:`cendat.engine.Engine.plan`). Before it returns or raises, it
+        waits up to :data:`PREVIEW_DELIVERY_WAIT` seconds for its event
+        delivery to finish (a callback that blocks longer is left to finish
+        on its own, and ``close()`` reports it)."""
         self._check_open()
         if not hasattr(query, "targets") or isinstance(query, Plan):
             raise QueryError(_issue("query.bad_value", "plan() takes a Query.", field="targets"))
@@ -427,33 +463,44 @@ class CoreEngine(Engine):
         options.setdefault("redact", self._redactor.redact)
         dispatcher = EventDispatcher(run_id, on_event, start=False, **options)
         emitter = _Emitter(run_id, dispatcher, self._clock)
-        preview = _Preview(run_id, CancelToken(), dispatcher)
-        unlink = cancel.on_cancel(preview.token.cancel) if cancel is not None else (lambda: None)
-        release_credential = lambda: None  # noqa: E731
-        with self._lock:
-            if self._closed:
-                unlink()
-                raise _closed_engine()
-            self._previews[run_id] = preview
-            release_credential = self._redactor.hold(credential)
-            # Delivery may outlive the call: what it logs stays redacted.
-            dispatcher.when_stopped(self._redactor.hold(credential))
-            dispatcher.start()
-            if dispatcher.thread is not None:
-                self._threads.append(dispatcher.thread)
+        token = CancelToken()
+        # The preview (this call, on the caller's thread) and its delivery
+        # are admitted in one decision; a closing engine admits neither.
+        specs = [("preview", f"cendat-plan-{run_id}", token, threading.current_thread())]
+        if dispatcher.thread is not None:
+            specs.append(("events", dispatcher.thread.name, None, dispatcher.thread))
+        try:
+            admitted = self._supervisor.admit(*specs, run_id=run_id)
+        except RunStateError:
+            dispatcher.close()
+            raise
+        preview = admitted[0]
+        preview.running()
+        if len(admitted) > 1:
+            dispatcher.on_exit(admitted[1].end)
+        unlink = release_credential = lambda: None  # noqa: E731
         try:
             from cendat.contracts import PhaseChanged, PlanReady, RunStarted
 
+            unlink = cancel.on_cancel(token.cancel) if cancel is not None else unlink
+            release_credential = self._redactor.hold(credential)
+            # Delivery may outlive the call: what it logs stays redacted.
+            dispatcher.when_stopped(self._redactor.hold(credential))
+            try:
+                dispatcher.start()  # outside every lock
+            except Exception as exc:  # noqa: BLE001 - the library's error, never a thread error
+                self._log_internal(f"cendat: planning {run_id} could not start its event delivery", exc)
+                raise _internal_error(exc, "planning") from None
             emitter.emit(RunStarted, query_digest=query.digest())
             emitter.emit(PhaseChanged, phase="resolving")
-            ctx = _Context(self, run_id, facts, settings, credential, preview.token, emitter,
+            ctx = _Context(self, run_id, facts, settings, credential, token, emitter,
                            observe=self._send_observer(query))
             try:
                 resolution = ctx.resolve()
                 emitter.emit(PhaseChanged, phase="planning")
                 plan = ctx.initial_plan(resolution)
             except _CancelledBeforePlan:
-                if self._closed:  # cancelled by close()
+                if not self._supervisor.is_open:  # cancelled by close()
                     raise _closed_engine() from None
                 raise OperationCancelled(_issue("operation.cancelled", "Planning was cancelled.")) from None
             except CendatError:
@@ -463,10 +510,11 @@ class CoreEngine(Engine):
                 # (never a private one), the traceback in the log.
                 self._log_internal(f"cendat: planning {run_id} stopped by an internal error", exc)
                 raise _internal_error(exc, "planning") from None
-            with self._lock:
-                if self._closed:  # a plan finished after close() is never returned
-                    raise _closed_engine()
             self._remember(plan, resolution)
+            # The one decision that publishes the plan: a close() that began
+            # before it wins, and the plan is never returned.
+            if not self._supervisor.commit(preview):
+                raise _closed_engine()
             emitter.emit(
                 PlanReady,
                 intents=len(plan.intents),
@@ -479,10 +527,8 @@ class CoreEngine(Engine):
             unlink()
             release_credential()
             dispatcher.close()
-            dispatcher.join(5.0)
-            with self._lock:
-                self._previews.pop(run_id, None)
-            preview.done.set()
+            dispatcher.join(PREVIEW_DELIVERY_WAIT)
+            preview.end()  # the call's last act
         return plan
 
     def start(self, what: Any, *, settings: RunSettings = RunSettings(), on_event: Any = None) -> Run:
@@ -564,7 +610,7 @@ class CoreEngine(Engine):
     def _remember(self, plan: Plan, resolution: Any) -> None:
         """Remember a plan this engine made, so that start() can run it."""
         with self._lock:
-            if self._closed:
+            if not self._supervisor.is_open:
                 return
             self._plans.append((plan, resolution))
             del self._plans[:-PLANS_KEPT]
@@ -627,86 +673,162 @@ class CoreEngine(Engine):
         )
         driver = _Driver(self, control, query, settings, credential, plan=plan, resolution=resolution, parent=parent,
                          needs=needs, lease=lease, which=which, key_replaced=key_replaced)
+        dispatcher = control.dispatcher
         thread = threading.Thread(target=driver.run, name=f"cendat-run-{control.run_id}", daemon=True)
-        # Registration and the start of both threads are one step under the
-        # engine lock: close() never sees a registered thread that has not
-        # started, and a launch that finds the engine closed starts nothing.
-        with self._lock:
-            if self._closed:
-                control.dispatcher.close()
-                raise _closed_engine()
-            for run_id in [k for k, (c, t) in self._runs.items() if c.state.terminal and not t.is_alive()]:
-                del self._runs[run_id]
-            self._threads = [t for t in self._threads if t.is_alive()]
-            driver.release_credential = self._redactor.hold(credential)
-            # Delivery may outlive the run thread: what it logs stays redacted.
-            control.dispatcher.when_stopped(self._redactor.hold(credential))
-            self._fingerprints[control.run_id] = self._fingerprint(credential)
-            while len(self._fingerprints) > FINGERPRINTS_KEPT:
-                self._fingerprints.popitem(last=False)
-            self._runs[control.run_id] = (control, thread)
-            try:
-                control.start_events()
-                thread.start()
-            except BaseException:
-                del self._runs[control.run_id]
-                driver.release_credential()
-                control.dispatcher.close()
-                raise
-            self._threads.append(thread)
-            if control.dispatcher.thread is not None:
-                self._threads.append(control.dispatcher.thread)
+        # The run and its delivery are admitted in one decision, before
+        # either thread is started; a closing engine admits neither, and
+        # starts nothing.
+        specs = [("run", thread.name, control.cancel_token, thread)]
+        if dispatcher.thread is not None:
+            specs.append(("events", dispatcher.thread.name, None, dispatcher.thread))
+        try:
+            admitted = self._supervisor.admit(*specs, run_id=control.run_id)
+        except RunStateError:
+            dispatcher.close()
+            raise
+        activity = admitted[0]
+        driver.activity = activity
+        if len(admitted) > 1:
+            dispatcher.on_exit(admitted[1].end)
+        try:
+            with self._lock:
+                for run_id in [k for k, (c, a) in self._runs.items() if c.state.terminal and a.ended]:
+                    del self._runs[run_id]
+                driver.release_credential = self._redactor.hold(credential)
+                # Delivery may outlive the run thread: what it logs stays redacted.
+                dispatcher.when_stopped(self._redactor.hold(credential))
+                self._fingerprints[control.run_id] = self._fingerprint(credential)
+                while len(self._fingerprints) > FINGERPRINTS_KEPT:
+                    self._fingerprints.popitem(last=False)
+                self._runs[control.run_id] = (control, activity)
+        except BaseException:
+            # Nothing was started: nothing of the launch stays registered.
+            dispatcher.close()
+            driver.release_credential()
+            activity.end()
+            raise
+        # Started after registration, outside every lock: a start that is
+        # slow leaves the run registered for close() to report; one that
+        # fails ends the run FAILED and its entry with it.
+        try:
+            control.start_events()
+            thread.start()
+        except Exception as exc:  # noqa: BLE001 - the run ends FAILED; never registered for ever
+            self._failed_start(driver, exc)
         return control.run
 
+    def _failed_start(self, driver: _Driver, exc: BaseException) -> None:
+        """A run whose thread (or delivery) could not be started: it ends
+        ``FAILED`` with the engine's internal error, and everything it held
+        is released, as its thread would have done."""
+        control = driver.control
+        self._log_internal(f"cendat: run {control.run_id} could not be started", exc)
+        try:
+            control.abort(_internal_error(exc, "the run"))
+        finally:
+            driver._release_lease()
+            try:
+                driver.release_credential()
+            finally:
+                driver.activity.end()
+
+    def _take_place(self, name: str, run_id: str, cancel: Any) -> Activity:
+        """Register a send under the engine's limit on sends in flight,
+        waiting for a place while every one is held (lingering sends
+        included). Raises ``_Cancelled`` when the run is cancelled meanwhile
+        or the engine is closing."""
+        supervisor = self._supervisor
+        while True:
+            if cancel.cancelled:
+                raise _Cancelled()
+            try:
+                activity = supervisor.admit_send(name, run_id=run_id, cancel=cancel)
+            except SupervisorClosing:
+                raise _Cancelled() from None
+            if activity is not None:
+                return activity
+            supervisor.wait_changed(0.05)
+
+    def _carry(self, activity: Activity, call: Any, cancel: Any, deadline: float, credential: Optional[Credential]) -> tuple:
+        """Put one send on the wire (:func:`cendat.engine.inflight.carry`):
+        its credential stays held for redaction until the send truly ends."""
+        release = self._redactor.hold(credential)
+        name = activity.name
+
+        def late(failure: Optional[BaseException]) -> None:
+            # A send its run stopped waiting for has ended: said once, with
+            # its name and, if it raised, the exception's class; never its
+            # reply or the exception's text.
+            shown = self._redactor.redact(name)
+            if failure is None:
+                logger.debug("cendat: %s returned after its run stopped waiting for it; what it returned was discarded",
+                             shown)
+            else:
+                logger.warning("cendat: %s raised %s after its run stopped waiting for it; it was discarded", shown,
+                               self._redactor.redact(type(failure).__name__))
+
+        return carry(activity, call, cancel=cancel, clock=self._clock, deadline=deadline, watch=self._watch,
+                     release=release, late=late)
+
     def close(self, timeout: float = 5.0) -> tuple:
-        """Cancel every run and preview, and wait up to ``timeout`` seconds
-        (a deadline fixed before anything else) for every thread the engine
-        started and every preview in progress. Returns the names of what it
-        gave up on: threads still alive, and ``cendat-plan-<run id>`` for a
-        preview still in progress. The calling thread is never waited for or
-        reported, so a callback may close the engine. Safe to repeat; after
-        it, ``start``, ``plan``, ``retry`` and ``set_credential`` raise
-        ``RunStateError``."""
+        """Cancel every run and preview and wait, up to ``timeout`` seconds (a
+        deadline fixed before anything else), for everything the engine owns
+        to end (see :meth:`cendat.engine.Engine.close`). Returns the names of
+        what is still registered at the deadline (``cendat-run-<id>``,
+        ``cendat-events-<id>``, ``cendat-plan-<id>``,
+        ``cendat-send-<id>-<work>-<attempt>``, ``cendat-cancel-callbacks``,
+        ``cendat-timer``); empty only when nothing is. The calling thread's
+        own activity is never waited for or reported, so a callback may
+        close the engine. Safe to repeat: the register survives the call."""
         clock = Clock()
         deadline = clock.monotonic() + max(0.0, float(timeout))
+        # Admission stops first: from here no run, preview or send is
+        # admitted, so the engine can no longer send with its own key.
+        tokens = self._supervisor.begin_close()
         with self._lock:
-            self._closed = True
-            runs = list(self._runs.values())
-            previews = list(self._previews.values())
-            threads = list(self._threads)
             self._release_current()
             self._release_current = lambda: None
             self._credential = None
             self._fingerprints.clear()
             self._plans.clear()
-        # Every flag is set at once; the callbacks run on a helper thread, so
-        # one that blocks cannot consume the timeout.
-        pending = [control.cancel_token.cancel_deferred() for control, _ in runs]
-        pending += [p.token.cancel_deferred() for p in previews]
-        helper = threading.Thread(target=_run_all, args=(pending,), name="cendat-cancel-callbacks", daemon=True)
-        helper.start()
-        me = threading.current_thread()
+        # Every flag is set at once; the callbacks run on a registered helper,
+        # so one that blocks cannot consume the timeout.
+        pending = [t.cancel_deferred() for t in tokens if not t.cancelled]
+        if pending:
+            self._start_helper(pending)
+        self._watch.stop_when_idle()
 
         def remaining() -> float:
             return max(0.0, deadline - clock.monotonic())
 
-        # Run threads first: a run that ends emits RunFinished, which ends
-        # its delivery thread once the callback has had it.
-        ordered = sorted(threads, key=lambda t: not t.name.startswith("cendat-run-"))
-        for thread in ordered:
-            if thread is not me and thread.name.startswith("cendat-run-"):
-                thread.join(remaining())
-        waited = [p for p in previews if p.dispatcher.thread is not me]
-        for p in waited:
-            p.done.wait(remaining())
-        for thread in ordered + [helper]:
+        me = threading.current_thread()
+        left = self._supervisor.wait_empty(remaining, me)
+        if left:
+            logger.warning("cendat: close() gave up waiting for %d of the engine's activities: %s", len(left), ", ".join(left))
+            return left
+        # Each thread ended its activity as its last act; it is returning.
+        for thread in self._supervisor.ended_threads():
             if thread is not me:
                 thread.join(remaining())
-        left = tuple(t.name for t in ordered + [helper] if t is not me and t.is_alive())
-        left += tuple(f"cendat-plan-{p.run_id}" for p in waited if not p.done.is_set())
-        if left:
-            logger.warning("cendat: the engine closed but gave up waiting for %d thread(s): %s", len(left), ", ".join(left))
         return left
+
+    def _start_helper(self, pending: list) -> None:
+        activity = self._supervisor.register("helper", "cendat-cancel-callbacks")
+
+        def run() -> None:
+            activity.running()
+            try:
+                _run_all(pending)
+            finally:
+                activity.end()  # the thread's last act
+
+        helper = threading.Thread(target=run, name=activity.name, daemon=True)
+        activity.thread = helper
+        try:
+            helper.start()
+        except Exception as exc:  # noqa: BLE001 - the flags are set; only their callbacks are lost
+            activity.end()
+            self._log_internal("cendat: the engine could not start a thread for cancel callbacks", exc)
 
     def runs(self) -> tuple:
         """The handles of the runs in progress, and of those that ended since
@@ -717,19 +839,6 @@ class CoreEngine(Engine):
     def _log(self, entry: SentRequest) -> None:
         """Called with every send the engine makes, before it is sent.
         Nothing here: a subclass may record its sends."""
-
-
-class _Preview:
-    """A planning call in progress: its cancel token (cancelled by close()),
-    its event delivery, and whether it has returned."""
-
-    __slots__ = ("run_id", "token", "dispatcher", "done")
-
-    def __init__(self, run_id: str, token: CancelToken, dispatcher: EventDispatcher) -> None:
-        self.run_id = run_id
-        self.token = token
-        self.dispatcher = dispatcher
-        self.done = threading.Event()
 
 
 def _closed_engine() -> RunStateError:

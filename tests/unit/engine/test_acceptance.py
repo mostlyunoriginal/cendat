@@ -56,6 +56,7 @@ SCENARIOS = [
     A.exercise_three_runs_share_a_limit_of_two,
     A.exercise_replies_delivered_in_reverse,
     A.exercise_cancelled_send_keeps_its_place,
+    A.exercise_send_past_its_deadline,
     A.exercise_callbacks,
     A.exercise_close_during_run_and_preview,
     A.exercise_slow_catalog,
