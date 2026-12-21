@@ -19,6 +19,7 @@ from cendat.contracts import (
     RunFinished,
     RunState,
     RunStateError,
+    event_problems,
 )
 from cendat.engine import CancelToken, Credential, ledger
 from cendat.engine.run import RunControl
@@ -84,10 +85,13 @@ def ended(run, events=None, timeout=10):
 
 
 def consistent(run, events):
-    """RunFinished agrees with the result."""
+    """RunFinished agrees with the result, and the state with both (the
+    shared rule: :func:`cendat.contracts.event_problems` given the result)."""
     result = run.result(timeout=5)
     last = events.events[-1]
     assert last.complete == result.complete and last.summary == result.coverage.summary()
+    assert last.state == run.state
+    assert event_problems(events.events, "run", result=result) == []
     return result
 
 

@@ -305,13 +305,19 @@ def test_an_incomplete_result_is_never_completed_and_run_finished_says_so(asked)
     assert got[-1].complete is False and got[-1].summary == _summary(False) and got[-1].state == reached
 
 
-def test_run_finished_that_cannot_be_built_is_replaced_by_a_minimal_one():
+def test_run_finished_that_cannot_be_built_is_an_error_and_never_replaced():
+    """A RunFinished that cannot be built is never replaced by a smaller one
+    that could contradict the result: finish() raises and nothing changes;
+    the engine then ends the run with abort(), FAILED."""
     got = []
     c = control(got.append)
     drive_to(c, S.EXECUTING)
-    c.finish(S.INCOMPLETE, result=FakeResult(False, "not a summary"))
-    assert c.state == S.INCOMPLETE and c.dispatcher.join(5)
-    assert isinstance(got[-1], RunFinished) and got[-1].summary is None and got[-1].complete is False
+    with pytest.raises(ValueError):
+        c.finish(S.INCOMPLETE, result=FakeResult(False, "not a summary"))
+    assert c.state == S.EXECUTING and not any(isinstance(e, RunFinished) for e in got)
+    assert c.abort(CendatError(Issue(code="engine.internal", message="An internal error stopped the run.")))
+    assert c.state == S.FAILED and c.dispatcher.join(5)
+    assert isinstance(got[-1], RunFinished) and got[-1].state == S.FAILED and got[-1].complete is False
 
 
 def test_a_dispatcher_that_cannot_take_run_finished_is_stopped_and_the_run_still_ends():

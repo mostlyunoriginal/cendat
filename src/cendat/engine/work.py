@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from cendat.contracts import (
+    CendatError,
     FailureRecord,
     Issue,
     Work,
@@ -121,6 +122,18 @@ class _Failure:
 
 def _issue(code: str, message: str, **kw: Any) -> Issue:
     return Issue(code=code, message=message, **kw)
+
+
+def _internal_error(exc: BaseException, what: str = "the run") -> CendatError:
+    """The library's error for an internal failure (``engine.internal``),
+    as a run ends with it and as ``plan()`` raises it (``what``: what was
+    stopped). It names the class of the exception only, never its text, and
+    never a private class of the engine (one whose name starts with an
+    underscore)."""
+    name = type(exc).__name__
+    if name.startswith("_") or not name.isidentifier():
+        return CendatError(_issue("engine.internal", f"An internal error stopped {what}."))
+    return CendatError(_issue("engine.internal", f"An internal error stopped {what}: {name}."))
 
 
 def _params(request: Any) -> tuple:

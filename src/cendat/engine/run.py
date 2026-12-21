@@ -20,6 +20,9 @@ From              To                                             Why
 ``EXECUTING``     ``COMPLETED``, ``INCOMPLETE``                  every obligation met, or not
 ================  =============================================  ======================
 
+:meth:`RunControl.finish` then lets the result decide: a run ending
+``CANCELLED`` (from any state) whose result is complete ends ``COMPLETED``.
+
 Every other change raises :class:`~cendat.contracts.RunStateError` with
 ``run.bad_state``: an engine that asks for one has a bug. The one exception
 is :meth:`RunControl.abort`, which ends a run ``FAILED`` from any state that
@@ -34,8 +37,12 @@ only the :class:`Run`. Both are safe to use from any thread.
 under one lock, so concurrent control calls cannot interleave, suppress a
 required event or leave a terminal state without its ``RunFinished``.
 Waiters wake only once the event is queued. The event is built before the
-state changes; a ``RunFinished`` that cannot be built is replaced by a
-minimal one, and if even that cannot be queued the delivery is stopped
+state changes: a ``RunFinished`` that :meth:`RunControl.finish` cannot
+build is an internal error raised before anything changes (the engine then
+ends the run through :meth:`RunControl.abort`), never replaced by a smaller
+event that could contradict the result. Only :meth:`RunControl.abort` falls
+back to a minimal ``RunFinished`` (a ``FAILED`` run has no result to
+contradict); an event that cannot be queued stops the delivery
 (:attr:`EventDispatcher.stopped`), never the transition. No lock is held
 while a callback runs.
 
@@ -43,10 +50,13 @@ while a callback runs.
 :class:`cendat.engine.Engine` (and, for the events, in
 :mod:`cendat.contracts.events`); :meth:`finish` and :meth:`abort` keep it.
 ``RunFinished.complete`` and its summary are read from the
-result itself, in every terminal state. A run that ends with every
-obligation met is ``COMPLETED`` even when a cancel arrived meanwhile (there
-was nothing left to cancel); a result with something unresolved is never
-``COMPLETED``.
+result itself, in every terminal state. One terminal decision: the state
+follows the result, from whatever state the run is in. A run whose result
+has every obligation met is ``COMPLETED`` even when a cancel arrived
+meanwhile (there was nothing left to cancel), also before its plan (a retry
+of a complete result, cancelled while it resolves); ``CANCELLED`` is for a
+cancelled run whose result is not complete; a result with something
+unresolved is never ``COMPLETED``.
 
 **Errors.** A ``FAILED`` run keeps the class, issues and plain attributes
 of its error, every text in them redacted at any depth, not the exception object: :meth:`Run.result`
@@ -358,12 +368,15 @@ class RunControl:
         except BaseException:  # noqa: BLE001 - delivery can stop; the run cannot
             self._core.dispatcher.shutdown("error")
 
-    def _move(self, new: RunState, event: Any = None, **updates: Any) -> None:
+    def _move(self, new: RunState, event: Any = None, *, checked: bool = True, **updates: Any) -> None:
         """Change the state, set ``updates`` and queue ``event``, as one step.
-        Called with the publication lock held."""
+        Called with the publication lock held. ``checked=False``: the caller
+        has checked the transition (:meth:`finish`, where the result decides
+        the terminal state); only a terminal run is refused."""
         core = self._core
         with core.cond:
-            if not legal_transition(core.state, new):
+            refused = core.state.terminal if not checked else not legal_transition(core.state, new)
+            if refused:
                 raise _bad_state(f"Run {core.run_id} cannot move from {shown_text(core.state.name)} to {shown_text(new.name)}.")
             for name, value in updates.items():
                 setattr(core, name, value)
@@ -419,12 +432,13 @@ class RunControl:
         the state reached. A ``FAILED`` run carries ``error`` and no result;
         every other terminal state carries ``result``.
 
-        From ``EXECUTING`` the result decides between ``COMPLETED`` and the
-        rest: a complete result ends ``COMPLETED`` (also when ``state`` is
+        The result decides between ``COMPLETED`` and the rest, from any
+        state: a complete result ends ``COMPLETED`` (also when ``state`` is
         ``CANCELLED``: nothing was left to cancel), and an incomplete one is
         never ``COMPLETED``. ``RunFinished`` carries the result's own
         ``complete`` and coverage summary (``summary`` is used only for a
-        result without coverage)."""
+        result without coverage). A ``RunFinished`` that cannot be built
+        raises, and nothing changes."""
         if not state.terminal:
             raise _bad_state(f"{shown_text(state.name)} is not a terminal state.")
         if state == RunState.FAILED:
@@ -433,7 +447,7 @@ class RunControl:
         elif result is None or error is not None:
             raise ValueError("a run that did not fail has a result and no error")
         with self._core.publish:
-            current = self._check(state)
+            self._check(state)
             complete = False
             info = None
             issues: tuple = ()
@@ -443,16 +457,22 @@ class RunControl:
                 summary = None
             else:
                 said = _completeness(result)
-                if current == RunState.EXECUTING and said is not None:
-                    if said:
-                        state = RunState.COMPLETED
-                    elif state == RunState.COMPLETED:
-                        state = RunState.INCOMPLETE
+                # One terminal decision: the state follows the result, from
+                # whatever state the run is in. A complete result ends
+                # COMPLETED (a cancel that arrived found nothing left to
+                # cancel); an incomplete one never does.
+                if said is True:
+                    state = RunState.COMPLETED
+                elif said is False and state == RunState.COMPLETED:
+                    state = RunState.INCOMPLETE
                 # The event says what the result says, in every state.
                 complete = state == RunState.COMPLETED if said is None else said
                 summary = _summary_of(result, summary)
-            event = self._finished_event(state, complete, summary, issues)
-            self._move(state, event, result=result, error=info)
+            # A terminal event that cannot be built is an internal error of
+            # the run, raised here before anything changes: never replaced by
+            # a smaller event that would contradict the result.
+            event = self._event(RunFinished, state=state, complete=complete, summary=summary, issues=issues)
+            self._move(state, event, checked=False, result=result, error=info)
         return state
 
     def abort(self, error: CendatError) -> bool:
@@ -488,8 +508,10 @@ class RunControl:
         return True
 
     def _finished_event(self, state: RunState, complete: bool, summary: Any, issues: tuple) -> Any:
-        """``RunFinished``, or a minimal one when the full one cannot be
-        built, or None (the delivery is then stopped)."""
+        """The ``RunFinished`` of :meth:`abort` (a ``FAILED`` run, whose
+        event holds nothing a result could contradict), or a minimal one
+        when the full one cannot be built, or None (the delivery is then
+        stopped)."""
         try:
             return self._event(RunFinished, state=state, complete=complete, summary=summary, issues=issues)
         except Exception:  # noqa: BLE001 - publication never fails for want of an event

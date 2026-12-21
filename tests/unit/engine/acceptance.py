@@ -348,6 +348,11 @@ def check_events(tracked: Tracked, result) -> None:
         expect(last.done == last.total, "events", f"{who}: the last Progress is {last.done} of {last.total}")
         rows = sum(s.n_rows for s in result.sets)
         expect(last.rows == rows, "events", f"{who}: the last Progress has {last.rows} rows, the result {rows}")
+        # Every reply body the run received, of every kind and outcome, by
+        # the transport's own record of what it returned to this run.
+        received = sum(x.nbytes or 0 for x in tracked.sends)
+        expect(last.bytes == received, "events",
+               f"{who}: the last Progress has {last.bytes} bytes, the transport returned {received}")
 
 
 def check_preview_events(recorder: Recorder) -> None:
@@ -1638,10 +1643,11 @@ def exercise_key_echoed_from_another_live_run(h, tmp_path) -> None:
 
 def exercise_key_set_during_a_run(h, tmp_path) -> None:
     """A query whose variable is spelled like the key the engine is given
-    while the run is held: the replies then repeat a held key and are
-    refused, and no failure (in the list or in the coverage), reason,
-    notice or event holds the key. With the key replaced again, a retry
-    completes."""
+    while the run is held. The query is checked again for a held key when
+    its result is to be published: the run ends ``FAILED`` with
+    ``query.contains_key``, publishing nothing, and neither its error nor
+    any event holds the key. With the key replaced again, the query runs
+    afresh and completes."""
     s = Session(h)
     base = h.query("counties")
     target = base.targets[0]
@@ -1655,12 +1661,20 @@ def exercise_key_set_during_a_run(h, tmp_path) -> None:
     expect(stall.wait_entered(WAIT), "boundary", "the run never reached the stall")
     h.engine.set_credential(Credential(OTHER_KEY))
     stall.lift()
-    first = s.finish(tracked)
-    key_nowhere(first, tracked, OTHER_KEY)
-    expect(first.failures and {f["kind"] for f in first.failures} == {"credential_echo"}, "missing",
-           "replies repeating a held key were kept")
+    first = s.finish(tracked, result_needed=False)
+    expect(first is None and tracked.run.state == RunState.FAILED, "key",
+           f"a result was published for a query holding a key the engine held (run ended {tracked.run.state.name})")
+    try:
+        tracked.run.result(timeout=WAIT)
+        codes, issues = (), ()
+    except CendatError as error:
+        codes, issues = error.codes, error.issues
+    expect(codes == ("query.contains_key",), "key", f"the run ended with {codes}, not query.contains_key")
+    expect(OTHER_KEY.lower() not in repr(issues).lower(), "key", "the key is in the run's error")
+    expect(not any(OTHER_KEY.lower() in repr(e).lower() for e in tracked.recorder.snapshot()), "key", "the key is in an event")
     h.engine.set_credential(Credential(h.key_text()))
-    recover(s, first, ex, tmp_path / "keyed")
+    again = s.start(query)
+    check_result(s.finish(again), ex, final=True)
 
 
 def exercise_chunks_joined_by_place(h, tmp_path) -> None:

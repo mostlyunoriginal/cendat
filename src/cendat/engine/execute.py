@@ -200,8 +200,6 @@ class _Execution:
         self.rows_total = sum(s.n_rows for v in self.segments.values() for s in v)
         #: Bytes of the rows held, kept as a running total.
         self.retained = retained_of(s for v in self.segments.values() for s in v)
-        #: Reply bytes this run received, lookups made while resolving included.
-        self.bytes_total = driver.ctx.lookup_bytes if driver.ctx is not None else 0
         self.failures = 0
         self.done = 0
         self.expanded_from: dict = {}
@@ -217,6 +215,14 @@ class _Execution:
                 (self.geometry_queue if w.kind.startswith("geometry") else self.queue).append(ws)
 
     # -- bookkeeping ---------------------------------------------------------
+
+    @property
+    def bytes_total(self) -> int:
+        """Bytes of every reply body this run received, of every kind
+        (metadata and lookups while resolving included) and outcome, counted
+        once as each arrived (:meth:`_Context.send`). Rows the engine makes
+        itself (a join) are not replies, and are not counted."""
+        return self.ctx.received_bytes if self.ctx is not None else 0
 
     def _target(self, w: Work) -> int:
         return self.by_id[w.partitions[0]].target
@@ -403,7 +409,6 @@ class _Execution:
         header, rows, reply = outcome
         if not rows:
             nbytes = reply.bytes
-            self.bytes_total += nbytes
             self.ctx.attempt(ws, "empty", status=reply.status, rows=0, nbytes=nbytes, started=started)
             self._end(ws, "empty", rows=0)
             if siblings:
@@ -415,7 +420,6 @@ class _Execution:
             return
         nbytes = reply.bytes
         self.ctx.attempt(ws, "ok", status=reply.status, rows=len(rows), nbytes=nbytes, started=started)
-        self.bytes_total += nbytes
         if siblings:
             self.chunks[w.id] = (header, rows)
             self._end(ws, "answered", rows=len(rows))
@@ -700,13 +704,13 @@ class _Execution:
         merged, refused = C.reconcile_features(held, self.refused_features.get(p.target), pairs)
         n = len({g for g, _ in pairs if isinstance(g, str) and g in merged})
         if len(merged) > self.settings.budgets.features:
-            self.ctx.attempt(ws, "ok", status=http, rows=n, started=started)
+            # The reply arrived (and was counted); the budget refuses it.
+            self.ctx.attempt(ws, "ok", status=http, rows=n, nbytes=reply.bytes, started=started)
             self._end(ws, "limit_exceeded", reason="The run's budget of boundary features was reached.")
             return
         self.features[p.target] = merged
         self.refused_features[p.target] = refused
         nbytes = reply.bytes
-        self.bytes_total += nbytes
         self.ctx.attempt(ws, "ok" if n else "empty", status=http, rows=n, nbytes=nbytes, started=started)
         self._end(ws, "answered" if n else "empty", rows=n)
 
@@ -792,10 +796,11 @@ class _Execution:
     def final_progress(self, result: Any) -> None:
         """The last ``Progress`` describes the result as published: when the
         rows check set rows aside (or the result was replaced), one more
-        with the published count."""
+        with the published count. ``result`` None: nothing is published
+        (the run ends ``FAILED``), so the last one says no rows."""
         if self.plan is None:
             return
-        rows = sum(s.n_rows for s in result.sets)
+        rows = 0 if result is None else sum(s.n_rows for s in result.sets)
         if rows != self.rows_total:
             self.rows_total = rows
             self._emit(Progress, done=self._total(), total=self._total(), estimated=False, rows=rows,

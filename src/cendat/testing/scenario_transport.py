@@ -30,7 +30,11 @@ What it is told and what it answers from:
   failed replies with their status and kind (a final failure with any
   status, as scripted, though a real service's 500 would be retryable);
   :class:`~cendat.testing.Rows` as a table, or as a malformed reply when it
-  is not a well-formed table; :class:`~cendat.testing.Empty` as HTTP 204;
+  is not a table the decoder accepts (every table reply is judged by
+  :func:`cendat.engine.replies.body_kind`, the decoder's own judge, over the
+  JSON the service would send: a lone surrogate, a non-finite number, or a
+  cell that is not text or null is a malformed reply here as from a
+  service); :class:`~cendat.testing.Empty` as HTTP 204;
   :class:`~cendat.testing.EmptyTable` as a header without rows;
   :class:`~cendat.testing.Drop`, :class:`~cendat.testing.MissingFeatures`
   and :class:`~cendat.testing.Features` as the answer less, or exactly,
@@ -58,7 +62,7 @@ from cendat.contracts.transport import MAX_RETRY_WAIT
 from cendat.engine.checks import lookup_columns
 from cendat.engine.credential import reply_echoes
 from cendat.engine.inflight import Wire, hold
-from cendat.engine.replies import reply_bytes
+from cendat.engine.replies import body_kind, reply_bytes
 from cendat.engine.work import SendDefect
 
 from .scenario import (
@@ -114,9 +118,22 @@ _MALFORMED = _failed("retryable", "malformed_reply", "The reply is not a well-fo
 
 
 def _table(header: Any, rows: Any) -> Optional[ReplyTable]:
+    """The table a scripted header and rows come to, judged as the decoder
+    judges a reply: their JSON, as the service would send it (escaped, so a
+    lone surrogate is sent as a service would send one), must be a table by
+    :func:`~cendat.engine.replies.body_kind`; the table is then built from
+    that JSON, exactly as :func:`~cendat.engine.replies.decode_reply`
+    builds it. None for anything the decoder would refuse."""
     try:
-        return ReplyTable(header=tuple(header), rows=tuple(tuple(r) for r in rows))
-    except (ValueError, TypeError):
+        body = json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":")).encode("ascii")
+    except (TypeError, ValueError, RecursionError):
+        return None
+    kind, parsed = body_kind(body)
+    if kind != "table":
+        return None
+    try:
+        return ReplyTable(header=tuple(parsed[0]), rows=tuple(tuple(r) for r in parsed[1:]))
+    except (ValueError, TypeError):  # pragma: no cover - a table body_kind accepts is a ReplyTable
         return None
 
 

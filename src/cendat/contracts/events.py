@@ -40,6 +40,15 @@ call it:
   ``INCOMPLETE`` and ``CANCELLED`` always carry a result (possibly holding
   nothing); their ``RunFinished`` carries no issues, and ``complete`` is
   true exactly when the state is ``COMPLETED``;
+* **the state follows the result:** the terminal state, the
+  ``RunFinished`` (its state, ``complete`` and summary) and the result
+  agree. A run whose result is complete ends ``COMPLETED``, even when a
+  cancel arrived (nothing was left to cancel); ``CANCELLED`` is for a
+  cancelled run whose result is not complete. ``RunFinished.complete`` is
+  the result's ``complete``, and its summary the result's coverage summary
+  (checked by :func:`event_problems` when it is given the result); the
+  last ``Progress`` of a run that ends ``FAILED`` after its plan reports no
+  rows;
 * the last ``Progress`` of a run that ended is exact: ``done == total`` and
   ``estimated`` is false.
 
@@ -61,11 +70,16 @@ resolving are not counted), ``done`` those that ended in any state;
 work may still add more. ``rows`` is the rows the result holds so far
 (rows shared from a retried parent included): the last ``Progress`` of a
 run equals the result's row count. ``bytes`` is the bytes of reply bodies
-this run received, after decompression, every kind of request included,
-cumulative. ``failures`` is the work items of this run that ended
+this run received, after decompression, cumulative: every body is counted
+once, when it arrives, whatever its kind (metadata, listing, data,
+confirmation, boundary) and outcome (used, failed, refused by a check or a
+budget, or arrived before a cancel took effect); rows the engine makes
+itself (a join of column chunks) are not a reply and are not counted. ``failures`` is the work items of this run that ended
 unresolved so far, cumulative (a work item recovered later by another
-stays counted). In ``AttemptFinished``, ``rows`` and ``bytes`` are one
-reply's, ``bytes`` after decompression. ``ThrottleChanged`` names the host
+stays counted). In ``AttemptFinished`` (and an attempt's record), ``rows`` and ``bytes``
+are one reply's, ``bytes`` after decompression: a number is the size of
+the body the attempt received, whatever its outcome, and None means it
+received no body, or an empty one. ``ThrottleChanged`` names the host
 whose limit changed (:data:`~.transport.HOSTS`).
 """
 
@@ -391,11 +405,16 @@ OPERATION_PHASES = {
 _WORK_EVENTS = (AttemptFinished, RetryScheduled, WorkFinished)
 
 
-def event_problems(events: Any, operation: str, *, ended: bool = True) -> list:
+_NOT_GIVEN: Any = object()
+
+
+def event_problems(events: Any, operation: str, *, ended: bool = True, result: Any = _NOT_GIVEN) -> list:
     """What is wrong with a delivered event stream of ``operation`` (see the
     module docstring); empty when nothing is. ``ended``: the operation has
     returned (a preview its plan) or the run has reached a terminal state,
-    so the stream is complete."""
+    so the stream is complete. ``result``, when given: what the ended run
+    returned (None for a run with no result); the terminal event must then
+    agree with it (:func:`_finish_problems`)."""
     if operation not in OPERATIONS:
         raise ValueError(f"operation is one of {OPERATIONS}")
     events = list(events)
@@ -460,10 +479,51 @@ def event_problems(events: Any, operation: str, *, ended: bool = True) -> list:
                 out.append("a preview that returned its plan does not end with PlanReady")
         elif finished_at is None:
             out.append("a run that ended delivered no RunFinished")
+        if result is not _NOT_GIVEN and operation != "preview":
+            finished = events[finished_at] if finished_at is not None else None
+            out.extend(_finish_problems(finished, result))
         progress = [e for e in events if isinstance(e, Progress)]
         if progress and operation != "preview":
             last = progress[-1]
             if last.done != last.total or last.estimated:
                 out.append(f"the last Progress is {last.done} of {last.total}{' (estimated)' if last.estimated else ''}, not exact")
+            if result is not _NOT_GIVEN:
+                out.extend(_published_rows_problems(last, result))
     return out
 
+
+def _finish_problems(finished: Any, result: Any) -> list:
+    """What breaks **the state follows the result** (the module docstring)
+    between a run's ``RunFinished`` (None when none was delivered, already
+    reported) and its result (None for a run with no result)."""
+    if finished is None:
+        return []
+    if result is None:
+        return [] if finished.state == RunState.FAILED else [f"a run {finished.state.name} returned no result"]
+    out = []
+    if finished.state == RunState.FAILED:
+        return ["a FAILED run returned a result"]
+    try:
+        complete = result.complete
+        summary = result.coverage.summary()
+    except Exception as exc:  # noqa: BLE001 - a result that cannot say is itself a problem
+        return [f"the result cannot say whether it is complete ({type(exc).__name__})"]
+    if finished.complete != complete:
+        out.append(f"RunFinished says complete {finished.complete}, the result {complete}")
+    if (finished.state == RunState.COMPLETED) != complete:
+        out.append(f"a run {finished.state.name} whose result is {'complete' if complete else 'not complete'}")
+    if finished.summary != summary:
+        out.append("RunFinished's summary is not the result's coverage summary")
+    return out
+
+
+def _published_rows_problems(last: Progress, result: Any) -> list:
+    """The last ``Progress`` describes the result as published: its rows,
+    or none for a run with no result (None)."""
+    try:
+        rows = 0 if result is None else sum(s.n_rows for s in result.sets)
+    except Exception as exc:  # noqa: BLE001 - a result that cannot say is itself a problem
+        return [f"the result cannot say how many rows it holds ({type(exc).__name__})"]
+    if last.rows != rows:
+        return [f"the last Progress has {last.rows} rows, the published result {rows}"]
+    return []

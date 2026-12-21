@@ -63,10 +63,14 @@ chunking (``TargetFacts.chunking``; the join key is the geography and
 (``TargetFacts.capability``). A
 target whose boundaries are not available gets a plan warning and no
 boundary work; its data is returned and only its geometry is unresolved
-(``geometry_unsupported``). Reply bytes (in ``AttemptFinished`` and
-``Progress``) are those the transport reports for each reply; rows the
-engine makes itself (a join, a reply less its carved-out rows) count as
-their JSON table (:func:`cendat.engine.replies.reply_bytes`).
+(``geometry_unsupported``). Reply bytes are those the transport reports
+for each reply: every body a run receives is counted once in ``Progress``
+when it arrives, whatever its kind (metadata, listing, data, confirmation,
+boundary) and outcome (used, failed, refused by a check or a budget), and
+each attempt's record (and ``AttemptFinished``) carries its reply's bytes,
+a failed attempt's too. Rows the engine makes itself (a join of chunks) are
+not a reply and are not counted; they are measured as their JSON table
+(:func:`cendat.engine.replies.reply_bytes`) only for the budgets.
 
 **In flight.** Each attempt takes a place under the engine's shared limit
 (``EngineSettings.max_in_flight``) and is counted on the transport's
@@ -152,10 +156,19 @@ targets are unresolved with ``exception``. Whatever still fails ends the run
 through :meth:`cendat.engine.run.RunControl.abort`. A transport that raises
 :class:`~cendat.engine.work.SendDefect` stands for a defect in the send
 path: the work in hand fails with that exception's message as its reason.
+In ``plan()``, an internal failure (a ``SendDefect`` while resolving
+included) raises the library's error, ``engine.internal``, as a run would
+end with it; no message names a private class of the engine.
 
 **The key.** ``plan()``, ``start()`` and ``retry()`` refuse a query in
 which a key the engine holds occurs (``query.contains_key``), before
-anything is planned or sent. Each run holds its credential in the engine's
+anything is planned or sent. The keys held can change while a run is
+under way, so a run checks its query again when its result is to be
+published, against every key held then (the engine's, its own, and those
+of every other live run and preview): a hit ends it ``FAILED`` with
+``query.contains_key``, its result closed and nothing published, whether
+it was a fresh run, a retry or a run cancelled before its plan; redaction
+still applies to everything else. Each run holds its credential in the engine's
 :class:`~cendat.engine.credential.Redactor` until its thread ends. Every
 reply of every kind (metadata, lookups, data, confirmations, boundaries) is
 checked by :func:`~cendat.engine.credential.reply_echoes` against every key
@@ -219,7 +232,7 @@ from .driver import _Driver
 from .inflight import Wire
 from .metadata import MetadataSource, QueryFacts
 from .resolve import _Context, _Resolution
-from .work import SentRequest, _CancelledBeforePlan, _issue
+from .work import SentRequest, _CancelledBeforePlan, _internal_error, _issue
 
 logger = logging.getLogger("cendat.engine")
 
@@ -437,12 +450,19 @@ class CoreEngine(Engine):
                            observe=self._send_observer(query))
             try:
                 resolution = ctx.resolve()
+                emitter.emit(PhaseChanged, phase="planning")
+                plan = ctx.initial_plan(resolution)
             except _CancelledBeforePlan:
                 if self._closed:  # cancelled by close()
                     raise _closed_engine() from None
                 raise OperationCancelled(_issue("operation.cancelled", "Planning was cancelled.")) from None
-            emitter.emit(PhaseChanged, phase="planning")
-            plan = ctx.initial_plan(resolution)
+            except CendatError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - an internal failure is the library's error
+                # As a run ends with it: ``engine.internal``, the class only
+                # (never a private one), the traceback in the log.
+                self._log_internal(f"cendat: planning {run_id} stopped by an internal error", exc)
+                raise _internal_error(exc, "planning") from None
             with self._lock:
                 if self._closed:  # a plan finished after close() is never returned
                     raise _closed_engine()

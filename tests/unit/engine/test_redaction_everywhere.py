@@ -316,11 +316,12 @@ def _failing_case():
 # --------------------------------------------------------------------------
 
 
-def test_a_key_set_during_a_run_never_reaches_its_failures_coverage_events_or_notices():
+def test_a_key_set_during_a_run_never_reaches_its_error_events_or_a_result():
     """A variable named like the key the engine is given while the run
-    waits: the reply then repeats a held key and is refused, and the
-    failure's parameters, in the published list and in the coverage, the
-    events and the notices hold no key."""
+    waits: the reply then repeats a held key and is refused, and the query,
+    checked again at publication, holds a held key: the run ends ``FAILED``
+    with ``query.contains_key``, publishing nothing, and neither its error
+    nor its events hold the key."""
     gate = Gate()
     case = county_case({"10": ["001", "003"], "44": ["001"]})
     case.query = _with_measures(case.query, ("B01001_001E", OTHER_KEY))
@@ -335,14 +336,12 @@ def test_a_key_set_during_a_run_never_reaches_its_failures_coverage_events_or_no
         assert gate.wait_entered(10)
         e.set_credential(Credential(OTHER_KEY))
         gate.release()
-        result = run.result(timeout=30)
         assert run.wait(10) and run._core.dispatcher.join(10)
-        failures = [dict(f) for f in result.failures]
-        assert failures and {f["kind"] for f in failures} == {"credential_echo"}
-        assert not holds(failures, OTHER_KEY)
-        assert not holds([w.failure for w in result.coverage.work if w.failure is not None], OTHER_KEY)
-        assert not holds([pc.reason for pc in result.coverage.partitions], OTHER_KEY)
-        assert not holds(result.notices, OTHER_KEY)
+        assert run.state == RunState.FAILED
+        with pytest.raises(QueryError) as info:
+            run.result(timeout=30)
+        assert info.value.codes == ("query.contains_key",)
+        assert not holds(info.value.issues, OTHER_KEY) and not holds(str(info.value), OTHER_KEY)
         assert not holds(events, OTHER_KEY)
     finally:
         gate.release()
@@ -364,14 +363,17 @@ def test_a_plan_warning_naming_a_product_that_holds_a_key_set_meanwhile_is_redac
         assert gate.wait_entered(10)
         e.set_credential(Credential(OTHER_KEY))
         gate.release()
-        result = run.result(timeout=30)
         assert run.wait(10) and run._core.dispatcher.join(10)
         ready = [x for x in events if type(x).__name__ == "PlanReady"]
         assert ready and ready[0].warnings and not holds(ready[0].warnings, OTHER_KEY)
         plan = run.plan()
         assert plan.warnings and not holds(plan.warnings, OTHER_KEY)
-        assert result.plan_digest == plan.digest()  # one plan, redacted where it was made
-        assert not holds(result.notices, OTHER_KEY) and not holds([dict(f) for f in result.failures], OTHER_KEY)
+        # The query names a key held at publication: nothing is published.
+        assert run.state == RunState.FAILED
+        with pytest.raises(QueryError) as info:
+            run.result(timeout=30)
+        assert info.value.codes == ("query.contains_key",) and not holds(info.value.issues, OTHER_KEY)
+        assert not holds(events, OTHER_KEY)
     finally:
         gate.release()
         e.close()

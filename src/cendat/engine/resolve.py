@@ -171,8 +171,10 @@ class _Context:
         #: Set at the first reply refusing the key: no keyed request is sent
         #: after it, by this run or its planning.
         self.key_refused = False
-        #: Bytes of the lookups' replies, counted in the run's progress.
-        self.lookup_bytes = 0
+        #: Bytes of every reply body this run (or planning call) received,
+        #: counted once when it arrives, whatever its kind and outcome: the
+        #: byte count of the run's progress.
+        self.received_bytes = 0
 
     def planning_inputs(self, columns: tuple, policy: PlanPolicy) -> Any:
         """What the planner needs beyond the resolved query: the policy, the
@@ -265,6 +267,11 @@ class _Context:
         Raises ``_Cancelled`` at a checkpoint, and ``_Internal`` when the
         transport raises :class:`~cendat.engine.work.SendDefect`.
 
+        Every reply body that arrives is counted here, once
+        (:attr:`received_bytes`), whatever its kind and outcome, and a failed
+        attempt records its reply's bytes (None when no body arrived); an attempt that succeeds is
+        recorded by the caller, with the same reply's bytes.
+
         ``check`` (when given) is applied to an answer (a ``table``,
         ``document`` or ``empty`` :class:`~cendat.contracts.Reply`): it
         returns what the caller gets in place of the reply, or a
@@ -313,16 +320,24 @@ class _Context:
             if token.lingering:
                 # The run stops now, but the send is on the wire: it keeps its
                 # place under the shared limit until its reply comes or its
-                # deadline passes, so the limit is never exceeded.
+                # deadline passes, so the limit is never exceeded. No reply
+                # reached the run: no bytes.
                 self.attempt(ws, "cancelled", started=started)
                 raise _Cancelled()
+            # Every reply body is counted once, here, as it arrives: used,
+            # failed or refused (by a check here, or a budget later).
+            self.received_bytes += reply.bytes
+            # What a failed attempt records: its reply's bytes, None when no
+            # body arrived.
+            nbytes = reply.bytes or None
             if reply.outcome == "retryable":
                 failure = _Failure.of(reply)
                 last = n >= budget
                 delay = None
                 if not last:
                     delay = min(MAX_RETRY_WAIT, reply.retry_after if reply.retry_after is not None else float(2 ** (n - 1)))
-                self.attempt(ws, "retryable", status=reply.status, kind=failure.kind, started=started, wait=delay)
+                self.attempt(ws, "retryable", status=reply.status, kind=failure.kind, nbytes=nbytes, started=started,
+                             wait=delay)
                 if last:
                     return "failed", failure, started
                 if ws is not None:
@@ -333,11 +348,11 @@ class _Context:
             if reply.outcome in ("final", "key_refused"):
                 failure = _Failure.of(reply)
                 self.attempt(ws, "refused" if reply.outcome == "key_refused" else "fatal", status=reply.status,
-                             kind=failure.kind, started=started)
+                             kind=failure.kind, nbytes=nbytes, started=started)
                 return "failed", failure, started
             if reply.outcome == "too_long":
                 failure = _Failure.of(reply)
-                self.attempt(ws, "fatal", status=reply.status, kind=failure.kind, started=started)
+                self.attempt(ws, "fatal", status=reply.status, kind=failure.kind, nbytes=nbytes, started=started)
                 return "toolong", failure, started
             if check is None:
                 return "ok", reply, started
@@ -345,11 +360,11 @@ class _Context:
             if not isinstance(value, C.ReplyProblem):
                 return "ok", value, started
             if not value.retryable:
-                self.attempt(ws, "fatal", status=reply.status, kind=value.kind, started=started)
+                self.attempt(ws, "fatal", status=reply.status, kind=value.kind, nbytes=nbytes, started=started)
                 return "failed", value, started
             last = n >= budget
             delay = None if last else min(MAX_RETRY_WAIT, float(2 ** (n - 1)))
-            self.attempt(ws, "retryable", status=reply.status, kind=value.kind, started=started, wait=delay)
+            self.attempt(ws, "retryable", status=reply.status, kind=value.kind, nbytes=nbytes, started=started, wait=delay)
             if last:
                 return "failed", value, started
             if ws is not None:
@@ -488,8 +503,7 @@ class _Context:
                                       cause=kind if kind in FAILURE_KINDS else None)
             return ws
         found, reply = outcome
-        nbytes = reply.bytes
-        self.lookup_bytes += nbytes
+        nbytes = reply.bytes  # counted as it arrived (see send)
         self.attempt(ws, "ok" if found else "empty", status=reply.status, rows=len(found), nbytes=nbytes, started=started)
         ws.found = found
         ws.state = "answered" if found else "empty"

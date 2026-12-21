@@ -257,6 +257,14 @@ def redacts_only_the_message(mp):
     mp.setattr(credential_module, "redact_record", wrong)
 
 
+def publishes_a_query_holding_a_key_set_meanwhile(mp):
+    """The query is not checked again when its result is published, and
+    only the message of an issue or failure is redacted: a key set during
+    the run, which the query uses as a name, is published."""
+    redacts_only_the_message(mp)
+    mp.setattr(driver_module._Driver, "_query_holds_key", lambda self: False)
+
+
 def _without_self_checks(mp):
     """The engine's own checks before publication switched off: the
     exercise must catch the wrong answer itself."""
@@ -643,7 +651,7 @@ WRONG_ENGINES = [
     (asks_again_for_every_boundary_of_a_partition, A.exercise_geometry_retry_asks_only_for_missing, "retry-sends"),
     (settles_a_header_only_table_unchecked, A.exercise_header_only_replies, "rows"),
     (checks_only_the_runs_own_key, A.exercise_key_echoed_from_another_live_run, "key"),
-    (redacts_only_the_message, A.exercise_key_set_during_a_run, "key"),
+    (publishes_a_query_holding_a_key_set_meanwhile, A.exercise_key_set_during_a_run, "key"),
     (drops_an_asserted_code_when_a_listing_fails, A.exercise_listing_fails_under_a_broader_clause, "rows"),
     (reads_a_sets_state_from_the_manifest, A.exercise_saved_state_is_not_authority, "export"),
     # What left the engine, matched to the plan's work and to what the

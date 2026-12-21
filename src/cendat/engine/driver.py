@@ -20,6 +20,7 @@ from cendat.contracts import (
     Partition,
     Plan,
     PlanLimitError,
+    QueryError,
     RetrySelector,
     RunSettings,
     RunState,
@@ -31,6 +32,7 @@ from cendat.contracts.errors import clipped, shown_text
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES
 from cendat.contracts import is_name
 
+from . import credential as K
 from . import ledger as L
 from . import planner as P
 from .credential import Credential
@@ -41,7 +43,7 @@ from .store import (
 from .execute import _Execution, _Provenance
 from .metadata import QueryFacts
 from .resolve import _Context, _evidence, _intents, _listings_so_far, _Resolution
-from .work import _Cancelled, _CancelledBeforePlan, _failure, _issue
+from .work import _Cancelled, _CancelledBeforePlan, _failure, _internal_error, _issue
 
 if TYPE_CHECKING:
     from .core import CoreEngine
@@ -128,20 +130,60 @@ class _Driver:
             except BaseException:  # noqa: BLE001
                 pass
 
-    def _publish(self, state: RunState, result: Any) -> None:
+    def _publish(self, state: RunState, result: Any, execution: Optional["_Execution"] = None) -> None:
         """Reach the terminal state with ``result``. The lease on a parent ends
         first (the result holds its own claim on the rows it shares), so a
-        caller who sees the run ended may close the parent at once."""
+        caller who sees the run ended may close the parent at once.
+
+        The keys held can change while a run is under way. So the query is
+        checked again here, against every key held at this moment (the
+        engine's, this run's and those of every other live run and preview:
+        :meth:`_Context.keys`), as ``plan``, ``start`` and ``retry`` checked it:
+        a hit ends the run ``FAILED`` with ``query.contains_key``, the result
+        is closed (nothing published, no rows kept), and nothing says the
+        value.
+
+        The check comes before the last ``Progress`` of ``execution``, so
+        that event describes what is published: the result's rows, or none
+        when the run ends ``FAILED`` here or because its terminal event
+        cannot be made. A key set after the check (while that last
+        ``Progress`` is queued and the state changes) counts as set after
+        publication."""
         self._release_lease()
+        try:
+            holds_key = self._query_holds_key()
+        except BaseException:
+            # The check itself failed: an internal error, nothing published.
+            _close_quietly(result)
+            _nothing_published(execution)
+            raise
+        if holds_key:
+            _close_quietly(result)
+            _nothing_published(execution)
+            self.control.abort(_query_contains_key())
+            return
+        if execution is not None:
+            try:
+                execution.final_progress(result)
+            except BaseException:  # noqa: BLE001 - an event that cannot be emitted does not stop publication
+                pass
         try:
             self.control.finish(state, result=result)
         except BaseException:
             if not self.control.state.terminal:
-                try:
-                    result.close()
-                except BaseException:  # noqa: BLE001
-                    pass
+                _close_quietly(result)
+                _nothing_published(execution)
             raise
+
+    def _query_holds_key(self) -> bool:
+        """Whether a key held now occurs in the run's query, in any form
+        :func:`~cendat.engine.credential.reply_echoes` finds."""
+        ctx = self.ctx
+        to_json = getattr(self.query, "to_json", None)
+        if ctx is None or to_json is None:
+            return False
+        keys = ctx.keys()
+        return bool(keys) and K.reply_echoes(keys, parsed=to_json())
 
     # -- fresh runs ----------------------------------------------------------
 
@@ -395,11 +437,7 @@ class _Driver:
         except BaseException as exc:  # noqa: BLE001 - keep what arrived
             execution.interrupt(exc)
         result, state = self._assemble(execution)
-        try:
-            execution.final_progress(result)
-        except BaseException:  # noqa: BLE001 - an event that cannot be emitted does not stop publication
-            pass
-        self._publish(state, result)
+        self._publish(state, result, execution)
 
     def _assemble(self, execution: "_Execution") -> tuple:
         """The result and its state: assembled normally; else again with
@@ -461,10 +499,33 @@ class _Driver:
         self._publish(RunState.CANCELLED, result)
 
 
-def _internal_error(exc: BaseException) -> CendatError:
-    """The error of a run stopped by an internal error: the class of the
-    exception only, never its text."""
-    return CendatError(_issue("engine.internal", f"An internal error stopped the run: {type(exc).__name__}."))
+def _nothing_published(execution: Optional["_Execution"]) -> None:
+    """The last ``Progress`` of a run that ends with no result: no rows."""
+    if execution is None:
+        return
+    try:
+        execution.final_progress(None)
+    except BaseException:  # noqa: BLE001 - the run ends regardless
+        pass
+
+
+def _close_quietly(result: Any) -> None:
+    try:
+        result.close()
+    except BaseException:  # noqa: BLE001 - the run ends regardless
+        pass
+
+
+def _query_contains_key() -> QueryError:
+    """The error of a run whose query holds a key the engine held when its
+    result was to be published. It never repeats the value."""
+    return QueryError(
+        _issue(
+            "query.contains_key",
+            "The query contains an API key the engine now holds (a key set while the run was under way), so its "
+            "result was not published. Remove the key's value from every name, code and filter, and run the query again.",
+        )
+    )
 
 
 def _first_wildcard(p: Partition, names: Sequence[str]) -> Optional[tuple]:
