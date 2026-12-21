@@ -32,6 +32,10 @@ The kinds:
 * ``timer``: the engine's one timer, which notices a send's deadline on the
   engine's clock (:class:`~cendat.engine.inflight.Watch`);
 * ``helper``: a thread the engine starts for cancel callbacks.
+* ``fetch``: one metadata fetch of the catalog, carried by a thread of its
+  own and shared by every caller who asks for that endpoint
+  (:class:`~cendat.engine.catalog.MetadataCatalog`); a caller that stops
+  waiting does not end it.
 
 An activity is registered before whatever carries it is started, and it
 ends itself when it truly ends (the last act of its thread, the return of
@@ -70,7 +74,7 @@ __all__ = ["Activity", "KINDS", "STATES", "Supervisor", "SupervisorClosing"]
 
 OPEN, CLOSING, CLOSED = "open", "closing", "closed"
 #: What an activity is.
-KINDS = ("run", "events", "preview", "send", "timer", "helper")
+KINDS = ("run", "events", "preview", "send", "timer", "helper", "fetch")
 #: Where an activity is in its life.
 STATES = ("registered", "running", "ended")
 

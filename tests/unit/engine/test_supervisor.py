@@ -697,7 +697,7 @@ def test_the_supervisor_admits_while_open_and_refuses_once_closing():
     for a in (run, events, two, helper):
         a.end()
     assert s.state == "closed" and s.wait_empty(lambda: 0.0) == () and s.begin_close() == ()
-    assert set(KINDS) == {"run", "events", "preview", "send", "timer", "helper"}
+    assert set(KINDS) == {"run", "events", "preview", "send", "timer", "helper", "fetch"}
 
 
 def test_closing_an_empty_supervisor_is_closed_at_once_and_waiting_never_blocks_the_register():

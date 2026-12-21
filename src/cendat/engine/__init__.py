@@ -8,6 +8,9 @@ What a front end needs, and nothing else:
 * :class:`Credential` and :class:`CancelToken`.
 * :class:`HttpTransport`: the transport that sends an engine's requests to
   the Census services over HTTP (:mod:`cendat.engine.http`).
+* :class:`MetadataCatalog`: the catalog that reads the Census metadata
+  through a transport, shares each fetch among everyone who asks, and lists
+  and searches it (:mod:`cendat.engine.catalog`).
 * :func:`load_result` and :func:`archive_info` for saved results;
   :func:`read_app_files` for a front end's own files kept in one, and
   :func:`app_name_problem`, the rule their names follow.
@@ -36,8 +39,8 @@ the ledger operations (:mod:`cendat.engine.ledger`), the reply checks
 (:mod:`cendat.engine.checks`), the replies (:mod:`cendat.engine.replies`),
 the storage (:mod:`cendat.engine.store`) and the archive's writer
 (:mod:`cendat.engine.archive`). The engine is not offered from this
-package yet: it has a real transport (:class:`HttpTransport`) but no real
-catalog to be made with.
+package yet: it has a real transport (:class:`HttpTransport`) and a real
+catalog (:class:`MetadataCatalog`), and is not yet made with the catalog.
 
 This package imports only the standard library and :mod:`cendat.contracts`,
 and, in :mod:`cendat.engine.http` alone, ``requests``.
@@ -72,6 +75,7 @@ from cendat.contracts import (
 
 from .archive import app_name_problem, archive_info, load_result, read_app_files
 from .base import Engine, EventCallback
+from .catalog import MetadataCatalog
 from .credential import CancelToken, Credential
 from .http import HttpTransport
 from .run import Run
@@ -91,6 +95,7 @@ __all__ = [
     "Fragment",
     "GeometrySet",
     "HttpTransport",
+    "MetadataCatalog",
     "Page",
     "PartitionRetry",
     "PlanPolicy",
