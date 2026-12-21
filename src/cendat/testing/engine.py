@@ -232,11 +232,13 @@ from cendat.engine.store import (
     Leasable,
     ResultLease,
     Segment,
+    SegmentBuilder,
     StoredFragment,
     StoredResult,
     StoredSet,
     effective_columns,
     lease_result,
+    retained_of,
 )
 
 from . import planner as P
@@ -1752,9 +1754,9 @@ class _Driver:
             return None
         held = features.get(p.target) or {}
         codes = set()
-        for seg in lease.segments_of(p.id):
-            ids = seg.columns[gcol].cells(0, seg.n_rows)
-            own = seg.columns[lcol].cells(0, seg.n_rows)
+        for piece in lease.segments_of(p.id):
+            ids = piece.cells(gcol)
+            own = piece.cells(lcol)
             for geoid, code in zip(ids, own):
                 if geoid is None or code is None:
                     return None
@@ -1960,7 +1962,12 @@ class _Execution:
         self.prior = list(prior)
         self.states: dict = {}
         self.order: list = []
+        #: Where each leaf's rows are: its pieces, in the order they arrived
+        #: (a retry starts with the pieces of the leaves its parent settled,
+        #: which share the parent's segments).
         self.segments = {k: list(v) for k, v in segments.items()}
+        #: Where this run appends rows, one per target.
+        self.builders: dict = {}
         self.fragments = {k: list(v) for k, v in fragments.items()}
         self.features = {k: dict(v) for k, v in features.items()}
         #: Identifiers given no boundary in this run, by target, and why: an
@@ -1973,8 +1980,8 @@ class _Execution:
         self.geometry_queue: deque = deque()
         self.cancelled = False
         self.rows_total = sum(s.n_rows for v in self.segments.values() for s in v)
-        #: Bytes of the segments held, kept as a running total.
-        self.retained = sum(s.nbytes for v in self.segments.values() for s in v)
+        #: Bytes of the rows held, kept as a running total.
+        self.retained = retained_of(s for v in self.segments.values() for s in v)
         #: Reply bytes this run received, lookups made while resolving included.
         self.bytes_total = driver.ctx.lookup_bytes if driver.ctx is not None else 0
         self.failures = 0
@@ -1982,6 +1989,9 @@ class _Execution:
         self.expanded_from: dict = {}
         self.join_of: dict = {}
         self.sends = 0
+        #: Unfinished work that may add work: whether the progress is an
+        #: estimate, kept as a running count.
+        self.expandable = 0
         self.next_work = 1 + max([int(r.work.id[1:]) for r in self.prior] + [int(w.id[1:]) for w in (plan.work if plan else ())] + [0])
         if plan is not None:
             for w in plan.work:
@@ -1995,6 +2005,8 @@ class _Execution:
 
     def _add(self, w: Work) -> _WorkState:
         ws = _WorkState(w, self._target(w), self.ctx.run_id)
+        if w.may_expand:
+            self.expandable += 1
         self.states[w.id] = ws
         self.order.append(w.id)
         if w.kind == "join":
@@ -2024,12 +2036,14 @@ class _Execution:
             self.quiet = True
 
     def _progress(self) -> None:
-        estimated = any(ws.work.may_expand for ws in self.states.values() if not ws.finished)
+        estimated = self.expandable > 0
         self._emit(Progress, done=min(self.done, self._total()), total=self._total(), estimated=estimated,
                    rows=self.rows_total, bytes=self.bytes_total, failures=self.failures)
 
     def _end(self, ws: _WorkState, state: str, *, kind: Optional[str] = None, reason: str = "", rows: Optional[int] = None,
              retryable: bool = False, cause: Optional[str] = None) -> None:
+        if ws.state is None and ws.work.may_expand:
+            self.expandable -= 1
         ws.state = state
         if rows is not None:
             ws.rows = rows
@@ -2234,11 +2248,16 @@ class _Execution:
             return False
         if self.rows_total + len(rows) > budgets.rows:
             return False
-        seg = Segment.from_rows(rows, self._positions(target, header), partition=pid, work=wid)
-        if self.retained + seg.nbytes > budgets.retained_bytes:
+        builder = self.builders.get(target)
+        if builder is None:
+            builder = self.builders[target] = SegmentBuilder(len(self.columns[target]))
+        before = builder.nbytes
+        piece = builder.append(rows, self._positions(target, header), partition=pid, work=wid,
+                               room=budgets.retained_bytes - self.retained + before)
+        if piece is None:
             return False
-        self.segments.setdefault(pid, []).append(seg)
-        self.retained += seg.nbytes
+        self.segments.setdefault(pid, []).append(piece)
+        self.retained += builder.nbytes - before
         self.rows_total += len(rows)
         return True
 
@@ -2575,6 +2594,10 @@ class _Execution:
         records = [r if r.failure is None else replace(r, failure=_redacted(r.failure, redact)) for r in self._records()]
         self.partitions[:] = [p if p.reason is None else replace(p, reason=_redacted(p.reason, redact)) for p in self.partitions]
         self.by_id = {p.id: p for p in self.partitions}
+        # The result holds sealed segments only: what is still open is
+        # encoded now, over all its rows.
+        for builder in self.builders.values():
+            builder.seal()
         segments = {pid: segs for pid, segs in self.segments.items() if pid not in broken}
         rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
         facts = self._geometry_facts(records, rows, segments)

@@ -24,6 +24,8 @@ from cendat.engine.store import DICT_MAX
 from cendat.testing import Fatal, MissingFeatures, ReferenceEngine, Scenario, county_case, wide_case
 from cendat.testing import planner as P
 
+from .fixtures.archives.editing import Edit
+
 STATES = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
 
 
@@ -110,7 +112,14 @@ def synthetic(tmp_path, name="s", texts=None):
 
 
 def column_desc(folder, j):
-    return manifest_of(folder)["sets"][0]["segments"][0]["columns"][j]
+    return Edit(folder).layout(0)["segments"][0]["columns"][j]
+
+
+def relayout(folder, change):
+    """Change the data file's layout (its length and checksum made to agree
+    in the inventory)."""
+    with Edit(folder) as e:
+        change(e.layout(0))
 
 
 def patch_buffer(folder, desc, values=None, raw=None, at=0):
@@ -144,7 +153,7 @@ def test_each_file_is_opened_once_and_checked_through_that_handle(saved, monkeyp
     monkeypatch.setattr(A._Folder, "open", counting)
     with load_result(saved) as loaded:
         assert loaded[0].n_rows
-    assert sorted(opened) == ["geometry/0000.jsonl", "manifest.json", "sets/0000.bin"]
+    assert sorted(opened) == ["geometry/0000.jsonl", "ledger.jsonl", "manifest.json", "sets/0000.bin"]
 
 
 def test_a_loaded_result_reads_the_bytes_that_were_checked(saved):
@@ -226,14 +235,15 @@ def test_the_limits_agree_with_what_the_writer_and_the_contracts_allow():
 @pytest.mark.parametrize(
     "change",
     [
-        lambda m: m["files"][0].update(bytes=A.MAX_DATA_BYTES + 1),
+        lambda m: [f.update(bytes=A.MAX_DATA_BYTES + 1) for f in m["files"] if f["path"].startswith("sets/")],
         lambda m: [f.update(bytes=A.MAX_GEOMETRY_BYTES + 1) for f in m["files"] if f["path"].startswith("geometry/")],
         lambda m: m.update(files=[{"path": f"sets/{i:04d}.bin", "bytes": 0, "sha256": "0" * 64} for i in range(A.MAX_FILES + 1)]),
-        lambda m: (m["sets"][0]["segments"][0].update(n_rows=A.MAX_ROWS + 1),
-                   m["sets"][0].update(n_rows=sum(s["n_rows"] for s in m["sets"][0]["segments"]))),
+        lambda m: m["sets"][0].update(n_rows=A.MAX_ROWS + 1),
+        lambda m: m["sets"][0].update(fragments=1, fragment_rows=A.MAX_ROWS + 1),
+        lambda m: [f.update(bytes=A.MAX_LEDGER_BYTES + 1) for f in m["files"] if f["path"] == "ledger.jsonl"],
         lambda m: m["sets"][0]["geometry"].update(features=A.MAX_FEATURES + 1),
     ],
-    ids=["data bytes", "geometry bytes", "file count", "rows", "features"],
+    ids=["data bytes", "geometry bytes", "file count", "rows", "fragment rows", "ledger bytes", "features"],
 )
 def test_declared_sizes_past_a_limit_are_refused_before_any_data_file_is_opened(saved, monkeypatch, change):
     rewrite(saved, change)
@@ -260,12 +270,13 @@ def test_a_geometry_line_is_bounded_while_it_is_read(saved, monkeypatch):
     real = A.load_document
 
     def spy(data, **kw):
-        seen.append(len(data))
+        if kw.get("what") == "feature":
+            seen.append(len(data))
         return real(data, **kw)
 
     monkeypatch.setattr(A, "load_document", spy)
     assert codes_of(saved) == ("query.too_large",)
-    assert all(n <= 16 for n in seen[1:])  # nothing past the manifest was parsed whole
+    assert all(n <= 16 for n in seen)  # no feature line was parsed whole
 
 
 @pytest.mark.parametrize(
@@ -299,20 +310,20 @@ def test_a_synthetic_archive_with_text_loads(tmp_path):
     [
         # dictionary codes
         lambda f: patch_buffer(f, column_desc(f, 2)["codes"], values=[200]),
-        lambda f: (rewrite(f, lambda m: m["sets"][0]["segments"][0]["columns"][2]["codes"].update(type="b")), rehash(f)),
-        lambda f: (rewrite(f, lambda m: m["sets"][0]["segments"][0]["columns"][2].update(values=["10", "10"])), rehash(f)),
+        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][2]["codes"].update(type="b")),
+        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][2].update(values=["10", "10"])),
         # integers of the declared width
-        lambda f: (rewrite(f, lambda m: m["sets"][0]["segments"][0]["columns"][0]["data"].update(type="I")), rehash(f)),
-        lambda f: (rewrite(f, lambda m: m["sets"][0]["segments"][0]["columns"][0]["data"].update(type="q")), rehash(f)),
+        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][0]["data"].update(type="I")),
+        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][0]["data"].update(type="q")),
         # text offsets
         lambda f: patch_buffer(f, column_desc(f, 1)["ends"], values=[5], at=10),
         lambda f: patch_buffer(f, column_desc(f, 1)["ends"], values=[column_desc(f, 1)["blob"]["length"] + 8], at=299),
         lambda f: patch_buffer(f, column_desc(f, 1)["blob"], raw=b"\xff", at=3),
-        lambda f: (rewrite(f, lambda m: m["sets"][0]["segments"][0]["columns"][1]["blob"].update(
-            length=m["sets"][0]["segments"][0]["columns"][1]["blob"]["length"] - 1)), rehash(f)),
-        lambda f: (rewrite(f, lambda m: m["sets"][0]["segments"][0]["columns"][1]["blob"].update(
-            length=m["sets"][0]["segments"][0]["columns"][1]["blob"]["length"] + 1)), rehash(f)),
-        lambda f: (rewrite(f, lambda m: m["sets"][0]["segments"][0]["columns"][1].update(wide=1)), rehash(f)),
+        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][1]["blob"].update(
+            length=L["segments"][0]["columns"][1]["blob"]["length"] - 1)),
+        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][1]["blob"].update(
+            length=L["segments"][0]["columns"][1]["blob"]["length"] + 1)),
+        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][1].update(wide=1)),
         # null markers: a null cell that takes bytes
         lambda f: patch_buffer(f, column_desc(f, 1)["ends"], values=[(1 << 31) | 1], at=0),
     ],
@@ -339,28 +350,25 @@ def test_buffers_must_lie_where_the_writer_put_them(tmp_path):
     data = column_desc(folder, 0)["data"]
     ends = column_desc(folder, 1)["ends"]
     for change in (
-        lambda m: m["sets"][0]["segments"][0]["columns"][1]["ends"].update(offset=data["offset"]),  # overlaps
-        lambda m: m["sets"][0]["segments"][0]["columns"][1]["ends"].update(offset=ends["offset"] + 8),  # a gap
+        lambda L: L["segments"][0]["columns"][1]["ends"].update(offset=data["offset"]),  # overlaps
+        lambda L: L["segments"][0]["columns"][1]["ends"].update(offset=ends["offset"] + 8),  # a gap
     ):
-        original = manifest_of(folder)
-        rewrite(folder, change)
+        original = manifest_of(folder), (folder / "sets" / "0000.bin").read_bytes()
+        relayout(folder, change)
         assert codes_of(folder) == ("file.damaged",)
-        write_manifest(folder, original)
-    with open(folder / "sets" / "0000.bin", "ab") as f:
-        f.write(b"\x00" * 8)  # bytes after the last buffer
-    rehash(folder)
+        write_manifest(folder, original[0])
+        (folder / "sets" / "0000.bin").write_bytes(original[1])
+    with Edit(folder) as e:
+        e.data(0).extend(b"\x00" * 8)  # bytes after the last buffer, before the layout
     assert codes_of(folder) == ("file.damaged",)
 
 
 def test_declared_counts_must_be_backed_by_buffers(tmp_path):
     folder, _ = synthetic(tmp_path)
 
-    def no_columns(m):
-        m["sets"][0]["columns"] = []
-        m["sets"][0]["segments"][0]["columns"] = []
-
-    rewrite(folder, no_columns)
-    rehash(folder)
+    with Edit(folder) as e:
+        e.manifest["sets"][0]["columns"] = []
+        e.layout(0)["segments"][0]["columns"] = []
     assert codes_of(folder) == ("file.damaged",)
 
 
@@ -368,13 +376,12 @@ def test_a_fragment_without_columns_cannot_declare_rows(engine, tmp_path):
     result = engine.start(engine.cases[1].query).result(timeout=10)
     result.save(tmp_path / "w")
 
-    def hollow(m):
-        frag = m["sets"][0]["fragments"][0]
+    with Edit(tmp_path / "w") as e:
+        frag = e.layout(0)["fragments"][0]
         frag["columns"] = []
         frag["segment"]["columns"] = []
         frag["segment"]["n_rows"] = 10**6
-
-    rewrite(tmp_path / "w", hollow)
+        e.manifest["sets"][0]["fragment_rows"] = 10**6
     assert codes_of(tmp_path / "w") == ("file.damaged",)
 
 
@@ -498,18 +505,20 @@ def test_a_manifest_that_is_not_an_archive_document_is_refused(saved, text):
 
 
 def test_identifiers_follow_their_grammar(saved):
-    for change in (lambda m: m.update(run_id="run-1"), lambda m: m.update(parent_run_id=5),
-                   lambda m: m.update(plan_digest="md5:00"), lambda m: m["sets"][0]["segments"][0].update(work="job 1")):
-        original = manifest_of(saved)
-        rewrite(saved, change)
+    for change in (lambda e: e.manifest.update(run_id="run-1"), lambda e: e.manifest.update(parent_run_id=5),
+                   lambda e: e.manifest.update(plan_digest="md5:00"), lambda e: e.layout(0)["works"].__setitem__(0, "job 1")):
+        original = manifest_of(saved), (saved / "sets" / "0000.bin").read_bytes()
+        with Edit(saved) as e:
+            change(e)
         assert codes_of(saved) == ("file.malformed",)
-        write_manifest(saved, original)
+        write_manifest(saved, original[0])
+        (saved / "sets" / "0000.bin").write_bytes(original[1])
 
 
 def test_counts_must_agree_with_the_sets(saved):
     for change in (lambda m: m.update(n_rows=m["n_rows"] + 1), lambda m: m.update(n_features=m["n_features"] + 1),
                    lambda m: m.update(complete=not m["complete"]), lambda m: m["sets"][0].update(file=None),
-                   lambda m: m["sets"][0].update(segments=[], fragments=[], n_rows=0),
+                   lambda m: m["sets"][0].update(segments=0, ranges=0, fragments=0, fragment_rows=0, n_rows=0),
                    lambda m: m["sets"][0].update(columns=None),
                    lambda m: m["sets"][0]["columns"][1].update(name=m["sets"][0]["columns"][0]["name"],
                                                                occurrence=m["sets"][0]["columns"][0]["occurrence"])):

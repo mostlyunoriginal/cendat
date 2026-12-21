@@ -6,20 +6,46 @@ of this module is internal to engines.
 
 An archive is a folder::
 
-    manifest.json        what the result is: the query, run identifiers and
-                         times, the planner-policy and capability-map
+    manifest.json        what a person (or :func:`archive_info`) wants
+                         without reading data: the query, run identifiers
+                         and times, the planner-policy and capability-map
                          versions (and the planner policy itself when it
                          is not its version's default), the resolution
                          evidence (what the resolver saw of each target and
-                         the listings it made), the coverage (ledger, work
-                         records and attempts), failures, notices, each
-                         set's columns, segments and fragments, counts, and
-                         an inventory of the data files with their lengths
-                         and SHA-256 sums
+                         the listings it made), how many records of each
+                         kind the ledger holds, each set's columns, state
+                         and counts (rows, segments, index ranges,
+                         fragments and their rows, features), the totals,
+                         and an inventory of the other files with their
+                         lengths and SHA-256 sums. Its size does not grow
+                         with the number of requests.
+    ledger.jsonl         the coverage, failures and notices as a stream of
+                         JSON objects, one per line, each with one field
+                         naming its kind: ``intent``, ``partition`` (a
+                         partition's coverage), ``work`` (a work record),
+                         ``failure``, ``notice``, in that order; and
+                         ``columns``, a list of column names, numbered from
+                         0 in the order they appear, written before the
+                         first work record that uses it: a work record's
+                         ``request.get`` and ``expects.columns`` are the
+                         number of their list, so a list is written once
     sets/0000.bin        one file per result set that holds rows or
-                         fragments: the column buffers of its segments, as
-                         the store holds them, each aligned to 8 bytes,
-                         little-endian, after an 8-byte signature
+                         fragments: an 8-byte signature; the column buffers
+                         of its segments, as the store holds them, then its
+                         index, then its fragments' buffers, each aligned to
+                         8 bytes, little-endian; then, at the next multiple
+                         of 8 bytes, the layout (a JSON object: each
+                         segment's row count and column encodings, the
+                         values of dictionary columns included; the
+                         partition and reply ids the index names; where the
+                         index buffer is; each fragment), padded to a
+                         multiple of 8 bytes; then 16 bytes: the layout's
+                         offset and length as unsigned 64-bit integers.
+                         The index holds five unsigned 32-bit integers per
+                         range of rows, in the set's row order: the
+                         partition, the reply, the segment, the first row
+                         and the number of rows (each a position in the
+                         layout's lists)
     geometry/0000.jsonl  one file per set with boundaries: one feature per
                          line (identifier, bounds, GeoJSON text)
 
@@ -63,17 +89,19 @@ part is opened relative to its folder's handle, so no part can be swapped
 for a link between a check and the open); its size, checksum, signature and
 every bound are checked through that handle, and the bytes checked are the
 bytes the result reads. Limits are enforced from the manifest before any
-data file is read. Every encoding is validated completely before a set is
-offered for reading. Nothing is executed. Every failure is a
+other file is read. Every encoding is validated completely before a set is
+offered for reading, and so is the index: every range lies inside its
+segment and names a leaf of the ledger, and the ranges of a segment cover
+each of its rows exactly once. Nothing is executed. Every failure is a
 :class:`~cendat.contracts.QueryFileError`, told apart by issue code:
 ``file.not_found`` (missing), ``file.damaged`` (a length, checksum,
-signature, buffer or count that does not match, an unreadable file, a link
-or something that is not a plain file; and a result whose ledger is not
-what its query owes or whose stored outcomes, rows, fragments, columns or
-counts are not the ones its evidence gives), ``file.newer_schema``,
-``query.too_large`` (over the limits), and ``file.malformed``,
-``file.unknown_field`` or ``file.missing_field`` for a manifest that cannot
-be read. An existing folder that :func:`save_result` will not replace is
+signature, trailer, buffer, index range or count that does not match, an
+unreadable file, a link or something that is not a plain file; and a
+result whose ledger is not what its query owes or whose stored outcomes,
+rows, fragments, columns or counts are not the ones its evidence gives),
+``file.newer_schema``, ``query.too_large`` (over the limits), and
+``file.malformed``, ``file.unknown_field`` or ``file.missing_field`` for a
+manifest, a ledger record or a layout that cannot be read. An existing folder that :func:`save_result` will not replace is
 ``file.exists``.
 
 **A saved result is evidence, not authority.** Loading computes what the
@@ -98,6 +126,7 @@ and internal consistency.
 from __future__ import annotations
 
 import codecs
+import dataclasses
 import hashlib
 import json
 import mmap
@@ -105,6 +134,7 @@ import os
 import re
 import secrets
 import stat
+import struct
 import sys
 import threading
 from array import array
@@ -115,6 +145,7 @@ from typing import Any, Optional
 from cendat.contracts import (
     ArchiveInfo,
     Feature,
+    Intent,
     Issue,
     PlanPolicy,
     QueryError,
@@ -122,7 +153,7 @@ from cendat.contracts import (
     RunStateError,
     load_document,
 )
-from cendat.contracts.coverage import failure_records, read_coverage
+from cendat.contracts.coverage import Coverage, WorkRecord, failure_records, read_partition_coverage, read_work_record
 from cendat.contracts.errors import describe_value
 from cendat.contracts.ids import FRAGMENT_ID_RE, PARTITION_ID_RE, RUN_ID_RE, WORK_ID_RE
 from cendat.contracts.obligations import Resolution, read_resolution
@@ -137,11 +168,13 @@ from .store import (
     INT64_NULL,
     DictColumn,
     IntColumn,
+    Piece,
     Segment,
     StoredFragment,
     StoredResult,
     StoredSet,
     TextColumn,
+    encode_column,
 )
 
 ARCHIVE_SCHEMA = 1
@@ -150,19 +183,29 @@ ARCHIVE_SCHEMA = 1
 ARCHIVE_MIGRATIONS: dict = {}
 ARCHIVE_KIND = "cendat-result"
 MANIFEST = "manifest.json"
+LEDGER = "ledger.jsonl"
 SIGNATURE = b"CENDAT\x00\x01"
+#: The end of a data file: the layout's offset and length.
+TRAILER = struct.Struct("<QQ")
 
 # --------------------------------------------------------------------------
 # Limits. The loader refuses an archive past any of them (``query.too_large``)
 # before it commits memory to it, and the writer refuses to publish one.
 # --------------------------------------------------------------------------
 
-#: The manifest is read whole and parsed: it holds the ledger, the columns
-#: and the dictionaries, which stay well under this for any result the run
-#: budgets allow.
+#: The manifest is read whole and parsed. It holds what does not grow with
+#: the number of requests (the resolution evidence grows with the listings
+#: made), so this bound is generous.
 MAX_MANIFEST_BYTES = 256 * 1024 * 1024
+#: The ledger file is read whole, then record by record.
+MAX_LEDGER_BYTES = 1024 * 1024 * 1024
+#: One record of the ledger, parsed at once.
+MAX_LEDGER_LINE = 16 * 1024 * 1024
+#: The layout of one data file, parsed at once: it holds the dictionaries
+#: of its dictionary columns.
+MAX_LAYOUT_BYTES = 256 * 1024 * 1024
 #: One data file and one geometry file per target, and a query has at most
-#: ``MAX_TARGETS`` targets.
+#: ``MAX_TARGETS`` targets (the ledger file is apart).
 MAX_FILES = 2 * MAX_TARGETS
 #: The data files together. A loaded result holds them in memory (or maps
 #: them); four times the default budget of retained bytes (4 GiB).
@@ -182,19 +225,30 @@ MAX_FEATURES = 10_000_000
 #: The distinct values of a dictionary column, as the store makes them.
 MAX_DICT_VALUES = DICT_MAX
 
-_FILE_RE = re.compile(r"(sets/[0-9]{4,6}\.bin|geometry/[0-9]{4,6}\.jsonl)")
+_FILE_RE = re.compile(r"(sets/[0-9]{4,6}\.bin|geometry/[0-9]{4,6}\.jsonl|ledger\.jsonl)")
 _ENTRY_RE = {"sets": re.compile(r"[0-9]{4,6}\.bin"), "geometry": re.compile(r"[0-9]{4,6}\.jsonl")}
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _ITEMSIZE = {"B": 1, "H": 2, "I": 4, "Q": 8, "i": 4, "q": 8}
 _TOP = (
     "schema", "kind", "created_at", "query", "run_id", "parent_run_id", "started_at", "finished_at",
-    "plan_digest", "catalog_generation", "policy_version", "capability_version", "resolution", "coverage",
-    "failures", "notices", "sets", "n_rows", "n_features", "complete", "files",
+    "plan_digest", "catalog_generation", "policy_version", "capability_version", "resolution", "ledger",
+    "sets", "n_rows", "n_features", "complete", "files",
 )  # fmt: skip
 #: Written only when set: the planner policy, when it is not the default
 #: policy of its version.
 _TOP_OPTIONAL = ("policy",)
+#: The kinds of ledger record, in the order they are written (a list of
+#: columns, ``columns``, may come anywhere before the record that uses it).
+_LEDGER_KINDS = ("intent", "partition", "work", "failure", "notice")
+#: What the manifest counts of the ledger.
+_LEDGER_COUNTS = ("column_lists", "intents", "partitions", "work", "failures", "notices")
+_COUNT_OF = {"columns": "column_lists", "intent": "intents", "partition": "partitions", "work": "work",
+             "failure": "failures", "notice": "notices"}
+#: Where a work record names a list of columns.
+_LISTS = (("request", "get"), ("expects", "columns"))
+_SET_FIELDS = ("target", "columns", "state", "n_rows", "file", "segments", "ranges", "fragments", "fragment_rows", "geometry")
+_LAYOUT_FIELDS = ("segments", "partitions", "works", "ranges", "fragments")
 _CHUNK = 1 << 20
 
 # Opening without following links, relative to a folder's handle.
@@ -263,14 +317,19 @@ def _list(value: Any, where: tuple) -> list:
     return value
 
 
+def _json(value: Any) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
 # --------------------------------------------------------------------------
 # Writing
 # --------------------------------------------------------------------------
 
 
 class _Writer:
-    """Lays out column buffers in one data file and records where each is.
-    With ``handle=None`` it only counts, for the size estimate."""
+    """Lays out column buffers in one data file and records where each is,
+    then the layout and the trailer (:meth:`finish`). With ``handle=None``
+    it only counts, for the size estimate."""
 
     def __init__(self, handle: Any = None) -> None:
         self.handle = handle
@@ -283,10 +342,13 @@ class _Writer:
             self.handle.write(mv)
         self.pos += mv.nbytes
 
-    def buffer(self, data: Any, typecode: Optional[str] = None) -> dict:
+    def _align(self) -> None:
         pad = (-self.pos) % 8
         if pad:
             self._write(b"\x00" * pad)
+
+    def buffer(self, data: Any, typecode: Optional[str] = None) -> dict:
+        self._align()
         offset = self.pos
         if typecode is not None and sys.byteorder != "little":  # pragma: no cover - little-endian targets
             data = array(typecode, data)
@@ -311,12 +373,18 @@ class _Writer:
         raise TypeError(f"cannot write a column of type {type(column).__name__}")
 
     def segment(self, segment: Segment) -> dict:
-        return {
-            "partition": segment.partition,
-            "work": segment.work,
-            "n_rows": segment.n_rows,
-            "columns": [self.column(c) for c in segment.columns],
-        }
+        return {"n_rows": segment.n_rows, "columns": [self.column(c) for c in segment.columns]}
+
+    def finish(self, layout: dict) -> None:
+        """Write the layout and the trailer that says where it is."""
+        text = _json(layout)
+        if len(text) > MAX_LAYOUT_BYTES:
+            raise _too_large(f"A data file's layout would pass {MAX_LAYOUT_BYTES:,} bytes.", len(text))
+        self._align()
+        offset = self.pos
+        self._write(text)
+        self._align()
+        self._write(TRAILER.pack(offset, len(text)))
 
 
 def _typecode(buffer: Any) -> str:
@@ -325,20 +393,78 @@ def _typecode(buffer: Any) -> str:
     return memoryview(buffer).format
 
 
-def _set_payload(rows_set: StoredSet, writer: _Writer) -> dict:
-    return {
-        "segments": [writer.segment(s) for s in rows_set.segments],
-        "fragments": [
-            {
-                "id": f.id,
-                "work": f.work_id,
-                "partition": f.partition,
-                "columns": [c.to_json() for c in f.columns],
-                "segment": writer.segment(f.segment),
-            }
-            for f in rows_set.fragments
-        ],
-    }
+def _tiles(n_rows: int, pieces: list) -> bool:
+    """Whether ``pieces`` (sorted by first row) hold every row of a segment
+    of ``n_rows`` rows exactly once."""
+    pos = 0
+    for p in pieces:
+        if p.first != pos:
+            return False
+        pos += p.n_rows
+    return pos == n_rows
+
+
+def _compacted(segment: Segment, pieces: list) -> Segment:
+    """A sealed segment of only the rows ``pieces`` hold, in their order:
+    for a segment some of whose rows no piece of the set holds (rows set
+    aside by the rows check), or one still open."""
+    columns = []
+    for column in segment.columns:
+        cells: list = []
+        for p in pieces:
+            cells.extend(column.cells(p.first, p.first + p.n_rows))
+        columns.append(encode_column(cells))
+    return Segment(tuple(columns), sum(p.n_rows for p in pieces))
+
+
+def _set_layout(rows_set: StoredSet, writer: _Writer) -> tuple:
+    """Write one set's segments, index and fragments; ``(counts for the
+    manifest, layout)``. Each segment the set's pieces use is written once,
+    whole when they hold all its rows exactly once, else only the rows they
+    hold."""
+    pieces = [p for p in rows_set.pieces if p.n_rows]
+    groups: dict = {}
+    for k, p in enumerate(pieces):
+        groups.setdefault(id(p.segment), (p.segment, []))[1].append(k)
+    placed = [None] * len(pieces)  # per piece: (segment number, first row)
+    written = []
+    for number, (segment, ks) in enumerate(groups.values()):
+        ks.sort(key=lambda k: pieces[k].first)
+        own = [pieces[k] for k in ks]
+        if segment.sealed and _tiles(segment.n_rows, own):
+            written.append(segment)
+            for k in ks:
+                placed[k] = (number, pieces[k].first)
+        else:
+            written.append(_compacted(segment, own))
+            pos = 0
+            for k in ks:
+                placed[k] = (number, pos)
+                pos += pieces[k].n_rows
+    segments = [writer.segment(s) for s in written]
+    partitions: dict = {}
+    works: dict = {}
+    flat = array("I")
+    for p, (number, first) in zip(pieces, placed):
+        flat.extend((partitions.setdefault(p.partition, len(partitions)), works.setdefault(p.work, len(works)), number, first,
+                     p.n_rows))
+    ranges = writer.buffer(flat, "I")
+    fragments = [
+        {
+            "id": f.id,
+            "work": f.work_id,
+            "partition": f.partition,
+            "columns": [c.to_json() for c in f.columns],
+            "segment": writer.segment(f.segment),
+        }
+        for f in rows_set.fragments
+    ]
+    layout = {"segments": segments, "partitions": list(partitions), "works": list(works), "ranges": ranges,
+              "fragments": fragments}
+    writer.finish(layout)
+    counts = {"segments": len(written), "ranges": len(pieces), "fragments": len(fragments),
+              "fragment_rows": sum(f.n_rows for f in rows_set.fragments)}
+    return counts, layout
 
 
 def _feature_lines(rows_set: StoredSet) -> list:
@@ -352,7 +478,63 @@ def _feature_lines(rows_set: StoredSet) -> list:
     ]
 
 
-def _manifest(result: StoredResult, sets: list, files: list, created_at: datetime, *, estimate: bool = False) -> dict:
+def _ledger_records(result: StoredResult, emit: Any) -> dict:
+    """Pass each line of the ledger file to ``emit``, one record at a time;
+    returns how many records of each kind there are."""
+    counts = dict.fromkeys(_LEDGER_COUNTS, 0)
+    lists: dict = {}
+
+    def line(kind: str, value: Any) -> None:
+        counts[_COUNT_OF[kind]] += 1
+        emit(_json({kind: value}) + b"\n")
+
+    coverage = result.coverage
+    for intent in coverage.intents:
+        line("intent", intent.to_json())
+    for pc in coverage.partitions:
+        line("partition", pc.to_json())
+    for record in coverage.work:
+        document = record.to_json()
+        work = document.get("work")
+        for outer, key in _LISTS:
+            part = work.get(outer) if isinstance(work, dict) else None
+            if isinstance(part, dict) and isinstance(part.get(key), list):
+                names = tuple(part[key])
+                number = lists.get(names)
+                if number is None:
+                    number = lists[names] = len(lists)
+                    line("columns", list(names))
+                part[key] = number
+        line("work", document)
+    for failure in result.failures:
+        line("failure", failure.to_json())
+    for notice in result.notices:
+        line("notice", notice.to_json())
+    return counts
+
+
+class _LedgerFile:
+    """Where the ledger's lines go: counted, and written and hashed when
+    there is a file, within the loader's limits."""
+
+    def __init__(self, handle: Any = None) -> None:
+        self.handle = handle
+        self.digest = hashlib.sha256()
+        self.size = 0
+
+    def __call__(self, line: bytes) -> None:
+        self.size += len(line)
+        if self.handle is None:
+            return
+        if len(line) > MAX_LEDGER_LINE:
+            raise _too_large(f"A record of this result's ledger is longer than an archive holds ({MAX_LEDGER_LINE:,} bytes).", len(line))
+        if self.size > MAX_LEDGER_BYTES:
+            raise _too_large(f"This result's ledger would pass {MAX_LEDGER_BYTES:,} bytes.", self.size)
+        self.handle.write(line)
+        self.digest.update(line)
+
+
+def _manifest(result: StoredResult, ledger: dict, sets: list, files: list, created_at: datetime, *, estimate: bool = False) -> dict:
     return {
         "schema": ARCHIVE_SCHEMA,
         "kind": ARCHIVE_KIND,
@@ -369,9 +551,7 @@ def _manifest(result: StoredResult, sets: list, files: list, created_at: datetim
         **({"policy": result.policy.to_json()} if result.policy != PlanPolicy(version=result.policy_version) else {}),
         "resolution": (_resolution_of(result) if not estimate or isinstance(getattr(result, "resolution", None), Resolution)
                        else Resolution()).to_json(),
-        "coverage": result.coverage.to_json(),
-        "failures": [f.to_json() for f in result.failures],
-        "notices": [n.to_json() for n in result.notices],
+        "ledger": ledger,
         "sets": sets,
         "n_rows": sum(s.n_rows for s in result.sets),
         "n_features": sum(s.geometry.n_features for s in result.sets if s.geometry is not None),
@@ -388,38 +568,50 @@ def _resolution_of(result: StoredResult) -> Resolution:
     return resolution
 
 
-def _set_entry(i: int, rows_set: StoredSet, payload: Optional[dict], data_file: Optional[str], geometry_file: Optional[str]) -> dict:
+_NO_DATA = {"segments": 0, "ranges": 0, "fragments": 0, "fragment_rows": 0}
+
+
+def _set_entry(i: int, rows_set: StoredSet, counts: Optional[dict], data_file: Optional[str], geometry_file: Optional[str]) -> dict:
+    counts = counts or _NO_DATA
     return {
         "target": i,
         "columns": None if rows_set.columns is None else [c.to_json() for c in rows_set.columns],
         "state": rows_set.state,
         "n_rows": rows_set.n_rows,
         "file": data_file,
-        "segments": payload["segments"] if payload else [],
-        "fragments": payload["fragments"] if payload else [],
+        "segments": counts["segments"],
+        "ranges": counts["ranges"],
+        "fragments": counts["fragments"],
+        "fragment_rows": counts["fragment_rows"],
         "geometry": None
         if rows_set.geometry is None
         else {"file": geometry_file, "features": rows_set.geometry.n_features},
     }
 
 
+def _has_data(rows_set: StoredSet) -> bool:
+    return any(p.n_rows for p in rows_set.pieces) or bool(rows_set.fragments)
+
+
 def estimate_archive_bytes(result: StoredResult) -> int:
     """The size an archive of ``result`` would take, before anything is
-    written: data files exactly, the manifest closely."""
+    written: data files and the ledger exactly, the manifest closely."""
     with result._reading():  # a concurrent close cannot release the rows mid-way
         return _estimate(result)
 
 
 def _estimate(result: StoredResult) -> int:
-    total = 0
+    sink = _LedgerFile()
+    ledger = _ledger_records(result, sink)
+    total = sink.size
+    files = [{"path": LEDGER, "bytes": sink.size, "sha256": "0" * 64}]
     sets = []
-    files = []
     for i, s in enumerate(result.sets):
-        payload = None
+        counts = None
         data_file = geometry_file = None
-        if s.segments or s.fragments:
+        if _has_data(s):
             writer = _Writer()
-            payload = _set_payload(s, writer)
+            counts, _layout = _set_layout(s, writer)
             total += writer.pos
             data_file = f"sets/{i:04d}.bin"
             files.append({"path": data_file, "bytes": writer.pos, "sha256": "0" * 64})
@@ -429,9 +621,9 @@ def _estimate(result: StoredResult) -> int:
             size = sum(len(x) for x in lines)
             total += size
             files.append({"path": geometry_file, "bytes": size, "sha256": "0" * 64})
-        sets.append(_set_entry(i, s, payload, data_file, geometry_file))
-    manifest = _manifest(result, sets, files, datetime.now(timezone.utc), estimate=True)
-    return total + len(json.dumps(manifest, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+        sets.append(_set_entry(i, s, counts, data_file, geometry_file))
+    manifest = _manifest(result, ledger, sets, files, datetime.now(timezone.utc), estimate=True)
+    return total + len(_json(manifest))
 
 
 def _write_file(path: Path, chunks: Any) -> tuple:
@@ -482,7 +674,7 @@ def _check_publishable(result: StoredResult) -> None:
     features = sum(s.geometry.n_features for s in result.sets if s.geometry is not None)
     if features > MAX_FEATURES:
         raise _too_large(f"This result has more features than an archive holds ({MAX_FEATURES:,}).", features)
-    n_files = sum((1 if (s.segments or s.fragments) else 0) + (1 if s.geometry is not None else 0) for s in result.sets)
+    n_files = sum((1 if _has_data(s) else 0) + (1 if s.geometry is not None else 0) for s in result.sets)
     if n_files > MAX_FILES:
         raise _too_large(f"This result needs more files than an archive holds ({MAX_FILES:,}).", n_files)
 
@@ -513,18 +705,23 @@ def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Option
     try:
         (tmp / "sets").mkdir()
         (tmp / "geometry").mkdir()
+        with open(tmp / LEDGER, "wb") as handle:
+            sink = _LedgerFile(handle)
+            ledger = _ledger_records(result, sink)
+            handle.flush()
+            os.fsync(handle.fileno())
+        files = [{"path": LEDGER, "bytes": sink.size, "sha256": sink.digest.hexdigest()}]
         sets = []
-        files = []
         data_bytes = geometry_bytes = 0
         for i, s in enumerate(result.sets):
-            payload = None
+            counts = None
             data_file = geometry_file = None
-            if s.segments or s.fragments:
+            if _has_data(s):
                 data_file = f"sets/{i:04d}.bin"
                 with open(tmp / data_file, "wb") as handle:
                     hashing = _HashingFile(handle)
                     writer = _Writer(hashing)
-                    payload = _set_payload(s, writer)
+                    counts, _layout = _set_layout(s, writer)
                     handle.flush()
                     os.fsync(handle.fileno())
                 data_bytes += writer.pos
@@ -542,9 +739,9 @@ def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Option
                 if geometry_bytes > MAX_GEOMETRY_BYTES:
                     raise _too_large(f"This result's boundaries would pass {MAX_GEOMETRY_BYTES:,} bytes.", geometry_bytes)
                 files.append({"path": geometry_file, "bytes": size, "sha256": digest})
-            sets.append(_set_entry(i, s, payload, data_file, geometry_file))
-        manifest = _manifest(result, sets, files, created_at or datetime.now(timezone.utc))
-        text = json.dumps(manifest, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+            sets.append(_set_entry(i, s, counts, data_file, geometry_file))
+        manifest = _manifest(result, ledger, sets, files, created_at or datetime.now(timezone.utc))
+        text = _json(manifest)
         if len(text) > MAX_MANIFEST_BYTES:
             raise _too_large(f"This result's manifest would pass {MAX_MANIFEST_BYTES:,} bytes.", len(text))
         _write_file(tmp / MANIFEST, [text])
@@ -575,12 +772,14 @@ def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
     It is when it is a folder (not a link) holding a ``manifest.json`` (a
     plain file within the manifest limit) of this format's kind and schema
     that parses in full, as the loader reads it, and nothing that the
-    archive format does not itself create: besides the manifest, only the
-    folders ``sets`` and ``geometry`` (not links), holding only plain files
-    named ``NNNN.bin`` and ``NNNN.jsonl``, exactly the files its inventory
-    lists. The checksums are not verified: an archive whose data files were
-    damaged can still be replaced; one whose manifest cannot be read, or
-    lists other files than those present, cannot.
+    archive format does not itself create: besides the manifest, only a
+    plain file ``ledger.jsonl`` and the folders ``sets`` and ``geometry``
+    (not links), holding only plain files named ``NNNN.bin`` and
+    ``NNNN.jsonl``, exactly the files its inventory lists. The other files
+    are not read and their checksums are not verified: an archive whose
+    ledger or data files were damaged can still be replaced; one whose
+    manifest cannot be read, or lists other files than those present,
+    cannot.
 
     With ``entries=True`` the answer is the list of the archive's own paths
     (files first, then its two folders), or None when it is not one.
@@ -596,6 +795,8 @@ def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
             info = os.lstat(root / name)
             if name == MANIFEST and stat.S_ISREG(info.st_mode) and info.st_size <= MAX_MANIFEST_BYTES:
                 found.append(MANIFEST)
+            elif name == LEDGER and stat.S_ISREG(info.st_mode):
+                found.append(LEDGER)
             elif name in _ENTRY_RE and stat.S_ISDIR(info.st_mode):
                 folders.append(name)
                 for child in os.listdir(root / name):
@@ -632,7 +833,7 @@ def _remove_archive(folder: Path, known: Optional[list]) -> None:
         known = is_archive_folder(folder, entries=True)
         if known is None:
             known = []
-            for name in (MANIFEST, *(f"{d}/{c}" for d in _ENTRY_RE for c in _safe_listdir(folder / d) if _ENTRY_RE[d].fullmatch(c))):
+            for name in (MANIFEST, LEDGER, *(f"{d}/{c}" for d in _ENTRY_RE for c in _safe_listdir(folder / d) if _ENTRY_RE[d].fullmatch(c))):
                 known.append(name)
             known += list(_ENTRY_RE)
     for name in sorted(known, key=lambda n: (n in _ENTRY_RE, n)):
@@ -849,30 +1050,40 @@ def _inventory(document: dict) -> dict:
     """The inventory, checked for shape and limits: ``{path: (bytes,
     sha256)}`` in listed order."""
     inventory = _list(document["files"], ("files",))
-    if len(inventory) > MAX_FILES:
-        raise _too_large(f"An archive has at most {MAX_FILES:,} data files.", len(inventory))
+    if len(inventory) > MAX_FILES + 1:
+        raise _too_large(f"An archive has at most {MAX_FILES:,} data files and its ledger.", len(inventory))
     known: dict = {}
     data_bytes = geometry_bytes = 0
+    n_files = 0
     for k, entry in enumerate(inventory):
         entry = _fields(entry, ("files", k), ("path", "bytes", "sha256"))
         name = entry["path"]
         if not isinstance(name, str) or _FILE_RE.fullmatch(name) is None:
-            raise _malformed("An archive file is named sets/NNNN.bin or geometry/NNNN.jsonl.", ("files", k, "path"), name)
+            raise _malformed("An archive file is named ledger.jsonl, sets/NNNN.bin or geometry/NNNN.jsonl.", ("files", k, "path"), name)
         size = _count(entry["bytes"], "files.bytes")
         digest = entry["sha256"]
         if not isinstance(digest, str) or _SHA_RE.fullmatch(digest) is None:
             raise _malformed("A file's sha256 is 64 hexadecimal digits.", ("files", k, "sha256"), digest)
         if name in known:
             raise _malformed("A data file is listed twice.", ("files", k, "path"), name)
-        if name.startswith("sets/"):
-            data_bytes += size
+        if name == LEDGER:
+            if size > MAX_LEDGER_BYTES:
+                raise _too_large(f"An archive's ledger holds at most {MAX_LEDGER_BYTES:,} bytes.", size)
         else:
-            geometry_bytes += size
+            n_files += 1
+            if name.startswith("sets/"):
+                data_bytes += size
+            else:
+                geometry_bytes += size
         known[name] = (size, digest)
+    if n_files > MAX_FILES:
+        raise _too_large(f"An archive has at most {MAX_FILES:,} data files.", n_files)
     if data_bytes > MAX_DATA_BYTES:
         raise _too_large(f"An archive's data files hold at most {MAX_DATA_BYTES:,} bytes.", data_bytes)
     if geometry_bytes > MAX_GEOMETRY_BYTES:
         raise _too_large(f"An archive's boundaries hold at most {MAX_GEOMETRY_BYTES:,} bytes.", geometry_bytes)
+    if LEDGER not in known:
+        raise _damaged("The archive's inventory does not list its ledger.", LEDGER)
     return known
 
 
@@ -880,7 +1091,8 @@ class _Plan:
     """What the manifest says about one set, checked for shape: what to
     read and what it must hold."""
 
-    __slots__ = ("columns", "state", "n_rows", "file", "segments", "fragments", "geometry", "features")
+    __slots__ = ("columns", "state", "n_rows", "file", "n_segments", "n_ranges", "n_fragments", "fragment_rows", "geometry",
+                 "features")
 
 
 def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
@@ -888,10 +1100,10 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
     if len(sets_doc) != n_targets:
         raise _damaged("The archive has one set per target of its query.", len(sets_doc))
     plans = []
-    referenced: set = set()
+    referenced: set = {LEDGER}
     rows = features = 0
     for i, entry in enumerate(sets_doc):
-        entry = _fields(entry, ("sets", i), ("target", "columns", "state", "n_rows", "file", "segments", "fragments", "geometry"))
+        entry = _fields(entry, ("sets", i), _SET_FIELDS)
         if entry["target"] != i or isinstance(entry["target"], bool):
             raise _malformed("Sets are listed in target order.", ("sets", i, "target"), entry["target"])
         p = _Plan()
@@ -904,26 +1116,24 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
         p.state = entry["state"]
         if p.state not in ("data", "empty", "partial", "unresolved"):
             raise _malformed("A set's state is data, empty, partial or unresolved.", ("sets", i, "state"), p.state)
-        p.n_rows = _count(entry["n_rows"], "n_rows")
-        p.segments = _list(entry["segments"], ("sets", i, "segments"))
-        p.fragments = _list(entry["fragments"], ("sets", i, "fragments"))
+        p.n_rows = _count(entry["n_rows"], f"sets[{i}].n_rows")
+        p.n_segments = _count(entry["segments"], f"sets[{i}].segments")
+        p.n_ranges = _count(entry["ranges"], f"sets[{i}].ranges")
+        p.n_fragments = _count(entry["fragments"], f"sets[{i}].fragments")
+        p.fragment_rows = _count(entry["fragment_rows"], f"sets[{i}].fragment_rows")
         p.file = entry["file"]
-        if p.segments or p.fragments:
+        if p.n_segments or p.n_fragments:
             if not isinstance(p.file, str) or p.file not in known or not p.file.startswith("sets/"):
                 raise _damaged("A set's data file is not in the inventory.", p.file)
         elif p.file is not None:
             raise _damaged("A set with no rows or fragments names a data file.", p.file)
-        if p.columns is None and p.segments:
-            raise _damaged("A set whose columns were never learned has rows.")
-        declared = 0
-        for k, sd in enumerate(p.segments):
-            declared += _count(sd.get("n_rows") if isinstance(sd, dict) else None, f"sets[{i}].segments[{k}].n_rows")
-        if declared != p.n_rows:
+        if not p.n_segments and (p.n_rows or p.n_ranges):
             raise _damaged("A set's row count does not match its segments.", p.n_rows)
-        rows += p.n_rows
-        for k, fd in enumerate(p.fragments):
-            seg = fd.get("segment") if isinstance(fd, dict) else None
-            rows += _count(seg.get("n_rows") if isinstance(seg, dict) else None, f"sets[{i}].fragments[{k}].segment.n_rows")
+        if not p.n_fragments and p.fragment_rows:
+            raise _damaged("A set's fragment rows do not match its fragments.", p.fragment_rows)
+        if p.columns is None and (p.n_rows or p.n_segments):
+            raise _damaged("A set whose columns were never learned has rows.")
+        rows += p.n_rows + p.fragment_rows
         geo = entry["geometry"]
         p.geometry = None
         p.features = 0
@@ -1042,9 +1252,10 @@ MappedFiles = ArchiveFiles
 class _Layout:
     """Where the next buffer of a data file must start. The writer lays the
     buffers out one after another in a fixed order (each segment's columns
-    in order, then each fragment's), each aligned to 8 bytes, and the file
-    ends with the last one: so a buffer that overlaps another, leaves a gap
-    or is declared with another width or count than was written is found."""
+    in order, then the index, then each fragment's columns), each aligned to
+    8 bytes, and the layout follows the last one: so a buffer that overlaps
+    another, leaves a gap or is declared with another width or count than
+    was written is found."""
 
     __slots__ = ("pos",)
 
@@ -1057,8 +1268,10 @@ class _Layout:
             raise _damaged(f"{where} is not where the buffer before it ends.", offset)
         self.pos = offset + nbytes
 
-    def end(self, size: int, name: str) -> None:
-        if self.pos != size:
+    def end(self, offset: int, name: str) -> None:
+        """The buffers end where the layout begins (at the next multiple
+        of 8 bytes)."""
+        if self.pos + (-self.pos) % 8 != offset:
             raise _damaged("A data file holds bytes no buffer accounts for.", name)
 
 
@@ -1157,19 +1370,136 @@ def _load_column(files: ArchiveFiles, base: memoryview, desc: Any, n: int, where
     raise _malformed(f"{where} names an unknown column layout.", (where,), kind)
 
 
-def _load_segment(files: ArchiveFiles, base: memoryview, desc: Any, width: int, where: str, layout: _Layout) -> Segment:
-    desc = _fields(desc, (where,), ("partition", "work", "n_rows", "columns"))
+def _load_segment(files: ArchiveFiles, base: memoryview, desc: Any, width: int, where: str, layout: _Layout, *,
+                  rows: bool = True) -> Segment:
+    """One segment: of a set's rows (``rows``: it holds at least one), or
+    of a fragment."""
+    desc = _fields(desc, (where,), ("n_rows", "columns"))
     n = _count(desc["n_rows"], where + ".n_rows")
     cols = desc["columns"]
     if not isinstance(cols, list) or len(cols) != width:
         raise _damaged(f"{where} has {len(cols) if isinstance(cols, list) else 'no'} columns, not {width}.")
     if width == 0 and n:
         raise _damaged(f"{where} declares {n} rows and no column to hold them.", n)
-    partition, work = desc["partition"], desc["work"]
-    if not isinstance(partition, str) or PARTITION_ID_RE.fullmatch(partition) is None or not isinstance(work, str) or WORK_ID_RE.fullmatch(work) is None:
-        raise _malformed(f"{where} names its partition and work.", (where,))
+    if rows and not n:
+        raise _damaged(f"{where} holds no rows.")
     columns = tuple(_load_column(files, base, c, n, f"{where}.columns[{j}]", layout) for j, c in enumerate(cols))
-    return Segment(columns, n, partition, work, holder=files)
+    return Segment(columns, n, holder=files)
+
+
+def _trailer(base: memoryview, name: str) -> tuple:
+    """``(offset, length)`` of a data file's layout, from its trailer,
+    checked against the file: the layout lies after the signature and the
+    file ends with it, its padding and the trailer."""
+    size = base.nbytes
+    end = size - TRAILER.size
+    if end < len(SIGNATURE):
+        raise _damaged("A data file is too short to hold its layout.", name)
+    offset, length = TRAILER.unpack(bytes(base[end:]))
+    if offset % 8 or offset < len(SIGNATURE) or offset > end or length > end - offset or (offset + length + 7) // 8 * 8 != end:
+        raise _damaged("A data file's layout is not where its trailer says.", name)
+    if length > MAX_LAYOUT_BYTES:
+        raise _too_large(f"A data file's layout is larger than {MAX_LAYOUT_BYTES:,} bytes.", name)
+    return offset, length
+
+
+def _id_table(value: Any, pattern: Any, where: tuple, what: str) -> list:
+    ids = _list(value, where)
+    for k, x in enumerate(ids):
+        if not isinstance(x, str) or pattern.fullmatch(x) is None:
+            raise _malformed(f"The index names {what} by id.", where + (k,), x)
+    if len(set(ids)) != len(ids):
+        raise _damaged(f"The index lists {what} twice.")
+    return ids
+
+
+def _load_index(files: ArchiveFiles, base: memoryview, layout_doc: dict, segments: list, p: Any, where: str, layout: _Layout,
+                leaves: dict, works: dict) -> list:
+    """The set's pieces, from its index: each range names a leaf of the
+    ledger, a reply and a segment, lies inside the segment, and the ranges
+    of each segment cover every one of its rows exactly once."""
+    partitions = _id_table(layout_doc["partitions"], PARTITION_ID_RE, (where, "partitions"), "a partition")
+    replies = _id_table(layout_doc["works"], WORK_ID_RE, (where, "works"), "a reply")
+    flat = _section(files, base, layout_doc["ranges"], ("I",), 5 * p.n_ranges, where + ": ranges", layout).tolist()
+    used_partitions, used_works = set(), set()
+    spans: list = [[] for _ in segments]
+    pieces = []
+    total = 0
+    for k in range(0, len(flat), 5):
+        pi, wi, si, first, n = flat[k:k + 5]
+        if pi >= len(partitions) or wi >= len(replies) or si >= len(segments):
+            raise _damaged("A range of the index names a partition, reply or segment the data file does not have.", k // 5)
+        segment = segments[si]
+        if n == 0 or first + n > segment.n_rows:
+            raise _damaged("A range of the index lies outside its segment.", k // 5)
+        pid = leaves.get(partitions[pi])
+        if pid is None:
+            raise _damaged("A segment belongs to a partition that is not a leaf of the ledger.", partitions[pi])
+        used_partitions.add(pi)
+        used_works.add(wi)
+        spans[si].append((first, n))
+        pieces.append(Piece(segment, first, n, pid, works.get(replies[wi], replies[wi])))
+        total += n
+    for segment, held in zip(segments, spans):
+        held.sort()
+        pos = 0
+        for first, n in held:
+            if first != pos:
+                pos = -1
+                break
+            pos += n
+        if pos != segment.n_rows:
+            raise _damaged("The ranges of a segment overlap or leave rows out: every row belongs to exactly one leaf.", where)
+    if len(used_partitions) != len(partitions) or len(used_works) != len(replies):
+        raise _damaged("The index lists a partition or reply that no range uses.", where)
+    if total != p.n_rows:
+        raise _damaged("A set's row count does not match its index.", p.n_rows)
+    return pieces
+
+
+def _load_data(files: ArchiveFiles, folder: "_Folder", i: int, p: Any, known: dict, mapped: bool, leaves: dict,
+               works: dict) -> tuple:
+    """``(pieces, fragments)`` of one set's data file, every part of it
+    checked."""
+    _buffer, base = files.add(p.file, folder, *known[p.file], mapped)
+    if bytes(base[: len(SIGNATURE)]) != SIGNATURE:
+        raise _damaged("A data file does not begin with the archive signature.", p.file)
+    offset, length = _trailer(base, p.file)
+    document = load_document(bytes(base[offset:offset + length]), limit_bytes=MAX_LAYOUT_BYTES, what="data file layout")
+    where = p.file
+    document = _fields(document, (where,), _LAYOUT_FIELDS)
+    seg_docs = _list(document["segments"], (where, "segments"))
+    frag_docs = _list(document["fragments"], (where, "fragments"))
+    if len(seg_docs) != p.n_segments or len(frag_docs) != p.n_fragments:
+        raise _damaged("A data file holds another number of segments or fragments than the manifest says.", where)
+    width = len(p.columns or ())
+    layout = _Layout()
+    segments = [_load_segment(files, base, sd, width, f"{where}: segments[{k}]", layout) for k, sd in enumerate(seg_docs)]
+    pieces = _load_index(files, base, document, segments, p, where, layout, leaves, works)
+    fragments = []
+    fragment_rows = 0
+    for k, fd in enumerate(frag_docs):
+        fd = _fields(fd, (where, "fragments", k), ("id", "work", "partition", "columns", "segment"))
+        fcols = tuple(
+            read_part(read_column, c, ("sets", i, "fragments", k, "columns", j))
+            for j, c in enumerate(_list(fd["columns"], ("sets", i, "fragments", k, "columns")))
+        )
+        if [c.index for c in fcols] != list(range(len(fcols))):
+            raise _damaged("A fragment's columns are numbered in order.")
+        fid, work, partition = fd["id"], fd["work"], fd["partition"]
+        if (
+            not isinstance(fid, str) or FRAGMENT_ID_RE.fullmatch(fid) is None
+            or not isinstance(work, str) or WORK_ID_RE.fullmatch(work) is None
+            or not isinstance(partition, str) or PARTITION_ID_RE.fullmatch(partition) is None
+        ):  # fmt: skip
+            raise _malformed("A fragment names its id, its work and its partition.", ("sets", i, "fragments", k), fid)
+        seg = _load_segment(files, base, fd["segment"], len(fcols), f"{where}: fragments[{k}]", layout, rows=False)
+        fragment_rows += seg.n_rows
+        fragments.append(StoredFragment(work, partition, fcols, seg, id=fid))
+    if fragment_rows != p.fragment_rows:
+        raise _damaged("A set's fragments hold another number of rows than the manifest says.", p.fragment_rows)
+    layout.end(offset, p.file)
+    return pieces, fragments
 
 
 def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
@@ -1273,11 +1603,12 @@ def _ids(document: dict) -> tuple:
 
 class _Manifest:
     """A manifest read in full: every part of it parsed and checked for
-    shape, before any data file is read."""
+    shape, before any other file is read. The coverage, failures and
+    notices are read from the ledger afterwards (:func:`_read_ledger`)."""
 
     __slots__ = ("query", "coverage", "resolution", "run_id", "parent_run_id", "plan_digest", "started_at", "finished_at",
                  "catalog_generation", "policy_version", "capability_version", "policy", "failures", "notices", "known",
-                 "plans")
+                 "plans", "ledger", "complete")
 
 
 def _parse_manifest(document: dict) -> _Manifest:
@@ -1286,15 +1617,8 @@ def _parse_manifest(document: dict) -> _Manifest:
     m = _Manifest()
     m.query = _query(document)
     m.resolution = read_part(read_resolution, document["resolution"], ("resolution",))
-    try:
-        m.coverage = read_part(read_coverage, document["coverage"], ("coverage",))
-    except QueryFileError as exc:
-        # Well formed, but not what its own work gives: a ledger that does
-        # not agree with the shared derivation is a damaged archive.
-        inconsistent = [i for i in exc.issues if "Coverage is inconsistent" in i.message]
-        if inconsistent:
-            raise _damaged(inconsistent[0].message.removeprefix("Invalid value: ")) from None
-        raise
+    ledger = _fields(document["ledger"], ("ledger",), _LEDGER_COUNTS)
+    m.ledger = {k: _count(ledger[k], f"ledger.{k}") for k in _LEDGER_COUNTS}
     _parse_time(document["created_at"], "created_at")
     m.run_id, m.parent_run_id, m.plan_digest = _ids(document)
     m.started_at = _parse_time(document["started_at"], "started_at")
@@ -1307,13 +1631,150 @@ def _parse_manifest(document: dict) -> _Manifest:
         raise _damaged("The archive's planner policy does not have its policy version.")
     if not isinstance(document["complete"], bool):
         raise _malformed("complete is true or false.", ("complete",), document["complete"])
-    if document["complete"] != m.coverage.complete:
-        raise _damaged("The archive's completeness does not match its coverage.")
-    m.failures = tuple(read_part(read_failure, f, ("failures", k)) for k, f in enumerate(_list(document["failures"], ("failures",))))
-    m.notices = tuple(read_part(read_issue, n, ("notices", k)) for k, n in enumerate(_list(document["notices"], ("notices",))))
+    m.complete = document["complete"]
     m.known = _inventory(document)
     m.plans = _plan_sets(document, len(m.query.targets), m.known)
     return m
+
+
+def _with_lists(record: Any, lists: list, where: tuple) -> Any:
+    """A work record with the numbers of its column lists replaced by the
+    lists (shared, not copied)."""
+    work = record.get("work") if isinstance(record, dict) else None
+    for outer, key in _LISTS:
+        part = work.get(outer) if isinstance(work, dict) else None
+        if isinstance(part, dict):
+            ref = part.get(key)
+            if isinstance(ref, int) and not isinstance(ref, bool):
+                if not 0 <= ref < len(lists):
+                    raise _malformed("A work record names a list of columns not written before it.", where + ("work", outer, key), ref)
+                part[key] = lists[ref]
+    return record
+
+
+def _shared(record: WorkRecord, tuples: dict) -> WorkRecord:
+    """The work record with its column lists (a request's ``get``, an
+    expectation's ``columns``) as tuples shared by every record that names
+    them, as the records of a run share them, so a loaded result does not
+    hold a copy of each list per request. A record whose lists are already
+    the shared ones is returned as it is; any other is rebuilt with
+    :func:`dataclasses.replace`, which validates the new objects as their
+    constructors always do (and keeps the tuple given: each normalises with
+    ``tuple()``)."""
+    work = record.work
+    changes = {}
+    for name, key in (("request", "get"), ("expects", "columns")):
+        part = getattr(work, name)
+        names = getattr(part, key, None)
+        if isinstance(names, tuple):
+            shared = tuples.setdefault(names, names)
+            if shared is not names:
+                changes[name] = dataclasses.replace(part, **{key: shared})
+    if not changes:
+        return record
+    return dataclasses.replace(record, work=dataclasses.replace(work, **changes))
+
+
+def _read_intent(r: Any, value: Any, path: tuple) -> Any:
+    """An intent, read as the coverage reads one."""
+    o = r.obj(value, path, ("id", "target", "clauses", "geometry"))
+    if not isinstance(o, dict):
+        return o
+    return r.build(
+        path,
+        Intent,
+        id=r.text(o["id"], path + ("id",)),
+        target=r.integer(o["target"], path + ("target",)),
+        clauses=r.array(o["clauses"], path + ("clauses",), r.integer),
+        geometry=r.boolean(o["geometry"], path + ("geometry",)),
+    )
+
+
+#: How each kind of ledger record is read, and where its problems are
+#: reported.
+_LEDGER_READERS = {
+    "intent": (_read_intent, ("coverage", "intents")),
+    "partition": (read_partition_coverage, ("coverage", "partitions")),
+    "work": (read_work_record, ("coverage", "work")),
+    "failure": (read_failure, ("failures",)),
+    "notice": (read_issue, ("notices",)),
+}
+
+
+def _ledger_parts(data: Any, size: int) -> tuple:
+    """The records of a verified ledger file, read one at a time (each line
+    found within :data:`MAX_LEDGER_LINE` bytes of its start), by kind, and
+    the number of column lists."""
+    lists: list = []
+    tuples: dict = {}
+    parts: dict = {kind: [] for kind in _LEDGER_KINDS}
+    rank = 0
+    pos = 0
+    k = 0
+    while pos < size:
+        end = data.find(b"\n", pos, min(size, pos + MAX_LEDGER_LINE + 1))
+        if end < 0:
+            if size - pos > MAX_LEDGER_LINE:
+                raise _too_large("A ledger record is larger than the archive allows.", LEDGER)
+            raise _damaged("The last record of the ledger has no line end.", LEDGER)
+        k += 1
+        where = (LEDGER, k)
+        record = load_document(bytes(data[pos:end]), limit_bytes=MAX_LEDGER_LINE, what="ledger record")
+        pos = end + 1
+        if len(record) != 1:
+            raise _malformed(f"Record {k} of the ledger is an object with one field, its kind.", where)
+        ((kind, value),) = record.items()
+        if kind == "columns":
+            if not isinstance(value, list) or not all(isinstance(x, str) for x in value):
+                raise _malformed(f"Record {k} of the ledger is a list of column names.", where)
+            lists.append(value)
+            continue
+        if kind not in parts:
+            raise _malformed(f"Record {k} of the ledger is of an unknown kind.", where, kind)
+        order = _LEDGER_KINDS.index(kind)
+        if order < rank:
+            raise _malformed(f"Record {k} of the ledger is out of order: intents, partitions, work, failures, then notices.", where, kind)
+        rank = order
+        read, path = _LEDGER_READERS[kind]
+        if kind == "work":
+            value = _with_lists(value, lists, where)
+        item = read_part(read, value, path + (len(parts[kind]),))
+        parts[kind].append(_shared(item, tuples) if kind == "work" else item)
+    return parts, len(lists)
+
+
+def _read_ledger(folder: "_Folder", m: _Manifest) -> None:
+    """Read the ledger file, checked through the handle it was opened on,
+    into the manifest's coverage, failures and notices: one record at a
+    time, then the coverage built (and checked) from them."""
+    size, digest = m.known[LEDGER]
+    fd, info = folder.open(LEDGER)
+    try:
+        if info.st_size != size:
+            raise _damaged("The ledger's length does not match the manifest.", LEDGER)
+        data = _read_fd(fd, size, LEDGER)
+    finally:
+        os.close(fd)
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise _damaged("The ledger's checksum does not match the manifest.", LEDGER)
+    parts, n_lists = _ledger_parts(data, size)
+    del data
+    found = {"column_lists": n_lists, **{_COUNT_OF[kind]: len(values) for kind, values in parts.items()}}
+    if found != m.ledger:
+        differ = next(k for k in _LEDGER_COUNTS if found[k] != m.ledger[k])
+        raise _damaged(f"The ledger holds {found[differ]} record(s) of {differ}, not the {m.ledger[differ]} the manifest says.", differ)
+    try:
+        m.coverage = Coverage(intents=tuple(parts["intent"]), partitions=tuple(parts["partition"]), work=tuple(parts["work"]))
+    except ValueError as exc:
+        # Well formed, but not what its own work gives: a ledger that does
+        # not agree with the shared derivation is a damaged archive.
+        if "Coverage is inconsistent" in str(exc):
+            raise _damaged(str(exc)) from None
+        raise _malformed(f"The ledger's records do not make a coverage: {exc}", ("coverage",)) from None
+    if m.complete != m.coverage.complete:
+        raise _damaged("The archive's completeness does not match its coverage.")
+    m.failures = tuple(parts["failure"])
+    m.notices = tuple(parts["notice"])
 
 
 def _failure_key(record: Any) -> tuple:
@@ -1337,43 +1798,19 @@ def _derived_problems(result: StoredResult, plans: list) -> Optional[str]:
 def _load(folder: _Folder, mapped: bool) -> StoredResult:
     document, _size = _read_manifest(folder)
     m = _parse_manifest(document)
+    _read_ledger(folder, m)
     query, coverage, known, plans = m.query, m.coverage, m.known, m.plans
 
-    leaves = {pc.id for pc in coverage.partitions if pc.is_leaf}
+    # The ids the index names, as the ledger holds them (one string each).
+    leaves = {pc.id: pc.id for pc in coverage.partitions if pc.is_leaf}
+    works = {w.work.id: w.work.id for w in coverage.work}
     files = ArchiveFiles()
     try:
         sets = []
         for i, p in enumerate(plans):
-            segments, fragments = [], []
+            pieces, fragments = [], []
             if p.file is not None:
-                _buffer, base = files.add(p.file, folder, *known[p.file], mapped)
-                if bytes(base[: len(SIGNATURE)]) != SIGNATURE:
-                    raise _damaged("A data file does not begin with the archive signature.", p.file)
-                width = len(p.columns or ())
-                layout = _Layout()
-                for k, sd in enumerate(p.segments):
-                    seg = _load_segment(files, base, sd, width, f"sets[{i}].segments[{k}]", layout)
-                    if seg.partition not in leaves:
-                        raise _damaged("A segment belongs to a partition that is not a leaf of the ledger.", seg.partition)
-                    segments.append(seg)
-                for k, fd in enumerate(p.fragments):
-                    fd = _fields(fd, ("sets", i, "fragments", k), ("id", "work", "partition", "columns", "segment"))
-                    fcols = tuple(
-                        read_part(read_column, c, ("sets", i, "fragments", k, "columns", j))
-                        for j, c in enumerate(_list(fd["columns"], ("sets", i, "fragments", k, "columns")))
-                    )
-                    if [c.index for c in fcols] != list(range(len(fcols))):
-                        raise _damaged("A fragment's columns are numbered in order.")
-                    fid, work, partition = fd["id"], fd["work"], fd["partition"]
-                    if (
-                        not isinstance(fid, str) or FRAGMENT_ID_RE.fullmatch(fid) is None
-                        or not isinstance(work, str) or WORK_ID_RE.fullmatch(work) is None
-                        or not isinstance(partition, str) or PARTITION_ID_RE.fullmatch(partition) is None
-                    ):  # fmt: skip
-                        raise _malformed("A fragment names its id, its work and its partition.", ("sets", i, "fragments", k), fid)
-                    seg = _load_segment(files, base, fd["segment"], len(fcols), f"sets[{i}].fragments[{k}]", layout)
-                    fragments.append(StoredFragment(work, partition, fcols, seg, id=fid))
-                layout.end(base.nbytes, p.file)
+                pieces, fragments = _load_data(files, folder, i, p, known, mapped, leaves, works)
             features = None
             if p.geometry is not None:
                 buffer, view = files.add(p.geometry, folder, *known[p.geometry], mapped)
@@ -1382,7 +1819,7 @@ def _load(folder: _Folder, mapped: bool) -> StoredResult:
                 StoredSet(
                     target=query.targets[i],
                     columns=p.columns,
-                    segments=segments,
+                    segments=pieces,
                     fragments=tuple(fragments),
                     state=p.state,  # as recorded; the set's state is computed from the coverage
                     features=features,
@@ -1455,7 +1892,7 @@ def archive_info(folder: Any) -> ArchiveInfo:
         if info.st_size != size:
             resized.append(name)
     for name in sorted(_safe_listdir(path)):
-        if name == MANIFEST:
+        if name == MANIFEST or (name == LEDGER and name in known):
             continue
         if name in _ENTRY_RE and os.path.isdir(path / name) and not os.path.islink(path / name):
             for child in sorted(_safe_listdir(path / name)):

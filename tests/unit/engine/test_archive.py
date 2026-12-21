@@ -13,6 +13,8 @@ from cendat.engine import archive_info, ledger, load_result
 from cendat.engine import archive as A
 from cendat.testing import TEST_KEY, Fatal, MissingFeatures, ReferenceEngine, Retryable, Scenario, county_case, wide_case
 
+from .fixtures.archives.editing import Edit, read_ledger
+
 STATES = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
 
 
@@ -89,16 +91,25 @@ def test_the_layout_on_disk(engine, tmp_path):
     result = run(engine, engine.cases[0])
     result.save(tmp_path / "a")
     names = sorted(p.relative_to(tmp_path / "a").as_posix() for p in (tmp_path / "a").rglob("*") if p.is_file())
-    assert names == ["geometry/0000.jsonl", "manifest.json", "sets/0000.bin"]
+    assert names == ["geometry/0000.jsonl", "ledger.jsonl", "manifest.json", "sets/0000.bin"]
     manifest = json.loads((tmp_path / "a" / "manifest.json").read_text(encoding="utf-8"))
     for key in ("schema", "query", "run_id", "parent_run_id", "started_at", "finished_at", "policy_version",
-                "capability_version", "coverage", "failures", "notices", "sets", "n_rows", "n_features", "files"):
+                "capability_version", "ledger", "sets", "n_rows", "n_features", "files"):
         assert key in manifest
-    assert manifest["coverage"]["work"][0]["attempts"]
+    ledger_records = read_ledger(tmp_path / "a" / "ledger.jsonl")
+    assert ledger_records["work"][0]["attempts"] and len(ledger_records["work"]) == manifest["ledger"]["work"]
+    assert len(ledger_records["failures"]) == len(result.failures) and len(ledger_records["notices"]) == len(result.notices)
     for entry in manifest["files"]:
         data = (tmp_path / "a" / entry["path"]).read_bytes()
         assert len(data) == entry["bytes"] and hashlib.sha256(data).hexdigest() == entry["sha256"]
-    assert (tmp_path / "a" / "sets" / "0000.bin").read_bytes()[:8] == A.SIGNATURE
+    data = (tmp_path / "a" / "sets" / "0000.bin").read_bytes()
+    assert data[:8] == A.SIGNATURE
+    offset, length = A.TRAILER.unpack(data[-16:])
+    layout = json.loads(data[offset:offset + length])
+    assert sorted(layout) == ["fragments", "partitions", "ranges", "segments", "works"]
+    # one segment holds the rows of every reply; the index places them
+    assert len(layout["segments"]) == manifest["sets"][0]["segments"] == 1
+    assert manifest["sets"][0]["ranges"] == len(result[0].pieces) == layout["ranges"]["count"] // 5
 
 
 def test_the_key_never_reaches_an_archive(engine, tmp_path):
@@ -248,13 +259,11 @@ def test_retrying_a_loaded_result_recompiles_from_the_query_and_the_ledger(engin
     case = engine.cases[0]
     result = run(engine, case)
     result.save(tmp_path / "a")
-    manifest_path = tmp_path / "a" / "manifest.json"
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     # Tamper with a stored request: it is history and is never sent again.
-    for w in manifest["coverage"]["work"]:
-        if w["work"]["request"] and w["work"]["request"]["endpoint"] == "data":
-            w["work"]["request"]["get"] = ["TAMPERED"]
-    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    with Edit(tmp_path / "a") as e:
+        for w in e.ledger["work"]:
+            if w["work"]["request"] and w["work"]["request"]["endpoint"] == "data":
+                w["work"]["request"]["get"] = ["TAMPERED"]
     with load_result(tmp_path / "a") as loaded:
         before = len(engine.sent)
         child = engine.retry(loaded).result(timeout=10)
@@ -324,7 +333,9 @@ def test_a_newer_schema_is_told_apart(saved):
     "change,code",
     [
         (lambda m: m.update(extra=1), "file.unknown_field"),
-        (lambda m: m.pop("coverage"), "file.missing_field"),
+        (lambda m: m.pop("ledger"), "file.missing_field"),
+        (lambda m: m["ledger"].update(work=m["ledger"]["work"] + 1), "file.damaged"),
+        (lambda m: m["ledger"].update(notices=-1), "file.malformed"),
         (lambda m: m.update(kind="something else"), "file.malformed"),
         (lambda m: m.update(schema="1"), "file.malformed"),
         (lambda m: m.update(created_at="yesterday"), "file.malformed"),
@@ -340,17 +351,11 @@ def test_a_newer_schema_is_told_apart(saved):
         (lambda m: m["sets"][0].update(n_rows=1), "file.damaged"),
         (lambda m: m["sets"][0].update(file="sets/0009.bin"), "file.damaged"),
         (lambda m: m["sets"][0]["geometry"].update(file="geometry/0009.jsonl"), "file.damaged"),
-        (lambda m: m["sets"][0]["segments"][0].update(partition="p999999"), "file.damaged"),
-        (lambda m: m["sets"][0]["segments"][0].update(columns=[]), "file.damaged"),
-        (lambda m: m["sets"][0]["segments"][0].update(partition=None), "file.malformed"),
-        (lambda m: m["sets"][0]["segments"][0].update(n_rows=-3), "file.malformed"),
-        (lambda m: m["sets"][0]["segments"][0]["columns"][0].update(kind="zip"), "file.malformed"),
-        (lambda m: m["sets"][0]["segments"][0]["columns"].__setitem__(0, "x"), "file.malformed"),
-        (lambda m: m["sets"][0]["segments"].__setitem__(0, "x"), "file.malformed"),
-        (lambda m: m["sets"][0]["fragments"].append("x"), "file.malformed"),
+        (lambda m: m["sets"][0].update(segments=m["sets"][0]["segments"] + 1), "file.damaged"),
+        (lambda m: m["sets"][0].update(ranges=m["sets"][0]["ranges"] - 1), "file.damaged"),
+        (lambda m: m["sets"][0].update(fragment_rows=3), "file.damaged"),
         (lambda m: m["sets"][0]["columns"][0].update(index=7), "file.damaged"),
         (lambda m: m["sets"][0].update(columns=[{"index": 0}]), "file.missing_field"),
-        (lambda m: m["coverage"]["partitions"][0]["partition"].update(id="bad id"), "file.malformed"),
         (lambda m: m.update(run_id=""), "file.malformed"),
         (lambda m: m.update(complete="yes"), "file.malformed"),
     ],
@@ -360,8 +365,41 @@ def test_a_manifest_that_cannot_be_trusted_is_refused(saved, change, code):
     assert code in codes_of(saved)
 
 
-def _first_column(manifest, kind):
-    for seg in manifest["sets"][0]["segments"]:
+def _add_fragment(e, fragment):
+    e.layout(0)["fragments"].append(fragment)
+    e.manifest["sets"][0]["fragments"] += 1
+
+
+@pytest.mark.parametrize(
+    "change,code",
+    [
+        # the data file's layout and index, with its length and checksum made to agree
+        (lambda e: e.layout(0)["partitions"].__setitem__(0, "p999999"), "file.damaged"),
+        (lambda e: e.layout(0)["segments"][0].update(columns=[]), "file.damaged"),
+        (lambda e: e.layout(0)["partitions"].__setitem__(0, None), "file.malformed"),
+        (lambda e: e.layout(0)["works"].__setitem__(0, "job 1"), "file.malformed"),
+        (lambda e: e.layout(0)["segments"][0].update(n_rows=-3), "file.malformed"),
+        (lambda e: e.layout(0)["segments"][0]["columns"][0].update(kind="zip"), "file.malformed"),
+        (lambda e: e.layout(0)["segments"][0]["columns"].__setitem__(0, "x"), "file.malformed"),
+        (lambda e: e.layout(0)["segments"].__setitem__(0, "x"), "file.malformed"),
+        (lambda e: _add_fragment(e, "x"), "file.malformed"),
+        (lambda e: e.layout(0).update(extra=1), "file.unknown_field"),
+        (lambda e: e.layout(0).pop("ranges"), "file.missing_field"),
+        (lambda e: e.layout(0)["ranges"].update(type="Q"), "file.malformed"),
+        # the ledger, with the manifest's counts and the checksum made to agree
+        (lambda e: e.ledger["partitions"][0]["partition"].update(id="bad id"), "file.malformed"),
+        (lambda e: e.ledger["work"].reverse(), "file.damaged"),
+        (lambda e: e.ledger["intents"].clear(), "file.damaged"),
+    ],
+)
+def test_a_data_file_or_ledger_that_cannot_be_trusted_is_refused(saved, change, code):
+    with Edit(saved) as e:
+        change(e)
+    assert code in codes_of(saved)
+
+
+def _first_column(layout, kind):
+    for seg in layout["segments"]:
         for col in seg["columns"]:
             if col["kind"] == kind:
                 return col
@@ -371,18 +409,21 @@ def _first_column(manifest, kind):
 @pytest.mark.parametrize(
     "change",
     [
-        lambda m: _first_column(m, "dict")["codes"].update(offset=3),
-        lambda m: _first_column(m, "dict")["codes"].update(offset=10**9),
-        lambda m: _first_column(m, "dict")["codes"].update(offset=0),
-        lambda m: _first_column(m, "dict")["codes"].update(count=10**6),
-        lambda m: _first_column(m, "dict")["codes"].update(type="z"),
-        lambda m: _first_column(m, "dict").update(values=[]),
-        lambda m: _first_column(m, "dict").update(values=[None]),
-        lambda m: _first_column(m, "dict").update(codes="x"),
+        lambda L: _first_column(L, "dict")["codes"].update(offset=3),
+        lambda L: _first_column(L, "dict")["codes"].update(offset=10**9),
+        lambda L: _first_column(L, "dict")["codes"].update(offset=0),
+        lambda L: _first_column(L, "dict")["codes"].update(count=10**6),
+        lambda L: _first_column(L, "dict")["codes"].update(type="z"),
+        lambda L: _first_column(L, "dict").update(values=[]),
+        lambda L: _first_column(L, "dict").update(values=[None]),
+        lambda L: _first_column(L, "dict").update(codes="x"),
+        lambda L: L["ranges"].update(offset=3),
+        lambda L: L["ranges"].update(count=L["ranges"]["count"] + 5),
     ],
 )
 def test_buffers_outside_their_file_or_out_of_range_are_damage(saved, change):
-    rewrite(saved, change)
+    with Edit(saved) as e:
+        change(e.layout(0))
     with pytest.raises(QueryFileError):
         load_result(saved)
 
@@ -423,20 +464,21 @@ def test_text_and_integer_buffers_are_checked(engine, tmp_path):
         assert loaded[0].page(0, 300).rows == synthetic[0].page(0, 300).rows
         assert loaded[0].column(0, typed=True)[:2] == (1000000, 1000007)
 
-    def bad_ends(m):
-        m["sets"][0]["segments"][0]["columns"][1]["ends"]["type"] = "B"
-        m["sets"][0]["segments"][0]["columns"][1]["ends"]["count"] = 300
+    def bad_ends(L):
+        L["segments"][0]["columns"][1]["ends"]["type"] = "B"
+        L["segments"][0]["columns"][1]["ends"]["count"] = 300
 
     for change in (
         bad_ends,
-        lambda m: m["sets"][0]["segments"][0]["columns"][1]["blob"].update(length=1),
-        lambda m: m["sets"][0]["segments"][0]["columns"][1].update(wide=True),
-        lambda m: m["sets"][0]["segments"][0]["columns"][0]["data"].update(type="B", count=300),
-        lambda m: m["sets"][0]["segments"][0]["columns"][1]["blob"].update(length=-1),
-        lambda m: m["sets"][0]["segments"][0]["columns"][1].update(blob=[]),
+        lambda L: L["segments"][0]["columns"][1]["blob"].update(length=1),
+        lambda L: L["segments"][0]["columns"][1].update(wide=True),
+        lambda L: L["segments"][0]["columns"][0]["data"].update(type="B", count=300),
+        lambda L: L["segments"][0]["columns"][1]["blob"].update(length=-1),
+        lambda L: L["segments"][0]["columns"][1].update(blob=[]),
     ):
         shutil.copytree(tmp_path / "s", tmp_path / "t")
-        rewrite(tmp_path / "t", change)
+        with Edit(tmp_path / "t") as e:
+            change(e.layout(0))
         with pytest.raises(QueryFileError):
             load_result(tmp_path / "t")
         shutil.rmtree(tmp_path / "t")
@@ -553,7 +595,8 @@ def test_a_retryable_scenario_retry_after_loading_completes(key, tmp_path):
 def test_a_fragment_without_a_good_id_is_refused(engine, tmp_path):
     result = run(engine, engine.cases[1])
     result.save(tmp_path / "w")
-    rewrite(tmp_path / "w", lambda m: m["sets"][0]["fragments"][0].update(id="w000002"))
+    with Edit(tmp_path / "w") as e:
+        e.layout(0)["fragments"][0].update(id="w000002")
     assert codes_of(tmp_path / "w") == ("file.malformed",)
 
 
@@ -561,7 +604,7 @@ def test_the_inventory_uses_forward_slashes_whatever_the_platform(saved):
     manifest = json.loads((saved / "manifest.json").read_text(encoding="utf-8"))
     paths = [f["path"] for f in manifest["files"]] + [s["file"] for s in manifest["sets"] if s["file"]]
     paths += [s["geometry"]["file"] for s in manifest["sets"] if s["geometry"]]
-    assert paths and all("/" in p and "\\" not in p for p in paths)
+    assert paths and all(("/" in p or p == "ledger.jsonl") and "\\" not in p for p in paths)
 
 
 @pytest.mark.parametrize("path", ["sets\\0000.bin", "geometry\\0000.jsonl", "sets/../sets/0000.bin", "/sets/0000.bin", "C:/sets/0000.bin"])

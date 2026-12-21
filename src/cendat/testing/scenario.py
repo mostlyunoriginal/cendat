@@ -287,6 +287,8 @@ class SyntheticUniverse:
         self._pos = {n: i for i, n in enumerate(self.names)}
         self.value = value or (lambda i, name: str((i * 7919 + len(name) * 104729) % 100_000))
         self.widths = tuple(2 if k == 0 else 3 if k == 1 else 6 for k in range(len(levels)))
+        #: Per level asked for by explicit codes: each code's position.
+        self._positions: dict = {}
 
     @property
     def n_rows(self) -> int:
@@ -317,10 +319,19 @@ class SyntheticUniverse:
             return
         name = self.levels[depth]
         allowed = wanted.get(name, ALL)
-        for k in range(self.fanout[depth]):
+        if allowed is ALL:
+            ks: Any = range(self.fanout[depth])
+        elif isinstance(allowed, str):  # one text: every code it contains, as ``in`` reads it
+            ks = [k for k in range(self.fanout[depth]) if self.code(depth, k) in allowed]
+        else:
+            # Only the codes asked for, in the universe's order: a request
+            # for a few codes costs a few visits, not one per code there is.
+            positions = self._positions.get(depth)
+            if positions is None:
+                positions = self._positions[depth] = {self.code(depth, k): k for k in range(self.fanout[depth])}
+            ks = sorted({positions[c] for c in allowed if c in positions})
+        for k in ks:
             code = self.code(depth, k)
-            if allowed is not ALL and code not in allowed:
-                continue
             yield from self._walk(depth + 1, codes + (code,), base * self.fanout[depth] + k, wanted)
 
     def position(self, name: str) -> Optional[int]:

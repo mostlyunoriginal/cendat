@@ -3,6 +3,7 @@ completed, budgets, eligibility, a refused key, honest history, what a
 retry of a loaded result may request, and boundary bookkeeping."""
 
 import json
+from array import array
 
 import pytest
 
@@ -36,6 +37,8 @@ from cendat.testing import (
     tract_case,
     wide_case,
 )
+
+from .fixtures.archives.editing import Edit
 
 DE_RI = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
 SQUARE = '{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}'
@@ -602,10 +605,10 @@ def test_the_summary_counts_outstanding_partitions_apart_from_failed_work(make):
 
 
 def _edit(folder, change):
-    path = folder / "manifest.json"
-    manifest = json.loads(path.read_text(encoding="utf-8"))
-    change(manifest)
-    path.write_text(json.dumps(manifest), encoding="utf-8")
+    """``change`` an archive's files (an :class:`Edit`), its bookkeeping made
+    to agree."""
+    with Edit(folder) as e:
+        change(e)
 
 
 def test_a_manifest_with_a_segment_removed_is_refused_on_load(make, tmp_path):
@@ -613,11 +616,14 @@ def test_a_manifest_with_a_segment_removed_is_refused_on_load(make, tmp_path):
     r = make(case).start(case.query).result(timeout=10)
     r.save(tmp_path / "a")
 
-    def drop(m):
-        s = m["sets"][0]
-        gone = s["segments"].pop(1)
-        s["n_rows"] -= gone["n_rows"]
-        m["n_rows"] -= gone["n_rows"]
+    def drop(e):
+        # The second reply's rows taken out of the index (and the counts).
+        m, s, ranges = e.manifest, e.manifest["sets"][0], e.layout(0)["ranges"]
+        gone = array("I", bytes(e.data(0)[ranges["offset"]:ranges["offset"] + 4 * ranges["count"]]))[5:10]
+        ranges["count"] -= 5
+        s["ranges"] -= 1
+        s["n_rows"] -= gone[4]
+        m["n_rows"] -= gone[4]
         s["geometry"] = None
         m["n_features"] = 0
 
@@ -632,7 +638,7 @@ def test_a_manifest_with_its_fragments_removed_cannot_give_a_result_padded_with_
     e = make(case)
     r = e.start(case.query).result(timeout=10)
     r.save(tmp_path / "a")
-    _edit(tmp_path / "a", lambda m: m["sets"][0].__setitem__("fragments", []))
+    _edit(tmp_path / "a", lambda e: (e.layout(0).__setitem__("fragments", []), e.manifest["sets"][0].update(fragments=0, fragment_rows=0)))
     try:
         loaded = load_result(tmp_path / "a")
     except QueryFileError:
@@ -669,17 +675,17 @@ def test_a_manifest_that_moves_a_failed_partition_and_renames_a_column_sends_not
     r.save(tmp_path / "a")
     failed = next(pc.id for pc in r.coverage.partitions if pc.unresolved)
 
-    def retarget(m, codes=True, column=True):
+    def retarget(e, codes=True, column=True):
         if codes:
-            for pc in m["coverage"]["partitions"]:
+            for pc in e.ledger["partitions"]:
                 if pc["partition"]["id"] == failed:
                     pc["partition"]["codes"] = ["005"]
-            for w in m["coverage"]["work"]:
+            for w in e.ledger["work"]:
                 if failed in w["work"]["partitions"]:
                     w["work"]["expects"]["codes"] = ["005"]
                     w["work"]["request"]["for"] = ["county", ["005"]]
         if column:
-            for c in m["sets"][0]["columns"]:
+            for c in e.manifest["sets"][0]["columns"]:
                 if c["name"] == "B01001_002E":
                     c["name"] = "EXTRA"
 
@@ -689,7 +695,7 @@ def test_a_manifest_that_moves_a_failed_partition_and_renames_a_column_sends_not
     for codes, column in ((True, True), (True, False), (False, True)):
         folder = tmp_path / f"t{codes}{column}"
         r.save(folder)
-        _edit(folder, lambda m: retarget(m, codes, column))
+        _edit(folder, lambda e: retarget(e, codes, column))
         before = len(e.sent)
         with pytest.raises(QueryFileError) as info:
             load_result(folder)

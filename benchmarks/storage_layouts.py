@@ -19,9 +19,14 @@ turn, as a run receives them, and stores them:
 * ``columns``: one list per column of interned strings;
 * ``bytes``: the reply bodies kept as bytes, with an index of row offsets,
   each row parsed when it is read;
-* ``adaptive``: ``cendat.engine.store``, one segment per reply, each column
-  encoded on its own as a dictionary, integers or packed text, and read
-  through the real result-set reader.
+* ``adaptive``: one segment per reply (how ``cendat.engine.store`` first held
+  rows), each column encoded on its own as a dictionary, integers or packed
+  text, and read through the real result-set reader;
+* ``consolidated``: ``cendat.engine.store`` as a run uses it: each reply
+  appended to an open segment, sealed (its columns encoded as above) at the
+  store's row or size limit, the rows placed by an index of pieces, and read
+  through the real result-set reader. With small replies (``--reply-rows
+  20``) this is the shape of a result made of many requests.
 
 Reported per layout: load time; peak resident memory while loading and
 retained resident memory afterwards (both above the interpreter's resident
@@ -50,7 +55,7 @@ from array import array
 from pathlib import Path
 
 SCRATCH = Path.home() / ".cache" / "cendat-scratch" / "engine"
-LAYOUTS = ("rows", "columns", "bytes", "adaptive")
+LAYOUTS = ("rows", "columns", "bytes", "adaptive", "consolidated")
 N_COLUMNS = 50
 TYPED_COLUMN = 2  # the first estimate
 
@@ -286,7 +291,28 @@ class AdaptiveLayout:
         return sum(s.nbytes for s in self.segments)
 
 
-LAYOUT_CLASSES = {"rows": RowsLayout, "columns": ColumnsLayout, "bytes": BytesLayout, "adaptive": AdaptiveLayout}
+class ConsolidatedLayout(AdaptiveLayout):
+    def __init__(self) -> None:
+        super().__init__()
+        from cendat.engine.store import SegmentBuilder
+
+        self.builder = SegmentBuilder(N_COLUMNS)
+
+    def add(self, body: bytes) -> None:
+        data = json.loads(body)
+        k = len(self.segments)
+        self.segments.append(self.builder.append(data[1:], self.positions, partition=f"p{k + 1:06d}", work=f"w{k + 1:06d}"))
+
+    def finish(self) -> None:
+        self.builder.seal()
+        super().finish()
+
+    def bytes_held(self) -> int:
+        return self.builder.nbytes
+
+
+LAYOUT_CLASSES = {"rows": RowsLayout, "columns": ColumnsLayout, "bytes": BytesLayout, "adaptive": AdaptiveLayout,
+                  "consolidated": ConsolidatedLayout}
 
 
 def measure(layout_name: str, data: Path, seed: int) -> dict:

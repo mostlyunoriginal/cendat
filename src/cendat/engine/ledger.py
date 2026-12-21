@@ -705,7 +705,8 @@ def geometry_facts(intents: Sequence[Intent], partitions: Iterable[Partition], r
     that owe boundaries and hold rows: the one rule an engine uses to build
     its coverage and a check uses to repeat it.
 
-    ``segments`` gives each leaf's stored segments, ``features`` each
+    ``segments`` gives each leaf's stored pieces (each a range of a segment,
+    with ``n_rows`` and ``cells(column)``), ``features`` each
     target's features by identifier (anything with ``in``), and
     ``geoid_columns`` the index of each target's identifier column (None:
     no row can be matched). ``available(target)`` says whether boundaries
@@ -749,7 +750,7 @@ def geometry_facts(intents: Sequence[Intent], partitions: Iterable[Partition], r
         gcol = geoid_columns.get(leaf.target)
         missing = []
         for seg in mine:
-            ids = seg.columns[gcol].cells(0, seg.n_rows) if gcol is not None else [None] * seg.n_rows
+            ids = seg.cells(gcol) if gcol is not None else [None] * seg.n_rows
             missing.extend(x for x in ids if x is None or x not in held)
         facts[leaf.id] = GeometryFacts(rows_without=len(missing), missing_geoids=tuple(x for x in missing if x is not None), kind=kind)
     return facts
@@ -804,6 +805,8 @@ def rows_problems(result: Any) -> tuple:
       code asserted of it; an answered leaf asserts nothing its reply could
       not show; where the target's rows are one per place, no place is held
       twice in one leaf;
+    * every piece of the index lies inside its segment and no two pieces
+      share a row, so every row held belongs to exactly one leaf;
     * a set's rows are its leaves' rows, in ledger order; its columns are
       those its query asks for (:func:`~cendat.contracts.column_problems`)
       and every cell of a column read as a number is one;
@@ -912,7 +915,7 @@ def _rows_problems(result: Any) -> tuple:
             if problem is not None:
                 out.append((p.id, problem))
             if pc.geometry == "answered" and held is not None and geoid is not None:
-                ids = [g for seg in mine for g in seg.columns[geoid].cells(0, seg.n_rows)]
+                ids = [g for seg in mine for g in seg.cells(geoid)]
                 lacking = sum(1 for g in ids if g is None or held.feature(g) is None)
                 if lacking:
                     out.append((p.id, f"partition {p.id} has answered geometry, but {lacking} of its rows have no boundary"))
@@ -920,6 +923,7 @@ def _rows_problems(result: Any) -> tuple:
             out.append((None, f"set {i} holds {s.n_rows} row(s), but its leaves hold {total}"))
         for f in s.fragments:
             out.extend(_fragment_problems(f, i, target, by_id, records, decisions, names_of, unique(i)))
+    out.extend(_piece_problems(result))
     for pc in coverage.partitions:
         if pc.partition.target >= len(result.sets):
             out.append((pc.id, f"partition {pc.id} belongs to target {pc.partition.target}, which has no set"))
@@ -950,6 +954,28 @@ def _rows_problems(result: Any) -> tuple:
         if len(differ) > 5:
             out.append((None, f"and {len(differ) - 5} more partitions whose outcome is not the one their work and rows give"))
     return tuple(out[:MAX_PROBLEMS])
+
+
+def _piece_problems(result: Any) -> list:
+    """A piece that runs outside its segment, or two pieces (of any sets)
+    that share rows of one segment."""
+    out: list = []
+    ranges: dict = {}
+    for i, s in enumerate(result.sets):
+        for piece in s.segments:
+            segment = getattr(piece, "segment", piece)
+            first = getattr(piece, "first", 0)
+            if first < 0 or piece.n_rows < 0 or first + piece.n_rows > segment.n_rows:
+                out.append((piece.partition, f"set {i}: the rows of {piece.partition} run outside their segment"))
+                continue
+            ranges.setdefault(id(segment), []).append((first, first + piece.n_rows, piece.partition))
+    for spans in ranges.values():
+        spans.sort()
+        for (_a, stop, pid), (start, _b, other) in zip(spans, spans[1:]):
+            if start < stop:
+                out.append((other, f"the rows of {pid} and {other} overlap in one segment"))
+                break
+    return out
 
 
 class _FeatureIds:
@@ -1027,7 +1053,7 @@ def _rows_in_extent(p: Partition, segments: Sequence, geo: Sequence, width: int,
     hit: set = set()
     places: set = set()
     for seg in segments:
-        cells = [seg.columns[j].cells(0, seg.n_rows) for j in geo]
+        cells = [seg.cells(j) for j in geo]
         for point in zip(*cells):
             if any(c is None for c in point):
                 return f"partition {p.id} holds a row without a complete geography"

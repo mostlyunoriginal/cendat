@@ -150,3 +150,84 @@ def test_a_stall_cancelled_without_a_taker_waits_for_its_deadline(t):
         gate.release()
         thread.join(10)
     assert out[0].failure.kind == "connection_error"
+
+
+# --------------------------------------------------------------------------
+# A synthetic universe visits only what a request selects
+# --------------------------------------------------------------------------
+
+
+def _walk_visiting_every_code(self, depth, codes, base, wanted):
+    """The walk as it was: every code of every level visited, those not
+    asked for skipped."""
+    from cendat.contracts import ALL
+
+    if depth == len(self.levels):
+        i = base
+        row = [self.value(i, m) for m in self.measures]
+        if self.with_names:
+            row.append(f"Area {'/'.join(codes)}")
+        if self.geoid_prefix:
+            row.append(self.geoid_prefix + "".join(codes))
+        row.extend(codes)
+        yield tuple(row)
+        return
+    name = self.levels[depth]
+    allowed = wanted.get(name, ALL)
+    for k in range(self.fanout[depth]):
+        code = self.code(depth, k)
+        if allowed is not ALL and code not in allowed:
+            continue
+        yield from _walk_visiting_every_code(self, depth + 1, codes + (code,), base * self.fanout[depth] + k, wanted)
+
+
+def _universes():
+    from cendat.testing import SyntheticUniverse, large_case
+
+    yield large_case(600, n_measures=3, counties=12).universes[0]  # one state given as "top"
+    yield SyntheticUniverse(("state", "county", "tract"), (3, 4, 5), ("A", "B"), geoid_prefix="1400000US")
+    yield SyntheticUniverse(("state", "county"), (2, 1200), ("A",), names=False)
+
+
+def _selections():
+    from cendat.contracts import ALL
+
+    return [
+        [],
+        [("state", ALL)],
+        [("state", ("06",)), ("county", ALL)],
+        [("state", ("06", "01", "02")), ("county", ("003", "001", "003", "999")), ("tract", ALL)],
+        [("county", ("012", "002"))],
+        [("county", ["005", "004"]), ("tract", ("000002", "000004"))],
+        [("county", {"001", "011"})],
+        [("county", ())],
+        [("state", ("01",)), ("county", ("1000", "1199", "0001"))],
+        [("county", "001002")],  # one text: the codes it contains
+        [("NAME", ("x",)), ("state", ALL)],  # a name that is not a level
+        [("tract", ("000001",)), ("county", ALL), ("state", ("03", "02"))],
+    ]
+
+
+def test_a_synthetic_universe_selects_the_rows_it_did_in_the_same_order():
+    for universe in _universes():
+        for where in _selections():
+            got = list(universe.select(where))
+            expected = list(_walk_visiting_every_code(universe, 0, (), 0, dict(where)))
+            assert got == expected, (universe.levels, universe.fanout, where)
+
+
+def test_a_synthetic_universe_visits_only_the_codes_asked_for(monkeypatch):
+    from cendat.testing import SyntheticUniverse
+
+    universe = SyntheticUniverse(("state", "county", "tract"), (1, 5000, 2), ("A",))
+    calls = [0]
+    code = SyntheticUniverse.code
+
+    def counted(self, level, k):
+        calls[0] += 1
+        return code(self, level, k)
+
+    list(universe.select([("county", ("0001",))]))  # the positions of the counties, found once
+    monkeypatch.setattr(SyntheticUniverse, "code", counted)
+    rows = list(universe.select([("state", ("01",)), ("county", ("004", "4999")), ("tract", ALL)]))
+    assert len(rows) == 4 and calls[0] < 20, calls[0]

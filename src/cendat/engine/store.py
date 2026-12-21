@@ -6,9 +6,14 @@ leases may change without notice. Front ends read results through the
 interfaces of :mod:`cendat.contracts` (re-exported by
 :mod:`cendat.engine`).
 
-Rows are stored by column, one :class:`Segment` per reply (or join) and leaf
-partition. Each column of a segment is encoded on its own, choosing the
-smallest of three layouts (measured by ``benchmarks/storage_layouts.py``):
+Rows are stored by column in :class:`Segment` objects, many replies to a
+segment. A run appends each reply's rows to the open segment of its set,
+held as UTF-8 text with an end offset per cell (the cheapest form that can
+still be read). A segment is sealed when it reaches :data:`SEGMENT_ROWS`
+rows or :data:`SEGMENT_BYTES` bytes, and when its result is published; its
+columns are then encoded, each on its own, in the smallest of three
+layouts (measured by ``benchmarks/storage_layouts.py``), so the encoding is
+chosen over many rows:
 
 * :class:`DictColumn`: a table of the distinct values and one small integer
   per row, for columns with few distinct values (codes, annotations,
@@ -19,15 +24,20 @@ smallest of three layouts (measured by ``benchmarks/storage_layouts.py``):
 * :class:`TextColumn`: the UTF-8 text of every cell, end to end, with the end
   offset of each cell (a high bit marks a null).
 
-Cells read back are ``str`` or ``None`` exactly as received. The layout is
-private to this module and to the archive, which writes the same buffers to
-disk and reads them back through memory maps. Everything else reads rows
-through :class:`StoredSet`, :class:`StoredView` and :class:`StoredResult`,
-which implement :class:`~cendat.contracts.ResultSet`,
-:class:`~cendat.contracts.TableView` and :class:`~cendat.contracts.Result`.
+Where a leaf's rows are is an index: a :class:`Piece` per reply (and leaf),
+naming a segment and the range of its rows that hold them. A set is its
+pieces in the ledger's order of leaves, then the reply's order, whatever
+order the replies arrived in. Cells read back are ``str`` or ``None``
+exactly as received. The layout is private to this module and to the
+archive, which writes the same buffers to disk and reads them back through
+memory maps. Everything else reads rows through :class:`StoredSet`,
+:class:`StoredView` and :class:`StoredResult`, which implement
+:class:`~cendat.contracts.ResultSet`, :class:`~cendat.contracts.TableView`
+and :class:`~cendat.contracts.Result`.
 
-A segment never changes once built, so a retry's result shares the segments
-of the partitions its parent had already settled instead of copying them.
+A sealed segment never changes, so a retry's result shares the segments
+(and pieces) of the partitions its parent had already settled instead of
+copying them.
 """
 
 from __future__ import annotations
@@ -188,8 +198,14 @@ class TextColumn:
         return out
 
     def type_errors(self, kind: str) -> int:
+        return len(self.bad_rows(kind))
+
+    def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
+        """The rows from ``start`` to ``stop`` (the end) whose cell is not
+        null and does not parse as ``kind``."""
         check = _PARSERS[kind]
-        return sum(1 for c in self.cells(0, len(self)) if c is not None and not check(c))
+        stop = len(self) if stop is None else stop
+        return array("I", (i for i, c in enumerate(self.cells(start, stop), start) if c is not None and not check(c)))
 
     @property
     def nbytes(self) -> int:
@@ -197,6 +213,44 @@ class TextColumn:
 
     def buffers(self) -> tuple:
         return (("ends", self.ends), ("blob", self.blob))
+
+
+class OpenColumn(TextColumn):
+    """A column of a segment still open: text that grows reply by reply, in
+    the layout of :class:`TextColumn` (so it reads as one), until the
+    segment is sealed and the column encoded."""
+
+    __slots__ = ()
+
+    @classmethod
+    def empty(cls) -> "OpenColumn":
+        return cls(array("I"), bytearray(), NULL32)
+
+    def extend(self, cells: Sequence) -> None:
+        parts = [b"" if c is None else c.encode("utf-8") for c in cells]
+        ends = self.ends
+        base = (ends[-1] & (self.null_bit - 1)) if len(ends) else 0
+        lengths = list(map(len, parts))
+        if base + sum(lengths) >= self.null_bit - 1 and self.null_bit == NULL32:
+            self._widen()
+            ends = self.ends
+        start = len(ends)
+        ends.extend(itertools.islice(itertools.accumulate(lengths, initial=base), 1, None))
+        null = self.null_bit
+        for i, c in enumerate(cells):
+            if c is None:
+                ends[start + i] |= null
+        self.blob += b"".join(parts)
+
+    def _widen(self) -> None:
+        self.ends = array("Q", ((e & MASK32) | (NULL64 if e & NULL32 else 0) for e in self.ends))
+        self.null_bit = NULL64
+
+    def truncate(self, n: int) -> None:
+        """Keep only the first ``n`` cells."""
+        del self.ends[n:]
+        size = (self.ends[-1] & (self.null_bit - 1)) if n else 0
+        del self.blob[size:]
 
 
 class DictColumn:
@@ -218,11 +272,14 @@ class DictColumn:
         return [values[c] for c in self.codes[start:stop]]
 
     def type_errors(self, kind: str) -> int:
+        return len(self.bad_rows(kind))
+
+    def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
         check = _PARSERS[kind]
         bad = {i for i, v in enumerate(self.values) if v is not None and not check(v)}
         if not bad:
-            return 0
-        return sum(1 for c in self.codes if c in bad)
+            return array("I")
+        return array("I", (i for i, c in enumerate(self.codes[start:stop], start) if c in bad))
 
     @property
     def nbytes(self) -> int:
@@ -258,6 +315,9 @@ class IntColumn:
 
     def type_errors(self, kind: str) -> int:
         return 0
+
+    def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
+        return array("I")
 
     @property
     def nbytes(self) -> int:
@@ -317,24 +377,53 @@ def encode_column(cells: Sequence) -> Any:
 # --------------------------------------------------------------------------
 
 
+#: A segment is sealed when it holds this many rows: enough that its columns
+#: are encoded over many replies, few enough that a dictionary's codes fit
+#: in 16 bits and a page touches one or two segments.
+SEGMENT_ROWS = 65_536
+#: ... or when its open form (text and offsets) holds this many bytes, which
+#: bounds the memory a set's open segment takes before it is encoded.
+SEGMENT_BYTES = 16 * 1024 * 1024
+#: A reply of at least this many rows is a segment of its own, encoded at
+#: once: it has rows enough for its encoding to be chosen well, and passing
+#: it through the open form would only double the work.
+DIRECT_ROWS = 8_192
+#: The memory one :class:`Piece` of the index takes, counted in
+#: :attr:`StoredResult.retained_bytes`: the object and its place in its
+#: set's tuple of pieces and run arrays.
+PIECE_BYTES = 96
+
+
+def _sealed_error() -> RunStateError:
+    return RunStateError(Issue(code="run.bad_state", message="A sealed segment does not change."))
+
+
 class Segment:
-    """The rows of one reply (or join) for one leaf partition, by column, in
-    the set's column order. Immutable once built."""
+    """Rows by column, in the set's column order: the rows of many replies
+    appended one after another, or (labelled with ``partition`` and
+    ``work``) the rows of one reply or chunk. A segment built from rows is
+    sealed; one made by :meth:`open` grows by :meth:`append` until
+    :meth:`seal` encodes its columns, and never changes after that."""
 
-    __slots__ = ("columns", "n_rows", "partition", "work", "_errors", "holder")
+    __slots__ = ("columns", "n_rows", "partition", "work", "_bad", "holder", "sealed")
 
-    def __init__(self, columns: tuple, n_rows: int, partition: str, work: str, holder: Any = None) -> None:
+    def __init__(self, columns: tuple, n_rows: int, partition: Optional[str] = None, work: Optional[str] = None,
+                 holder: Any = None) -> None:
         if any(len(c) != n_rows for c in columns):
             raise ValueError("every column of a segment has n_rows cells")
         self.columns = columns
         self.n_rows = n_rows
         self.partition = partition
         self.work = work
-        self._errors: dict = {}
+        #: Per (column, type): the rows counted so far and those of them
+        #: whose cell does not parse.
+        self._bad: dict = {}
         self.holder = holder
+        self.sealed = True
 
     @classmethod
-    def from_rows(cls, rows: Sequence, positions: Sequence, *, partition: str, work: str) -> "Segment":
+    def from_rows(cls, rows: Sequence, positions: Sequence, *, partition: Optional[str] = None,
+                  work: Optional[str] = None) -> "Segment":
         """Build from reply rows. ``positions[j]`` is where the set's column
         ``j`` is found in a reply row (``None``: not in the reply, all null)."""
         n = len(rows)
@@ -345,19 +434,193 @@ class Segment:
             columns.append(encode_column(cells))
         return cls(tuple(columns), n, partition, work)
 
-    def type_errors(self, j: int, kind: str) -> int:
-        """How many non-null cells of column ``j`` do not parse as ``kind``."""
+    @classmethod
+    def open(cls, width: int) -> "Segment":
+        """An open segment of ``width`` columns and no rows."""
+        segment = cls(tuple(OpenColumn.empty() for _ in range(width)), 0)
+        segment.sealed = False
+        return segment
+
+    def append(self, rows: Sequence, positions: Sequence) -> int:
+        """Append reply rows to an open segment (``positions`` as for
+        :meth:`from_rows`); returns the first of the rows appended."""
+        if self.sealed:
+            raise _sealed_error()
+        n = len(rows)
+        first = self.n_rows
+        if n:
+            by_position = list(zip(*rows))
+            nulls = (None,) * n
+            for column, p in zip(self.columns, positions):
+                column.extend(nulls if p is None else by_position[p])
+        self.n_rows = first + n
+        return first
+
+    def truncate(self, n: int) -> None:
+        """Keep the first ``n`` rows of an open segment."""
+        if self.sealed:
+            raise _sealed_error()
+        for column in self.columns:
+            column.truncate(n)
+        self.n_rows = n
+        self._bad.clear()
+
+    def seal(self) -> None:
+        """Encode the columns of an open segment, each in its smallest
+        layout, chosen over all its rows. Safe to repeat."""
+        if self.sealed:
+            return
+        n = self.n_rows
+        self.columns = tuple(encode_column(c.cells(0, n)) for c in self.columns)
+        self.sealed = True
+
+    def cells(self, j: int) -> list:
+        """Every cell of column ``j``."""
+        return self.columns[j].cells(0, self.n_rows)
+
+    def type_errors(self, j: int, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
+        """How many non-null cells of column ``j`` (rows ``start`` to
+        ``stop``) do not parse as ``kind``. The rows that do not are found
+        once per column and type, and only new rows are read as an open
+        segment grows.
+
+        Safe to call from several threads: an entry of the cache is a pair
+        built in full before one assignment publishes it, and never changed
+        afterwards; two threads that compute the same entry compute equal
+        ones."""
+        n = self.n_rows
+        stop = n if stop is None else stop
         key = (j, kind)
-        if key not in self._errors:
-            self._errors[key] = self.columns[j].type_errors(kind)
-        return self._errors[key]
+        done, bad = self._bad.get(key, (0, None))
+        if bad is None or done < n:
+            more = self.columns[j].bad_rows(kind, done, n)
+            bad = more if bad is None else bad + more  # a new array: the published one never changes
+            self._bad[key] = (n, bad)
+        if not bad:
+            return 0
+        return bisect.bisect_left(bad, stop) - bisect.bisect_left(bad, start)
 
     @property
     def nbytes(self) -> int:
         return sum(c.nbytes for c in self.columns)
 
     def __repr__(self) -> str:
-        return f"Segment({self.partition}, {self.work}, rows={self.n_rows})"
+        state = "" if self.sealed else ", open"
+        if self.partition is None:
+            return f"Segment(rows={self.n_rows}{state})"
+        return f"Segment({self.partition}, {self.work}, rows={self.n_rows}{state})"
+
+
+class Piece:
+    """Where one leaf's rows from one reply are: rows ``first`` to
+    ``first + n_rows`` of a segment. A set is its pieces in order; this is
+    the index that places every row in exactly one leaf."""
+
+    __slots__ = ("segment", "first", "n_rows", "partition", "work")
+
+    def __init__(self, segment: Segment, first: int, n_rows: int, partition: str, work: str) -> None:
+        self.segment = segment
+        self.first = first
+        self.n_rows = n_rows
+        self.partition = partition
+        self.work = work
+
+    @classmethod
+    def of(cls, item: Any) -> "Piece":
+        """``item`` as a piece: a piece itself, or a labelled segment as the
+        one piece that holds all its rows."""
+        if isinstance(item, Piece):
+            return item
+        if isinstance(item, Segment):
+            return cls(item, 0, item.n_rows, item.partition, item.work)
+        raise TypeError(f"a set holds pieces or segments, not {type(item).__name__}")
+
+    @property
+    def stop(self) -> int:
+        return self.first + self.n_rows
+
+    def cells(self, j: int) -> list:
+        """Every cell of column ``j`` in this piece."""
+        return self.segment.columns[j].cells(self.first, self.first + self.n_rows)
+
+    def type_errors(self, j: int, kind: str) -> int:
+        return self.segment.type_errors(j, kind, self.first, self.first + self.n_rows)
+
+    def __repr__(self) -> str:
+        return f"Piece({self.partition}, {self.work}, rows {self.first} to {self.first + self.n_rows} of {self.segment!r})"
+
+
+class SegmentBuilder:
+    """Where a run stores one set's rows: each reply is appended to the open
+    segment, which is sealed once it holds :data:`SEGMENT_ROWS` rows or
+    :data:`SEGMENT_BYTES` bytes (a reply is never split: a segment passes
+    the limits by at most the reply that reached them), and by
+    :meth:`seal`; a reply of :data:`DIRECT_ROWS` rows or more is a sealed
+    segment of its own. Its size is kept as a running total."""
+
+    __slots__ = ("width", "open", "sealed_bytes", "pieces")
+
+    def __init__(self, width: int) -> None:
+        self.width = width
+        self.open: Optional[Segment] = None
+        self.sealed_bytes = 0
+        self.pieces = 0
+
+    @property
+    def nbytes(self) -> int:
+        """The memory the builder's segments and pieces take now."""
+        held = self.open.nbytes if self.open is not None else 0
+        return self.sealed_bytes + held + PIECE_BYTES * self.pieces
+
+    def append(self, rows: Sequence, positions: Sequence, *, partition: str, work: str,
+               room: Optional[int] = None) -> Optional[Piece]:
+        """Store one reply's rows for ``partition``; the piece that holds
+        them, or None (and nothing stored) when the builder would then take
+        more than ``room`` bytes."""
+        n = len(rows)
+        if n >= DIRECT_ROWS:
+            segment = Segment.from_rows(rows, positions)
+            if room is not None and self.nbytes + segment.nbytes + PIECE_BYTES > room:
+                return None
+            self.sealed_bytes += segment.nbytes
+            self.pieces += 1
+            return Piece(segment, 0, n, partition, work)
+        if self.open is not None and self.open.n_rows and self.open.n_rows + n > SEGMENT_ROWS:
+            self.seal()
+        if self.open is None:
+            self.open = Segment.open(self.width)
+        segment = self.open
+        first = segment.append(rows, positions)
+        self.pieces += 1
+        if room is not None and self.nbytes > room:
+            segment.truncate(first)
+            self.pieces -= 1
+            return None
+        piece = Piece(segment, first, n, partition, work)
+        if segment.n_rows >= SEGMENT_ROWS or segment.nbytes >= SEGMENT_BYTES:
+            self.seal()
+        return piece
+
+    def seal(self) -> None:
+        """Seal the open segment, if any."""
+        segment, self.open = self.open, None
+        if segment is None:
+            return
+        segment.seal()
+        self.sealed_bytes += segment.nbytes
+
+
+def retained_of(pieces: Any) -> int:
+    """The memory ``pieces`` hold: each segment they use once, and the
+    pieces themselves."""
+    seen: set = set()
+    total = 0
+    for p in pieces:
+        total += PIECE_BYTES
+        if id(p.segment) not in seen:
+            seen.add(id(p.segment))
+            total += p.segment.nbytes
+    return total
 
 
 def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list:
@@ -374,37 +637,55 @@ def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list
 
 
 class _Rows:
-    """Segments read as one run of rows."""
+    """A set's pieces read as one run of rows. Pieces that follow each other
+    in one segment are read as one span, so a page costs a few column reads
+    however many replies its rows came in."""
 
-    __slots__ = ("segments", "starts", "n_rows")
+    __slots__ = ("pieces", "segments", "firsts", "starts", "n_rows")
 
-    def __init__(self, segments: Sequence[Segment]) -> None:
-        self.segments = tuple(segments)
-        starts = [0]
-        for s in self.segments:
-            starts.append(starts[-1] + s.n_rows)
+    def __init__(self, pieces: Sequence) -> None:
+        self.pieces = tuple(Piece.of(p) for p in pieces)
+        segments: list = []
+        firsts = array("q")
+        starts = array("q", [0])
+        for p in self.pieces:
+            n = p.n_rows
+            if not n:
+                continue
+            if segments and segments[-1] is p.segment and firsts[-1] + (starts[-1] - starts[-2]) == p.first:
+                starts[-1] += n
+            else:
+                segments.append(p.segment)
+                firsts.append(p.first)
+                starts.append(starts[-1] + n)
+        self.segments = segments
+        self.firsts = firsts
         self.starts = starts
         self.n_rows = starts[-1]
 
+    @property
+    def nbytes(self) -> int:
+        return PIECE_BYTES * len(self.pieces) + 24 * len(self.segments)
+
     def spans(self, start: int, stop: int) -> Iterator[tuple]:
-        """(segment, start within it, stop within it) covering rows
+        """(segment, first row, stop row within it) covering the set's rows
         ``start`` to ``stop``."""
         if start >= stop:
             return
-        k = bisect.bisect_right(self.starts, start) - 1
-        while start < stop and k < len(self.segments):
-            seg = self.segments[k]
-            base = self.starts[k]
+        starts, firsts, segments = self.starts, self.firsts, self.segments
+        k = bisect.bisect_right(starts, start) - 1
+        while start < stop and k < len(segments):
+            base = starts[k]
             a = start - base
-            b = min(stop - base, seg.n_rows)
+            b = min(stop, starts[k + 1]) - base
             if b > a:
-                yield seg, a, b
+                yield segments[k], firsts[k] + a, firsts[k] + b
             start = base + b
             k += 1
 
     def locate(self, row: int) -> tuple:
         k = bisect.bisect_right(self.starts, row) - 1
-        return self.segments[k], row - self.starts[k]
+        return self.segments[k], self.firsts[k] + row - self.starts[k]
 
 
 # --------------------------------------------------------------------------
@@ -616,7 +897,7 @@ class StoredSet:
         *,
         target: Any,
         columns: Optional[tuple],
-        segments: Sequence[Segment] = (),
+        segments: Sequence = (),
         fragments: tuple = (),
         state: str = "data",
         features: Optional[dict] = None,
@@ -651,8 +932,16 @@ class StoredSet:
         return self._given_state if target is None else set_state(owner.coverage, target, self.n_rows)
 
     @property
+    def pieces(self) -> tuple:
+        """Where the set's rows are, in order: one :class:`Piece` per reply
+        and leaf, each a range of rows of a segment."""
+        return self._rows.pieces
+
+    @property
     def segments(self) -> tuple:
-        return self._rows.segments
+        """The set's pieces (the name earlier versions gave them, when each
+        reply was a segment of its own)."""
+        return self._rows.pieces
 
     def __repr__(self) -> str:
         return f"ResultSet({self.target.product}, {self.target.level.name}, rows={self.n_rows}, state={self.state})"
@@ -957,7 +1246,7 @@ class StoredView:
 # --------------------------------------------------------------------------
 
 
-def effective_columns(columns: tuple, segments: Sequence[Segment]) -> tuple:
+def effective_columns(columns: tuple, segments: Sequence) -> tuple:
     """The columns with their effective types, and the notices for columns
     that fell back to text: ``(columns, ((name, bad cells), ...))``.
 
@@ -1042,7 +1331,7 @@ class ResultLease:
         return self._check().sets[i].columns
 
     def segments_of(self, partition: str) -> tuple:
-        """The stored segments of one leaf partition, in row order."""
+        """The pieces holding one leaf partition's rows, in row order."""
         return self._check()._segments_of(partition)
 
     def fragments(self) -> tuple:
@@ -1172,7 +1461,7 @@ class StoredResult(Leasable):
         self._holders = list(holders)
         for h in self._holders:
             h.acquire()
-        #: The segments of each leaf partition, built on first use.
+        #: The pieces of each leaf partition, built on first use.
         self._segment_index: Optional[dict] = None
 
     # -- state ---------------------------------------------------------------
@@ -1303,7 +1592,7 @@ class StoredResult(Leasable):
         return StoredView([self.sets[i] for i in indices], indices)
 
     def segments_of(self, partition: str) -> tuple:
-        """The stored segments of one leaf partition, in row order."""
+        """The pieces holding one leaf partition's rows, in row order."""
         return self._segments_of(partition)
 
     def _segments_of(self, partition: str) -> tuple:
@@ -1338,7 +1627,8 @@ class StoredResult(Leasable):
             seen: set = set()
             total = 0
             for s in self.sets:
-                for seg in s.segments:
+                total += s._rows.nbytes
+                for seg in s._rows.segments:
                     if id(seg) not in seen:
                         seen.add(id(seg))
                         total += seg.nbytes

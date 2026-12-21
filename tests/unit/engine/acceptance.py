@@ -1539,10 +1539,30 @@ def exercise_chunk_fails_then_retry(h, tmp_path) -> None:
     recover(s, first, ex, tmp_path / "chunk", lift=[fail])
 
 
-def _edit_manifest(folder, edit) -> None:
+def _edit_archive(folder, manifest=None, ledger=None) -> None:
+    """Edit a saved result: ``manifest(document)`` changes its manifest,
+    ``ledger(records)`` its ledger's records by kind (``intent``,
+    ``partition``, ...; lists of the parsed objects, edited in place, never
+    added to or removed). The inventory's lengths and checksums are made to
+    agree, so only the loader's deeper checks can tell."""
+    import hashlib
+
     path = folder / "manifest.json"
     document = json.loads(path.read_text(encoding="utf-8"))
-    edit(document)
+    if ledger is not None:
+        lines = [json.loads(line) for line in (folder / "ledger.jsonl").read_bytes().splitlines()]
+        records: dict = {}
+        for line in lines:
+            ((kind, value),) = line.items()
+            records.setdefault(kind, []).append(value)
+        ledger(records)
+        data = b"".join(json.dumps(line, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n" for line in lines)
+        (folder / "ledger.jsonl").write_bytes(data)
+    if manifest is not None:
+        manifest(document)
+    for entry in document["files"]:
+        data = (folder / entry["path"]).read_bytes()
+        entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
     path.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
 
 
@@ -1569,18 +1589,18 @@ def exercise_saved_intents_are_not_authority(h, tmp_path) -> None:
     first.save(folder)
     fail.lift()
 
-    def owe_boundaries(m):
+    def owe_boundaries(records):
         # Edited so the coverage is consistent with itself: only the query
         # says boundaries are not owed.
-        for intent in m["coverage"]["intents"]:
+        for intent in records["intent"]:
             intent["geometry"] = True
-        for pc in m["coverage"]["partitions"]:
+        for pc in records["partition"]:
             if pc["data"] == "answered":
                 pc.update(geometry="unresolved", reason="not_attempted", rows_without_geometry=pc["rows"])
             elif pc["data"] == "unresolved":
                 pc.update(geometry="unresolved")
 
-    _edit_manifest(folder, owe_boundaries)
+    _edit_archive(folder, ledger=owe_boundaries)
     if _refused(folder):
         return
     loaded = load_result(folder)
@@ -1605,7 +1625,7 @@ def exercise_saved_state_is_not_authority(h, tmp_path) -> None:
     first, _ = run_case(s, name, settings=RunSettings(retries=0), withheld={0: places(te, state="44")})
     folder = tmp_path / "state"
     first.save(folder)
-    _edit_manifest(folder, lambda m: m["sets"][0].update(state="data"))
+    _edit_archive(folder, manifest=lambda m: m["sets"][0].update(state="data"))
     if _refused(folder):
         return
     loaded = load_result(folder)

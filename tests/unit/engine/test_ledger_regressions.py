@@ -449,26 +449,19 @@ def test_an_archive_whose_rows_disagree_with_its_ledger_is_refused(engine, tmp_p
     case = county_case({"10": ["001", "003", "005"], "44": ["001", "003"]})
     e = engine(case)
     r = e.start(case.query).result(timeout=10)
-    r.save(tmp_path / "a")
-    path = tmp_path / "a" / "manifest.json"
-    doc = json.loads(path.read_text(encoding="utf-8"))
-    removed = doc["sets"][0]["segments"].pop()
-    doc["sets"][0]["n_rows"] -= removed["n_rows"]
-    doc["n_rows"] -= removed["n_rows"]  # every count and byte consistent, so only the ledger can tell
-    end = 8
-    for seg in doc["sets"][0]["segments"]:
-        for col in seg["columns"]:
-            for buf in col.values():
-                if isinstance(buf, dict):
-                    size = buf["length"] if "length" in buf else buf["count"] * {"B": 1, "H": 2, "I": 4, "Q": 8, "i": 4, "q": 8}[buf["type"]]
-                    end = max(end, buf["offset"] + size)
-    data_path = tmp_path / "a" / doc["sets"][0]["file"]
-    data = data_path.read_bytes()[:end]
-    data_path.write_bytes(data)
-    for entry in doc["files"]:
-        if entry["path"] == doc["sets"][0]["file"]:
-            entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
-    path.write_text(json.dumps(doc), encoding="utf-8")
+    # The same result without the last leaf's rows, saved: the writer keeps
+    # only the rows the index holds, so every count and byte is consistent
+    # and only the ledger can tell.
+    from cendat.engine.store import StoredResult, StoredSet
+
+    s = r.sets[0]
+    trimmed = StoredSet(target=s.target, columns=s.columns, segments=s.pieces[:-1], fragments=s.fragments)
+    StoredResult(run_id=r.run_id, parent_run_id=None, query=r.query, plan_digest=r.plan_digest,
+                 catalog_generation=r.catalog_generation, started_at=r.started_at, finished_at=r.finished_at,
+                 sets=(trimmed,), coverage=r.coverage, failures=r.failures, notices=r.notices, policy=r.policy,
+                 policy_version=r.policy_version, capability_version=r.capability_version,
+                 resolution=r.resolution).save(tmp_path / "a")
+    assert json.loads((tmp_path / "a" / "manifest.json").read_text(encoding="utf-8"))["n_rows"] == r[0].n_rows - s.pieces[-1].n_rows
     with pytest.raises(QueryFileError) as info:
         load_result(tmp_path / "a")
     assert info.value.codes == ("file.damaged",) and "not what its query and evidence give" in str(info.value)

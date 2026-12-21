@@ -43,6 +43,7 @@ from cendat.engine.store import Segment, StoredSet
 from cendat.testing import TEST_KEY, Drop, Fatal, ReferenceEngine, Rows, Scenario, county_case
 
 from .fixtures.archives import make_golden_archives as G
+from .fixtures.archives.editing import Edit
 from .helpers import ACS5
 
 HERE = Path(__file__).resolve().parent
@@ -188,8 +189,8 @@ def test_an_empty_leaf_cannot_claim_rows():
 
 
 def test_answered_data_with_its_geometry_changed_to_empty_is_refused_at_load(tmp_path):
-    def edit(m):
-        pc = next(pc for pc in m["coverage"]["partitions"] if pc["data"] == "answered")
+    def edit(e):
+        pc = next(pc for pc in e.ledger["partitions"] if pc["data"] == "answered")
         pc["geometry"] = "empty"
     with pytest.raises(QueryFileError) as info:
         load_result(_edited(tmp_path, "complete_geometry", edit))
@@ -256,38 +257,39 @@ def test_an_explicit_code_beside_an_unrestricted_clause_stays_owed_when_its_list
 
 
 def _edited(tmp_path, name, edit):
+    """A copy of a golden archive with ``edit`` applied to its files (an
+    :class:`Edit`), its bookkeeping made to agree."""
     dst = tmp_path / name
     shutil.copytree(GOLDEN / name, dst, ignore=shutil.ignore_patterns("__pycache__"))
-    m = json.loads((dst / "manifest.json").read_text(encoding="utf-8"))
-    edit(m)
-    (dst / "manifest.json").write_text(json.dumps(m, separators=(",", ":")), encoding="utf-8")
+    with Edit(dst) as e:
+        edit(e)
     return dst
 
 
-def _geoid_role(m):
-    for col in m["sets"][0]["columns"]:
+def _geoid_role(e):
+    for col in e.manifest["sets"][0]["columns"]:
         if col["name"] == "GEO_ID":
             col["role"] = "measure"
 
 
-def _work_rows(m):
-    next(w for w in m["coverage"]["work"] if w.get("rows"))["rows"] = 1
+def _work_rows(e):
+    next(w for w in e.ledger["work"] if w.get("rows"))["rows"] = 1
 
 
-def _reverse_partitions(m):
-    m["coverage"]["partitions"].reverse()
+def _reverse_partitions(e):
+    e.ledger["partitions"].reverse()
 
 
-def _no_failures(m):
-    m["failures"] = []
+def _no_failures(e):
+    e.ledger["failures"] = []
 
 
-def _state_data(m):
-    m["sets"][0]["state"] = "data"
+def _state_data(e):
+    e.manifest["sets"][0]["state"] = "data"
 
 
-def _number_as_text(m):
-    for seg in m["sets"][0]["segments"]:
+def _number_as_text(e):
+    for seg in e.layout(0)["segments"]:
         for col in seg["columns"]:
             values = col.get("values")
             if isinstance(values, list) and values and all(isinstance(x, str) and x.lstrip("-").isdigit() for x in values):
@@ -296,24 +298,23 @@ def _number_as_text(m):
     raise AssertionError("no numeric dictionary")
 
 
-def _narrowed_query(m):
-    for clause in m["query"]["scope"]:
+def _narrowed_query(e):
+    for clause in e.manifest["query"]["scope"]:
         if "state" in clause["where"]:
             clause["where"]["state"] = ["10"]
 
 
-def _fragment_measures_exchanged(m):
-    cols = m["sets"][0]["fragments"][0]["columns"]
+def _fragment_measures_exchanged(e):
+    cols = e.layout(0)["fragments"][0]["columns"]
     meas = [x for x in cols if x["role"] == "measure"]
     meas[0]["name"], meas[1]["name"] = meas[1]["name"], meas[0]["name"]
 
 
-def _fragment_from_failed_work(m):
-    failed = next(w["work"]["id"] for w in m["coverage"]["work"] if w["state"] == "failed")
-    frag = m["sets"][0]["fragments"][0]
+def _fragment_from_failed_work(e):
+    failed = next(w["work"]["id"] for w in e.ledger["work"] if w["state"] == "failed")
+    frag = e.layout(0)["fragments"][0]
     frag["work"] = failed
     frag["id"] = "f" + failed[1:]
-    frag["segment"]["work"] = failed
 
 
 @pytest.mark.parametrize("name, edit", [
@@ -343,19 +344,18 @@ def test_a_saved_result_edited_to_owe_boundaries_is_refused_and_a_retry_never_as
     folder = tmp_path / "failed"
     save_result(r, folder)
     r.close()
-    m = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    for intent in m["coverage"]["intents"]:
-        intent["geometry"] = True
-    for s in m["sets"]:
-        s["columns"] = None
-    (folder / "manifest.json").write_text(json.dumps(m, separators=(",", ":")), encoding="utf-8")
+    with Edit(folder) as edit:
+        for intent in edit.ledger["intents"]:
+            intent["geometry"] = True
+        for s in edit.manifest["sets"]:
+            s["columns"] = None
     with pytest.raises(QueryFileError) as info:
         load_result(folder)
     assert {i.code for i in info.value.issues} == {"file.damaged"}
 
 
 def test_a_null_plan_digest_makes_a_retry_run_the_query_afresh_sending_only_what_it_plans(tmp_path):
-    folder = _edited(tmp_path, "complete_geometry", lambda m: m.update(plan_digest=None))
+    folder = _edited(tmp_path, "complete_geometry", lambda e: e.manifest.update(plan_digest=None))
     e = G.engine(fault=False, prefix="0000000f")
     try:
         parent = load_result(folder)
