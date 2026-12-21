@@ -224,7 +224,7 @@ _THROTTLED = (429, 503)
 def _version() -> str:
     try:
         return metadata.version("cendat")
-    except metadata.PackageNotFoundError:  # pragma: no cover - running from a source tree without metadata
+    except metadata.PackageNotFoundError:
         return "0"
 
 

@@ -1488,7 +1488,39 @@ def test_a_204_goes_through_the_decoder_like_any_reply(headers, kind):
     assert reply.outcome != "empty" and reply.failure.kind == kind
 
 
-def test_the_user_agent_carries_the_installed_version():
+def test_the_user_agent_is_the_package_name_and_the_version_found():
+    # Holds whether or not the package is installed: a source tree run
+    # through PYTHONPATH has no distribution metadata and gets "0".
+    assert USER_AGENT == f"cendat/{http_module._version()}"
+
+
+def test_the_version_is_the_installed_distributions_when_there_is_one(monkeypatch):
+    asked = []
+
+    def version(name):
+        asked.append(name)
+        return "9.8.7.dev6"
+
+    monkeypatch.setattr(http_module.metadata, "version", version)
+    assert http_module._version() == "9.8.7.dev6"
+    assert asked == ["cendat"]
+
+
+def test_the_version_is_zero_when_no_distribution_is_installed(monkeypatch):
     from importlib import metadata
 
-    assert USER_AGENT == f"cendat/{metadata.version('cendat')}"
+    def version(name):
+        raise metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(http_module.metadata, "version", version)
+    assert http_module._version() == "0"
+
+
+def test_an_installed_package_names_its_own_version_in_the_user_agent():
+    from importlib import metadata
+
+    try:
+        installed = metadata.version("cendat")
+    except metadata.PackageNotFoundError:
+        pytest.skip("cendat is not installed here (a source tree on PYTHONPATH); the version is '0'")
+    assert USER_AGENT == f"cendat/{installed}"
