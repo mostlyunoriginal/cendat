@@ -800,6 +800,22 @@ class Segment:
             self.add(block)
         return first
 
+    def _checkpoint(self) -> tuple:
+        """Remember an open segment before a commit. Blocks only append, so
+        their count and the original references suffice even across a seal."""
+        return (len(self.blocks), self.blocks, self.starts, self.columns, self.n_rows, self._held, self._workspace)
+
+    def _restore(self, checkpoint: tuple) -> None:
+        """Restore the open layout in place for every piece that shares it."""
+        count, self.blocks, starts, self.columns, self.n_rows, self._held, self._workspace = checkpoint
+        self.sealed = False
+        del self.blocks[count:]
+        # A failed plain seal may still hold a read-only view of the array,
+        # preventing a resize. Copy the old offsets only on failure.
+        self.starts = starts[:count + 1]
+        for column in self.columns:
+            column.starts = self.starts
+
     @property
     def full(self) -> bool:
         """Whether an open segment has reached one of its limits: its rows,
@@ -1121,7 +1137,24 @@ class SegmentBuilder:
             raise ValueError("these staged rows were already committed or discarded")
         if room is not None and self.nbytes + self.growth(staged) > room:
             return None
+        # Only the open segment can change under an earlier piece. A seal
+        # may fail after both appending to it and adding entire segments.
+        previous = self.open
+        if previous is not None:
+            checkpoint = previous._checkpoint()
+        count, pieces, sealed = len(self.segments), self.pieces, self._sealed
+        try:
+            committed = self._commit(segments, partition, work)
+        except BaseException:
+            del self.segments[count:]
+            self.open, self.pieces, self._sealed = previous, pieces, sealed
+            if previous is not None:
+                previous._restore(checkpoint)
+            raise
         staged.segments = None
+        return committed
+
+    def _commit(self, segments: list, partition: str, work: str) -> tuple:
         pieces = []
         last = segments[-1] if segments else None
         for segment in segments[:-1]:
@@ -1470,6 +1503,10 @@ class StoredFragment:
             self._released_rows = self.segment.n_rows
             self.segment = None
 
+    def _share(self) -> "StoredFragment":
+        """A new handle on the same sealed rows, released independently."""
+        return StoredFragment(self.work_id, self.partition, self.columns, self.segment, id=self.id)
+
     def _bind(self, owner: Any) -> "StoredFragment":
         """This fragment as held by ``owner``: itself when no result holds it
         yet, else a copy sharing the same rows (a retry's result shares its
@@ -1479,7 +1516,7 @@ class StoredFragment:
             return self
         if self._owner is owner:
             return self
-        copy = StoredFragment(self.work_id, self.partition, self.columns, self.segment, id=self.id)
+        copy = self._share()
         copy._owner = owner
         return copy
 

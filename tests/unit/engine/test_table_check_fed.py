@@ -323,6 +323,18 @@ def test_two_places_with_one_hash_are_told_apart_by_reading_the_rows_again(monke
     assert blind.verdict().kind == "malformed_reply"
 
 
+def test_a_place_repeated_across_reread_batches_is_rejected():
+    header = ("state", "county")
+    expected = ReplyExpectation(columns=header, level="county", parents=("state",), one_per_place=True)
+    batches = [[("10", "001"), ("10", "003")], [("44", "001"), ("10", "001")]]
+    check = TableCheck(header, expected, reread=lambda: iter(batches))
+    for batch in batches:
+        check.feed(batch)
+    problem = check.verdict()
+    assert problem is not None
+    assert problem.kind == "malformed_reply" and "repeats a place" in problem.reason
+
+
 def test_a_decided_check_stops_keeping_anything():
     header = ("state", "county")
     expected = ReplyExpectation(columns=header, level="county", parents=("state",), one_per_place=True)

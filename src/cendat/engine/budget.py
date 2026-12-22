@@ -230,9 +230,8 @@ class Account:
             self._limits[quantity] = limit
 
     def preload(self, amounts: Mapping[Hashable, int]) -> None:
-        """Count ``amounts`` as used whatever the limits: what a run holds
-        before it decides anything (the rows and boundaries a retry carries
-        from its parent)."""
+        """Reconcile amounts already held after a change to stored data.
+        Admission of new data, including a retry's share, uses the limits."""
         with self._lock:
             for q, n in amounts.items():
                 self._used[q] = self._used.get(q, 0) + _amount(n)

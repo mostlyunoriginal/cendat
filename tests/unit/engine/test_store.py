@@ -54,6 +54,13 @@ def test_many_distinct_values_use_two_byte_codes():
     assert isinstance(col, DictColumn) and col.codes.itemsize == 2
 
 
+@pytest.mark.parametrize("distinct, width", [(256, 1), (257, 2)])
+def test_dictionary_preserves_null_and_empty_text_across_code_widths(distinct, width):
+    values = [f"value {i}" for i in range(distinct - 2)] + [None, ""]
+    col = roundtrip(values * 16)
+    assert isinstance(col, DictColumn) and col.codes.itemsize == width
+
+
 def test_canonical_integers_become_integers():
     cells = [str(i * 7919 - 50_000) for i in range(500)] + [None]
     col = roundtrip(cells)

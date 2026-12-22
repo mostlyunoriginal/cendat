@@ -511,7 +511,11 @@ _REASONS = {
 
 def _reason(kind: str, status: Optional[int]) -> str:
     text = _REASONS.get(kind, "The send failed.")
-    return text if status is None else f"HTTP {status}: {text}"
+    if status is None:
+        return text
+    # A caller may supply an integer too large even to convert to decimal.
+    code = "<100" if status < 100 else ">999" if status > 999 else str(status)
+    return f"HTTP {code}: {text}"
 
 
 def decode_reply(

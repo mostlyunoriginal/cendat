@@ -450,10 +450,6 @@ class _Execution:
         self.expandable = 0
         self.next_work = 1 + max([int(r.work.id[1:]) for r in self.prior] + [int(w.id[1:]) for w in (plan.work if plan else ())] + [0])
         if plan is not None:
-            # What the run holds before it decides anything: the rows and
-            # boundaries a retry carries from its parent.
-            self.account.preload({"rows": self.rows_total})
-            self.account.preload({("features", t): len(held) for t, held in self.features.items()})
             for w in plan.work:
                 ws = self._add(w)
                 (self.geometry_queue if w.kind.startswith("geometry") else self.queue).append(ws)
@@ -1056,17 +1052,7 @@ class _Execution:
             self._drop_fragments(p.id)
             self._end(ws, "empty", rows=0)
             return
-        # The join's workspace (its index of places, and the window of rows
-        # it reads out of order) is reserved before it is built.
-        workspace = self.account.reserve({"bytes_in_flight": _join_workspace(chunks)})
-        if not workspace:
-            self._keep_fragments(p, chunks)
-            self._limited(ws, workspace)
-            return
-        header = _joined_header(chunks)
-        # Joined rows are no reply: no reply's size is compared with them.
-        # They are staged and committed as a reply's are.
-        intakes = [self._intake(p, header, None, store=True, nbytes=None)]
+        intakes = []
 
         def restart() -> None:
             # Two places with one hash: what was staged is let go, and the
@@ -1077,8 +1063,17 @@ class _Execution:
         def reserve(nbytes: int) -> Any:
             return self.account.reserve({"bytes_in_flight": nbytes})
 
+        workspace = reserve(_join_workspace(chunks))
+        if not workspace:
+            self._keep_fragments(p, chunks)
+            self._limited(ws, workspace)
+            return
         try:
             with workspace:
+                header = _joined_header(chunks)
+                # Joined rows have no single reply size. They are staged
+                # and committed the same way as a reply's rows.
+                intakes.append(self._intake(p, header, None, store=True, nbytes=None))
                 problem = _join_tables(chunks, target, lambda rows: intakes[-1].feed(rows), restart=restart,
                                        reserve=reserve)
             intake = intakes[-1]
@@ -1145,7 +1140,7 @@ class _Execution:
                 # A chunk that came back without rows holds nothing to
                 # inspect (and a saved result cannot hold an empty column).
                 continue
-            header = chunk.header
+            header = self.states[wid].work.expects.columns
             cols = tuple(
                 Column(index=i, name=h, role="geography" if h in geo else names[h].role if h in names else "measure")
                 for i, h in enumerate(header)
@@ -1169,8 +1164,10 @@ class _Execution:
     def _fragment(self, p: Partition, wid: str, cols: tuple, chunk: "_Chunk") -> Optional[StoredFragment]:
         """One chunk as a fragment, its storage charged as retained; None
         (and nothing held) when it does not fit."""
-        width = len(cols)
-        staged = StagedRows(width, range(width), bounded=False)
+        # The check allowed permutations and agreeing repeats. Project each
+        # batch into the work's order before measuring or writing it.
+        positions = {name: i for i, name in enumerate(chunk.header)}
+        staged = StagedRows(len(cols), [positions[c.name] for c in cols], bounded=False)
         held = self.account.reserve({})
         try:
             for batch in chunk.batches():
@@ -1415,7 +1412,9 @@ class _Execution:
                 columns, fallbacks = effective_columns(tuple(columns), segs)
                 for name, bad in fallbacks:
                     notices.append(_issue("type.fallback_text", f"Column {shown_text(name)} is read as text: {bad:d} cell(s) are not numbers.", value=name))
-            frags = tuple(f for pc in own for f in self.fragments.get(pc.id, ()))
+            # Closing a provisional result clears its fragments. Keep the
+            # execution's own hold on their rows for any later assembly.
+            frags = tuple(f._share() for pc in own for f in self.fragments.get(pc.id, ()))
             owed = self.intents[i].geometry if i < len(self.intents) else False
             # The set's state is computed from the coverage by the result.
             sets.append(StoredSet(target=target, columns=columns, segments=segs, fragments=frags,

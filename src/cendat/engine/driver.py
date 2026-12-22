@@ -262,11 +262,8 @@ class _Driver:
             held = lease.features(i)
             if held is not None and intents[i].geometry:
                 features[i] = held
-        # What the retry carries is its result's from the first moment: the
-        # pieces and boundaries it shares with its parent are charged in full
-        # against its own limit on retained bytes (not the fragments, which it
-        # does not keep). A limit below that is refused here, before anything
-        # is sent, naming the smallest limit that would do.
+        # The retry carries all the parent's rows and boundaries. Charge
+        # them before even a lookup can be sent. Fragments stay behind.
         self._charge_carried(held_bytes(segments, features))
         # The parent's notices that still apply are kept; those a retry works
         # out again (what it leaves, and columns read as text) are not.
@@ -395,18 +392,41 @@ class _Driver:
         self._execute(execution)
 
     def _charge_carried(self, carried: int) -> None:
-        """Charge what a retry carries to its account as retained, or raise
-        :class:`~cendat.contracts.PlanLimitError` naming ``retained_bytes``
-        and the smallest value that would hold it."""
-        refused = self.ctx.account.charge({"retained_bytes": carried})
-        if refused is None:
+        """Charge rows, boundaries and retained bytes together, or tell the
+        caller every limit to raise and the smallest value that fits."""
+        sets = self.parent.sets
+        rows = sum(s.n_rows for s in sets)
+        features = {
+            ("features", i): s.geometry.n_features
+            for i, s in enumerate(sets)
+            if s.geometry is not None
+        }
+        account = self.ctx.account
+        amounts = {"rows": rows, **features, "retained_bytes": carried}
+        if account.charge(amounts) is None:
             return
-        limit = self.settings.budgets.retained_bytes
-        raise PlanLimitError(_issue(
-            "plan.too_large",
-            f"The retry carries {carried:,} bytes of rows and boundaries from its parent, more than "
-            f"budgets.retained_bytes ({limit:,}) allows; it needs a limit of at least {carried:,}.",
-            field="settings", path=("budgets", "retained_bytes"), value="retained_bytes"))
+        # The account starts empty. One feature limit applies separately
+        # to each set, so the largest count is the minimum that fits all.
+        issues = []
+        largest = max(features.values(), default=0)
+        for name, needed, unit in (
+            ("rows", rows, "rows across all sets"),
+            ("features", largest, "boundary features in one set"),
+            ("retained_bytes", carried, "bytes of rows and boundaries"),
+        ):
+            limit = account.limit(name)
+            if limit is not None and needed > limit:
+                issues.append(
+                    _issue(
+                        "plan.too_large",
+                        f"The retry carries {needed:,} {clipped(unit)} from its parent. "
+                        f"Raise budgets.{clipped(name)} from {limit:,} to at least {needed:,}.",
+                        field="settings",
+                        path=("budgets", name),
+                        value=name,
+                    )
+                )
+        raise PlanLimitError(issues)
 
     def _retry_intents(self, parent: Any) -> tuple:
         """The intents a retry plans with: the query's, never the parent's

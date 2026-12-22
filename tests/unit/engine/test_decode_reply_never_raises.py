@@ -53,6 +53,15 @@ def test_a_number_json_cannot_hold_is_a_malformed_reply(body):
         assert isinstance(reply, Reply) and reply.outcome == "retryable" and problem(reply) == "malformed_reply"
 
 
+@pytest.mark.parametrize("status", [99, 1000, -(10**5000), 10**5000], ids=["low", "high", "huge-negative", "huge-positive"])
+def test_out_of_range_status_has_a_bounded_explanation(status):
+    reply = decode(b'[["NAME"]]', status=status)
+    assert reply.status == status
+    assert reply.outcome == "final" and problem(reply) == "unexpected_status"
+    assert len(reply.failure.reason) < 100
+    assert ("<100" if status < 100 else ">999") in reply.failure.reason
+
+
 @pytest.mark.parametrize("depth", [150, 199, 205, 1000, 100_000])
 def test_a_document_nested_deeper_than_the_decoder_allows_is_a_malformed_reply(depth):
     body = b'{"a": ' + b"[" * depth + b"]" * depth + b"}"
