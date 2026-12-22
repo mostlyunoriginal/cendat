@@ -1,0 +1,845 @@
+"""Measure the table and the tab boundary against their budgets, offscreen.
+
+Data: a synthetic result of 1,000,000 rows by 50 columns (41 integer
+measures, NAME, GEO_ID, state, county and tract, and the view's four context
+columns), made by the engine of the test kit (no network) and saved once as
+an archive under ``--scratch``; every later run loads it.
+
+Each part runs in a process of its own, so that one's memory and threads do
+not count in another's. One command runs everything and ends with one table
+(target, budget, median, p95, max)::
+
+    QT_QPA_PLATFORM=offscreen PYTHONPATH=gui/src:src python gui/benchmarks/table.py \\
+        --scratch <folder holding result-1m> [--only pages,sort,...] [--out results.json]
+
+Parts:
+
+* ``pages``: a page of 128 rows, contiguous and after a sort, at 8, 16 and
+  50 columns; and what one engine call "these rows, these columns" would
+  have to cost for the scattered page to pass.
+* ``sort``: sort and filter of every row on a worker thread; how fast a
+  cancel is answered.
+* ``memory``: peak memory with the result shown in a table and one index.
+* ``click_*``: a click answered on the window's thread (see
+  :func:`measure_clicks`) while three tabs run queries: replies at once
+  (``click``), at a 1 ms switch interval (``click_switch1ms``), replies
+  delivered in bursts after a real 50 ms (``click_net50``,
+  ``click_net50_switch1ms``); none running (``click_idle``).
+* ``click_model``: no engine: K busy threads doing work shaped like row
+  decoding, with no gate, a fair turn-based gate of one or two permits, or
+  a raw lock, at switch intervals of 5 and 1 ms: click latency and useful
+  work per second in each cell; plus a sort of the million rows and an
+  archive save running alongside, with and without busy threads.
+* ``holds``: the longest stretch each operation keeps the interpreter
+  without letting another thread run.
+* ``cancel``: cancel to end state of a running tab.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import resource
+import shutil
+import statistics
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+ROWS = 1_000_000
+MEASURES = 41  # + NAME, GEO_ID and three geography columns + four context columns = 50
+COUNTIES = 50
+PAGE = 128
+SAMPLES = 300
+CLICK_PERIOD = 0.004  # a click scheduled every 4 ms
+CLICK_SECONDS = 8.0  # about 2,000 clicks a cell
+CLICK_PARTS = ("click_idle", "click", "click_switch1ms", "click_net50", "click_net50_switch1ms")
+PARTS = ("pages", "sort", "memory", "holds", *CLICK_PARTS, *(p + "_poll" for p in CLICK_PARTS), "click_model", "cancel")
+
+
+def peak_mib() -> float:
+    usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return usage / 1024.0 if sys.platform != "darwin" else usage / 2**20
+
+
+def rss_mib() -> float:
+    try:
+        with open("/proc/self/statm", encoding="ascii") as f:
+            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+    except OSError:
+        return float("nan")
+
+
+def big_case(rows: int = ROWS, counties: int = COUNTIES, name: str = "bench"):
+    from cendat.testing import large_case
+
+    return large_case(rows, n_measures=MEASURES, counties=counties, name=name)
+
+
+def engine_for(*cases, **kwargs):
+    from cendat.engine import Credential
+    from cendat.testing import TEST_KEY, ReferenceEngine, Scenario
+
+    return ReferenceEngine(Scenario(*cases), Credential(TEST_KEY), **kwargs)
+
+
+def archive(scratch: Path) -> tuple:
+    """The 1,000,000-row result's archive: made through the engine once."""
+    folder = scratch / "result-1m"
+    if (folder / "manifest.json").exists():
+        return folder, None
+    case = big_case()
+    engine = engine_for(case)
+    t0 = time.perf_counter()
+    result = engine.start(case.query).result(timeout=3600)
+    built = time.perf_counter() - t0
+    result.save(folder)
+    result.close()
+    engine.close()
+    return folder, built
+
+
+def load(scratch: Path):
+    from cendat.engine import load_result
+
+    folder, _ = archive(scratch)
+    return load_result(folder)
+
+
+def stats(values, digits: int = 3) -> dict:
+    """Median, 95th and 99th percentiles and maximum of some measurements."""
+    values = sorted(values)
+
+    def pct(p):
+        return values[max(0, -(-len(values) * p // 100) - 1)]
+
+    return {"median": round(statistics.median(values), digits), "p95": round(pct(95), digits),
+            "p99": round(pct(99), digits), "max": round(values[-1], digits), "n": len(values)}
+
+
+def timings(fn, samples: int = SAMPLES) -> dict:
+    values = []
+    for _ in range(samples):
+        t = time.perf_counter()
+        fn()
+        values.append((time.perf_counter() - t) * 1000)
+    return stats(values)
+
+
+# --------------------------------------------------------------------------
+# Pages, sort, memory, cancel
+# --------------------------------------------------------------------------
+
+
+def part_pages(scratch: Path) -> dict:
+    from cendat_gui.rowindex import RowIndex, SortKey, build_index
+    from cendat_gui.table_model import absent_columns, fetch_page, group_rows
+
+    result = load(scratch)
+    view = result.view()
+    n = view.n_rows
+    cols50 = list(range(len(view.columns)))
+    widths = (("8", list(range(4, 12))), ("16", list(range(4, 20))), ("50", cols50))
+    rng = random.Random(7)
+    identity = RowIndex.identity(n)
+    absent = absent_columns(view, cols50)
+    out: dict = {"rows": n, "columns": len(view.columns)}
+
+    def contiguous(cols):
+        a = rng.randrange(0, n - PAGE)
+        return fetch_page(view, identity, a, a + PAGE, cols, maybe_absent=absent)
+
+    for label, cols in widths:
+        out[f"page_contiguous_{label}_ms"] = timings(lambda c=cols: contiguous(c))
+    index = build_index(view, sort=[SortKey(view.columns[5].name)])
+
+    def scattered(cols):
+        a = rng.randrange(0, n - PAGE)
+        return fetch_page(view, index, a, a + PAGE, cols, maybe_absent=absent)
+
+    for label, cols in widths:
+        out[f"page_scattered_{label}_ms"] = timings(lambda c=cols: scattered(c))
+    spans = [len(group_rows(index.sources(a, a + PAGE))) for a in (rng.randrange(0, n - PAGE) for _ in range(200))]
+    out["scattered_engine_calls_per_page"] = statistics.median(spans)
+
+    # What one engine call "these rows, these columns" would have to cost:
+    # the scattered page with the engine's reads replaced by a view that
+    # answers instantly from rows prepared in advance. The time left is the
+    # app's own work (grouping, putting back in display order); the budget
+    # less that is what the one engine call may take.
+    class Instant:
+        columns = view.columns
+        n_rows = n
+
+        def __init__(self, rows_by_span):
+            self.rows_by_span = rows_by_span
+
+        def page(self, a, b, *, columns=None, typed=False):
+            return self.rows_by_span[(a, b)]
+
+    for label, cols in widths:
+        app_only = []
+        for _ in range(50):
+            a = rng.randrange(0, n - PAGE)
+            pages = {(x, y): view.page(x, y, columns=cols) for x, y in group_rows(index.sources(a, a + PAGE))}
+            t = time.perf_counter()
+            fetch_page(Instant(pages), index, a, a + PAGE, cols, maybe_absent=set())
+            app_only.append((time.perf_counter() - t) * 1000)
+        app_ms = statistics.median(app_only)
+        out[f"scattered_{label}_app_share_ms"] = round(app_ms, 3)
+        out[f"required_take_call_{label}_ms"] = round(5.0 - app_ms, 3)
+    result.close()
+    return out
+
+
+def _on_worker(fn):
+    from cendat_gui.rowindex import IndexCancelled
+
+    box: dict = {}
+
+    def body():
+        t = time.perf_counter()
+        try:
+            box["value"] = fn()
+        except IndexCancelled:
+            box["cancelled"] = True
+        box["seconds"] = time.perf_counter() - t
+
+    thread = threading.Thread(target=body)
+    thread.start()
+    return thread, box
+
+
+def part_sort(scratch: Path) -> dict:
+    from cendat.engine import CancelToken
+
+    from cendat_gui.rowindex import RowFilter, SortKey, build_index, read_column
+
+    result = load(scratch)
+    view = result.view()
+    key = view.columns[5].name
+    out: dict = {}
+    reads = []
+    for _ in range(3):
+        t = time.perf_counter()
+        read_column(view, key)
+        reads.append(time.perf_counter() - t)
+    out["read_key_column_s"] = stats(reads)
+    even = lambda v: v is not None and v % 2 == 0  # noqa: E731
+    for label, kwargs in (
+        ("sort", {"sort": [SortKey(key)]}),
+        ("sort_desc", {"sort": [SortKey(key, descending=True)]}),
+        ("filter", {"filters": [RowFilter(key, even)]}),
+        ("sort_and_filter", {"sort": [SortKey(key)], "filters": [RowFilter(view.columns[6].name, even)]}),
+        ("sort_text", {"sort": [SortKey("NAME")]}),
+    ):
+        seconds = []
+        for _ in range(3):
+            thread, box = _on_worker(lambda kw=kwargs: build_index(view, **kw))
+            thread.join()
+            seconds.append(box["seconds"])
+        out[f"{label}_s"] = stats(seconds)
+        out[f"{label}_rows"] = len(box["value"])
+    answers = []
+    for delay in (0.05, 0.2, 0.3, 0.45, 0.6, 0.75, 0.9, 1.05, 1.2, 1.5):
+        token = CancelToken()
+        thread, box = _on_worker(lambda tok=token: build_index(view, sort=[SortKey(key)], cancel=tok))
+        time.sleep(delay)
+        t = time.perf_counter()
+        token.cancel()
+        thread.join()
+        answers.append((time.perf_counter() - t) * 1000)
+    out["cancel_answer_ms"] = stats(answers, 1)
+    result.close()
+    return out
+
+
+def part_memory(scratch: Path) -> dict:
+    from PySide6.QtWidgets import QApplication
+
+    from cendat_gui.rowindex import SortKey, build_index
+    from cendat_gui.table_model import Table, TableModel
+
+    app = QApplication.instance() or QApplication(["cendat-bench"])
+    if QApplication.platformName() != "offscreen":
+        raise SystemExit("run with QT_QPA_PLATFORM=offscreen")
+    base = peak_mib()
+    result = load(scratch)
+    loaded = peak_mib()
+    view = result.view()
+    model = TableModel()
+    table = Table()  # tells the model which columns are on screen
+    table.setModel(model)
+    table.resize(1400, 900)
+    table.show()  # offscreen: nothing appears on screen
+    model.set_source(view)
+    index = build_index(view, sort=[SortKey(view.columns[5].name)])
+    model.set_row_index(index)
+    rng = random.Random(3)
+    for _ in range(40):  # scroll about
+        table.scrollTo(model.index(rng.randrange(0, view.n_rows), rng.randrange(0, 50)))
+        deadline = time.monotonic() + 1
+        while model.pending() and time.monotonic() < deadline:
+            app.processEvents()
+        app.processEvents()
+    out = {
+        "peak_mib": round(peak_mib(), 1),
+        "interpreter_and_qt_mib": round(base, 1),
+        "after_load_peak_mib": round(loaded, 1),
+        "rss_now_mib": round(rss_mib(), 1),
+        "result_retained_mib": round(result.retained_bytes / 2**20, 1),
+        "index_mib": round(index.nbytes / 2**20, 1),
+        "cached_pages": len(model.cached_pages()),
+    }
+    table.close()
+    model.close()
+    result.close()
+    return out
+
+
+def part_cancel(scratch: Path) -> dict:
+    """A tab runs the 1,000,000-row query; after 2, 5 and 10 s it is
+    cancelled; time until the tab shows the end state (through the wake-up
+    and the drain, as the window sees it)."""
+    from PySide6.QtWidgets import QApplication
+
+    from cendat_gui.controller import TabController
+    from cendat_gui.wakeup import Wakeup
+
+    app = QApplication.instance() or QApplication(["cendat-bench"])
+    seconds, states = [], []
+    for after in (2.0, 5.0, 10.0):
+        case = big_case(name=f"cancel{after}")
+        engine = engine_for(case)
+        wake = Wakeup()
+        ctl = TabController(engine, wake.request)
+        wake.set_drain(ctl.drain)
+        ctl.start(case.query)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < after:
+            app.processEvents()
+            time.sleep(0.005)
+        t = time.perf_counter()
+        ctl.cancel()
+        while ctl.last_state is None and time.perf_counter() - t < 60:
+            app.processEvents()
+            time.sleep(0.001)
+        seconds.append(time.perf_counter() - t)
+        states.append(None if ctl.last_state is None else ctl.last_state.name)
+        ctl.close()
+        wake.close()
+        engine.close(timeout=10)
+    return {"cancel_to_end_s": stats(seconds), "states": states}
+
+
+# --------------------------------------------------------------------------
+# Clicks
+# --------------------------------------------------------------------------
+
+
+def measure_clicks(seconds: float = CLICK_SECONDS, period: float = CLICK_PERIOD, *, loop: str = "exec",
+                   on_end=None) -> dict:
+    """Clicks answered by the window's thread for ``seconds``.
+
+    A producer thread schedules click k at ``t0 + k * period`` (absolute
+    deadlines: a producer that was itself kept waiting does not shift the
+    schedule), queues one call of a Python handler on the window's thread
+    (what a click on a button comes to once Qt has dispatched it), and
+    records when
+    it was scheduled and when it was actually posted. The latency of a click
+    is the time its handler ran less the time it was **scheduled** for, so a
+    stall of the producer is counted, not hidden. A click arriving while
+    earlier ones wait is queued behind them, as a real one would be.
+
+    ``loop``: ``exec`` runs Qt's own event loop (a timer ends the trial);
+    ``poll`` pumps it from Python (``processEvents`` and a 1 ms sleep), as a
+    test does, to show that loop's own share. At the end of the trial the
+    producer (not the window's thread, which may be starved) calls
+    ``on_end`` to stop the load, so a trial always ends."""
+    from PySide6.QtCore import QObject, Qt, QTimer, Signal
+    from PySide6.QtWidgets import QApplication
+
+    class Input(QObject):
+        # No argument crosses the thread: a signal that carries an object,
+        # or a Qt event built on another thread, is not safe from a Python
+        # thread (the event version corrupted the heap here).
+        click = Signal()
+
+    app = QApplication.instance() or QApplication(["cendat-bench"])
+    source = Input()
+    sent: deque = deque()  # (scheduled, posted), in order
+    latencies: list = []
+    own_waits: list = []
+    posting: list = []
+    stop = threading.Event()
+    previous = [0.0]
+
+    def clicked():
+        ran = time.perf_counter()
+        scheduled, posted = sent.popleft()
+        latencies.append((ran - scheduled) * 1000)
+        # The wait this click had of its own, not counting the time it
+        # queued behind earlier clicks that were themselves late.
+        own_waits.append((ran - max(scheduled, previous[0])) * 1000)
+        previous[0] = ran
+        posting.append((posted - scheduled) * 1000)
+
+    source.click.connect(clicked, Qt.ConnectionType.QueuedConnection)
+    start = time.perf_counter()
+    end = start + seconds
+
+    def producer():
+        k = 0
+        while True:
+            k += 1
+            due = start + k * period
+            if due >= end:
+                break
+            wait = due - time.perf_counter()
+            if wait > 0:
+                time.sleep(wait)
+            sent.append((due, time.perf_counter()))
+            source.click.emit()
+        stop.set()
+        if on_end is not None:
+            on_end()
+
+    thread = threading.Thread(target=producer, daemon=True)
+    thread.start()
+    if loop == "exec":
+        QTimer.singleShot(int(seconds * 1000), app.quit)
+        app.exec()
+    else:
+        while time.perf_counter() < end:
+            app.processEvents()
+            time.sleep(0.001)
+    returned = time.perf_counter()
+    thread.join()
+    deadline = time.perf_counter() + 30
+    while sent and time.perf_counter() < deadline:  # the clicks still queued are answered, late
+        app.processEvents()
+    source.click.disconnect()
+    out = stats(latencies, 2)
+    out["loop"] = loop
+    out["over_100ms"] = round(sum(1 for x in latencies if x > 100) / max(1, len(latencies)), 4)
+    out["own_wait_ms"] = stats(own_waits, 2)
+    out["own_wait_over_100ms"] = round(sum(1 for x in own_waits if x > 100) / max(1, len(own_waits)), 4)
+    out["answered_per_s"] = round(len(latencies) / max(1e-9, (previous[0] - start)), 1)
+    out["posted_late_ms"] = stats(posting, 2)
+    out["loop_overran_s"] = round(returned - end, 3)
+    out["unanswered"] = len(sent)
+    return out
+
+
+class _Gate:
+    """A fair, turn-based gate of ``permits``: a thread takes a permit for
+    one slice of work, gives it back and queues again at the back."""
+
+    def __init__(self, permits: int) -> None:
+        self._cond = threading.Condition()
+        self._queue: deque = deque()
+        self._permits = permits
+        self._held = 0
+
+    def acquire(self) -> None:
+        me = object()
+        with self._cond:
+            self._queue.append(me)
+            while not (self._held < self._permits and self._queue[0] is me):
+                self._cond.wait()
+            self._queue.popleft()
+            self._held += 1
+            self._cond.notify_all()
+
+    def release(self) -> None:
+        with self._cond:
+            self._held -= 1
+            self._cond.notify_all()
+
+
+_ROW = tuple(str((i * 7919) % 250_000) if i % 7 else f"Area {i}/{i * 3}" for i in range(50))
+
+
+def _decode_row() -> int:
+    """Work shaped like decoding a reply row: small strings to numbers."""
+    out = tuple(int(x) if x.isdigit() else x for x in _ROW)
+    return len(out)
+
+
+def busy_threads(k: int, gate: str, stop: threading.Event, slice_s: float = 0.002) -> tuple:
+    """``k`` threads decoding rows until ``stop``; ``gate`` is ``none``,
+    ``permit1``, ``permit2`` or ``lock`` (a raw lock, unfair). Returns the
+    threads and the list their row counts are added to."""
+    counts = [0] * k
+    shared = None
+    if gate.startswith("permit"):
+        shared = _Gate(int(gate[-1]))
+    elif gate == "lock":
+        shared = threading.Lock()
+
+    def body(i):
+        clock = time.perf_counter
+        n = 0
+        while not stop.is_set():
+            if shared is not None:
+                shared.acquire()
+            try:
+                end = clock() + slice_s
+                while True:
+                    for _ in range(10):
+                        _decode_row()
+                    n += 10
+                    if shared is None or clock() >= end:
+                        break
+            finally:
+                if shared is not None:
+                    shared.release()
+        counts[i] = n
+
+    threads = [threading.Thread(target=body, args=(i,), daemon=True) for i in range(k)]
+    for t in threads:
+        t.start()
+    return threads, counts
+
+
+def part_click_model(scratch: Path) -> dict:
+    """No engine. Click latency and useful work (rows decoded a second) for
+    K busy threads under each gate and switch interval; then the same with
+    one sort of the million rows, or one archive save, running beside."""
+    from PySide6.QtWidgets import QApplication
+
+    QApplication.instance() or QApplication(["cendat-bench"])
+    out: dict = {"cells": []}
+
+    def cell(k, gate, switch, extra=None, loop="exec"):
+        sys.setswitchinterval(switch)
+        stop = threading.Event()
+        threads, counts = busy_threads(k, gate, stop) if k else ([], [])
+        extra_stop = threading.Event()
+        extra_thread = extra(extra_stop) if extra else None
+        began = time.perf_counter()
+        ended = []
+
+        def on_end():
+            ended.append(time.perf_counter())
+            stop.set()
+            extra_stop.set()
+
+        clicks = measure_clicks(loop=loop, on_end=on_end)
+        for t in threads:
+            t.join()
+        if extra_thread is not None:
+            extra_thread.join()
+        elapsed = time.perf_counter() - began  # the busy threads ran until they saw the stop
+        row = {"k": k, "gate": gate, "switch_ms": switch * 1000, "beside": None if extra is None else extra.__name__,
+               "rows_per_s": round(sum(counts) / elapsed), "click": clicks}
+        out["cells"].append(row)
+        print(json.dumps(row), file=sys.stderr, flush=True)
+
+    for switch in (0.005, 0.001):
+        cell(0, "none", switch)
+        for k in (1, 3, 12):
+            for gate in ("none", "permit1", "permit2", "lock"):
+                cell(k, gate, switch)
+    for k, gate in ((0, "none"), (3, "none"), (3, "permit1"), (12, "none"), (12, "permit1")):
+        cell(k, gate, 0.005, loop="poll")  # the Python pumping loop's own share
+
+    result = load(scratch)
+    view = result.view()
+    save_root = scratch / "bench-saves"
+
+    def sorting(stop):
+        from cendat_gui.rowindex import SortKey, build_index
+
+        def loop():
+            while not stop.is_set():
+                build_index(view, sort=[SortKey(view.columns[5].name)])
+
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        return t
+
+    def saving(stop):
+        def loop():
+            k = 0
+            while not stop.is_set():
+                k += 1
+                folder = save_root / f"s{k}"
+                result.save(folder)
+                shutil.rmtree(folder, ignore_errors=True)
+
+        t = threading.Thread(target=loop, daemon=True)
+        t.start()
+        return t
+
+    for switch in (0.005, 0.001):
+        for extra in (sorting, saving):
+            cell(0, "none", switch, extra)
+            cell(3, "permit1", switch, extra)
+    shutil.rmtree(save_root, ignore_errors=True)
+    result.close()
+    return out
+
+
+def delayed_transport(delay: float = 0.05):
+    """The test kit's :class:`~cendat.testing.ScenarioTransport` (public),
+    with every reply delivered after a real ``delay`` and only at the next
+    multiple of ``delay``: several replies arrive together, as on a real
+    network. The kit has no option for this; a subclass is the public way."""
+    from cendat.testing import ScenarioTransport
+
+    class Burst(ScenarioTransport):
+        def send(self, request, context):
+            reply = super().send(request, context)
+            now = time.monotonic()
+            due = (int((now + delay) / delay) + 1) * delay
+            time.sleep(max(0.0, due - now))
+            return reply
+
+    return Burst()
+
+
+def part_click(scratch: Path, n_tabs: int = 3, switch: float = 0.005, net: bool = False, loop: str = "exec") -> dict:
+    """Clicks (:func:`measure_clicks`) while ``n_tabs`` tabs run queries of
+    300,000 rows in 150 requests each. ``net``: replies come in bursts after
+    a real 50 ms. Useful work: rows the runs held at the end, a second."""
+    from PySide6.QtWidgets import QApplication
+
+    from cendat_gui.controller import TabController
+    from cendat_gui.wakeup import Wakeup
+
+    sys.setswitchinterval(switch)
+    QApplication.instance() or QApplication(["cendat-bench"])
+    cases = [big_case(300_000, 150, name=f"tab{k}") for k in range(n_tabs)]
+    engine = None
+    if cases:
+        engine = engine_for(*cases, transport=delayed_transport()) if net else engine_for(*cases)
+    tabs = []
+    for case in cases:
+        wake = Wakeup()
+        ctl = TabController(engine, wake.request)
+        wake.set_drain(ctl.drain)
+        tabs.append((ctl, wake))
+    for (ctl, _), case in zip(tabs, cases):
+        ctl.start(case.query)
+    runs = [ctl.run for ctl, _ in tabs]
+    rows_seen: dict = {}
+
+    began = time.perf_counter()
+
+    def on_end():  # on the producer's thread: the window's may be starved
+        rows_seen["elapsed"] = time.perf_counter() - began
+        rows_seen["running"] = sum(1 for r in runs if not r.state.terminal)
+        for r in runs:
+            r.cancel()
+
+    clicks = measure_clicks(loop=loop, on_end=on_end)
+    elapsed = rows_seen["elapsed"]
+    rows = sum((ctl.progress.rows if ctl.progress is not None else 0) for ctl, _ in tabs)
+    running = rows_seen.get("running", 0)
+    for ctl, wake in tabs:
+        ctl.close()
+        wake.close()
+    if engine is not None:
+        engine.close(timeout=10)
+    return {"tabs": n_tabs, "switch_ms": switch * 1000, "net": net, "loop": loop, "click": clicks,
+            "rows_per_s": round(rows / elapsed), "tabs_still_running_at_end": running}
+
+
+# --------------------------------------------------------------------------
+# The longest hold of the interpreter
+# --------------------------------------------------------------------------
+
+
+class HoldProbe:
+    """A thread that asks for the interpreter every millisecond; the longest
+    wait between its turns is the longest stretch something else held it."""
+
+    def __init__(self) -> None:
+        self.worst = 0.0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self) -> None:
+        last = time.perf_counter()
+        while not self._stop.is_set():
+            time.sleep(0.001)
+            now = time.perf_counter()
+            self.worst = max(self.worst, now - last - 0.001)
+            last = now
+
+    def __enter__(self) -> "HoldProbe":
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
+def part_holds(scratch: Path) -> dict:
+    """Each operation alone, with the probe running, at the default switch
+    interval: the worst wait the probe saw, in ms. A gate cannot pre-empt
+    such a hold: only the operation itself can shorten it."""
+    from cendat_gui.rowindex import RowIndex, SortKey, build_index, read_column
+    from cendat_gui.table_model import fetch_page
+
+    result = load(scratch)
+    view = result.view()
+    n = view.n_rows
+    out: dict = {}
+
+    def held(name, fn, repeat=3):
+        worst = []
+        for _ in range(repeat):
+            with HoldProbe() as probe:
+                fn()
+            worst.append(probe.worst * 1000)
+        out[name] = stats(worst, 1)
+
+    held("idle (the probe alone)", lambda: time.sleep(0.5))
+    held("read a key column", lambda: read_column(view, view.columns[5].name))
+    held("sort of every row (number)", lambda: build_index(view, sort=[SortKey(view.columns[5].name)]))
+    held("sort of every row (text)", lambda: build_index(view, sort=[SortKey("NAME")]))
+    index = build_index(view, sort=[SortKey(view.columns[5].name)])
+    rng = random.Random(2)
+    held("page, 50 columns, contiguous", lambda: [fetch_page(view, RowIndex.identity(n), a, a + PAGE, range(50))
+                                                  for a in (rng.randrange(0, n - PAGE) for _ in range(50))])
+    held("page, 50 columns, scattered", lambda: [fetch_page(view, index, a, a + PAGE, range(50))
+                                                 for a in (rng.randrange(0, n - PAGE) for _ in range(20))])
+    folder = scratch / "bench-hold-save"
+
+    def save():
+        shutil.rmtree(folder, ignore_errors=True)
+        result.save(folder)
+
+    held("save the archive", save, repeat=2)
+    shutil.rmtree(folder, ignore_errors=True)
+    result.close()
+
+    from cendat.engine import load_result
+
+    held("load the archive", lambda: load_result(archive(scratch)[0]).close(), repeat=2)
+    case = big_case(300_000, 150, name="holds")
+
+    def run():
+        engine = engine_for(case)
+        engine.start(case.query).result(timeout=600).close()
+        engine.close()
+
+    held("a run of 300,000 rows (decoding, storing, sealing)", run, repeat=1)
+    return out
+
+
+# --------------------------------------------------------------------------
+# Running and reporting
+# --------------------------------------------------------------------------
+
+
+def run_part(name: str, scratch: Path) -> dict:
+    fn = {
+        "pages": part_pages,
+        "sort": part_sort,
+        "memory": part_memory,
+        "holds": part_holds,
+        **{name + suffix: (lambda s, kw=kw, loop=loop: part_click(s, loop=loop, **kw))
+           for name, kw in (("click_idle", {"n_tabs": 0}), ("click", {}), ("click_switch1ms", {"switch": 0.001}),
+                            ("click_net50", {"net": True}), ("click_net50_switch1ms", {"switch": 0.001, "net": True}))
+           for suffix, loop in (("", "exec"), ("_poll", "poll"))},
+        "click_model": part_click_model,
+        "cancel": part_cancel,
+    }[name]
+    t = time.perf_counter()
+    value = fn(scratch)
+    value["part_seconds"] = round(time.perf_counter() - t, 1)
+    return value
+
+
+def summary(report: dict) -> list:
+    """(target, budget, median, p95, max) rows of what was measured."""
+    rows = []
+
+    def add(target, budget, s, unit=""):
+        if s:
+            rows.append((target, budget, f"{s['median']}{unit}", f"{s['p95']}{unit}", f"{s['max']}{unit}"))
+
+    pages = report.get("pages", {})
+    for kind in ("contiguous", "scattered"):
+        for w in ("8", "16", "50"):
+            add(f"page 128 rows {kind}, {w} cols", "5 ms", pages.get(f"page_{kind}_{w}_ms"), " ms")
+    for w in ("8", "16", "50"):
+        if f"required_take_call_{w}_ms" in pages:
+            rows.append((f"needed: one take call, {w} cols", "-", f"<= {pages[f'required_take_call_{w}_ms']} ms", "", ""))
+    sort = report.get("sort", {})
+    for label in ("sort", "sort_desc", "filter", "sort_and_filter", "sort_text"):
+        add(f"{label.replace('_', ' ')} 1M rows", "2 s", sort.get(f"{label}_s"), " s")
+    add("  of which: read the key column", "-", sort.get("read_key_column_s"), " s")
+    add("cancel of a sort answered", "100 ms", sort.get("cancel_answer_ms"), " ms")
+    mem = report.get("memory", {})
+    if "peak_mib" in mem:
+        rows.append(("peak memory, 1M shown + index", "1024 MiB", f"{mem['peak_mib']} MiB", "", ""))
+    for part in (*CLICK_PARTS, *(p + "_poll" for p in CLICK_PARTS)):
+        r = report.get(part, {})
+        if "click" in r:
+            c = r["click"]
+            rows.append((f"{part} ({r['rows_per_s']:,} rows/s, >100 ms: {c['over_100ms']:.1%}, p99 {c['p99']}, "
+                          f"{c['answered_per_s']} answered/s, posted late p99 {c['posted_late_ms']['p99']})", "100 ms",
+                         f"{c['median']} ms", f"{c['p95']} ms", f"{c['max']} ms"))
+            w = c["own_wait_ms"]
+            rows.append((f"  own wait, not queued (>100 ms: {c['own_wait_over_100ms']:.1%}, p99 {w['p99']})", "100 ms",
+                         f"{w['median']} ms", f"{w['p95']} ms", f"{w['max']} ms"))
+    for cellrow in report.get("click_model", {}).get("cells", []):
+        c = cellrow["click"]
+        name = (f"model k={cellrow['k']} {cellrow['gate']} {cellrow['switch_ms']:g}ms {c['loop']}"
+                + (f" +{cellrow['beside']}" if cellrow["beside"] else "")
+                + f" ({cellrow['rows_per_s']:,} rows/s, >100: {c['over_100ms']:.1%}, p99 {c['p99']}, "
+                + f"own wait >100: {c['own_wait_over_100ms']:.1%}, own p99 {c['own_wait_ms']['p99']}, "
+                + f"posted late p99 {c['posted_late_ms']['p99']})")
+        rows.append((name, "100 ms", f"{c['median']} ms", f"{c['p95']} ms", f"{c['max']} ms"))
+    for name, s in report.get("holds", {}).items():
+        if isinstance(s, dict):
+            add(f"hold: {name}", "-", s, " ms")
+    add("cancel to end state", "2 s", report.get("cancel", {}).get("cancel_to_end_s"), " s")
+    return rows
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--scratch", type=Path, required=True, help="the folder holding result-1m (made if missing)")
+    parser.add_argument("--only", default=",".join(PARTS))
+    parser.add_argument("--out", type=Path)
+    parser.add_argument("--part", help=argparse.SUPPRESS)  # run one part in this process
+    args = parser.parse_args(argv)
+    args.scratch.mkdir(parents=True, exist_ok=True)
+    if args.part:
+        print(json.dumps(run_part(args.part, args.scratch)))
+        return 0
+    folder, built = archive(args.scratch)
+    report: dict = {"archive": folder.as_posix(), "built_through_engine_s": None if built is None else round(built, 1),
+                    "load_average": os.getloadavg() if hasattr(os, "getloadavg") else None}
+    for name in args.only.split(","):
+        proc = subprocess.run([sys.executable, __file__, "--scratch", str(args.scratch), "--part", name],
+                              capture_output=True, text=True, env=os.environ.copy())
+        if proc.returncode != 0:
+            report[name] = {"error": proc.returncode, "stderr": proc.stderr[-2000:]}
+        else:
+            report[name] = json.loads(proc.stdout.strip().splitlines()[-1])
+        print(name, "done" if proc.returncode == 0 else f"FAILED ({proc.returncode})", flush=True)
+    if args.out:
+        args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    rows = summary(report)
+    widths = [max(len(str(r[i])) for r in rows + [("target", "budget", "median", "p95", "max")]) for i in range(5)]
+    print()
+    print(f"load average at start: {report['load_average']}")
+    for r in [("target", "budget", "median", "p95", "max")] + rows:
+        print("  ".join(str(v).ljust(w) for v, w in zip(r, widths)).rstrip())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
