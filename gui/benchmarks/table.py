@@ -29,7 +29,10 @@ Parts:
   decoding, with no gate, a fair turn-based gate of one or two permits, or
   a raw lock, at switch intervals of 5 and 1 ms: click latency and useful
   work per second in each cell; plus a sort of the million rows and an
-  archive save running alongside, with and without busy threads.
+  archive save running alongside, with and without busy threads. The
+  environment variable ``CENDAT_BENCH_CELLS`` (``k/gate/switch ms/loop``,
+  comma-separated, e.g. ``0/none/5/exec,3/permit1/1/poll``) runs only those
+  cells.
 * ``holds``: the longest stretch each operation keeps the interpreter
   without letting another thread run.
 * ``cancel``: cancel to end state of a running tab.
@@ -356,12 +359,16 @@ def measure_clicks(seconds: float = CLICK_SECONDS, period: float = CLICK_PERIOD,
     stall of the producer is counted, not hidden. A click arriving while
     earlier ones wait is queued behind them, as a real one would be.
 
-    ``loop``: ``exec`` runs Qt's own event loop (a timer ends the trial);
-    ``poll`` pumps it from Python (``processEvents`` and a 1 ms sleep), as a
-    test does, to show that loop's own share. At the end of the trial the
-    producer (not the window's thread, which may be starved) calls
-    ``on_end`` to stop the load, so a trial always ends."""
-    from PySide6.QtCore import QObject, Qt, QTimer, Signal
+    ``loop``: ``exec`` runs Qt's own event loop; ``poll`` pumps it from
+    Python (``processEvents`` and a 1 ms sleep), as a test does, to show that
+    loop's own share. Either way the trial ends when the producer has
+    queued its "finished" signal AND every click it posted has been handled:
+    nothing is joined, and no timer cuts the loop, while clicks still wait.
+    At the end of its schedule the producer (not the window's thread, which
+    may be starved) calls ``on_end`` to stop the load. A watchdog thread
+    ends a trial still running ``seconds + 30`` s after it began and marks it
+    invalid: its numbers are not reported."""
+    from PySide6.QtCore import QObject, Qt, Signal
     from PySide6.QtWidgets import QApplication
 
     class Input(QObject):
@@ -369,6 +376,8 @@ def measure_clicks(seconds: float = CLICK_SECONDS, period: float = CLICK_PERIOD,
         # or a Qt event built on another thread, is not safe from a Python
         # thread (the event version corrupted the heap here).
         click = Signal()
+        finished = Signal()
+        expired = Signal()
 
     app = QApplication.instance() or QApplication(["cendat-bench"])
     source = Input()
@@ -376,20 +385,39 @@ def measure_clicks(seconds: float = CLICK_SECONDS, period: float = CLICK_PERIOD,
     latencies: list = []
     own_waits: list = []
     posting: list = []
-    stop = threading.Event()
     previous = [0.0]
+    counts = {"scheduled": 0, "posted": 0, "handled": 0}
+    state = {"producer_done": False, "expired": False, "quit": False}
+
+    def maybe_quit():
+        if loop == "exec" and not state["quit"] and (state["expired"] or (state["producer_done"] and not sent)):
+            state["quit"] = True
+            app.quit()
 
     def clicked():
         ran = time.perf_counter()
         scheduled, posted = sent.popleft()
+        counts["handled"] += 1
         latencies.append((ran - scheduled) * 1000)
         # The wait this click had of its own, not counting the time it
         # queued behind earlier clicks that were themselves late.
         own_waits.append((ran - max(scheduled, previous[0])) * 1000)
         previous[0] = ran
         posting.append((posted - scheduled) * 1000)
+        if state["producer_done"] and not sent:
+            maybe_quit()
+
+    def finished():
+        state["producer_done"] = True
+        maybe_quit()
+
+    def expired():
+        state["expired"] = True
+        maybe_quit()
 
     source.click.connect(clicked, Qt.ConnectionType.QueuedConnection)
+    source.finished.connect(finished, Qt.ConnectionType.QueuedConnection)
+    source.expired.connect(expired, Qt.ConnectionType.QueuedConnection)
     start = time.perf_counter()
     end = start + seconds
 
@@ -400,39 +428,50 @@ def measure_clicks(seconds: float = CLICK_SECONDS, period: float = CLICK_PERIOD,
             due = start + k * period
             if due >= end:
                 break
+            counts["scheduled"] += 1
             wait = due - time.perf_counter()
             if wait > 0:
                 time.sleep(wait)
             sent.append((due, time.perf_counter()))
+            counts["posted"] += 1
             source.click.emit()
-        stop.set()
         if on_end is not None:
             on_end()
+        source.finished.emit()  # queued behind the last click
 
+    def watchdog_fired():
+        state["expired"] = True  # read directly by the polling loop
+        source.expired.emit()
+
+    watchdog = threading.Timer(seconds + 30.0, watchdog_fired)
+    watchdog.daemon = True
     thread = threading.Thread(target=producer, daemon=True)
+    watchdog.start()
     thread.start()
     if loop == "exec":
-        QTimer.singleShot(int(seconds * 1000), app.quit)
         app.exec()
     else:
-        while time.perf_counter() < end:
+        while not state["expired"] and not (state["producer_done"] and not sent):
             app.processEvents()
             time.sleep(0.001)
     returned = time.perf_counter()
-    thread.join()
-    deadline = time.perf_counter() + 30
-    while sent and time.perf_counter() < deadline:  # the clicks still queued are answered, late
-        app.processEvents()
+    watchdog.cancel()
+    thread.join(30)
     source.click.disconnect()
-    out = stats(latencies, 2)
-    out["loop"] = loop
-    out["over_100ms"] = round(sum(1 for x in latencies if x > 100) / max(1, len(latencies)), 4)
+    source.finished.disconnect()
+    source.expired.disconnect()
+    valid = (not state["expired"] and not thread.is_alive()
+             and counts["scheduled"] == counts["posted"] == counts["handled"])
+    out: dict = {"valid": valid, "loop": loop, **counts, "loop_ran_past_end_s": round(returned - end, 3)}
+    if not valid or not latencies:
+        out["valid"] = False
+        return out
+    out.update(stats(latencies, 2))
+    out["over_100ms"] = round(sum(1 for x in latencies if x > 100) / len(latencies), 4)
     out["own_wait_ms"] = stats(own_waits, 2)
-    out["own_wait_over_100ms"] = round(sum(1 for x in own_waits if x > 100) / max(1, len(own_waits)), 4)
+    out["own_wait_over_100ms"] = round(sum(1 for x in own_waits if x > 100) / len(own_waits), 4)
     out["answered_per_s"] = round(len(latencies) / max(1e-9, (previous[0] - start)), 1)
     out["posted_late_ms"] = stats(posting, 2)
-    out["loop_overran_s"] = round(returned - end, 3)
-    out["unanswered"] = len(sent)
     return out
 
 
@@ -541,6 +580,12 @@ def part_click_model(scratch: Path) -> dict:
         out["cells"].append(row)
         print(json.dumps(row), file=sys.stderr, flush=True)
 
+    chosen = os.environ.get("CENDAT_BENCH_CELLS")
+    if chosen:  # "k/gate/switch ms/loop,...": only these cells, nothing beside
+        for spec in chosen.split(","):
+            k, gate, switch_ms, loop = spec.split("/")
+            cell(int(k), gate, float(switch_ms) / 1000, loop=loop)
+        return out
     for switch in (0.005, 0.001):
         cell(0, "none", switch)
         for k in (1, 3, 12):
@@ -783,23 +828,34 @@ def summary(report: dict) -> list:
     mem = report.get("memory", {})
     if "peak_mib" in mem:
         rows.append(("peak memory, 1M shown + index", "1024 MiB", f"{mem['peak_mib']} MiB", "", ""))
+    def counted(c):
+        return (f"{c['scheduled']}/{c['posted']}/{c['handled']} sched/posted/handled, "
+                f"ran {c['loop_ran_past_end_s']} s past end")
+
     for part in (*CLICK_PARTS, *(p + "_poll" for p in CLICK_PARTS)):
         r = report.get(part, {})
-        if "click" in r:
-            c = r["click"]
-            rows.append((f"{part} ({r['rows_per_s']:,} rows/s, >100 ms: {c['over_100ms']:.1%}, p99 {c['p99']}, "
-                          f"{c['answered_per_s']} answered/s, posted late p99 {c['posted_late_ms']['p99']})", "100 ms",
-                         f"{c['median']} ms", f"{c['p95']} ms", f"{c['max']} ms"))
-            w = c["own_wait_ms"]
-            rows.append((f"  own wait, not queued (>100 ms: {c['own_wait_over_100ms']:.1%}, p99 {w['p99']})", "100 ms",
-                         f"{w['median']} ms", f"{w['p95']} ms", f"{w['max']} ms"))
+        if "click" not in r:
+            continue
+        c = r["click"]
+        if not c.get("valid"):
+            rows.append((f"{part} INVALID ({counted(c)})", "100 ms", "-", "-", "-"))
+            continue
+        rows.append((f"{part} ({r['rows_per_s']:,} rows/s, >100 ms: {c['over_100ms']:.1%}, p99 {c['p99']}, "
+                     f"{c['answered_per_s']} answered/s, posted late p99 {c['posted_late_ms']['p99']}, {counted(c)})",
+                     "100 ms", f"{c['median']} ms", f"{c['p95']} ms", f"{c['max']} ms"))
+        w = c["own_wait_ms"]
+        rows.append((f"  own wait, not queued (>100 ms: {c['own_wait_over_100ms']:.1%}, p99 {w['p99']})", "100 ms",
+                     f"{w['median']} ms", f"{w['p95']} ms", f"{w['max']} ms"))
     for cellrow in report.get("click_model", {}).get("cells", []):
         c = cellrow["click"]
         name = (f"model k={cellrow['k']} {cellrow['gate']} {cellrow['switch_ms']:g}ms {c['loop']}"
-                + (f" +{cellrow['beside']}" if cellrow["beside"] else "")
-                + f" ({cellrow['rows_per_s']:,} rows/s, >100: {c['over_100ms']:.1%}, p99 {c['p99']}, "
-                + f"own wait >100: {c['own_wait_over_100ms']:.1%}, own p99 {c['own_wait_ms']['p99']}, "
-                + f"posted late p99 {c['posted_late_ms']['p99']})")
+                + (f" +{cellrow['beside']}" if cellrow["beside"] else ""))
+        if not c.get("valid"):
+            rows.append((f"{name} INVALID ({counted(c)})", "100 ms", "-", "-", "-"))
+            continue
+        name += (f" ({cellrow['rows_per_s']:,} rows/s, >100: {c['over_100ms']:.1%}, p99 {c['p99']}, "
+                 f"own wait >100: {c['own_wait_over_100ms']:.1%}, own p99 {c['own_wait_ms']['p99']}, "
+                 f"posted late p99 {c['posted_late_ms']['p99']}, {counted(c)})")
         rows.append((name, "100 ms", f"{c['median']} ms", f"{c['p95']} ms", f"{c['max']} ms"))
     for name, s in report.get("holds", {}).items():
         if isinstance(s, dict):
