@@ -67,7 +67,7 @@ several threads: each operation holds its lock for its whole decision.
 from __future__ import annotations
 
 import threading
-from typing import Any, Hashable, Mapping, Optional
+from typing import Any, Hashable, Mapping, Optional, Sequence
 
 from cendat.contracts import Issue, PlanLimitError
 from cendat.contracts.errors import shown_text
@@ -81,6 +81,8 @@ BYTES = ("bytes_in_flight", "retained_bytes")
 PLANNED_SENDS = "planned_sends"
 #: The family of the allowances of expansion, one per planned item.
 EXPANSION = "expansion"
+#: Each first send promised to an expansion counts against both ceilings.
+_SEND = ("attempts", PLANNED_SENDS)
 
 #: What each limit counts, for the texts that name it.
 _WHAT = {
@@ -165,6 +167,16 @@ class Reservation:
         """Count ``amounts`` (by default everything left) as used."""
         self._account._settle(self, amounts, used=True)
 
+    def assign_first_sends(self, work_ids: Sequence[str]) -> None:
+        """Pass the expansion's reserved sends to the items that will
+        make them. Committing the rest then charges only logical work."""
+        with self._account._lock:
+            if any(self._left[q] != len(work_ids) for q in _SEND):
+                raise ValueError("The expansion built a different number of requests than it reserved")
+            self._account._first_sends.update(work_ids)
+            for q in _SEND:
+                del self._left[q]
+
     def release(self, amounts: Optional[Mapping[Hashable, int]] = None) -> None:
         """Give back ``amounts`` (by default everything left)."""
         self._account._settle(self, amounts, used=False)
@@ -191,6 +203,9 @@ class Account:
         self._limits: dict = dict(limits)
         self._used: dict = {}
         self._reserved: dict = {}
+        # Each id owns one unit of both send counts in _reserved. The
+        # first attempt takes those units and a resend must reserve anew.
+        self._first_sends: set[str] = set()
 
     @classmethod
     def for_budgets(cls, budgets: Any) -> "Account":
@@ -253,15 +268,42 @@ class Account:
         """Reserve every amount, or none: a :class:`Reservation`, or a
         :class:`Refused` naming the first quantity that does not fit."""
         with self._lock:
-            refused = self._refusal(amounts)
-            if refused is not None:
-                return refused
-            taken = {}
-            for q, n in amounts.items():
-                n = _amount(n)
-                self._reserved[q] = self._reserved.get(q, 0) + n
-                taken[q] = taken.get(q, 0) + n
-            return Reservation(self, taken)
+            return self._reserve(amounts)
+
+    def reserve_expansion(self, amounts: dict, sends: int, retiring: Sequence[str]) -> Any:
+        """Reserve logical work and all first sends together. A nested
+        division replaces any unsent sibling chunks. Transfer their
+        reservations only if the whole replacement fits."""
+        with self._lock:
+            reuse = self._first_sends.intersection(retiring)
+            extra = sends - len(reuse)
+            held = self._reserve({**amounts, **{q: extra for q in _SEND}})
+            if held and reuse:
+                self._first_sends.difference_update(reuse)
+                for q in _SEND:
+                    held._left[q] = sends
+            return held
+
+    def reserve_send(self, work_id: Optional[str], amounts: dict) -> Any:
+        """Take a first send promised to this item, else reserve as usual."""
+        with self._lock:
+            if work_id is not None and work_id in self._first_sends:
+                self._first_sends.remove(work_id)
+                return Reservation(self, {q: 1 for q in _SEND})
+            return self._reserve(amounts)
+
+    def release_first_sends(self, work_id: Optional[str] = None) -> None:
+        """Return an unused first send, or all outstanding ones at run end."""
+        with self._lock:
+            before = len(self._first_sends)
+            if work_id is None:
+                self._first_sends.clear()
+            else:
+                self._first_sends.discard(work_id)
+            released = before - len(self._first_sends)
+            if released:
+                for q in _SEND:
+                    self._reserved[q] -= released
 
     def charge(self, amounts: Mapping[Hashable, int]) -> Optional[Refused]:
         """Reserve and use ``amounts`` in one step: None when it was done,
@@ -273,6 +315,17 @@ class Account:
         return None
 
     # -- inside --------------------------------------------------------------
+
+    def _reserve(self, amounts: Mapping[Hashable, int]) -> Any:
+        refused = self._refusal(amounts)
+        if refused is not None:
+            return refused
+        taken = {}
+        for q, n in amounts.items():
+            n = _amount(n)
+            self._reserved[q] = self._reserved.get(q, 0) + n
+            taken[q] = taken.get(q, 0) + n
+        return Reservation(self, taken)
 
     def _limit(self, quantity: Hashable) -> Optional[int]:
         if quantity in self._limits:

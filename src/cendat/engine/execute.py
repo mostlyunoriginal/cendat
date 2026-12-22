@@ -25,17 +25,16 @@ until its join is settled, the workspace of sealing and joining
 (``retained_bytes`` and ``rows``) before each batch is written, in the
 form the rows keep, so committing and publishing them never needs more.
 Fragments and boundary features are retained too; at publication the
-account holds exactly what the result holds
-(:func:`cendat.engine.store.held_bytes`).
+account holds exactly the result's retained storage
+(:func:`cendat.engine.store.retained_of`).
 
 Every counted limit is decided by the run's account
 (:class:`cendat.engine.budget.Account`). Expansion is made whole or not at
-all: what a leaf's split or division adds (its partitions and every item of
-work, joins included) is planned completely, then reserved in one step
-(partitions, work, and the allowance of the planned item it descends from);
-if anything does not fit, nothing is created, the item ends
-``limit_exceeded`` naming the limit, and chunks that arrived for the leaf
-are kept for inspection only. It then assembles
+all. A split or division reserves its partitions, its work (joins included),
+its first sends and its share of the planned item's allowance in one step
+before building the replacement. If anything does not fit, nothing is
+created, the item ends ``limit_exceeded`` naming the limit, and chunks that
+arrived for the leaf are kept for inspection only. It then assembles
 the result (:meth:`_Execution.assemble`): the coverage is built only by
 :func:`cendat.engine.ledger.derive_coverage` and checked against what the
 query owes and against the rows held before it is published. Assembly
@@ -92,6 +91,7 @@ from . import budget as B
 from . import checks as C
 from . import ledger as L
 from . import planner as P
+from . import replies as R
 from .store import (
     SegmentBuilder,
     StagedRows,
@@ -349,12 +349,20 @@ class _Chunk:
     reservation of that body (``bytes_in_flight``), given back by
     :meth:`release` when its join is settled or the chunk is dropped."""
 
-    __slots__ = ("header", "table", "held")
+    __slots__ = ("header", "table", "held", "_largest")
 
     def __init__(self, header: Sequence, table: Any = None, held: Any = None) -> None:
         self.header = list(header)
         self.table = table
         self.held = held
+        self._largest = None
+
+    def largest_row(self) -> int:
+        """The largest encoded data row, measured once without decoding it."""
+        if self._largest is None:
+            body = R._join_body(self.table) if self.table is not None else None
+            self._largest = 0 if body is None else max((b - a for a, b in R._row_spans(body)), default=0)
+        return self._largest
 
     @classmethod
     def of_rows(cls, header: Sequence, rows: Sequence) -> "_Chunk":
@@ -510,6 +518,8 @@ class _Execution:
         division of its leaf (it is ``not_attempted``, not a failure)."""
         if ws.state is None and ws.work.may_expand:
             self.expandable -= 1
+        if ws.work.parent is not None and not ws.attempts:
+            self.account.release_first_sends(ws.work.id)
         ws.state = state
         if rows is not None:
             ws.rows = rows
@@ -568,26 +578,30 @@ class _Execution:
             break
         return wid
 
-    def _reserve_expansion(self, ws: _WorkState, kind: str, partitions: Sequence[Partition], items: Sequence[Work]) -> Any:
-        """Reserve a whole expansion in one step: its partitions, its work
-        and the allowance of the planned item it descends from (one
-        allowance, shared by everything descended from that item, counted
-        in work admitted). A :class:`~cendat.engine.budget.Reservation`,
-        or the :class:`~cendat.engine.budget.Refused` naming what did not
-        fit (nothing is reserved then)."""
+    def _reserve_expansion(self, ws: _WorkState, kind: str, leaves: int, retiring: Sequence[str] = ()) -> Any:
+        """Count first, then reserve before constructing any replacement.
+        Each new leaf sends every chunk and needs a join if there is more
+        than one. A split to confirm missing codes also keeps the returned
+        rows in a partition that needs no work."""
+        target = self.query.targets[ws.target]
+        names = [c.name for c in self.columns[ws.target]]
+        chunks = len(P.chunk_columns(target, names, self.policy.max_columns))
+        sends = leaves * chunks
+        work = sends + (leaves if chunks > 1 else 0)
+        partitions = leaves + (1 if kind == "confirm" else 0)
         root = self.states[self._root(ws)].work
         allowance = (B.EXPANSION, root.id)
         if self.account.limit(allowance) is None:
             self.account.set_limit(allowance, P.allowance(root))
         if not P.allowance(root, kind):
-            return B.Refused(allowance, len(items), 0)
-        return self.account.reserve({"partitions": len(partitions), "work": len(items), allowance: len(items)})
+            return B.Refused(allowance, work, 0)
+        return self.account.reserve_expansion({"partitions": partitions, "work": work, allowance: work}, sends, retiring)
 
     def _admit_expansion(self, ws: _WorkState, partitions: Sequence[Partition], items: Sequence[Work], reservation: Any) -> list:
-        """Create a reserved expansion: what was reserved is used, its
-        partitions join the ledger and its work is added, as ``ws``'s
-        children (``WorkAdded``). The caller ends ``ws`` and queues the new
-        work."""
+        """Give each request its first send, then commit the logical work
+        and add the new partitions and items to the ledger. The caller
+        ends ``ws`` and queues the new work."""
+        reservation.assign_first_sends([item.id for item in items if item.request is not None])
         reservation.commit()
         self._add_partitions(partitions)
         self.next_work = max(self.next_work, 1 + max(int(item.id[1:]) for item in items))
@@ -606,6 +620,7 @@ class _Execution:
             self._run()
         finally:
             # Nothing the run held stays reserved after it.
+            self.account.release_first_sends()
             self._drop_chunks()
         self._note_conflicts()
 
@@ -892,14 +907,9 @@ class _Execution:
         if p.excluding and not intake.kept:
             self._end(ws, "empty", rows=0)
             return
-        holder = p
-        children: list = []
+        lacking_asserted: list = []
         if p.codes is not ALL:
-            returned = intake.returned
-            missing = [c for c in p.codes if c not in returned]
-            if missing:
-                kids = L.split_explicit(p, [sorted(returned)] + [[c] for c in missing])
-                holder, children = kids[0], list(kids[1:])
+            missing = len(p.codes) - len(intake.returned)
         elif p.asserted:
             hit = intake.hit
             whole = p.bases()[0]
@@ -907,17 +917,12 @@ class _Execution:
             lacking_asserted = [a for a in p.asserted
                                 if a != whole and is_prefix_pattern(a) and not excluded.any_superset(a) and a not in hit]
             lacking_asserted = outermost(lacking_asserted)
-            if lacking_asserted:
-                kids = L.split_wildcard(p, lacking_asserted)
-                holder, children = kids[0], list(kids[1:])
+            missing = len(lacking_asserted)
+        else:
+            missing = 0
         reservation: Any = None
-        items: list = []
-        if children:
-            # The whole expansion first: each code left out is asked for
-            # again on its own (in chunks, with a join, when the leaf's
-            # columns are chunked).
-            items = self._confirmations(w, target, p.target, children)
-            reservation = self._reserve_expansion(ws, "confirm", [holder] + children, items)
+        if missing:
+            reservation = self._reserve_expansion(ws, "confirm", missing)
             if not reservation:
                 if replies:
                     self._keep_fragments(p, replies)
@@ -925,19 +930,28 @@ class _Execution:
                 return
         n = intake.kept
         with reservation if reservation is not None else nullcontext():
+            holder = p
+            if missing:
+                if p.codes is ALL:
+                    kids = L.split_wildcard(p, lacking_asserted)
+                else:
+                    returned = intake.returned
+                    kids = L.split_explicit(p, [sorted(returned)] + [[c] for c in p.codes if c not in returned])
+                holder = kids[0]
+                items = self._confirmations(w, target, p.target, kids[1:])
             refused = self._store(holder.id, w.id, p.target, intake)
             if refused is not None:
                 if replies:
                     self._keep_fragments(p, replies)
                 self._limited(ws, refused)
                 return
-            if not children:
+            if not missing:
                 if w.kind == "confirm" and p.codes is not ALL:
                     self._notice(_issue("scope.code_recovered", f"Code {', '.join(shown_text(c) for c in p.codes)} was missing from a batched reply but returned rows when asked alone.",
                                         field="within", value=",".join(p.codes)))
                 self._end(ws, "answered", rows=n)
                 return
-            added = self._admit_expansion(ws, [holder] + children, items, reservation)
+            added = self._admit_expansion(ws, kids, items, reservation)
         ws.rows = n
         self._end(ws, "expanded", rows=n)
         for cws in reversed(added):
@@ -950,8 +964,9 @@ class _Execution:
         names = [c.name for c in self.columns[t]]
         n = self.next_work
         items: list = []
+        single = len(P.chunk_columns(target, names, self.policy.max_columns)) == 1
         for child in children:
-            if len(P.chunk_columns(target, names, self.policy.max_columns)) == 1:
+            if single:
                 items.append(Work(
                     id=work_id(n),
                     kind="confirm",
@@ -987,24 +1002,26 @@ class _Execution:
         if p.codes is ALL or len(p.codes) < 2 or depth >= MAX_SUBDIVIDE_DEPTH:
             self._end(ws, "failed", kind="http_error", reason="The request was too long and cannot be divided further.")
             return
-        target = self.query.targets[p.target]
-        names = [c.name for c in self.columns[p.target]]
-        half = len(p.codes) // 2
-        kids = L.split_explicit(p, [p.codes[:half], p.codes[half:]])
-        items: list = []
-        n = self.next_work
-        for kid in kids:
-            more = P.data_work(n, kid, target, names, self.policy.max_columns, parent=w.id)
-            items.extend(more)
-            n += len(more)
-        reservation = self._reserve_expansion(ws, "subdivide", kids, items)
+        join = self.join_of.get(w.id)
+        retiring = join.work.depends_on if join is not None else (w.id,)
+        reservation = self._reserve_expansion(ws, "subdivide", 2, retiring)
         if not reservation:
             # The leaf stays as it is: its join (if any) finds this chunk
             # unfinished and keeps what arrived for inspection.
             self._limited(ws, reservation)
             return
-        join = self.join_of.get(w.id)
-        added = self._admit_expansion(ws, kids, items, reservation)
+        with reservation:
+            target = self.query.targets[p.target]
+            names = [c.name for c in self.columns[p.target]]
+            half = len(p.codes) // 2
+            kids = L.split_explicit(p, [p.codes[:half], p.codes[half:]])
+            items: list = []
+            n = self.next_work
+            for kid in kids:
+                more = P.data_work(n, kid, target, names, self.policy.max_columns, parent=w.id)
+                items.extend(more)
+                n += len(more)
+            added = self._admit_expansion(ws, kids, items, reservation)
         self._end(ws, "expanded")
         if join is not None:
             # The old join and the leaf's other chunks are retired: the new
@@ -1063,7 +1080,7 @@ class _Execution:
         def reserve(nbytes: int) -> Any:
             return self.account.reserve({"bytes_in_flight": nbytes})
 
-        workspace = reserve(_join_workspace(chunks))
+        workspace = reserve(_join_workspace(chunks, self.account.left("bytes_in_flight")))
         if not workspace:
             self._keep_fragments(p, chunks)
             self._limited(ws, workspace)
@@ -1075,7 +1092,7 @@ class _Execution:
                 # and committed the same way as a reply's rows.
                 intakes.append(self._intake(p, header, None, store=True, nbytes=None))
                 problem = _join_tables(chunks, target, lambda rows: intakes[-1].feed(rows), restart=restart,
-                                       reserve=reserve)
+                                       reserve=reserve, workspace_bytes=workspace.left["bytes_in_flight"])
             intake = intakes[-1]
             if isinstance(problem, B.Refused):
                 self._keep_fragments(p, chunks)
@@ -1464,14 +1481,12 @@ def _describe(exc: BaseException) -> str:
 #: place's hash (8 bytes), its row in the table of buckets (4) and the
 #: buckets' bounds (at most 8, and 4 while they are built).
 JOIN_ROW_BYTES = 24
-#: ... and for each row of every other chunk: the first chunk's row it
-#: joins (4 bytes) and whether that row was met (1).
+#: For each later chunk, the partner's offset (4 bytes) and a seen flag.
 JOIN_CHUNK_ROW_BYTES = 5
 #: The workspace of the exact join, made only when two places have one
 #: hash (or a place comes twice): an index of each place's codes as text.
 EXACT_JOIN_ROW_BYTES = 256
-#: The rows a join reads out of order are read a window at a time, at most
-#: this many bytes of them as Python objects at once.
+#: Usual space for all decoded streams, the output batch and parser buffers.
 JOIN_WINDOW_BYTES = 8 * 1024 * 1024
 #: Codes of the grammar never hold this character: it joins a place's codes
 #: into one text.
@@ -1497,32 +1512,91 @@ def _joined_header(chunks: Sequence) -> list:
     return out
 
 
-def _join_workspace(chunks: Sequence) -> int:
-    """What a join of ``chunks`` reserves: :data:`JOIN_ROW_BYTES` a row of
-    its first chunk, :data:`JOIN_CHUNK_ROW_BYTES` a row of each other, and
-    its window."""
+def _join_layout(chunks: Sequence) -> tuple:
+    """Index bytes, fixed overhead and bytes per row across every input stream.
+
+    Hash buckets and the current seen mask are packed. Each later chunk
+    maps the first chunk's row number directly to a byte offset (to a row
+    number for a table already held as rows). Headers, streams and the
+    parser have a fixed allowance. For each live row allow 24 bytes per
+    encoded byte for UTF-8 decoding, the JSON buffers and wide text, plus
+    the cells, row containers, offsets and the output tuple. Whitespace
+    between rows is limited to four bytes by the reader.
+    """
     first = chunks[0][1].n_rows if chunks else 0
-    others = sum(chunk.n_rows for _wid, chunk in chunks[1:])
-    return first * JOIN_ROW_BYTES + others * JOIN_CHUNK_ROW_BYTES + JOIN_WINDOW_BYTES
+    indexes = JOIN_ROW_BYTES * first
+    overhead = 128 * 1024
+    row = 128
+    for k, (_, chunk) in enumerate(chunks):
+        table = chunk.table
+        width = len(chunk.header)
+        overhead += 2048 + 256 * width
+        if k:
+            indexes += JOIN_CHUNK_ROW_BYTES * max(first, chunk.n_rows)
+            if table is not None and table.body_bytes >= 2**32:
+                indexes += 4 * first
+        row += 512 + 192 * width
+        if table is not None and table.body_backed:
+            if R._join_body(table) is not None:
+                row += 24 * (chunk.largest_row() + 4)
+            else:
+                # An injected non-JSON reader only supports sequential
+                # reads. Allow its decoded table once for random access.
+                indexes += 4 * table.body_bytes + table.n_rows * (128 + 192 * width)
+    return indexes, overhead, row
+
+
+def _join_workspace(chunks: Sequence, available: Optional[int] = None) -> int:
+    """Reduce the batch to fit the grant, down to one complete row."""
+    indexes, overhead, row = _join_layout(chunks)
+    usual = indexes + JOIN_WINDOW_BYTES
+    wanted = usual if available is None else min(available, usual)
+    return max(indexes + overhead + row, wanted)
 
 
 def _exact_workspace(chunks: Sequence) -> int:
-    """What the exact join reserves beyond the hashed one's."""
+    """Exact keys of the first chunk and the current chunk's foreign keys."""
     rows = max((chunk.n_rows for _wid, chunk in chunks), default=0)
-    return rows * (EXACT_JOIN_ROW_BYTES + 4 * len(chunks))
+    return 2 * rows * EXACT_JOIN_ROW_BYTES
 
 
-def _row_bytes(chunk: Any) -> int:
-    """About what one of a chunk's rows takes as Python objects."""
-    n = max(1, chunk.n_rows)
-    body = getattr(chunk.table, "body_bytes", 0) if chunk.table is not None else 0
-    return 8 * (body // n) + 64 * len(chunk.header) + 64
+class _JoinReader:
+    """Two passes over a checked body, or direct access to existing rows."""
 
+    def __init__(self, chunk: Any, batch: int) -> None:
+        self.header = chunk.header
+        self.n_rows = chunk.n_rows
+        self.batch = batch
+        table = chunk.table
+        self.body = R._join_body(table) if table is not None else None
+        self.rows = None
+        if self.body is None:
+            if table is not None:
+                self.rows = table.rows
+            else:
+                self.rows = () if not self.n_rows else chunk.rows
 
-def _rows_of(chunk: Any) -> Any:
-    """A chunk's rows, one at a time, from its batches."""
-    for batch in chunk.batches():
-        yield from batch
+    def indexed(self) -> Any:
+        """(Byte offset or row number, row) in the reply's order."""
+        if self.body is None:
+            return enumerate(self.rows)
+        return R._indexed_rows(self.body, self.batch)
+
+    def ordered(self, offsets: Any) -> Any:
+        """Rows in the first chunk's order. In-order chunks decode in batches."""
+        if offsets is None:
+            for _, row in self.indexed():
+                yield row
+        elif self.body is None:
+            for i in offsets:
+                yield self.rows[i]
+        else:
+            for i in offsets:
+                yield R._row_at(self.body, i)
+
+    def offsets(self, n: int) -> array:
+        wide = self.body is not None and len(self.body) >= 2**32
+        return array("Q" if wide else "I", [0]) * n
 
 
 def _key(codes: list) -> Any:
@@ -1534,43 +1608,37 @@ def _key(codes: list) -> Any:
 
 
 def _join_tables(chunks: Sequence, target: Any, feed: Any, *, window_bytes: Optional[int] = None,
-                 restart: Any = None, reserve: Any = None) -> Any:
-    """Join chunk replies (``(work id, chunk)`` pairs, each chunk with a
-    ``header``, ``n_rows`` and ``batches()``) on the geography, giving the
-    joined rows to ``feed`` a batch at a time in the first chunk's order:
-    None, or why the join is refused (and the rows fed are not to be kept),
-    or the :class:`~cendat.engine.budget.Refused` of ``reserve`` when the
-    exact join's workspace does not fit.
+                 restart: Any = None, reserve: Any = None, workspace_bytes: Optional[int] = None) -> Any:
+    """Feed checked chunks joined in first-chunk order, or return a problem.
 
-    The rule is the one joins have always kept, and so is the order in
-    which it is checked: each chunk in turn holds the geography columns,
-    no null code, no place twice; then every chunk holds the same places;
-    then the chunks agree on ``GEO_ID``, then on ``NAME``, where every
-    chunk has it.
-
-    The join is made first with an index of the first chunk's places by
-    their hashes (:data:`JOIN_ROW_BYTES` a row, :data:`JOIN_CHUNK_ROW_BYTES`
-    a row of each other chunk), checking as it goes that every row it joins
-    holds the place of the first chunk's row. When two places have one hash,
-    or a place may come twice, what was fed is let go (``restart``) and the
-    join is made by the exact rule, with an index of each place's codes
-    (its workspace reserved by ``reserve``, :func:`_exact_workspace`). A
-    chunk whose rows come in the first chunk's order is read alongside it;
-    one in another order is read again for each window of rows (at most
-    ``window_bytes`` of its rows as Python objects)."""
+    The grant pays for indexes first. Divide the rest across all input
+    streams and the output. Each later chunk is indexed in a single pass,
+    and decoded once more, in sequence or by offset. Check exact geography
+    codes before accepting a hash match. A collision starts over with an
+    exact index, after releasing the provisional rows and reserving the
+    extra space. The optional window limits output even on an unbudgeted
+    join of already materialised rows.
+    """
+    indexes, overhead, row = _join_layout(chunks)
+    fixed = indexes + overhead
+    grant = _join_workspace(chunks) if workspace_bytes is None else workspace_bytes
+    if grant < fixed + row:
+        return B.Refused("bytes_in_flight", fixed + row, grant)
+    batch = min(REPLY_BATCH_ROWS, (grant - fixed) // row)
+    if window_bytes is not None:
+        batch = min(batch, max(1, window_bytes // row))
+    readers = [(wid, _JoinReader(chunk, batch)) for wid, chunk in chunks]
     try:
-        return _join_hashed(chunks, target, feed, window_bytes)
+        return _join_indexed(readers, target, feed, batch, exact=False)
     except _Collision:
         pass
     if restart is not None:
         restart()
-    if reserve is None:
-        return _join_exact(chunks, target, feed, window_bytes)
-    held = reserve(_exact_workspace(chunks))
+    held = nullcontext() if reserve is None else reserve(_exact_workspace(chunks))
     if not held:
         return held
     with held:
-        return _join_exact(chunks, target, feed, window_bytes)
+        return _join_indexed(readers, target, feed, batch, exact=True)
 
 
 def _first_index(chunk: Any, pos: list) -> tuple:
@@ -1582,7 +1650,7 @@ def _first_index(chunk: Any, pos: list) -> tuple:
     hashes = array("q", [0]) * n
     null = False
     r = 0
-    for row in _rows_of(chunk):
+    for _, row in chunk.indexed():
         codes = [row[q] for q in pos]
         if None in codes:
             null = True
@@ -1608,203 +1676,127 @@ def _first_index(chunk: Any, pos: list) -> tuple:
     if not null:
         for b in range(size):
             a, z = starts[b], starts[b + 1]
-            if z - a > 1 and len({hashes[rows[t]] for t in range(a, z)}) < z - a:
+            # Keep the temporary set and each lookup bounded even for a
+            # pathological hash distribution.
+            if z - a > 64 or (z - a > 1 and len({hashes[rows[t]] for t in range(a, z)}) < z - a):
                 raise _Collision()  # a place twice, or two places with one hash
     return null, hashes, rows, starts, mask
 
 
-def _join_hashed(chunks: Sequence, target: Any, feed: Any, window_bytes: Optional[int]) -> Optional[str]:
+def _join_indexed(chunks: Sequence, target: Any, feed: Any, batch: int, *, exact: bool) -> Optional[str]:
     geo = list(target.level.hierarchy)
-    headers = [list(chunk.header) for _wid, chunk in chunks]
+    headers = [chunk.header for _wid, chunk in chunks]
     ident = [n for n in ("GEO_ID", "NAME") if all(n in h for h in headers)]
-    positions: list = []
-    orders: list = []  # per chunk after the first: its rows' rows of the first chunk, or None when the same
+    positions = []
+    orders = [None]
     different = False
-    n_first = 0
-    hashes = rows_by = starts = None
-    mask = 0
+    n = chunks[0][1].n_rows if chunks else 0
+    index: dict = {}
     for k, (wid, chunk) in enumerate(chunks):
         header = headers[k]
         if any(g not in header for g in geo):
             return f"Chunk {wid} lacks the geography columns to join on."
         pos = [header.index(g) for g in geo]
         positions.append(pos)
-        if not k:
+        if not k and not exact:
             null, hashes, rows_by, starts, mask = _first_index(chunk, pos)
             if null:
                 return f"Chunk {wid} has a null geography code."
-            n_first = chunk.n_rows
             continue
         null = twice = False
-        order = array("I")
-        seen = bytearray(n_first)
+        same = chunk.n_rows == n
+        different |= not same
+        offsets = chunk.offsets(n) if k and same else None
+        seen = bytearray(n) if k else None
         foreign: set = set()
-        same = True
-        r = 0
-        for row in _rows_of(chunk):
+        for r, (offset, row) in enumerate(chunk.indexed()):
             codes = [row[q] for q in pos]
             if None in codes:
                 null = True
-                r += 1
                 continue
-            h = _place_hash(_key(codes))
-            b = h & mask
-            i = next((rows_by[t] for t in range(starts[b], starts[b + 1]) if hashes[rows_by[t]] == h), None)
-            if i is None:
-                if h in foreign:
+            key = _key(codes)
+            if not k:
+                if key in index:
                     twice = True
-                foreign.add(h)
+                index[key] = r
+                continue
+            if exact:
+                i = index.get(key)
+            else:
+                h = _place_hash(key)
+                b = h & mask
+                i = next((rows_by[t] for t in range(starts[b], starts[b + 1]) if hashes[rows_by[t]] == h), None)
+            if i is None:
+                if not exact:
+                    # Foreign places can also repeat. Only the exact
+                    # reservation allows a set of their keys.
+                    raise _Collision()
+                if key in foreign:
+                    twice = True
+                foreign.add(key)
                 different = True
-                same = False
             else:
                 if seen[i]:
                     twice = True
                 seen[i] = 1
-                order.append(i)
+                if offsets is not None:
+                    offsets[i] = offset
                 if i != r:
                     same = False
-            r += 1
         if null:
             return f"Chunk {wid} has a null geography code."
         if twice:
-            raise _Collision()  # a place twice, or two places with one hash: the exact rule decides
-        if r != n_first:
-            different = True
-        orders.append(None if same and r == n_first else order)
+            if not exact:
+                raise _Collision()
+            return f"Chunk {wid} repeats a geography, so its rows cannot be joined."
+        if k:
+            orders.append(None if same else offsets)
     if different:
         return "The chunks hold different geographies."
     hashes = rows_by = starts = None
-    return _produce(chunks, headers, ident, positions, orders, n_first, feed, window_bytes, verify=True)
+    index.clear()
+    return _produce(chunks, headers, ident, positions, orders, n, feed, batch, verify=not exact)
 
 
 def _produce(chunks: Sequence, headers: list, ident: list, positions: list, orders: list, n_first: int, feed: Any,
-             window_bytes: Optional[int], *, verify: bool) -> Optional[str]:
-    """Give the joined rows to ``feed``, in the first chunk's order; check
-    that the chunks agree on the identifiers, and (``verify``) that every
-    row joined holds the place of the first chunk's row (else
-    :class:`_Collision`)."""
-    out_header: list = []
+             batch: int, *, verify: bool) -> Optional[str]:
+    """Match geography codes exactly and keep the first chunk's row order."""
+    names: set = set()
     sources = []
     for k, header in enumerate(headers):
         for q, name in enumerate(header):
-            if name not in out_header:
-                out_header.append(name)
+            if name not in names:
+                names.add(name)
                 sources.append((k, q))
     at = [[h.index(name) for name in ident] for h in headers]
     disagree = [False] * len(ident)
-    later = list(range(1, len(chunks)))
-    window_bytes = JOIN_WINDOW_BYTES if window_bytes is None else window_bytes
-    unordered = [k for k in later if orders[k - 1] is not None]
-    window = max(1, n_first)
-    if unordered:
-        per_row = max(_row_bytes(chunks[k][1]) for k in unordered)
-        window = max(REPLY_BATCH_ROWS, window_bytes // per_row)
-    streams = {k: _rows_of(chunks[k][1]) for k in [0] + [k for k in later if orders[k - 1] is None]}
+    later = range(1, len(chunks))
+    streams = [chunk.ordered(order) for (_, chunk), order in zip(chunks, orders)]
     first_pos = positions[0]
     out: list = []
-    for a in range(0, n_first, window):
-        b = min(n_first, a + window)
-        held: dict = {}
-        for k in unordered:
-            rows: list = [None] * (b - a)
-            order = orders[k - 1]
-            for r, row in enumerate(_rows_of(chunks[k][1])):
-                i = order[r]
-                if a <= i < b:
-                    rows[i - a] = row
-            held[k] = rows
-        for i in range(a, b):
-            parts = [next(streams[k]) if k in streams else held[k][i - a] for k in range(len(chunks))]
-            first = parts[0]
-            if verify:
-                for k in later:
-                    mine, pos = parts[k], positions[k]
-                    if any(mine[pos[q]] != first[first_pos[q]] for q in range(len(pos))):
-                        raise _Collision()
-            for t, places in enumerate(zip(*at)) if ident else ():
-                if not disagree[t]:
-                    value = first[places[0]]
-                    if any(parts[k][places[k]] != value for k in later):
-                        disagree[t] = True
-            out.append(tuple(parts[k][q] for k, q in sources))
-            if len(out) == REPLY_BATCH_ROWS:
-                feed(out)
-                out = []
-        held.clear()
+    for _ in range(n_first):
+        parts = [next(stream) for stream in streams]
+        first = parts[0]
+        if verify:
+            for k in later:
+                mine, pos = parts[k], positions[k]
+                if any(mine[pos[q]] != first[first_pos[q]] for q in range(len(pos))):
+                    raise _Collision()
+        for t, places in enumerate(zip(*at)) if ident else ():
+            if not disagree[t]:
+                value = first[places[0]]
+                if any(parts[k][places[k]] != value for k in later):
+                    disagree[t] = True
+        out.append(tuple(parts[k][q] for k, q in sources))
+        if len(out) == batch:
+            feed(out)
+            out = []
     if out:
         feed(out)
     for t, name in enumerate(ident):
         if disagree[t]:
             return f"The chunks disagree on {name}."
     return None
-
-
-def _join_exact(chunks: Sequence, target: Any, feed: Any, window_bytes: Optional[int] = None) -> Optional[str]:
-    """The join by the exact rule: an index of each of the first chunk's
-    places by its codes as text (:data:`EXACT_JOIN_ROW_BYTES` a row)."""
-    geo = list(target.level.hierarchy)
-    headers = [list(chunk.header) for _wid, chunk in chunks]
-    ident = [n for n in ("GEO_ID", "NAME") if all(n in h for h in headers)]
-    index: dict = {}
-    positions: list = []
-    orders: list = []
-    different = False
-    n_first = 0
-    for k, (wid, chunk) in enumerate(chunks):
-        header = headers[k]
-        if any(g not in header for g in geo):
-            return f"Chunk {wid} lacks the geography columns to join on."
-        pos = [header.index(g) for g in geo]
-        positions.append(pos)
-        null = repeat = False
-        order = array("I")
-        seen = bytearray(n_first) if k else None
-        foreign: set = set()
-        same = True
-        r = 0
-        for row in _rows_of(chunk):
-            codes = [row[q] for q in pos]
-            if None in codes:
-                null = True
-                r += 1
-                continue
-            key = _key(codes)
-            if not k:
-                if key in index:
-                    repeat = True
-                else:
-                    index[key] = r
-            else:
-                i = index.get(key)
-                if i is None:
-                    if key in foreign:
-                        repeat = True
-                    foreign.add(key)
-                    different = True
-                    same = False
-                else:
-                    if seen[i]:
-                        repeat = True
-                    seen[i] = 1
-                    order.append(i)
-                    if i != r:
-                        same = False
-            r += 1
-        if null:
-            return f"Chunk {wid} has a null geography code."
-        if repeat:
-            return f"Chunk {wid} repeats a geography, so its rows cannot be joined."
-        if not k:
-            n_first = r
-        else:
-            if r != n_first:
-                different = True
-            orders.append(None if same and r == n_first else order)
-        foreign.clear()
-    if different:
-        return "The chunks hold different geographies."
-    index.clear()
-    return _produce(chunks, headers, ident, positions, orders, n_first, feed, window_bytes, verify=False)
 
 
 class _Rows:

@@ -908,7 +908,8 @@ class Result(ResultExports, Protocol):
     :class:`~.convert.ResultExports` (records, CSV, data frames,
     tabulation), which it includes, the planner policy the result was made
     under (:attr:`policy`, read-only), whether it has been closed
-    (:attr:`closed`) and the memory its rows hold (:attr:`retained_bytes`).
+    (:attr:`closed`), the storage counted against its budget
+    (:attr:`retained_bytes`) and its estimated memory use (:attr:`held_bytes`).
     An ``isinstance`` check against it asks for every one of them. What
     else an engine's result offers is the engine's own."""
 
@@ -977,10 +978,16 @@ class Result(ResultExports, Protocol):
 
     @property
     def retained_bytes(self) -> int:
-        """The bytes of memory the result's rows hold now (rows shared with
-        another result included), for a front end that releases results it
-        does not show. Readable at any time, closed or not: it never raises,
-        and it is 0 once the storage has been released."""
+        """Bytes of storage subject to the run's ``retained_bytes`` budget,
+        including rows shared with another result, fragments and boundaries.
+        Readable after close and zero once that storage has been released."""
+        ...
+
+    @property
+    def held_bytes(self) -> int:
+        """Estimated memory in bytes, including :attr:`retained_bytes`, the
+        ledger and any index built for boundary row lookups. The ledger
+        remains accessible and counted after storage is released."""
         ...
 
     def raise_for_incomplete(self, *, geometry: bool = True) -> "Result": ...

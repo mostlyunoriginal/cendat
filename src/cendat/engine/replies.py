@@ -312,6 +312,42 @@ def table_batches(body: Any) -> Iterator[tuple]:
         raise ValueError("the body is not the table it was found to be") from None
 
 
+def _join_body(table: ReplyTable) -> Any:
+    """Only this decoder's checked bodies support addressing a row by byte.
+    An injected table may have an entirely different reader and format."""
+    return table._body if table._read is table_batches else None
+
+
+def _row_spans(body: Any) -> Iterator[tuple]:
+    """Byte ranges of the rows of a checked table, skipping its header.
+    Match whole rows so brackets in strings and escaped quotes are data."""
+    rows = _ROW_RE.finditer(body)
+    next(rows)
+    for found in rows:
+        yield found.span()
+
+
+def _indexed_rows(body: Any, count: int) -> Iterator[tuple]:
+    """Read (offset, row) pairs in order, decoding at most ``count`` rows
+    at once. A long run of whitespace between rows costs no decode buffer."""
+    offsets: list = []
+    last = 0
+    for start, stop in _row_spans(body):
+        if offsets and (len(offsets) == count or start - last > 4):
+            yield from zip(offsets, _parse(body, offsets[0], last))
+            offsets = []
+        offsets.append(start)
+        last = stop
+    if offsets:
+        yield from zip(offsets, _parse(body, offsets[0], last))
+
+
+def _row_at(body: Any, offset: int) -> list:
+    """Read exactly one row at an offset given by :func:`_indexed_rows`."""
+    stop = _ROW_RE.match(body, offset).end()
+    return _parse(body, offset, stop)[0]
+
+
 def _read_table(body: Any, echo: Any = None) -> Optional[ReplyTable]:
     """The table a body holds, checked whole a batch at a time and backed by
     the body (see :func:`body_kind`), or None when it is not a table.

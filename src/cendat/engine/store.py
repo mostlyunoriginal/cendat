@@ -31,8 +31,9 @@ are, read-only:
 A reply's rows reach a segment through :class:`StagedRows`: written there
 a batch at a time, where nothing else can see them, and made pieces in one
 step (:meth:`SegmentBuilder.commit`) once every check of the reply has
-passed, or let go. What a result holds, in every state from staged rows to
-a result loaded from disk, is counted by one function, :func:`held_bytes`.
+passed, or let go. :func:`retained_of` counts the storage charged to the
+run, from staged rows to a result loaded from disk. :func:`held_bytes` uses
+the same count and adds the ledger and any boundary index built on demand.
 
 Where a leaf's rows are is an index: a :class:`Piece` per reply (and leaf)
 and segment, naming a segment and the range of its rows that hold them. A
@@ -184,7 +185,7 @@ SEGMENT_FIXED = 256
 PIECE_BYTES = 256
 #: What a fragment costs beyond its segment: the fragment and its columns.
 FRAGMENT_BYTES = 256
-#: What one boundary feature costs beyond the UTF-8 of its two texts: the
+#: What one boundary feature costs beyond its two texts: the
 #: feature, its bounds, its entry in its set's map of features and the two
 #: text objects.
 FEATURE_BYTES = 384
@@ -201,22 +202,29 @@ _BLOCK_WIDE = 1 << 30
 VALUE_BYTES = 64
 
 
-def _utf8_length(text: str) -> int:
-    return len(text) if text.isascii() else len(text.encode("utf-8"))
+def _text_bytes(text: str) -> int:
+    """One, two or four bytes per character of a Python string, determined
+    by its widest character. Packed text buffers count their actual bytes."""
+    if text.isascii():
+        return len(text)
+    widest = ord(max(text))
+    width = 1 if widest <= 0xff else 2 if widest <= 0xffff else 4
+    return len(text) * width
 
 
 def _value_bytes(value: Any) -> int:
     """What one distinct value of a dictionary column takes: its place in
-    the tuple of values, and (for text) :data:`VALUE_BYTES` and its UTF-8.
+    the tuple of values alone for null, else :data:`VALUE_BYTES` plus the
+    character data.
     A function of the data alone, the same on every Python and platform."""
-    return 8 if value is None else VALUE_BYTES + _utf8_length(value)
+    return 8 if value is None else VALUE_BYTES + _text_bytes(value)
 
 
 def feature_bytes(feature: Any) -> int:
     """What one boundary feature held by a result takes: a fixed
-    :data:`FEATURE_BYTES` and the UTF-8 of its identifier and its GeoJSON.
+    :data:`FEATURE_BYTES` and the characters of its identifier and GeoJSON.
     A function of the data alone, the same on every Python and platform."""
-    return FEATURE_BYTES + _utf8_length(feature.geoid) + _utf8_length(feature.geojson)
+    return FEATURE_BYTES + _text_bytes(feature.geoid) + _text_bytes(feature.geojson)
 
 
 # --------------------------------------------------------------------------
@@ -1261,8 +1269,34 @@ def geography_problems(sets: Sequence) -> list:
     return out
 
 
+# The ledger estimate allows for each record and its usual supporting
+# objects. Variable-length collections and diagnostic text can differ.
+WORK_BYTES = 768  # work record, work, request, expectation and their tuples
+ATTEMPT_BYTES = 192  # attempt, timing values and counts
+FAILURE_BYTES = 512  # failure record, reason and request details
+COVERAGE_BYTES = 384  # intent or partition with its coverage and work ids
+
+
+def _ledger_bytes(result: "StoredResult") -> int:
+    """Estimate the ledger still accessible after closing a result.
+
+    Work history and the report of current failures hold separate records.
+    A retry keeps the history even after a successful repeat.
+    """
+    coverage = result.coverage
+    attempts = 0
+    failures = len(result.failures)
+    for record in coverage.work:
+        attempts += len(record.attempts)
+        if record.failure is not None:
+            failures += 1
+    return ((len(coverage.intents) + len(coverage.partitions)) * COVERAGE_BYTES
+            + len(coverage.work) * WORK_BYTES + attempts * ATTEMPT_BYTES + failures * FAILURE_BYTES)
+
+
 def held_bytes(*items: Any) -> int:
-    """What ``items`` hold, in bytes: the one count of retained storage.
+    """Estimated bytes held by ``items``, including any boundary row indexes
+    and each result's ledger (:func:`_ledger_bytes`).
 
     Every segment once, however many pieces use it (:attr:`Segment.nbytes`:
     its blocks or its encoded columns, whatever their form), every piece
@@ -1272,11 +1306,18 @@ def held_bytes(*items: Any) -> int:
     item is a :class:`Segment`, :class:`Piece`, :class:`StagedRows` (its
     segments, and the piece each will be), :class:`SegmentBuilder`,
     :class:`StoredFragment`, a boundary feature, :class:`StoredSet`,
-    :class:`StoredResult` (nothing once its storage is released), or a
-    mapping or iterable of them. A result builds no other index or copy of
-    its rows that it keeps: the rows of a boundary
-    (:meth:`StoredGeometry.rows`) and the identifiers of a set are read for
-    the call and let go."""
+    :class:`StoredResult` (only its ledger once its storage is released), or
+    a mapping or iterable of them."""
+    return _count_bytes(items, full=True)
+
+
+def retained_of(pieces: Any) -> int:
+    """Storage charged to ``retained_bytes``, excluding the ledger and any
+    boundary row indexes built by a reader."""
+    return _count_bytes((pieces,), full=False)
+
+
+def _count_bytes(items: Sequence, *, full: bool) -> int:
     segments: set = set()
     seen: set = set()
     total = 0
@@ -1312,7 +1353,11 @@ def held_bytes(*items: Any) -> int:
             geometry = item.geometry
             if geometry is not None and geometry._features is not None:
                 stack.extend(geometry._features.values())
+                if full:
+                    total += geometry._index_bytes()
         elif isinstance(item, StoredResult):
+            if full:
+                total += _ledger_bytes(item)
             if not item._released:
                 stack.extend(item.sets)
         elif isinstance(item, Mapping):
@@ -1324,11 +1369,6 @@ def held_bytes(*items: Any) -> int:
         else:
             stack.extend(item)
     return total
-
-
-def retained_of(pieces: Any) -> int:
-    """The memory ``pieces`` hold (:func:`held_bytes`)."""
-    return held_bytes(pieces)
 
 
 def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list:
@@ -1550,13 +1590,16 @@ class StoredFragment:
 
 
 class StoredGeometry:
-    """The boundaries of one result set: features held as GeoJSON text, keyed
-    by the identifier of the rows they belong to."""
+    """The boundaries of one result set, keyed by row identifier. The first
+    call to :meth:`rows` indexes all identifiers, including those for which
+    no feature arrived. The index lives as long as the set's storage."""
 
     crs = "EPSG:4326"
 
     def __init__(self, features: dict, rows_set: "StoredSet") -> None:
         self._set = rows_set
+        self._row_index: Optional[tuple] = None
+        self._index_lock = threading.Lock()
         used = {}
         matched = 0
         for ids in rows_set._geoid_blocks():
@@ -1589,21 +1632,40 @@ class StoredGeometry:
         return iter(tuple(self._held().values()))
 
     def _release(self) -> None:
-        """Let go of the features (their result was closed and released);
-        the counts and bounds stay, reading a feature raises."""
+        """Drop the features and index once the last read and lease end.
+        Counts and bounds remain available."""
         self._features = None
+        self._row_index = None
+
+    def _build_index(self) -> tuple:
+        """Group row positions by identifier in set order. Estimate 128 bytes
+        for the mapping and its size record, 80 per entry for the dictionary
+        slot and tuple header in addition to its key, and 40 per position for
+        an integer and its tuple slot."""
+        groups: dict = {}
+        identifiers = itertools.chain.from_iterable(self._set._geoid_blocks())
+        for row, key in enumerate(identifiers):
+            groups.setdefault(key, []).append(row)
+        size = 128 + 40 * self._set.n_rows
+        for key, positions in groups.items():
+            groups[key] = tuple(positions)
+            size += 80 + _value_bytes(key)
+        return groups, size
+
+    def _index_bytes(self) -> int:
+        """The extra storage held after a caller asks for row positions."""
+        index = self._row_index
+        return 0 if index is None else index[1]
 
     def rows(self, geoid: str) -> tuple:
-        """The rows whose identifier is ``geoid``, in order: read from the
-        set's identifiers a bounded number at a time for each call, and not
-        kept (a result holds no index it did not hold when published)."""
-        self._held()
-        out = []
-        row = 0
-        for ids in self._set._geoid_blocks():
-            out.extend(row + i for i, g in enumerate(ids) if g == geoid)
-            row += len(ids)
-        return tuple(out)
+        """The rows whose identifier is ``geoid``, in set order."""
+        with self._set._read():
+            self._held()
+            with self._index_lock:
+                if self._row_index is None:
+                    self._row_index = self._build_index()
+                positions = self._row_index[0]
+            return positions.get(geoid, ())
 
     def __repr__(self) -> str:
         return f"GeometrySet(features={self.n_features}, matched={self.matched_rows}, unmatched={self.unmatched_rows})"
@@ -2298,10 +2360,10 @@ class StoredResult(Leasable):
 
     def _charged(self, account: Any) -> int:
         """Make ``account`` (the run's) hold exactly what this result
-        holds (:func:`held_bytes`) as ``retained_bytes``, from what it
+        retains (:func:`retained_of`) as ``retained_bytes``, from what it
         held before, and give it back when the result's storage is
         released. The bytes held."""
-        held = held_bytes(self)
+        held = retained_of(self)
         used = account.used("retained_bytes")
         if held > used:
             account.preload({"retained_bytes": held - used})
@@ -2419,16 +2481,23 @@ class StoredResult(Leasable):
 
     @property
     def retained_bytes(self) -> int:
-        """The bytes of memory the result holds now (:func:`held_bytes`:
-        its rows in their segments, the index of its pieces, its fragments
-        and its boundary features): also while a closed result is kept by a
-        lease, and 0 once the storage is released. Never raises."""
+        """Storage subject to the run's limit, including shared rows and
+        storage a lease keeps alive, zero once released."""
+        return self._measure(retained_of)
+
+    @property
+    def held_bytes(self) -> int:
+        """Estimated bytes including the ledger and any boundary row index.
+        The ledger remains accessible after the storage is released."""
+        return self._measure(held_bytes)
+
+    def _measure(self, count: Any) -> int:
+        """Keep storage alive for a count even when already closed. After
+        release only the immutable ledger can contribute to the count."""
         with self._lock:
-            if self._released:
-                return 0
             self._readers += 1
         try:
-            return held_bytes(self)
+            return count(self)
         finally:
             self._end_use("_readers")
 

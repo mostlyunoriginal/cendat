@@ -1,10 +1,9 @@
 """What a result holds is counted truthfully, and the store can always afford
 what it has accepted.
 
-* One count (:func:`cendat.engine.store.held_bytes`) of what a builder,
-  staged rows, a segment, a published result and a loaded result hold; the
-  run's account and that count agree after each commit, after sealing, at
-  publication and after the result is closed.
+* The account agrees with the storage each builder, staged batch, segment
+  and result retains. The full memory estimate also counts the ledger and
+  the boundary index.
 * Rows are reserved in the plain form they can always keep: committing and
   publishing them never needs more, and sealing never makes a segment
   larger.
@@ -115,8 +114,8 @@ def _geometry_case():
 # --------------------------------------------------------------------------
 
 
-def _expected_held(result):
-    """What :func:`held_bytes` must count for a result, part by part."""
+def _expected_retained(result):
+    """What :func:`retained_of` must count for a result, part by part."""
     segments = {}
     pieces = 0
     total = 0
@@ -137,10 +136,11 @@ def test_held_bytes_counts_every_part_of_a_result_published_or_loaded(make, tmp_
     engine = make(with_fragments, with_boundaries)
     for case in (with_fragments, with_boundaries):
         result = engine.start(case.query).result(timeout=WAIT)
-        assert result.retained_bytes == S.held_bytes(result) == _expected_held(result) > 0
+        assert result.retained_bytes == S.retained_of(result) == _expected_retained(result) > 0
+        assert result.held_bytes == S.held_bytes(result) > result.retained_bytes
         parts = (result[0].fragments, result[0].geometry)
         assert any(parts), case.name
-        # what a reader asks of a result builds nothing the result keeps
+        # A reader building an index does not change the storage charge.
         before = result.retained_bytes
         if result[0].geometry is not None:
             for row in range(result[0].n_rows):
@@ -153,7 +153,8 @@ def test_held_bytes_counts_every_part_of_a_result_published_or_loaded(make, tmp_
         assert result.retained_bytes == 0
         loaded = load_result(folder)
         try:
-            assert loaded.retained_bytes == S.held_bytes(loaded) == _expected_held(loaded) > 0
+            assert loaded.retained_bytes == S.retained_of(loaded) == _expected_retained(loaded) > 0
+            assert loaded.held_bytes == S.held_bytes(loaded) > loaded.retained_bytes
         finally:
             loaded.close()
         assert loaded.retained_bytes == 0
@@ -223,11 +224,11 @@ def test_the_account_and_the_count_agree_after_each_commit_seal_publication_and_
     account = _run_account(accounts)
     assert seen and all(used == held for _when, used, held in seen), seen
     assert {"_store", "_build"} <= {when for when, _, _ in seen}
-    # at publication: the account holds what the result holds
-    assert account.used("retained_bytes") == result.retained_bytes == S.held_bytes(result) > 0
+    # The account holds only the result's storage charge.
+    assert account.used("retained_bytes") == result.retained_bytes == S.retained_of(result) > 0
     assert all(a.outstanding() == {} for a in accounts)
     result.close()
-    # after close: nothing held, nothing counted
+    # Closing releases that charge. The ledger is still readable.
     assert result.retained_bytes == 0 and account.used("retained_bytes") == 0
     if which == "retry":
         assert parent.retained_bytes > 0
@@ -382,7 +383,7 @@ def test_the_three_county_query_is_never_published_over_its_limit_on_retained_by
     run = make(case).start(case.query, settings=RunSettings(retries=0, budgets=budgets))
     result = run.result(timeout=WAIT)
     try:
-        assert result.retained_bytes == S.held_bytes(result)
+        assert result.retained_bytes == S.retained_of(result)
         if limit is not None:
             assert result.retained_bytes <= limit
         if result.complete:
@@ -427,7 +428,7 @@ def test_a_failed_join_keeps_no_fragment_past_the_limit_and_counts_what_it_keeps
     healthy.close()
     result = engine.start(case.query, settings=RunSettings(retries=0, budgets=Budgets(retained_bytes=limit))).result(timeout=WAIT)
     try:
-        assert result.retained_bytes <= limit and result.retained_bytes == S.held_bytes(result)
+        assert result.retained_bytes <= limit and result.retained_bytes == S.retained_of(result)
         assert _run_account(accounts).used("retained_bytes") == result.retained_bytes
         if limit == 1:
             assert result.retained_bytes == 0 and result[0].fragments == () and result[0].n_rows == 0
@@ -436,7 +437,7 @@ def test_a_failed_join_keeps_no_fragment_past_the_limit_and_counts_what_it_keeps
         result.close()
     roomy = engine.start(case.query, settings=RunSettings(retries=0)).result(timeout=WAIT)
     try:
-        assert roomy[0].fragments and roomy.retained_bytes == _expected_held(roomy)
+        assert roomy[0].fragments and roomy.retained_bytes == _expected_retained(roomy)
         assert roomy.retained_bytes > S.held_bytes([p for s in roomy.sets for p in s.pieces])  # the fragments count
     finally:
         roomy.close()
@@ -592,7 +593,7 @@ def test_the_join_keeps_todays_rule_and_order_whatever_the_order_of_its_chunks()
         assert X._join_rows(replies, target) == expected
         chunks = [(wid, X._Rows(header, rows)) for wid, header, rows in replies]
         out = []
-        # a window of one row: every chunk out of order is read again for each row
+        # Deliver one joined row at a time even when the inputs are reordered.
         problem = X._join_tables(chunks, target, out.extend, window_bytes=1)
         assert (problem if problem is not None else (X._joined_header(chunks), out)) == expected
 
@@ -660,7 +661,7 @@ def test_a_retry_is_charged_what_it_carries_from_the_first_moment_and_not_its_pa
         # charged before the retry resolves or plans anything
         assert carried == used == S.held_bytes(pieces) > 0 and state < RunState.RESOLVING
         assert carried < parent.retained_bytes  # the parent's fragment is not carried, nor charged
-        assert child.retained_bytes == S.held_bytes(child)
+        assert child.retained_bytes == S.retained_of(child)
         child.close()
     finally:
         parent.close()
@@ -722,7 +723,7 @@ def world():
 
 def _check(result, account, accounts, limit, expected):
     assert all(a.outstanding() == {} for a in accounts), [a.outstanding() for a in accounts]
-    assert result.retained_bytes == S.held_bytes(result) == account.used("retained_bytes")
+    assert result.retained_bytes == S.retained_of(result) == account.used("retained_bytes")
     if limit is not None:
         assert result.retained_bytes <= limit
     A.check_result(result, expected)
@@ -784,22 +785,22 @@ def test_random_limits_and_failures_never_publish_over_the_limit_or_miscount(wor
 def test_what_a_result_holds_is_a_function_of_its_data_alone():
     """The same bytes on every supported Python and platform: a value of a
     dictionary costs its place (8 bytes) and a fixed 56 bytes for the text
-    object, plus its UTF-8; a feature a fixed 384 bytes plus the UTF-8 of
-    its identifier and its GeoJSON. Numbers written out by hand."""
+    object, plus one byte per character here. A feature costs a fixed 384
+    bytes plus its identifier and GeoJSON. Numbers written out by hand."""
     from array import array
 
     from cendat.contracts import Feature
 
     column = S.DictColumn(("ab", None, "é"), array("B", [0, 1, 2, 0]))
-    # codes 4 + "ab" (64 + 2) + null 8 + "é" (64 + 2)
-    assert column.nbytes == 4 + 66 + 8 + 66 == 144
+    # codes 4 + "ab" (64 + 2) + null 8 + "é" (64 + 1)
+    assert column.nbytes == 4 + 66 + 8 + 65 == 143
     feature = Feature(geoid="0500000US10001", geojson='{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}',
                       bounds=(0.0, 0.0, 1.0, 1.0))
     assert S.feature_bytes(feature) == 384 + 14 + 60 == 458
     segment = S.Segment((column, S.IntColumn(array("i", [1, 2, 3, 4]), S.INT32_NULL)), 4)
     # a segment: 256, and 384 a column, beside its buffers
-    assert segment.nbytes == 256 + 2 * 384 + 144 + 16 == 1184
-    assert S.held_bytes(S.Piece(segment, 0, 4, "p000001", "w000001")) == 1184 + 256
+    assert segment.nbytes == 256 + 2 * 384 + 143 + 16 == 1183
+    assert S.held_bytes(S.Piece(segment, 0, 4, "p000001", "w000001")) == 1183 + 256
 
 
 def test_chunks_not_kept_for_want_of_room_are_named_in_one_notice_a_leaf(make):
@@ -853,7 +854,7 @@ def test_the_joins_index_takes_tens_of_bytes_a_row(shuffled):
     finally:
         tracemalloc.stop()
     assert problem is None and sum(count) == n
-    # the index, a batch of joined rows, and (out of order) a window of references to rows already held
+    # The packed index, one batch of joined rows and references to rows already held.
     assert peak < 48 * n + 1024 * 1024, (peak / n, peak)
     assert X.JOIN_ROW_BYTES + 3 * X.JOIN_CHUNK_ROW_BYTES < 64
 

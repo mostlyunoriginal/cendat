@@ -2,16 +2,18 @@
 
 What a run adds (the split of a batch whose reply left codes out, with a
 confirmation for each; the division of a leaf whose request is too long) is
-planned completely and reserved in one step: partitions, work, and the
-allowance of the planned item it descends from. If any does not fit,
+counted before construction. Its partitions, work, first sends and share
+of the planned item's allowance are reserved together. If any does not fit,
 nothing is created and the item ends ``limit_exceeded`` naming the limit.
 A leaf whose request is too long is divided whole: each half is asked for
 again with every column the leaf owes, so the result equals the healthy one
 cell for cell, whichever chunk of columns met the refusal."""
 
+from contextlib import closing
+
 import pytest
 
-from cendat.contracts import Budgets, Clause, Options, Query, RunSettings
+from cendat.contracts import Budgets, Clause, Options, Partition, PlanPolicy, Query, RunSettings, Work
 from cendat.engine import execute as execute_module
 from cendat.testing import ReferenceHarness
 from cendat.testing.harness import Fault
@@ -71,6 +73,118 @@ def healthy(h, query):
 def single_query():
     return Query(targets=(_target(ACS5_2023, COUNTY),), scope=(Clause(where={"state": "10", "county": ["001", "003", "999"]}),),
                  options=Options(names=True, geoids=True))
+
+
+# --------------------------------------------------------------------------
+# First sends of a replacement
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("short", [False, True], ids=["exact", "one-short"])
+@pytest.mark.parametrize(
+    "shape, sends, rows",
+    [("confirm", 3, 2), ("wildcard", 2, 3), ("chunked-confirm", 4, 4), ("divide-first", 5, 4), ("divide-second", 6, 4)],
+)
+def test_a_split_needs_every_first_send_but_none_for_a_join(h, accounts, shape, sends, rows, short):
+    if shape in ("confirm", "wildcard"):
+        plan = h.engine.plan(single_query() if shape == "confirm" else h.query("asserted"))
+        h.inject(Fault("data", "withhold", withhold=("003",), times=1))
+    elif shape == "chunked-confirm":
+        plan = h.engine.plan(wide_query(COUNTIES + ["999"]))
+    else:
+        plan = h.engine.plan(wide_query())
+        measure = SERIES[0] if shape == "divide-first" else SERIES[55]
+        h.inject(Fault("data", "too_long", columns=(measure,), times=1))
+    accounts.clear()
+    settings = RunSettings(retries=0, budgets=Budgets(attempts=sends - int(short)))
+    run = h.engine.start(plan, settings=settings)
+    with closing(run.result(timeout=WAIT)) as result:
+        (account,) = accounts
+        sent = [s for s in h.sends() if s.run == run.id]
+        assert account.used("attempts") == account.used("planned_sends") == len(sent)
+        assert account.outstanding() == {}
+        if short:
+            assert not result.complete and result[0].n_rows == 0
+            assert len(result.coverage.partitions) == len(plan.partitions)
+            assert [r.work.id for r in result.coverage.work] == [w.id for w in plan.work]
+            (limited,) = [r for r in result.coverage.work if r.state == "limit_exceeded"]
+            assert limited.failure.limit == "attempts" and limited.children == ()
+            assert [n.path for n in result.notices if n.code == "plan.too_large"] == [("budgets", "attempts")]
+        else:
+            assert result.complete and result[0].n_rows == rows and len(sent) == sends
+
+
+def test_a_resend_cannot_take_the_first_send_of_another_confirmation(h, accounts):
+    plan = h.engine.plan(single_query())
+    h.inject(Fault("data", "withhold", withhold=("003",), times=1))
+    h.inject(Fault("data", "fail", codes=("003",), times=1))
+    run = h.engine.start(plan, settings=RunSettings(retries=1, budgets=Budgets(attempts=3)))
+    with closing(run.result(timeout=WAIT)) as result:
+        sent = [s.codes for s in h.sends() if s.run == run.id]
+        assert sent[1:] == [("003",), ("999",)]
+        confirmations = [r for r in result.coverage.work if r.work.kind == "confirm"]
+        assert [r.state for r in confirmations] == ["limit_exceeded", "empty"]
+        assert confirmations[0].failure.limit == "attempts"
+        assert all(a.outstanding() == {} for a in accounts)
+
+
+def test_cancelling_a_confirmation_releases_its_siblings_unused_send(h, accounts):
+    plan = h.engine.plan(single_query())
+    h.inject(Fault("data", "withhold", withhold=("003",), times=1))
+    gate = h.barrier("submitted", "data", codes=("003",))
+    accounts.clear()
+    run = h.engine.start(plan, settings=RunSettings(max_workers=1))
+    try:
+        assert gate.wait_entered(WAIT)
+        (account,) = accounts
+        committed = account.used("attempts") + account.reserved("attempts")
+    finally:
+        run.cancel()
+        gate.lift()
+    run.result(timeout=WAIT).close()
+    assert committed == 3  # the batch, the blocked send and its sibling
+    assert account.used("attempts") == 2
+    assert account.outstanding() == {}
+
+
+def test_a_nested_division_reuses_the_first_send_of_a_retired_chunk(h, accounts):
+    plan = h.engine.plan(wide_query())
+    h.inject(Fault("data", "too_long", columns=(SERIES[0],), times=2))
+    # Two refusals, then three surviving leaves of two chunks each.
+    run = h.engine.start(plan, settings=RunSettings(budgets=Budgets(attempts=8)))
+    with closing(run.result(timeout=WAIT)) as result:
+        assert result.complete and result[0].n_rows == 4
+        assert len([s for s in h.sends() if s.run == run.id]) == 8
+        assert all(a.outstanding() == {} for a in accounts)
+
+
+@pytest.mark.parametrize("divide", [False, True], ids=["missing-codes", "too-long"])
+def test_a_thousand_codes_with_no_room_for_work_build_no_replacements(h, accounts, monkeypatch, divide):
+    query = wide_query([f"{i:03d}" for i in range(1000)])
+    plan = h.engine.plan(query, settings=RunSettings(plan=PlanPolicy(url_budget=7000)))
+    assert len(plan.partitions) == 1 and len(plan.work) == 3
+    if divide:
+        h.inject(Fault("data", "too_long", times=1))
+    built = {"partitions": 0, "work": 0}
+
+    def watch(cls, parent, name):
+        original = cls.__post_init__
+
+        def count(obj):
+            if getattr(obj, parent) is not None:
+                built[name] += 1
+            original(obj)
+
+        monkeypatch.setattr(cls, "__post_init__", count)
+
+    watch(Partition, "split_from", "partitions")
+    watch(Work, "parent", "work")
+    run = h.engine.start(plan, settings=RunSettings(budgets=Budgets(work=len(plan.work))))
+    with closing(run.result(timeout=WAIT)) as result:
+        (limited,) = [r for r in result.coverage.work if r.state == "limit_exceeded"]
+        assert limited.failure.limit == "work"
+        assert built == {"partitions": 0, "work": 0}
+        assert all(a.outstanding() == {} for a in accounts)
 
 
 # --------------------------------------------------------------------------

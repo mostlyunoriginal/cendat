@@ -68,7 +68,7 @@ def test_result_includes_the_exports():
     assert exports == {"to_records", "to_csv", "to_polars", "to_pandas", "to_geopandas", "tabulate"}
     assert exports <= declared(Result)
     assert ResultExports in Result.__mro__
-    assert {"policy", "closed", "retained_bytes"} <= declared(Result)
+    assert {"policy", "closed", "retained_bytes", "held_bytes"} <= declared(Result)
 
 
 def test_view_includes_the_view_exports():
@@ -101,6 +101,7 @@ def test_the_stored_result_conforms_by_signature_and_at_run_time(stored):
     assert isinstance(stored.policy, PlanPolicy) and stored.policy.version == stored.policy_version
     assert stored.closed is False
     assert isinstance(stored.retained_bytes, int) and stored.retained_bytes > 0
+    assert isinstance(stored.held_bytes, int) and stored.held_bytes > stored.retained_bytes
 
 
 def test_the_stored_view_conforms_by_signature_and_at_run_time(stored):
@@ -132,8 +133,10 @@ def _released():
 def test_a_closed_result_still_says_what_memory_it_holds():
     r, lease = _closed_kept_by_a_lease()
     assert r.closed and r.retained_bytes > 0  # a lease keeps the rows in memory
+    ledger = r.held_bytes - r.retained_bytes
     lease.release()
     assert r.retained_bytes == 0  # released
+    assert r.held_bytes == ledger > 0
     assert _released().retained_bytes == 0
 
 
@@ -165,7 +168,7 @@ def test_no_declared_value_of_a_closed_result_raises(how):
     else:
         r, lease = _closed_kept_by_a_lease()
     values = _declared_values(Result)
-    assert {"complete", "column_names", "policy", "closed", "retained_bytes", "sets", "coverage"} <= values
+    assert {"complete", "column_names", "policy", "closed", "retained_bytes", "held_bytes", "sets", "coverage"} <= values
     raised = {}
     for name in sorted(values):
         try:
@@ -189,7 +192,7 @@ def _rebuilt(obj, names, extra=None):
 SEQUENCE = dict(__len__=lambda self: 1, __iter__=lambda self: iter(()), __getitem__=lambda self, i: None)
 
 
-@pytest.mark.parametrize("missing", ["to_csv", "to_records", "tabulate", "policy", "closed", "retained_bytes", "view"])
+@pytest.mark.parametrize("missing", ["to_csv", "to_records", "tabulate", "policy", "closed", "retained_bytes", "held_bytes", "view"])
 def test_the_runtime_check_asks_for_each_member(stored, missing):
     names = declared(Result)
     assert isinstance(_rebuilt(stored, names, SEQUENCE), Result)
@@ -204,7 +207,7 @@ def test_the_runtime_check_of_a_view_asks_for_each_member(stored, missing):
     assert not isinstance(_rebuilt(view, names - {missing}), TableView)
 
 
-@pytest.mark.parametrize("name", ["policy", "closed", "retained_bytes"])
+@pytest.mark.parametrize("name", ["policy", "closed", "retained_bytes", "held_bytes"])
 def test_the_properties_are_declared_read_only(name):
     prop = inspect.getattr_static(Result, name)
     assert isinstance(prop, property) and prop.fset is None
@@ -221,12 +224,13 @@ def use(r: Result) -> None:
     table: Tabulation = r.tabulate("A", strat_by="B")
     policy: PlanPolicy = r.policy
     closed: bool = r.closed
-    held: int = r.retained_bytes
+    held: int = r.held_bytes
+    retained: int = r.retained_bytes
     view: TableView = r.view([0])
     written: ExportInfo = view.to_csv("v.csv", context=False, allow_incomplete=True)
     view_rows: Iterator[dict] = view.to_records(typed=False)
     states: tuple = view.set_states
-    print(info, rows, table, policy, closed, held, written, view_rows, states, view.set_indices, view.unlearned_sets,
+    print(info, rows, table, policy, closed, held, retained, written, view_rows, states, view.set_indices, view.unlearned_sets,
           r.to_polars(), r.to_pandas(), r.to_geopandas())
 '''
 
@@ -237,6 +241,7 @@ from cendat.engine import Result
 def change(r: Result) -> None:
     r.policy = r.policy
     r.retained_bytes = 0
+    r.held_bytes = 0
 '''
 
 
@@ -261,6 +266,7 @@ def test_a_type_checker_accepts_the_interfaces_on_values_typed_by_them(tmp_path)
     code, out = mypy(tmp_path, ASSIGN)
     assert code == 1 and 'Property "policy" defined in "Result" is read-only' in out, out
     assert 'Property "retained_bytes" defined in "Result" is read-only' in out, out
+    assert 'Property "held_bytes" defined in "Result" is read-only' in out, out
 
 
 #: Each concrete class assigned to the interface it implements. A protocol

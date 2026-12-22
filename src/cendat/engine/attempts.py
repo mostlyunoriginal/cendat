@@ -122,9 +122,10 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
     ``1 + retries``). Returns an :class:`Outcome`; never sleeps.
 
     In order: a data request whose URL with the key in use passes
-    ``url_budget`` is ``toolong``, nothing sent; the attempt is counted
-    against the run's account (``attempts``, and during execution the
-    plan's ``planned_sends``) before it takes a place, and is ``limit``
+    ``url_budget`` is ``toolong``, nothing sent; the attempt takes its
+    expansion's reserved first send or reserves one from the run's
+    account (``attempts``, and during execution the plan's
+    ``planned_sends``) before it takes a place, and is ``limit``
     when it does not fit; it then takes a place under the engine's limit on
     sends in flight, and the transport carries the send. Every reply body
     that arrives is counted once (``ctx.received_bytes``), whatever its kind
@@ -151,7 +152,7 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
     budget = 1 + ctx.settings.retries
     last = n >= budget
     attempt_no = len(ws.attempts) + 1 if ws is not None else n
-    counted = ctx.account.reserve(ctx.send_quantities())
+    counted = ctx.account.reserve_send(ws.work.id if ws is not None else None, ctx.send_quantities())
     if not counted:
         return Outcome("limit", counted, ctx.clock.monotonic())
     with counted:

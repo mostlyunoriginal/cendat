@@ -98,19 +98,20 @@ class Budgets:
       let go, a chunk's until its join is settled), and the workspace of
       sealing stored rows and of joining chunks, each reserved before it is
       used;
-    * ``retained_bytes``: everything the run's result holds, or holds
-      provisionally: its rows in their stored form with the index that
-      places them, rows written and not yet committed, fragments kept for
-      inspection, boundary features, and what a retry carries from its
-      parent (in full). Rows are reserved in the form they keep before they
-      are written, so a result never holds more than this: what does not
-      fit ends ``limit_exceeded`` before it becomes part of the result.
+    * ``retained_bytes`` counts stored rows and their piece index, rows
+      awaiting commitment, fragments kept for inspection, boundary features
+      and what a retry carries from its parent in full. Rows are reserved
+      before writing. The work and attempts limits bound the ledger
+      separately. The ledger and any boundary row index built on demand
+      count towards ``Result.held_bytes`` but are outside this storage limit.
 
     A plan whose planned work, partitions or first sends do not fit is
     refused before any of it is sent (``plan.too_large``, the issue's
-    ``path`` naming the limit), and so is a retry whose limit on retained
-    bytes is below what it carries. Work a limit stops at run time ends
-    ``limit_exceeded``; its failure's reason names the limit, and the result
+    ``path`` naming the limit). A retry also checks its carried rows across
+    all sets, features per set and retained bytes before admission. If any
+    exceed the new limits, ``PlanLimitError`` gives the minimum for each.
+    Work stopped by a limit at run time ends ``limit_exceeded``.
+    The failure's reason names the limit, and the result
     carries one ``plan.too_large`` notice for each limit that stopped
     something, its ``path`` ``("budgets", name)`` and its ``value`` the
     name. The byte defaults hold a reply of 64 MiB, 256 MiB in flight and

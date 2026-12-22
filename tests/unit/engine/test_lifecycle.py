@@ -392,7 +392,8 @@ def test_a_closed_result_or_one_without_a_lease_is_refused_for_retry(make):
     members = ("run_id", "parent_run_id", "query", "plan_digest", "catalog_generation", "started_at", "finished_at",
                "sets", "coverage", "policy_version", "capability_version", "complete", "data_complete", "failures",
                "notices", "column_names", "raise_for_incomplete", "retry_eligibility", "view", "save", "estimate_archive_bytes",
-               "close", "policy", "closed", "retained_bytes", "to_records", "to_csv", "to_polars", "to_pandas", "to_geopandas", "tabulate")
+               "close", "policy", "closed", "retained_bytes", "held_bytes", "to_records", "to_csv", "to_polars", "to_pandas",
+               "to_geopandas", "tabulate")
     for name in members:
         setattr(Imitation, name, property(lambda self, n=name: getattr(parent, n)))
 
