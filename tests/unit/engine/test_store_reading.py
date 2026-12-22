@@ -135,3 +135,36 @@ def test_readers_tell_an_absent_column_from_a_null_and_an_unlearned_schema_from_
     assert v.present("POP", 0, 3) == (True, True, True) and v.present(0) == (True, True, True)
     assert [c is None for _, c in v.column_sources("RATE")] == [False, True, True, False]
     assert v.present(rate, 5) == ()
+
+
+def test_stacked_page_guards_its_result_once_even_if_closed_after_admission(monkeypatch):
+    from contextlib import contextmanager
+
+    from cendat.contracts import RunStateError
+
+    with result_of([make_set(), make_set()]) as result:
+        view = result.view()
+        read = result._reading
+
+        @contextmanager
+        def close_after_admission():
+            with read():
+                result.close()
+                yield
+
+        monkeypatch.setattr(result, "_reading", close_after_admission)
+        assert len(view.page(0, 14)) == 14
+        assert result.retained_bytes == 0
+        with pytest.raises(RunStateError):
+            view.page(0, 1)
+
+
+def test_direct_partition_lookup_cannot_rebuild_an_index_after_close():
+    from cendat.contracts import RunStateError
+
+    with result_of([make_set()]) as result:
+        assert result.segments_of("p000001")
+    assert result._segment_index is None
+    with pytest.raises(RunStateError):
+        result.segments_of("p000001")
+    assert result._segment_index is None

@@ -986,8 +986,8 @@ class Result(ResultExports, Protocol):
     @property
     def held_bytes(self) -> int:
         """Estimated memory in bytes, including :attr:`retained_bytes`, the
-        ledger and any index built for boundary row lookups. The ledger
-        remains accessible and counted after storage is released."""
+        ledger, notices and any indexes built for boundary or partition
+        lookups. Notices and history remain counted after storage is released."""
         ...
 
     def raise_for_incomplete(self, *, geometry: bool = True) -> "Result": ...

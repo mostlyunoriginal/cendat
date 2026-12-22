@@ -131,3 +131,11 @@ def test_wrong_level_in_final_batch_rejects_entire_fragment(failed_sibling):
         _check_good_state(result, case)
         assert result[0].fragments == ()
         assert any(f.kind == "level_mismatch" for f in result.failures)
+
+
+def test_reordered_header_with_an_agreeing_repeat_preserves_both_leaves(failed_sibling):
+    engine, case, expected = failed_sibling
+    header = expected[::-1] + (expected[2],)
+    case.on("data", Rows(header, _rows(case, "44", header)), where={"state": "44"}, chunk=1)
+    with engine.start(case.query, settings=RunSettings(retries=0)).result(timeout=60) as result:
+        _check_partial(result, case, expected)

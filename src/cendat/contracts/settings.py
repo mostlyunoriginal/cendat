@@ -81,9 +81,11 @@ class Budgets:
       (joins included) and whatever expansion adds at run time (a batch
       split for codes it left out, with a confirmation for each; a request
       divided because it was too long). Not lookups, and not sends;
-    * ``attempts``: every send the run actually makes, of every kind:
-      metadata, lookups, data, confirmations, boundary pages, and each
-      resend;
+    * ``attempts`` counts each dispatch to the transport once, including
+      metadata, lookups, data, confirmations, boundary pages and resends.
+      The dispatch claim counts even if the sender's start is interrupted
+      and the transport may have been entered. Cancellation or expiry
+      before the claim costs no send.
     * ``rows``: data rows held for publication across every set of the run,
       the rows a retry carries from its parent included;
     * ``features``: for each set, the distinct boundary identifiers held
@@ -102,8 +104,9 @@ class Budgets:
       awaiting commitment, fragments kept for inspection, boundary features
       and what a retry carries from its parent in full. Rows are reserved
       before writing. The work and attempts limits bound the ledger
-      separately. The ledger and any boundary row index built on demand
-      count towards ``Result.held_bytes`` but are outside this storage limit.
+      separately. The ledger, notices and the boundary and partition indexes
+      built on demand count towards ``Result.held_bytes`` but are outside
+      this storage limit.
 
     A plan whose planned work, partitions or first sends do not fit is
     refused before any of it is sent (``plan.too_large``, the issue's

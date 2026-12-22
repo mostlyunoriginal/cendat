@@ -102,3 +102,45 @@ def test_failed_plain_seal_restores_the_offsets_even_with_a_live_view(monkeypatc
     assert len(first.segment.columns[0]) == 1
     second = builder.append([("c",)], [0], partition="p3", work="w3")
     assert second.segment.cells(0) == ["a", "c"]
+
+
+def test_failed_third_reply_restores_both_open_blocks_and_the_archive(key, monkeypatch, tmp_path):
+    case = county_case({"10": ["001", "003"], "11": ["001", "003"], "44": ["001", "003"]})
+    monkeypatch.setattr(S, "SEGMENT_ROWS", 6)
+    _fail_first_encoding(monkeypatch)
+    folder = tmp_path / "two-replies"
+
+    def check(result):
+        assert not result.complete and len(result.failures) == 1
+        assert "injected while sealing" in result.failures[0].reason
+        table = result[0]
+        assert table.n_rows == 4
+        assert table.column("state") == ("10", "10", "11", "11")
+        assert table.column("county") == ("001", "003", "001", "003")
+        assert sum(p.n_rows for p in table.pieces) == 4
+        assert {p.segment.n_rows for p in table.pieces} == {4}
+
+    with ReferenceEngine(Scenario(case), key) as engine:
+        with engine.start(case.query).result(timeout=60) as result:
+            check(result)
+            result.save(folder)
+    with load_result(folder) as loaded:
+        check(loaded)
+
+
+def test_rollback_restores_offsets_and_counters_of_a_multiblock_segment(monkeypatch):
+    monkeypatch.setattr(S, "SEGMENT_ROWS", 6)
+    builder = S.SegmentBuilder(1)
+    first = builder.append([("a",), ("b",)], [0], partition="p1", work="w1")
+    second = builder.append([("c",), ("d",)], [0], partition="p2", work="w2")
+    segment = first.segment
+    assert segment is second.segment and len(segment.blocks) == 2
+    before = builder.nbytes, segment.nbytes, builder.pieces
+    _fail_first_encoding(monkeypatch)
+    with pytest.raises(MemoryError, match="injected while sealing"):
+        builder.append([("x",), ("y",)], [0], partition="p3", work="w3")
+    assert (builder.nbytes, segment.nbytes, builder.pieces) == before
+    assert list(segment.starts) == [0, 2, 4] and len(segment.blocks) == 2
+    assert segment.cells(0) == ["a", "b", "c", "d"]
+    assert builder.append([("e",), ("f",)], [0], partition="p4", work="w4").segment is segment
+    assert segment.cells(0) == ["a", "b", "c", "d", "e", "f"]

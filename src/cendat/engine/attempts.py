@@ -83,10 +83,11 @@ class _Call:
     its deadline; nothing but the entry into the transport follows the
     claim."""
 
-    __slots__ = ("transport", "request", "context", "observer", "what")
+    __slots__ = ("transport", "request", "context", "observer", "what", "send_reservation")
 
-    def __init__(self, transport: Any, request: Any, context: Any, observe: Any, what: tuple) -> None:
+    def __init__(self, transport: Any, request: Any, context: Any, observe: Any, what: tuple, reservation: Any) -> None:
         self.transport, self.request, self.context, self.observer, self.what = transport, request, context, observe, what
+        self.send_reservation = reservation
 
     def observe(self) -> None:
         if self.observer is not None:
@@ -199,7 +200,9 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
                 trace=SendTrace(run=ctx.run_id, work=None if ws is None else ws.work.id, attempt=attempt_no,
                                 kind="metadata" if ws is None else ws.work.kind),
             )
-            call = _Call(ctx.engine._transport, request, context, ctx.observe, (kind, target, path, codes, chunk))
+            # Dispatch commits this reservation under the attempt lock.
+            # On any earlier exit the surrounding context gives it back.
+            call = _Call(ctx.engine._transport, request, context, ctx.observe, (kind, target, path, codes, chunk), counted)
         except BaseException:
             activity.end()  # never sent
             raise
@@ -214,8 +217,6 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
             # thread took it, and it may be on the wire, lingering in its
             # place until it returns. The error's text says which.
             raise _Internal(str(exc)) from None
-        # The send was made: it counts, whatever it comes to.
-        counted.commit()
     if verdict == "raised":
         if isinstance(value, SendDefect):
             raise _Internal(str(value)) from None

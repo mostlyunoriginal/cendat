@@ -16,9 +16,9 @@ The quantities (:data:`COUNTED`, the limits of
 ``work``        logical work created for this execution: its planned items
                 (joins included) and whatever expansion adds; not lookups,
                 and not sends
-``attempts``    every send the run actually makes, of every kind: metadata,
-                lookups, data, confirmations, boundary pages, and each
-                resend
+``attempts``    one charge at each dispatch claim, including metadata,
+                lookups, data, confirmations, boundary pages and resends.
+                An attempt given up before its claim returns its reservation
 ``rows``        data rows held for publication across every set of the run,
                 carried rows included
 ``features``    for each set, the distinct boundary identifiers held with a
@@ -36,7 +36,7 @@ and the two limits in bytes the account holds (the third,
                      of sealing a segment of stored rows and of joining a
                      leaf's chunks, reserved before it is used
 ``retained_bytes``   what the run's result holds, as the store counts it
-                     (:func:`cendat.engine.store.held_bytes`): its rows and
+                     (:func:`cendat.engine.store.retained_of`): its rows and
                      the index that places them, the fragments kept for
                      inspection, the boundary features, and what a retry
                      carries from its parent (in full, from the first
@@ -243,13 +243,6 @@ class Account:
         """Give ``quantity`` (or a family) its own limit."""
         with self._lock:
             self._limits[quantity] = limit
-
-    def preload(self, amounts: Mapping[Hashable, int]) -> None:
-        """Reconcile amounts already held after a change to stored data.
-        Admission of new data, including a retry's share, uses the limits."""
-        with self._lock:
-            for q, n in amounts.items():
-                self._used[q] = self._used.get(q, 0) + _amount(n)
 
     def reduce(self, amounts: Mapping[Hashable, int]) -> None:
         """Count ``amounts`` as no longer used: what was used and has been

@@ -33,7 +33,7 @@ a batch at a time, where nothing else can see them, and made pieces in one
 step (:meth:`SegmentBuilder.commit`) once every check of the reply has
 passed, or let go. :func:`retained_of` counts the storage charged to the
 run, from staged rows to a result loaded from disk. :func:`held_bytes` uses
-the same count and adds the ledger and any boundary index built on demand.
+the same count and adds the ledger, notices and indexes built on demand.
 
 Where a leaf's rows are is an index: a :class:`Piece` per reply (and leaf)
 and segment, naming a segment and the range of its rows that hold them. A
@@ -180,8 +180,7 @@ COLUMN_BYTES = 384
 SEGMENT_FIXED = 256
 #: The memory one :class:`Piece` of the index takes: the piece, its place in
 #: its set's tuple of pieces and in the index of spans the set reads by
-#: (:class:`_Rows`), and its entry in the result's index of pieces by
-#: partition (:meth:`StoredResult.segments_of`).
+#: (:class:`_Rows`). The optional partition lookup is counted separately.
 PIECE_BYTES = 256
 #: What a fragment costs beyond its segment: the fragment and its columns.
 FRAGMENT_BYTES = 256
@@ -204,7 +203,8 @@ VALUE_BYTES = 64
 
 def _text_bytes(text: str) -> int:
     """One, two or four bytes per character of a Python string, determined
-    by its widest character. Packed text buffers count their actual bytes."""
+    by its widest character. Dictionary sizing calls this once per distinct
+    text per sizing pass. Packed text buffers count their actual bytes."""
     if text.isascii():
         return len(text)
     widest = ord(max(text))
@@ -1130,7 +1130,8 @@ class SegmentBuilder:
             return None
         return pieces[0] if len(pieces) == 1 else pieces
 
-    def commit(self, staged: StagedRows, *, partition: str, work: str, room: Optional[int] = None) -> Optional[tuple]:
+    def commit(self, staged: StagedRows, *, partition: str, work: str, room: Optional[int] = None,
+               publish: Any = None) -> Optional[tuple]:
         """Make one reply's staged rows the pieces of ``partition``, in one
         step: each segment the rows filled while staged is a piece of its
         own (sealed already); the segment still being written joins the
@@ -1139,7 +1140,9 @@ class SegmentBuilder:
         row order; or None, and nothing stored, when the builder would then
         take more than ``room`` bytes (the staged rows are then the
         caller's to discard). Committing never needs more memory than the
-        staged rows hold (:meth:`growth`)."""
+        staged rows hold (:meth:`growth`). When supplied, ``publish(pieces)``
+        installs the pieces in the run. If it fails, the previous open
+        segment is restored just as for a seal failure."""
         segments = staged.segments
         if segments is None:
             raise ValueError("these staged rows were already committed or discarded")
@@ -1153,6 +1156,8 @@ class SegmentBuilder:
         count, pieces, sealed = len(self.segments), self.pieces, self._sealed
         try:
             committed = self._commit(segments, partition, work)
+            if publish is not None:
+                publish(committed)
         except BaseException:
             del self.segments[count:]
             self.open, self.pieces, self._sealed = previous, pieces, sealed
@@ -1275,6 +1280,15 @@ WORK_BYTES = 768  # work record, work, request, expectation and their tuples
 ATTEMPT_BYTES = 192  # attempt, timing values and counts
 FAILURE_BYTES = 512  # failure record, reason and request details
 COVERAGE_BYTES = 384  # intent or partition with its coverage and work ids
+NOTICE_BYTES = 320  # issue record, tuple slots and references to shared metadata
+
+
+def _notice_bytes(issue: Any) -> int:
+    """Count the message, diagnostic value and path of each notice.
+    The fixed allowance covers code and field labels and references to
+    shared metadata. Integer path entries include their slot."""
+    parts = sum(_value_bytes(p) if isinstance(p, str) else 40 for p in issue.path)
+    return NOTICE_BYTES + _value_bytes(issue.message) + _value_bytes(issue.value) + parts
 
 
 def _ledger_bytes(result: "StoredResult") -> int:
@@ -1291,17 +1305,18 @@ def _ledger_bytes(result: "StoredResult") -> int:
         if record.failure is not None:
             failures += 1
     return ((len(coverage.intents) + len(coverage.partitions)) * COVERAGE_BYTES
-            + len(coverage.work) * WORK_BYTES + attempts * ATTEMPT_BYTES + failures * FAILURE_BYTES)
+            + len(coverage.work) * WORK_BYTES + attempts * ATTEMPT_BYTES + failures * FAILURE_BYTES
+            + sum(map(_notice_bytes, result.notices)))
 
 
 def held_bytes(*items: Any) -> int:
-    """Estimated bytes held by ``items``, including any boundary row indexes
-    and each result's ledger (:func:`_ledger_bytes`).
+    """Estimated bytes held by ``items``, including the lazy boundary and
+    partition indexes and each result's ledger (:func:`_ledger_bytes`).
 
     Every segment once, however many pieces use it (:attr:`Segment.nbytes`:
     its blocks or its encoded columns, whatever their form), every piece
-    once (:data:`PIECE_BYTES`, which covers its place in the indexes a set
-    and a result build of it), every fragment (:data:`FRAGMENT_BYTES` and
+    once (:data:`PIECE_BYTES`, including its place in the set's index),
+    every fragment (:data:`FRAGMENT_BYTES` and
     its segment) and every boundary feature (:func:`feature_bytes`). An
     item is a :class:`Segment`, :class:`Piece`, :class:`StagedRows` (its
     segments, and the piece each will be), :class:`SegmentBuilder`,
@@ -1313,7 +1328,7 @@ def held_bytes(*items: Any) -> int:
 
 def retained_of(pieces: Any) -> int:
     """Storage charged to ``retained_bytes``, excluding the ledger and any
-    boundary row indexes built by a reader."""
+    lazy indexes built by readers or retries."""
     return _count_bytes((pieces,), full=False)
 
 
@@ -1358,6 +1373,11 @@ def _count_bytes(items: Sequence, *, full: bool) -> int:
         elif isinstance(item, StoredResult):
             if full:
                 total += _ledger_bytes(item)
+                index = item._segment_index
+                if index is not None:
+                    # The mapping, one slot and tuple header per partition,
+                    # and references to pieces already counted with the sets.
+                    total += 64 + sum(80 + 8 * len(pieces) for pieces in index.values())
             if not item._released:
                 stack.extend(item.sets)
         elif isinstance(item, Mapping):
@@ -1768,23 +1788,24 @@ class StoredSet:
 
     def _geoid_blocks(self) -> Iterator[list]:
         """The set's identifiers, in row order, a bounded number at a time
-        (``None`` throughout when it has no identifier column): read for
-        the caller, never kept."""
+        (``None`` throughout when it has no identifier column). Called during
+        construction or under the caller's single read guard. Acquiring
+        another guard here could refuse a later block after close()."""
         n = self.n_rows
         for a in range(0, n, SEAL_ROWS * 16):
             b = min(n, a + SEAL_ROWS * 16)
             if self._geoid_column is None:
                 yield [None] * (b - a)
                 continue
-            with self._read():
-                out: list = []
-                for seg, x, y in self._rows.spans(a, b):
-                    out.extend(seg.columns[self._geoid_column].cells(x, y))
+            out: list = []
+            for seg, x, y in self._rows.spans(a, b):
+                out.extend(seg.columns[self._geoid_column].cells(x, y))
             yield out
 
     def _geoids(self) -> list:
         """Every identifier of the set, built for the caller and not kept."""
-        return [g for ids in self._geoid_blocks() for g in ids]
+        with self._read():
+            return [g for ids in self._geoid_blocks() for g in ids]
 
     def geoid(self, row: int) -> Optional[str]:
         with self._read():
@@ -2000,8 +2021,10 @@ class StoredView:
 
     def page(self, start: int, stop: int, *, columns: Any = None, typed: bool = False) -> Page:
         with contextlib.ExitStack() as guards:
-            for s in self._sets:
-                guards.enter_context(s._read())
+            # A close after admission must not reject a later set of the
+            # same result. A view can also stack sets from distinct owners.
+            for owner in dict.fromkeys(s._owner for s in self._sets):
+                guards.enter_context(_reading_of(owner))
             return self._page(start, stop, columns, typed)
 
     def _page(self, start: int, stop: int, columns: Any, typed: bool) -> Page:
@@ -2292,8 +2315,8 @@ class StoredResult(Leasable):
         self._holders = list(holders)
         for h in self._holders:
             h.acquire()
-        #: The pieces of each leaf partition, built on first use (counted
-        #: in :data:`PIECE_BYTES`).
+        #: The pieces of each leaf partition, built on first use and then
+        #: counted by held_bytes until the last reader and lease finish.
         self._segment_index: Optional[dict] = None
         #: The run's account and the bytes it holds for this result
         #: (:meth:`_charged`), given back when the storage is released.
@@ -2344,10 +2367,9 @@ class StoredResult(Leasable):
         if self._closed and not self._released and self._readers == 0 and self._leases == 0:
             self._released = True
             holders, self._holders = self._holders, []
-            # Nothing reads or leases the rows any more: let go of them, so
-            # that a closed result kept by the caller holds no memory and
-            # ``retained_bytes`` (0) is true. Rows shared with a retry stay
-            # alive through the retry's own pieces.
+            # Release the rows and lazy indexes. The closed result keeps
+            # its ledger in held_bytes even when retained_bytes is zero.
+            # A retry's pieces still hold any rows shared with the retry.
             self._segment_index = None
             for s in self.sets:
                 s._release()
@@ -2366,8 +2388,8 @@ class StoredResult(Leasable):
         held = retained_of(self)
         used = account.used("retained_bytes")
         if held > used:
-            account.preload({"retained_bytes": held - used})
-        elif held < used:
+            raise ValueError("Cannot publish unreserved storage")
+        if held < used:
             account.reduce({"retained_bytes": used - held})
         with self._lock:
             if self._released:  # pragma: no cover - a result is charged before anyone can close it
@@ -2458,7 +2480,8 @@ class StoredResult(Leasable):
 
     def segments_of(self, partition: str) -> tuple:
         """The pieces holding one leaf partition's rows, in row order."""
-        return self._segments_of(partition)
+        with self._reading():
+            return self._segments_of(partition)
 
     def _segments_of(self, partition: str) -> tuple:
         index = self._segment_index
@@ -2487,7 +2510,7 @@ class StoredResult(Leasable):
 
     @property
     def held_bytes(self) -> int:
-        """Estimated bytes including the ledger and any boundary row index.
+        """Estimated bytes including notices, work history and lazy indexes.
         The ledger remains accessible after the storage is released."""
         return self._measure(held_bytes)
 

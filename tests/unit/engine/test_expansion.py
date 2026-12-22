@@ -138,11 +138,13 @@ def test_cancelling_a_confirmation_releases_its_siblings_unused_send(h, accounts
         assert gate.wait_entered(WAIT)
         (account,) = accounts
         committed = account.used("attempts") + account.reserved("attempts")
+        dispatched = (account.used("attempts"), account.used("planned_sends"))
     finally:
         run.cancel()
         gate.lift()
     run.result(timeout=WAIT).close()
     assert committed == 3  # the batch, the blocked send and its sibling
+    assert dispatched == (2, 2)  # the transport has already entered the second send
     assert account.used("attempts") == 2
     assert account.outstanding() == {}
 
@@ -415,3 +417,80 @@ def test_a_divided_leaf_ends_with_the_boundary_of_every_row_it_holds(h, shape):
         assert page.work.partitions == (divided.id,) and page.state == "answered"
     finally:
         result.close()
+
+
+def test_a_confirmation_returns_its_unused_first_send_before_teardown(h, accounts, monkeypatch):
+    plan = h.engine.plan(single_query())
+    h.inject(Fault("data", "withhold", withhold=("003",), times=1))
+    gate = h.barrier("submitted", "data", codes=("003",))
+    observed = []
+    end = execute_module._Execution._end
+
+    def record(self, ws, state, **kwargs):
+        end(self, ws, state, **kwargs)
+        if ws.work.kind == "confirm" and not ws.attempts:
+            observed.append((self.account.reserved("attempts"), self.account.reserved("planned_sends")))
+
+    monkeypatch.setattr(execute_module._Execution, "_end", record)
+    run = h.engine.start(plan, settings=RunSettings(max_workers=1))
+    try:
+        assert gate.wait_entered(WAIT)
+        run.cancel()
+        with run.result(timeout=WAIT):
+            assert observed == [(0, 0)]
+    finally:
+        gate.lift()
+
+
+@pytest.mark.parametrize("fault", ["partition", "second-item", "storage", "charge", "stored", "event"])
+def test_fault_during_expansion_keeps_earlier_leaf_and_work_history(key, monkeypatch, fault):
+    from cendat.testing import Drop, ReferenceEngine, Scenario, county_case
+
+    states = {"10": ["001", "003"], "44": ["001", "003", "005", "007"]}
+    case = county_case(states, codes=states)
+    case.on("data", Drop(("005", "007")), where={"state": "44"})
+    execution = execute_module._Execution
+    method = {"partition": "_add_partitions", "second-item": "_add", "storage": "commit", "charge": "_held_changed",
+              "stored": "_store", "event": "_emit"}[fault]
+    owner = execute_module.B.Reservation if fault == "storage" else execution
+    original = getattr(owner, method)
+    seen = []
+
+    def interrupt(self, arg=None, *args, **kwargs):
+        if fault == "storage":
+            if "rows" in self.left:
+                seen.append(arg)
+                if len(seen) == 2:
+                    raise MemoryError("interrupted row charge")
+            return original(self, arg)
+        if fault in ("charge", "stored"):
+            outcome = original(self, arg, *args, **kwargs)
+            seen.append(arg)
+            if len(seen) == 2:
+                raise MemoryError("interrupted storage publication")
+            return outcome
+        if fault == "partition" or (fault == "second-item" and arg.kind == "confirm") or (
+                fault == "event" and arg is execute_module.WorkAdded):
+            seen.append(arg)
+            if len(seen) == (2 if fault == "second-item" else 1):
+                if fault == "partition":
+                    original(self, arg[:1])
+                raise MemoryError("interrupted expansion")
+        return original(self, arg, *args, **kwargs)
+
+    monkeypatch.setattr(owner, method, interrupt)
+    with ReferenceEngine(Scenario(case), key) as engine:
+        with engine.start(case.query).result(timeout=WAIT) as result:
+            assert seen and not result.complete
+            records = result.coverage.work
+            if fault in ("charge", "stored", "event"):
+                assert result[0].column("state") == ("10", "10", "44", "44")
+                assert [r.state for r in records] == ["answered", "expanded", "not_attempted", "not_attempted"]
+                assert records[1].children == tuple(r.work.id for r in records[2:])
+            else:
+                assert result[0].column("state") == ("10", "10")
+                assert [r.state for r in records] == ["answered", "failed"]
+                assert records[1].failure.kind == "exception"
+            assert {p.segment.n_rows for p in result[0].pieces} == {result[0].n_rows}
+            assert result._account.used("retained_bytes") == result.retained_bytes
+            assert result._account.outstanding() == {}

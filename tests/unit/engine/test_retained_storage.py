@@ -241,17 +241,16 @@ def test_the_account_and_the_count_agree_after_each_commit_seal_publication_and_
 
 
 def _no_growth_after_the_fact(monkeypatch):
-    """Record every amount of ``retained_bytes`` counted as used without
-    having been reserved first (an account's ``preload``)."""
+    """Record any growth during reconciliation after a commit or seal."""
     grown = []
-    real = B.Account.preload
+    real = X._Execution._held_changed
 
-    def preload(self, amounts):
-        if amounts.get("retained_bytes"):
-            grown.append(amounts["retained_bytes"])
-        return real(self, amounts)
+    def reconcile(self, delta):
+        if delta > 0:
+            grown.append(delta)
+        return real(self, delta)
 
-    monkeypatch.setattr(B.Account, "preload", preload)
+    monkeypatch.setattr(X._Execution, "_held_changed", reconcile)
     return grown
 
 
@@ -262,7 +261,7 @@ def test_committing_and_publishing_rows_never_need_more_than_was_reserved(make, 
     engine = make(*cases)
     for case in cases:
         result = engine.start(case.query).result(timeout=WAIT)
-        assert result.retained_bytes > 0
+        assert result._account.used("retained_bytes") == result.retained_bytes > 0
         result.close()
     assert grown == []
 
@@ -881,3 +880,20 @@ def test_a_join_whose_places_share_hashes_completes_through_the_engine(make, mon
         assert result.complete and result[0].page(0, result[0].n_rows).rows == rows
     finally:
         result.close()
+
+
+@pytest.mark.parametrize("stage", ["commit", "publish"])
+def test_retained_growth_without_a_reservation_is_an_error(stage):
+    from .test_store import make_set, result_of
+
+    account = B.Account({"retained_bytes": 1})
+    if stage == "commit":
+        execution = object.__new__(X._Execution)
+        execution.account = account
+        with pytest.raises(ValueError, match="unreserved"):
+            execution._held_changed(2)
+    else:
+        with result_of([make_set()]) as result:
+            with pytest.raises(ValueError, match="unreserved"):
+                result._charged(account)
+    assert not account.used("retained_bytes")

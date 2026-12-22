@@ -122,3 +122,15 @@ def test_carried_rows_consume_room_for_new_rows(key, limit):
                         for f in child.failures
                     )
             assert parent[0].n_rows == 3 and parent[0].page(0, 3).rows == before
+
+
+def test_retry_of_retry_charges_the_boundaries_in_each_carried_set(harness):
+    engine = harness.engine
+    with engine.start(harness.query("app")).result(timeout=WAIT) as original:
+        with engine.retry(original).result(timeout=WAIT) as parent:
+            assert parent.complete and len(parent.sets) > 1
+            before = len(harness.sends())
+            with engine.retry(parent).result(timeout=WAIT) as child:
+                assert child.complete and len(harness.sends()) == before
+                for i, table in enumerate(parent.sets):
+                    assert child._account.used(("features", i)) == table.geometry.n_features > 0

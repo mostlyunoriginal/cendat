@@ -213,7 +213,7 @@ class _Intake:
     whatever was not committed. :meth:`close` is safe to repeat; every path
     that takes an intake closes it, an exception's included."""
 
-    __slots__ = ("account", "check", "staged", "storage", "body", "refused", "kept", "nbytes", "n_rows",
+    __slots__ = ("account", "check", "staged", "storage", "committed", "body", "refused", "kept", "nbytes", "n_rows",
                  "_excluded", "_ex_key", "_wanted", "returned", "_asserted", "_as_key", "hit", "_level")
 
     def __init__(self, account: Any, *, header: Sequence, p: Partition, level: str, check: Optional[C.TableCheck],
@@ -226,6 +226,7 @@ class _Intake:
         self.refused: Optional[str] = None
         self.body: Any = None
         self.storage: Any = None
+        self.committed = False
         self.staged = StagedRows(width, positions, account) if positions is not None else None
         self.returned: set = set()
         self.hit: set = set()
@@ -597,18 +598,45 @@ class _Execution:
             return B.Refused(allowance, work, 0)
         return self.account.reserve_expansion({"partitions": partitions, "work": work, allowance: work}, sends, retiring)
 
-    def _admit_expansion(self, ws: _WorkState, partitions: Sequence[Partition], items: Sequence[Work], reservation: Any) -> list:
-        """Give each request its first send, then commit the logical work
-        and add the new partitions and items to the ledger. The caller
-        ends ``ws`` and queues the new work."""
-        reservation.assign_first_sends([item.id for item in items if item.request is not None])
-        reservation.commit()
-        self._add_partitions(partitions)
-        self.next_work = max(self.next_work, 1 + max(int(item.id[1:]) for item in items))
-        added = [self._add(item) for item in items]
-        ws.children = [c.work.id for c in added]
-        self._emit(WorkAdded, parent=ws.work.id, work=tuple(ws.children))
-        return added
+    def _admit_expansion(self, ws: _WorkState, partitions: Sequence[Partition], items: Sequence[Work],
+                         reservation: Any, intake: Optional[_Intake] = None) -> tuple:
+        """Stage the replacement in the run's private ledger before storing
+        the rows of a split. Until the parent has children, undo any partial
+        additions on refusal or interruption. Only the new tail can change.
+        Once published, even an event failure leaves a whole expansion."""
+        children = [item.id for item in items]
+        following = max(self.next_work, 1 + max(int(wid[1:]) for wid in children))
+        part_count, work_count, expandable = len(self.partitions), len(self.order), self.expandable
+        ready = False
+        try:
+            self._add_partitions(partitions)
+            added = [self._add(item) for item in items]
+            reservation.assign_first_sends([item.id for item in items if item.request is not None])
+            if intake is not None:
+                refused = self._store(partitions[0].id, ws.work.id, ws.target, intake)
+                if refused is not None:
+                    return [], refused
+            ready = True
+        finally:
+            if ready or (intake is not None and intake.committed):
+                # Even an interruption returning from the store must leave
+                # committed rows reachable through their new leaf.
+                if intake is not None:
+                    ws.rows = intake.kept
+                ws.children = children
+                self.next_work = following
+                reservation.commit()
+            else:
+                for item in items:
+                    self.states.pop(item.id, None)
+                    self.join_of.pop(item.id, None)
+                    self.account.release_first_sends(item.id)
+                del self.order[work_count:]
+                self.expandable = expandable
+                while len(self.partitions) > part_count:
+                    self.by_id.pop(self.partitions.pop().id, None)
+        self._emit(WorkAdded, parent=ws.work.id, work=tuple(children))
+        return added, None
 
     # -- the loop ------------------------------------------------------------
 
@@ -666,15 +694,21 @@ class _Execution:
         if not isinstance(exc, _Internal):
             self.ctx.engine._log_internal(f"cendat: run {self.control.run_id} interrupted by an internal error", exc)
         current, self.current = self.current, None
+        if current is not None and current.children and not current.finished:
+            # All children were published before the interruption. They
+            # will be ended below as work that was never attempted.
+            self._end(current, "expanded")
+        # The interrupted join is still eligible to keep its arrived
+        # chunks until it is marked failed below.
+        try:
+            self._keep_arrived_chunks()
+        except BaseException:  # noqa: BLE001 - winding up never fails for want of a fragment
+            pass
         if current is not None and not current.finished:
             current.attempts.append(
                 Attempt(n=len(current.attempts) + 1, at=self.control.elapsed(), seconds=0.0, outcome="fatal", kind="exception")
             )
             self._end(current, "failed", kind="exception", reason=f"An internal error interrupted this work: {_describe(exc)}.")
-        try:
-            self._keep_arrived_chunks()
-        except BaseException:  # noqa: BLE001 - winding up never fails for want of a fragment
-            pass
         for ws in self.states.values():
             if not ws.finished:
                 self._end(ws, "not_attempted", reason="Not attempted: an internal error stopped the run.")
@@ -736,6 +770,9 @@ class _Execution:
             return
         if status == "failed":
             fkind = outcome.kind
+            if fkind == "reply_too_large":
+                self._limited(ws, "reply_bytes")
+                return
             if fkind == "invalid_key":
                 self.ctx.key_refused = True
             if w.kind == "confirm" and fkind != "credential_echo":
@@ -851,11 +888,26 @@ class _Execution:
         # gives memory back.
         before = builder.nbytes
         reserved = intake.staged_bytes()
-        pieces = builder.commit(intake.staged, partition=pid, work=wid)
-        intake.storage.commit()
+        total = self.rows_total + intake.kept
+
+        def publish(pieces: tuple) -> None:
+            # Until the charge succeeds the builder can still restore a
+            # shared segment. Keep its piece index in step with it.
+            dest = self.segments.setdefault(pid, [])
+            start = len(dest)
+            try:
+                dest.extend(pieces)
+                intake.storage.commit()
+            except BaseException:
+                del dest[start:]
+                if not dest:
+                    self.segments.pop(pid, None)
+                raise
+            self.rows_total = total
+            intake.committed = True
+
+        builder.commit(intake.staged, partition=pid, work=wid, publish=publish)
         self._held_changed(builder.nbytes - before - reserved)
-        self.segments.setdefault(pid, []).extend(pieces)
-        self.rows_total += intake.kept
         return None
 
     def _held_changed(self, delta: int) -> None:
@@ -863,8 +915,8 @@ class _Execution:
         ever fewer (storage sealed smaller, or let go), as every growth is
         reserved before it is made."""
         if delta > 0:
-            self.account.preload({"retained_bytes": delta})
-        elif delta < 0:
+            raise ValueError("Cannot commit unreserved storage")
+        if delta < 0:
             self.account.reduce({"retained_bytes": -delta})
 
     def held(self) -> int:
@@ -930,16 +982,16 @@ class _Execution:
                 return
         n = intake.kept
         with reservation if reservation is not None else nullcontext():
-            holder = p
             if missing:
                 if p.codes is ALL:
                     kids = L.split_wildcard(p, lacking_asserted)
                 else:
                     returned = intake.returned
                     kids = L.split_explicit(p, [sorted(returned)] + [[c] for c in p.codes if c not in returned])
-                holder = kids[0]
                 items = self._confirmations(w, target, p.target, kids[1:])
-            refused = self._store(holder.id, w.id, p.target, intake)
+                added, refused = self._admit_expansion(ws, kids, items, reservation, intake)
+            else:
+                refused = self._store(p.id, w.id, p.target, intake)
             if refused is not None:
                 if replies:
                     self._keep_fragments(p, replies)
@@ -951,8 +1003,6 @@ class _Execution:
                                         field="within", value=",".join(p.codes)))
                 self._end(ws, "answered", rows=n)
                 return
-            added = self._admit_expansion(ws, kids, items, reservation)
-        ws.rows = n
         self._end(ws, "expanded", rows=n)
         for cws in reversed(added):
             self.queue.appendleft(cws)
@@ -1021,7 +1071,7 @@ class _Execution:
                 more = P.data_work(n, kid, target, names, self.policy.max_columns, parent=w.id)
                 items.extend(more)
                 n += len(more)
-            added = self._admit_expansion(ws, kids, items, reservation)
+            added, _ = self._admit_expansion(ws, kids, items, reservation)
         self._end(ws, "expanded")
         if join is not None:
             # The old join and the leaf's other chunks are retired: the new
@@ -1235,6 +1285,9 @@ class _Execution:
             self._limited(ws, outcome)
             return
         if status != "ok":
+            if outcome.kind == "reply_too_large":
+                self._limited(ws, "reply_bytes")
+                return
             if outcome.kind == "credential_echo":
                 self._end(ws, "failed", kind="credential_echo", reason=outcome.reason)
                 return
@@ -1550,7 +1603,10 @@ def _join_workspace(chunks: Sequence, available: Optional[int] = None) -> int:
     """Reduce the batch to fit the grant, down to one complete row."""
     indexes, overhead, row = _join_layout(chunks)
     usual = indexes + JOIN_WINDOW_BYTES
-    wanted = usual if available is None else min(available, usual)
+    # Leave room for the exact index before choosing the hashed pass's
+    # batch size. Reserve those extra bytes only if the fallback runs.
+    # When only the hashed pass fits it can still try a single row.
+    wanted = usual if available is None else min(available - _exact_workspace(chunks), usual)
     return max(indexes + overhead + row, wanted)
 
 

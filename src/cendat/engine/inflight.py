@@ -430,10 +430,11 @@ class _Attempt:
     its completion."""
 
     __slots__ = ("lock", "phase", "taken", "given_up", "outcome", "completed_at", "cancelled_then", "deadline",
-                 "token", "clock")
+                 "token", "clock", "send_reservation")
 
-    def __init__(self, token: AttemptCancel, clock: Any, deadline: float) -> None:
+    def __init__(self, token: AttemptCancel, clock: Any, deadline: float, send_reservation: Any = None) -> None:
         self.lock = threading.Lock()
+        self.send_reservation = send_reservation
         self.phase = "reserved"
         self.taken = False
         self.given_up: Any = None
@@ -474,6 +475,11 @@ class _Attempt:
             if self.given_up is not None:
                 self.phase = "abandoned"
                 return False
+            # Account for the send in the same decision as the claim.
+            # The starter cannot give it up and release the reservation
+            # between the two, even when thread.start() was interrupted.
+            if self.send_reservation is not None:
+                self.send_reservation.commit()
             self.phase = "dispatched"
             return True
 
@@ -599,7 +605,8 @@ def carry(activity: Any, call: Callable[[], Any], *, cancel: Any, clock: Any, de
     ``prepare(cancel, left)`` is called on the send's thread before the
     claim and returns that function (it is given the attempt's own cancel
     and the seconds left of its deadline); its ``observe()``, when it has
-    one, is called before the time left is read. ``token`` is the attempt's
+    one, is called before the time left is read. If the call carries a
+    ``send_reservation``, claiming dispatch commits it. ``token`` is the attempt's
     cancel (:class:`AttemptCancel` over ``cancel``, the run's token, by
     default): given up with the attempt.
 
@@ -627,7 +634,8 @@ def carry(activity: Any, call: Callable[[], Any], *, cancel: Any, clock: Any, de
     disarm: Optional[Callable[[], Any]] = None
     try:
         wake = threading.Event()
-        attempt = _Attempt(token if token is not None else AttemptCancel(cancel), clock, deadline)
+        attempt = _Attempt(token if token is not None else AttemptCancel(cancel), clock, deadline,
+                           getattr(call, "send_reservation", None))
 
         def work() -> None:
             if not attempt.take():

@@ -989,7 +989,8 @@ class MetadataCatalog(_Reader):
         exception or interruption is left to :meth:`_shared`, which ends
         it. Once the thread has taken it over, the thread ends it."""
         try:
-            thread = threading.Thread(target=self._carry, args=(fetch, work), name=fetch.name, daemon=True)
+            life = self._supervisor.life()
+            thread = threading.Thread(target=life.wrap(self._carry), args=(fetch, work), name=fetch.name, daemon=True)
         except Exception:  # noqa: BLE001 - its waiters get the library's error
             self._abandon(fetch, _unavailable("The metadata could not be read: no thread could be made.", retryable=True))
             return
@@ -1004,7 +1005,7 @@ class MetadataCatalog(_Reader):
             self._abandon(fetch, exc)
             return
         try:
-            thread.start()
+            life.start(thread)
         except Exception:  # noqa: BLE001 - its waiters get the library's error
             self._abandon(fetch, _unavailable("The metadata could not be read: no thread could be started.",
                                               retryable=True))

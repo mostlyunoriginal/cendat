@@ -109,3 +109,43 @@ def test_a_fetch_whose_start_is_interrupted_after_its_thread_took_it_is_ended_by
     monkeypatch.setattr(threading, "Thread", real_thread)
     # Its answer was kept: the next caller is answered without a new request.
     assert len(cat.variables(ACS5_2023)) == 78 and service.count(VARIABLES) == 1
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=["start-failed", "start-interrupted"])
+def test_close_names_only_fetch_threads_that_might_still_return(key, monkeypatch, interrupted):
+    from cendat.testing import ReferenceEngine, Scenario, county_case
+
+    # Simulate an OS start that was accepted, but whose bootstrap (including
+    # is_alive() becoming true) has not yet run when start is interrupted.
+    original = threading.Thread
+    fetches = []
+
+    class FetchThread(original):
+        def start(self):
+            if not self.name.startswith("cendat-fetch-"):
+                return super().start()
+            fetches.append(self)
+            if not interrupted:
+                raise RuntimeError("no thread")
+            raise Interrupt()
+
+    with ReferenceEngine(Scenario(county_case({"10": ["001"]})), key) as engine:
+        cat, service, _ = catalog(supervisor=engine.supervisor)
+        _ready(cat)
+        monkeypatch.setattr(threading, "Thread", FetchThread)
+        try:
+            with pytest.raises(Interrupt if interrupted else MetadataUnavailableError):
+                cat.variables(ACS5_2023)
+            (fetch,) = fetches
+            assert not cat.pending() and not engine.supervisor.snapshot()
+            remaining = engine.close(0.05)
+            if interrupted:
+                assert fetch.name in remaining and engine.supervisor.state == "closing"
+            else:
+                assert remaining == () and not engine.supervisor.lives()
+        finally:
+            if interrupted and fetches:
+                original.start(fetches[0])
+                fetches[0].join(WAIT)
+        assert engine.close(WAIT) == () and not engine.supervisor.lives()
+        assert service.count(VARIABLES) == 0

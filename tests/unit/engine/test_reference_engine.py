@@ -555,9 +555,7 @@ def test_conflicting_or_missing_features(make):
     "budgets",
     [
         Budgets(rows=4),
-        pytest.param(Budgets(reply_bytes=10), marks=pytest.mark.xfail(
-            strict=True, reason="a reply the transport refuses as over the run's ceiling should end the work limit_exceeded, "
-                                "naming reply_bytes; it ends it failed (reply_too_large)")),
+        Budgets(reply_bytes=10),
         Budgets(retained_bytes=100),
     ],
     ids=["rows", "reply_bytes", "retained"],

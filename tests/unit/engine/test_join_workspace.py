@@ -42,6 +42,8 @@ def test_a_join_exception_leaves_nothing_reserved(key, monkeypatch, where):
             assert join.state == "failed" and join.failure.kind == "exception"
             assert injected
             assert result._account.outstanding() == {}
+            assert {f.work_id for f in result[0].fragments} == set(join.work.depends_on)
+            assert all(f.n_rows == 3 for f in result[0].fragments)
 
 
 @pytest.mark.parametrize("reordered", [False, True], ids=["ordered", "reordered"])
@@ -181,3 +183,55 @@ def test_an_indexed_body_preserves_quoted_text_and_whitespace(monkeypatch):
         out = []
         assert X._join_tables(chunks, target, out.extend) is None
         assert out == expected
+
+
+def test_a_tight_grant_has_room_for_the_exact_pass(key, monkeypatch):
+    case = wide_case(68, {"10": [f"{i:03d}" for i in range(1, 9)]})
+    settings = RunSettings(budgets=Budgets(bytes_in_flight=512 * 1024))
+    monkeypatch.setattr(X, "_place_hash", lambda key: 1)
+    with ReferenceEngine(Scenario(case), key) as engine:
+        with engine.start(case.query, settings=settings).result(timeout=60) as result:
+            assert result.complete and result[0].n_rows == 8
+            assert result._account.outstanding() == {}
+
+
+@pytest.mark.parametrize("room", [0, -1])
+def test_exact_pass_reserves_its_keys_before_indexing(monkeypatch, room):
+    chunks = _chunks(8, 2, "reverse")
+    needed = X._exact_workspace(chunks)
+    account = X.B.Account({"bytes_in_flight": needed + room})
+    monkeypatch.setattr(X, "_place_hash", lambda key: 1)
+    original = X._join_indexed
+    observed = []
+
+    def check(*args, exact):
+        if exact:
+            observed.append(account.reserved("bytes_in_flight"))
+        return original(*args, exact=exact)
+
+    monkeypatch.setattr(X, "_join_indexed", check)
+    rows = []
+    problem = X._join_tables(chunks, _target(ACS5_2023, COUNTY), rows.extend,
+                             reserve=lambda n: account.reserve({"bytes_in_flight": n}))
+    assert account.outstanding() == {}
+    if room == 0:
+        assert problem is None and len(rows) == 8 and observed == [needed]
+    else:
+        assert isinstance(problem, X.B.Refused) and problem.limit == "bytes_in_flight"
+        assert not rows and not observed
+
+
+@pytest.mark.parametrize("grant", [512 * 1024, 16 * 1024 * 1024])
+def test_county_missing_from_one_chunk_is_a_join_failure(key, grant):
+    from cendat.testing import Drop
+
+    counties = [f"{i:03d}" for i in range(1, 9)]
+    case = wide_case(68, {"10": counties})
+    case.on("data", Drop(("007",)), chunk=1)
+    settings = RunSettings(budgets=Budgets(bytes_in_flight=grant))
+    with ReferenceEngine(Scenario(case), key) as engine:
+        with engine.start(case.query, settings=settings).result(timeout=60) as result:
+            (join,) = [r for r in result.coverage.work if r.work.kind == "join"]
+            assert join.failure.kind == "chunk_join_failed"
+            assert sorted(f.n_rows for f in result[0].fragments) == [7, 8]
+            assert result._account.outstanding() == {}

@@ -159,3 +159,72 @@ def test_estimate_covers_memory_released_by_dropping_result(name, count):
         tracemalloc.stop()
         if parent is not None:
             parent.close()
+
+
+def _measure_drop(result):
+    # Measure before releasing any storage. The caller must drop its last
+    # reference and collect cycles before sampling again.
+    held = result.held_bytes
+    ref = weakref.ref(result)
+    gc.collect()
+    return held, ref, tracemalloc.get_traced_memory()[0]
+
+
+@pytest.mark.parametrize("shape", ["notices", "parent-index"])
+def test_estimate_includes_no_data_notices_and_parent_index(key, shape):
+    from cendat.contracts import Clause, Options, Query
+    from cendat.engine.clock import VirtualClock
+    from cendat.testing import FakeCensusAPI, FakeTransport, World
+    from cendat.testing.world import ACS5_2023, COUNTY, SERIES, _target
+
+    if shape == "notices":
+        world = World()
+        clock = VirtualClock()
+        engine = ReferenceEngine.for_world(
+            world, key, transport=FakeTransport(FakeCensusAPI(world), clock=clock), clock=clock
+        )
+
+        def query(n):
+            codes = [f"{i:03d}" for i in range(400, 400 + n)]
+            return Query(
+                targets=(_target(ACS5_2023, COUNTY, SERIES[:2]),),
+                scope=(Clause(where={"state": "44", "county": codes}),),
+                options=Options(names=True, geoids=True),
+            )
+
+    else:
+        case = large_case(160, counties=160, n_measures=2)
+        engine = ReferenceEngine(Scenario(case), key)
+    try:
+        with engine:
+            if shape == "notices":
+                with engine.start(query(125)).result(timeout=60) as small:
+                    assert len(small.notices) == 125
+                    before = small.held_bytes
+                plan = engine.plan(query(600))
+            else:
+                plan = engine.plan(case.query)
+            tracemalloc.start()
+            result = engine.start(plan).result(timeout=60)
+            if shape == "notices":
+                assert result.complete and result[0].n_rows == 0 and len(result.notices) == 600
+                assert result.retained_bytes == 0
+            else:
+                before, retained = result.held_bytes, result.retained_bytes
+                with engine.retry(result).result(timeout=60) as child:
+                    assert child.complete and result._segment_index
+                del child
+                assert result.retained_bytes == retained
+        del engine
+        held, ref, live = _measure_drop(result)
+        result.close()
+        assert result._segment_index is None
+        del result
+        gc.collect()
+        released = live - tracemalloc.get_traced_memory()[0]
+        assert ref() is None
+        print(f"{shape} before={before} held={held} released={released}")
+        assert held > before
+        assert released <= 1.25 * held + 64 * 1024
+    finally:
+        tracemalloc.stop()

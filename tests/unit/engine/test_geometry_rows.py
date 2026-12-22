@@ -91,3 +91,47 @@ def test_close_during_first_lookup_releases_index_when_the_read_ends(monkeypatch
             resume.set()
         assert lookup.result(timeout=10) == (0,)
         assert result.retained_bytes == geometry._index_bytes() == 0
+
+
+def test_close_between_identifier_blocks_keeps_the_lookup_alive(monkeypatch):
+    data = rows("10", 4200)
+    key = data[-1][3]
+    table = make_set(features={key: feature(key, 1)}, segs=[S.Segment.from_rows(data, range(7))])
+    geometry = table.geometry
+    original = table._geoid_blocks
+    first, resume = threading.Event(), threading.Event()
+
+    def paused():
+        blocks = iter(original())
+        block = next(blocks)
+        assert len(block) == 4096
+        yield block
+        first.set()
+        assert resume.wait(10)
+        yield from blocks
+
+    monkeypatch.setattr(table, "_geoid_blocks", paused)
+    with result_of([table]) as result, ThreadPoolExecutor(max_workers=1) as pool:
+        lookup = pool.submit(geometry.rows, key)
+        try:
+            assert first.wait(10)
+            result.close()
+            assert result.retained_bytes > 0
+        finally:
+            resume.set()
+        assert lookup.result(timeout=10) == (4199,)
+        assert result.retained_bytes == geometry._index_bytes() == 0
+        with pytest.raises(RunStateError):
+            geometry.rows(key)
+
+
+def test_index_costs_memory_even_when_no_boundary_matches():
+    table = make_set(features={})
+    geometry = table.geometry
+    with result_of([table]) as result:
+        assert geometry.matched_rows == geometry.n_features == 0
+        before, charged = result.held_bytes, result.retained_bytes
+        assert geometry.rows("0500000US10000") == (0,)
+        assert result.held_bytes - before == geometry._index_bytes() > 0
+        assert result.retained_bytes == charged
+    assert geometry._index_bytes() == result.retained_bytes == 0
