@@ -111,3 +111,20 @@ def test_a_blocked_status_reports_timed_out():
             keychain.read()
     finally:
         gate.set()
+
+
+def test_a_backend_whose_priority_cannot_be_read_is_not_usable():
+    class Broken:
+        @property
+        def priority(self):
+            raise RuntimeError("no session bus")
+
+        def set_password(self, *a):
+            raise AssertionError("never called")
+
+        get_password = delete_password = set_password
+
+    status = backend_status(Broken())
+    assert not status.usable and "could not be queried (RuntimeError)" in status.reason
+    with pytest.raises(KeychainUnavailable):
+        Keychain(backend=Broken()).store("x")

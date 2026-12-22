@@ -56,8 +56,8 @@ def backend_status(backend: KeyringBackend | None = None) -> BackendStatus:
     name = f"{type(backend).__module__}.{type(backend).__name__}"
     try:
         priority = float(backend.priority)
-    except Exception:  # noqa: BLE001
-        priority = 1.0
+    except Exception as exc:  # noqa: BLE001 - a backend that cannot say is not one to use
+        return BackendStatus(name, False, f"the keychain backend could not be queried ({type(exc).__name__})")
     if priority <= 0:
         return BackendStatus(name, False, "no system keychain backend was found")
     return BackendStatus(name, True)

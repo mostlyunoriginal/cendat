@@ -1,0 +1,77 @@
+name: GUI tests
+
+# The desktop app's unit tests (gui/tests) on Linux, Windows and macOS, so
+# that file replacement, file locking and paths are exercised on each system
+# the app runs on. Offline: no secrets, no API key, and the tests use no
+# network (a keychain test uses an in-memory backend, never the system's).
+
+on:
+  push:
+    branches:
+      - "update/**"
+    paths:
+      - "gui/**"
+      - "src/**"
+      - ".github/workflows/gui-tests.yml"
+  pull_request:
+    paths:
+      - "gui/**"
+      - "src/**"
+      - ".github/workflows/gui-tests.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Same uv pin as tests.yml; bump together.
+  UV_VERSION: "0.14.0"
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  gui-tests:
+    name: gui tests (${{ matrix.os }}, Python 3.11)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      # Qt's offscreen platform still loads EGL/GL, xkbcommon, fontconfig and
+      # D-Bus libraries on Linux; the Windows and macOS images have what it needs.
+      - name: Install the system libraries offscreen Qt needs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libdbus-1-3
+
+      - name: Install the app and its test group from gui/uv.lock
+        run: uv sync --project gui --locked --no-default-groups --group test
+
+      # The engine (src/) is not a dependency of the app's lock; pytest's own
+      # pythonpath option puts gui/src and src first on every system, with no
+      # path separator to get right per shell.
+      - name: GUI unit tests (offscreen Qt)
+        working-directory: gui
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: >-
+          uv run --project . --locked --no-sync python -m pytest -q -rs
+          -p no:cacheprovider -o "pythonpath=src ../src" tests
