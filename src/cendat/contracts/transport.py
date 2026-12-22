@@ -107,6 +107,7 @@ from urllib.parse import quote
 
 from .ids import ALL
 from .plan import FailureInfo, Request
+from .settings import DEFAULT_REPLY_BYTES
 
 API_ORIGIN = "https://api.census.gov"
 TIGER_ORIGIN = "https://tigerweb.geo.census.gov"
@@ -307,7 +308,9 @@ class SendContext:
     * ``deadline``: the hard limit on one send, first byte to last, in
       seconds; not shorter than ``timeout``.
     * ``max_reply_bytes``: the ceiling on the reply body, after
-      decompression, enforced while reading (``reply_too_large``).
+      decompression, enforced while reading (``reply_too_large``); by
+      default the run's default budget for one reply
+      (:attr:`~.settings.Budgets.reply_bytes`).
     * ``cancel``: a token with a ``cancelled`` flag. It is checked before the
       send and while the transport waits for a slot or a throttle pause. A
       transport may also stop reading a reply when the token is set, and
@@ -321,7 +324,7 @@ class SendContext:
     credential: Any = None
     timeout: float = 30.0
     deadline: float = 300.0
-    max_reply_bytes: int = 256 * 1024 * 1024
+    max_reply_bytes: int = DEFAULT_REPLY_BYTES
     cancel: Any = None
     held: Any = ()
     trace: Optional[SendTrace] = None

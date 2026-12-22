@@ -190,6 +190,7 @@ from .store import (
     DICT_MAX,
     INT32_NULL,
     INT64_NULL,
+    BlockColumn,
     DictColumn,
     IntColumn,
     Piece,
@@ -198,8 +199,10 @@ from .store import (
     StoredResult,
     StoredSet,
     TextColumn,
-    encode_column,
+    copy_rows,
     geography_problems,
+    text_bytes,
+    text_parts,
 )
 
 ARCHIVE_SCHEMA = 2
@@ -236,7 +239,11 @@ MAX_LAYOUT_BYTES = 256 * 1024 * 1024
 #: ``MAX_TARGETS`` targets (the ledger file is apart).
 MAX_FILES = 2 * MAX_TARGETS
 #: The data files together. A loaded result holds them in memory (or maps
-#: them); four times the default budget of retained bytes (4 GiB).
+#: them). The files of a result are about the bytes it holds in memory
+#: (its buffers, without the objects around them), so this is sixteen times
+#: the default budget of retained bytes (1 GiB): it loads what a run with
+#: that limit raised sixteen-fold can save, and every archive saved under
+#: the earlier default of 4 GiB.
 MAX_DATA_BYTES = 16 * 1024**3
 #: The geometry files together: features are held in memory as text.
 MAX_GEOMETRY_BYTES = 4 * 1024**3
@@ -408,6 +415,8 @@ class _Writer:
         return {"offset": offset, "type": typecode, "count": len(data)}
 
     def column(self, column: Any) -> dict:
+        if isinstance(column, BlockColumn):
+            return self._blocked_text(column)
         if isinstance(column, DictColumn):
             return {"kind": "dict", "values": list(column.values), "codes": self.buffer(column.codes, _typecode(column.codes))}
         if isinstance(column, IntColumn):
@@ -420,6 +429,26 @@ class _Writer:
                 "blob": self.buffer(column.blob),
             }
         raise TypeError(f"cannot write a column of type {type(column).__name__}")
+
+    def _blocked_text(self, column: BlockColumn) -> dict:
+        """A column held as blocks, written as the one text column it reads
+        as: its offsets, then its text, a block at a time (the same bytes as
+        the :class:`TextColumn` they would make)."""
+        blocks, j = column.blocks, column.j
+        wide = text_bytes(blocks, j) >= (1 << 31) - 1
+        code = "Q" if wide else "I"
+        self._align()
+        ends = {"offset": self.pos, "type": code, "count": len(column)}
+        for offsets, _text in text_parts(blocks, j, wide):
+            if sys.byteorder != "little":  # pragma: no cover - little-endian targets
+                offsets.byteswap()
+            self._write(offsets)
+        self._align()
+        blob = {"offset": self.pos, "length": 0}
+        for _offsets, text in text_parts(blocks, j, wide):
+            self._write(text)
+            blob["length"] += text.nbytes
+        return {"kind": "text", "wide": wide, "ends": ends, "blob": blob}
 
     def segment(self, segment: Segment) -> dict:
         return {"n_rows": segment.n_rows, "columns": [self.column(c) for c in segment.columns]}
@@ -456,14 +485,9 @@ def _tiles(n_rows: int, pieces: list) -> bool:
 def _compacted(segment: Segment, pieces: list) -> Segment:
     """A sealed segment of only the rows ``pieces`` hold, in their order:
     for a segment some of whose rows no piece of the set holds (rows set
-    aside by the rows check), or one still open."""
-    columns = []
-    for column in segment.columns:
-        cells: list = []
-        for p in pieces:
-            cells.extend(column.cells(p.first, p.first + p.n_rows))
-        columns.append(encode_column(cells))
-    return Segment(tuple(columns), sum(p.n_rows for p in pieces))
+    aside by the rows check), or one still open. Read and encoded a
+    bounded number of rows at a time (:func:`cendat.engine.store.copy_rows`)."""
+    return copy_rows(segment, [(p.first, p.first + p.n_rows) for p in pieces])
 
 
 def _set_layout(rows_set: StoredSet, writer: _Writer) -> tuple:

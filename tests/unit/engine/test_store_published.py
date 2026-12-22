@@ -7,6 +7,7 @@ import pytest
 
 from cendat.contracts import Column, RunState, RunStateError, Target, Variables
 from cendat.engine import load_result
+from cendat.engine import store as S
 from cendat.engine.store import Segment, SegmentBuilder, StoredSet
 from cendat.testing import Gate, ReferenceEngine, Retryable, Scenario, Stall, county_case
 
@@ -75,7 +76,9 @@ def test_a_retry_publishes_sealed_segments_and_shares_its_parents(make, tmp_path
 
 def test_a_sealed_segment_refuses_to_change():
     seg = Segment.from_rows([("1", "10")], range(2))
-    for change in (lambda: seg.append([("2", "10")], range(2)), lambda: seg.truncate(0)):
+    other = Segment.open(2)
+    block = S.Block.of(1, [("2",), ("10",)], [[b"2"], [b"10"]])
+    for change in (lambda: seg.add(block), lambda: seg.take(other), lambda: other.take(seg)):
         with pytest.raises(RunStateError) as info:
             change()
         assert info.value.codes == ("run.bad_state",)
@@ -86,10 +89,9 @@ ROUNDS = 25
 
 
 def test_a_sealed_segment_reads_the_same_from_several_threads():
-    """Readers race to fill the cache of rows that do not parse, and read
-    typed columns, on one sealed segment: every answer is the one a single
-    thread gives. The cache is emptied before each round, so each round
-    races to build it."""
+    """Readers race to count the rows that do not parse, and read typed
+    columns, on one sealed segment: every answer is the one a single thread
+    gives (a sealed segment keeps nothing it computes for a reader)."""
     columns = (Column(index=0, name="A", declared_type="int", effective_type="string"),
                Column(index=1, name="B", declared_type="float", effective_type="string"),
                Column(index=2, name="C", declared_type="int", effective_type="int"),
@@ -108,12 +110,10 @@ def test_a_sealed_segment_reads_the_same_from_several_threads():
         per_piece = [tuple(p.type_errors(j, kind) for p in pieces) for j, kind in questions]
         return per_piece, tuple(seg.type_errors(j, kind, 100, 2900) for j, kind in questions), s.column("C", typed=True)
 
-    seg._bad.clear()
     expected = answers()
     assert sum(expected[0][0]) == 3000 // 7 + 1  # column A, read as int: "x" every seventh row
     wrong = []
     for _ in range(ROUNDS):
-        seg._bad.clear()
         start = threading.Barrier(THREADS)
 
         def read():

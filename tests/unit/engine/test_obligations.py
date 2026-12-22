@@ -323,7 +323,7 @@ def _fragment_from_failed_work(e):
     ("complete_geometry", _reverse_partitions),
     ("incomplete", _no_failures),
     ("incomplete", _state_data),
-    ("incomplete", _number_as_text),
+    ("earlier_forms/incomplete", _number_as_text),  # a dictionary of numbers: as written when small columns were dictionaries
     ("complete_geometry", _narrowed_query),
     ("incomplete", _fragment_measures_exchanged),
     ("incomplete", _fragment_from_failed_work),

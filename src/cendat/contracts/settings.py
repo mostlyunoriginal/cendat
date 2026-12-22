@@ -62,6 +62,10 @@ class EngineSettings:
 
 
 _BUDGET_HIGH = 10**15
+#: The default limit on one reply as decompressed: the run's budget
+#: (:attr:`Budgets.reply_bytes`) and a send's ceiling
+#: (:attr:`cendat.contracts.transport.SendContext.max_reply_bytes`).
+DEFAULT_REPLY_BYTES = 64 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -85,26 +89,42 @@ class Budgets:
     * ``features``: for each set, the distinct boundary identifiers held
       with a boundary, those a retry carries included.
 
-    And the limits in bytes: ``reply_bytes`` (one HTTP reply as
-    decompressed; the transport enforces it), ``bytes_in_flight`` and
-    ``retained_bytes``.
+    And the limits in bytes, each counting exactly one thing:
+
+    * ``reply_bytes``: one HTTP reply as decompressed, a failed one
+      included (the transport enforces it);
+    * ``bytes_in_flight``: the bodies of table replies that have arrived
+      and are not yet settled (a reply's until its rows are committed or
+      let go, a chunk's until its join is settled), and the workspace of
+      sealing stored rows and of joining chunks, each reserved before it is
+      used;
+    * ``retained_bytes``: everything the run's result holds, or holds
+      provisionally: its rows in their stored form with the index that
+      places them, rows written and not yet committed, fragments kept for
+      inspection, boundary features, and what a retry carries from its
+      parent (in full). Rows are reserved in the form they keep before they
+      are written, so a result never holds more than this: what does not
+      fit ends ``limit_exceeded`` before it becomes part of the result.
 
     A plan whose planned work, partitions or first sends do not fit is
     refused before any of it is sent (``plan.too_large``, the issue's
-    ``path`` naming the limit). Work a limit stops at run time ends
+    ``path`` naming the limit), and so is a retry whose limit on retained
+    bytes is below what it carries. Work a limit stops at run time ends
     ``limit_exceeded``; its failure's reason names the limit, and the result
     carries one ``plan.too_large`` notice for each limit that stopped
     something, its ``path`` ``("budgets", name)`` and its ``value`` the
-    name. The byte defaults are provisional, to be replaced by measured
-    values."""
+    name. The byte defaults hold a reply of 64 MiB, 256 MiB in flight and
+    1 GiB retained: what a laptop can keep beside the application, with
+    headroom for what no budget counts (the interpreter, threads, other
+    libraries)."""
 
     partitions: int = 100_000
     work: int = 200_000
     attempts: int = 500_000
     rows: int = 50_000_000
-    reply_bytes: int = 256 * 1024 * 1024
-    bytes_in_flight: int = 1024 * 1024 * 1024
-    retained_bytes: int = 4 * 1024 * 1024 * 1024
+    reply_bytes: int = DEFAULT_REPLY_BYTES
+    bytes_in_flight: int = 256 * 1024 * 1024
+    retained_bytes: int = 1024 * 1024 * 1024
     features: int = 1_000_000
 
     def __post_init__(self) -> None:

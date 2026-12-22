@@ -69,7 +69,7 @@ def seen(monkeypatch):
         return write(self, batch)
 
     def counted_discard(self):
-        out["discards"] += self.segment is not None
+        out["discards"] += self.segments is not None
         return discard(self)
 
     monkeypatch.setattr(S.SegmentBuilder, "commit", counted_commit)
@@ -340,8 +340,9 @@ def _staged(rows, width=3, positions=(0, 1, 2)):
     for i in range(0, len(rows), 256):
         batch = staged.prepare(rows[i:i + 256])
         before = staged.nbytes
-        staged.write(batch)
-        assert staged.nbytes - before == batch.nbytes  # what is reserved is what writing adds
+        freed = staged.write(batch)
+        # what is reserved is what writing adds (less what sealing a full segment gave back)
+        assert staged.nbytes - before == batch.nbytes - freed and freed >= 0
     return staged
 
 
@@ -349,29 +350,30 @@ def _rows(n, offset=0):
     return [(f"n{i}", None if i % 5 == 0 else str(i), f"{i:05d}") for i in range(offset, offset + n)]
 
 
-def test_staged_rows_are_nowhere_until_committed_then_read_as_appended_rows():
+def test_staged_rows_are_nowhere_until_committed_then_read_as_appended_rows(monkeypatch):
     builder = S.SegmentBuilder(3)
     first = _staged(_rows(300))
     assert builder.open is None and builder.nbytes == 0
-    piece = builder.commit(first, partition="p000001", work="w000001")
+    (piece,) = builder.commit(first, partition="p000001", work="w000001")
     assert builder.open is piece.segment and first.segment is None  # the first becomes the open segment
     second = _staged(_rows(200, 300))
-    piece2 = builder.commit(second, partition="p000002", work="w000002")
+    moved = list(second.segment.blocks)
+    (piece2,) = builder.commit(second, partition="p000002", work="w000002")
     assert piece2.segment is piece.segment and (piece2.first, piece2.n_rows) == (300, 200)
-    reference = S.Segment.open(3)
-    reference.append(_rows(500), [0, 1, 2])
+    assert all(any(b is m for b in piece.segment.blocks) for m in moved)  # moved by its blocks, never copied
+    reference = S.Segment.from_rows(_rows(500), [0, 1, 2])
     for j in range(3):
         assert piece.segment.cells(j) == reference.cells(j)
-        assert bytes(piece.segment.columns[j].blob) == bytes(reference.columns[j].blob)
-        assert list(piece.segment.columns[j].ends) == list(reference.columns[j].ends)
     with pytest.raises(ValueError):
         builder.commit(first, partition="p", work="w")
-    big = builder.commit(_staged(_rows(S.DIRECT_ROWS)), partition="p000003", work="w000003")
-    assert big.segment.sealed and big.n_rows == S.DIRECT_ROWS and big.segment is not piece.segment
-    assert big.segment.cells(2) == S.Segment.from_rows(_rows(S.DIRECT_ROWS), [0, 1, 2]).cells(2)
+    # A reply that fills segments while it is staged is a piece in each of them.
+    monkeypatch.setattr(S, "SEGMENT_ROWS", 512)
+    big = builder.commit(_staged(_rows(1200)), partition="p000003", work="w000003")
+    assert [p.n_rows for p in big] == [512, 512, 176] and all(p.segment.sealed for p in big[:2])
+    assert sum((p.cells(2) for p in big), []) == S.Segment.from_rows(_rows(1200), [0, 1, 2]).cells(2)
 
 
-def test_a_commit_the_room_refuses_leaves_the_builder_as_it_was():
+def test_a_commit_the_room_refuses_leaves_the_builder_as_it_was(monkeypatch):
     builder = S.SegmentBuilder(3)
     builder.commit(_staged(_rows(100)), partition="p1", work="w1")
     before = (builder.nbytes, builder.open.n_rows, builder.pieces)
@@ -381,13 +383,17 @@ def test_a_commit_the_room_refuses_leaves_the_builder_as_it_was():
     fresh = S.SegmentBuilder(3)
     lone = _staged(_rows(10))
     assert fresh.commit(lone, partition="p", work="w", room=1) is None and fresh.open is None and fresh.nbytes == 0
-    direct = _staged(_rows(S.DIRECT_ROWS))
-    assert fresh.commit(direct, partition="p", work="w", room=1) is None and fresh.nbytes == 0
+    monkeypatch.setattr(S, "SEGMENT_ROWS", 512)
+    several = _staged(_rows(1200))
+    assert len(several.segments) == 3
+    assert fresh.commit(several, partition="p", work="w", room=1) is None and fresh.nbytes == 0
     staged.discard()
     staged.discard()
     assert staged.segment is None and staged.nbytes == 0 and staged.n_rows == 0
     with pytest.raises(ValueError):
         staged.prepare(_rows(1))
+    with pytest.raises(ValueError):
+        staged.write(S.StagedBatch(0, [], [], 0))
 
 
 def test_a_set_column_not_in_the_reply_is_staged_null():
@@ -395,30 +401,18 @@ def test_a_set_column_not_in_the_reply_is_staged_null():
     assert staged.segment.cells(1) == [None, None, None] and staged.segment.cells(0) == ["00000", "00001", "00002"]
 
 
-def test_open_columns_append_one_another_by_their_buffers_or_cell_by_cell():
-    from array import array
-
-    a, b = S.OpenColumn.empty(), S.OpenColumn.empty()
-    a.extend(["x", None, "yz"])
-    a.extend_column(S.OpenColumn.empty())  # nothing to append
-    b.extend([None, "é", ""])
-    wide = S.OpenColumn.empty()
-    wide.extend(["p", None])
-    wide._widen()  # 64-bit offsets: appended cell by cell
-    a.extend_column(b)
-    a.extend_column(wide)
-    assert a.cells(0, len(a)) == ["x", None, "yz", None, "é", "", "p", None]
-    # Near the end of what 32-bit offsets hold, a cost counts every offset widened.
-    near = S.OpenColumn(array("I", [S.NULL32 - 10]), bytearray(), S.NULL32)
-    parts = S.OpenColumn.encoded(["a" * 20])
-    assert near.cost(parts) == 20 + 8 + 4
-    near.extend_encoded(["a" * 20], parts)
-    assert near.null_bit == S.NULL64 and near.ends.itemsize == 8 and near.ends[-1] == S.NULL32 + 10
-    far = S.OpenColumn(array("I", [S.NULL32 - 10]), bytearray(), S.NULL32)
-    other = S.OpenColumn.empty()
-    other.extend(["b" * 20])
-    far.extend_column(other)  # it would pass what 32-bit offsets hold: appended cell by cell, widened
-    assert far.null_bit == S.NULL64 and list(far.ends) == [S.NULL32 - 10, S.NULL32 + 10]
+def test_committing_never_needs_more_than_the_staged_rows_reserved():
+    builder = S.SegmentBuilder(3)
+    for k in range(40):
+        staged = _staged(_rows(37, 37 * k))
+        reserved = staged.nbytes
+        before = builder.nbytes
+        assert builder.growth(staged) <= reserved
+        builder.commit(staged, partition=f"p{k:06d}", work=f"w{k:06d}")
+        assert builder.nbytes - before <= reserved
+    before = builder.nbytes
+    builder.seal()
+    assert builder.nbytes <= before  # sealing only ever gives memory back
 
 
 def test_a_header_the_checks_refuse_stops_the_reading_and_holds_nothing(accounts, seen):

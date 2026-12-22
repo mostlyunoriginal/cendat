@@ -517,23 +517,26 @@ def says_every_retry_is_attempt_one(mp):
 def joins_chunks_by_row_position(mp):
     """The chunks of columns of a partition are joined row by row, in the
     order each reply gave them, instead of by geography."""
-    join = execute_module._join_rows
+    join = execute_module._join_tables
 
-    def wrong(replies, target):
-        out = join(replies, target)
-        if isinstance(out, str):
-            return out
+    def wrong(chunks, target, feed, **kw):
+        problem = join(chunks, target, lambda rows: None, **kw)
+        if problem is not None:
+            return problem
         header = []
         sources = []
-        for k, (_wid, h, _rows) in enumerate(replies):
-            for i, name in enumerate(h):
+        for k, (_wid, chunk) in enumerate(chunks):
+            for i, name in enumerate(chunk.header):
                 if name not in header:
                     header.append(name)
                     sources.append((k, i))
-        rows = [tuple(replies[k][2][j][i] for k, i in sources) for j in range(len(replies[0][2]))]
-        return header, rows
+        rows = [[row for batch in chunk.batches() for row in batch] for _wid, chunk in chunks]
+        out = [tuple(rows[k][j][i] for k, i in sources) for j in range(len(rows[0]))]
+        for a in range(0, len(out), 256):
+            feed(out[a:a + 256])
+        return None
 
-    mp.setattr(execute_module, "_join_rows", wrong)
+    mp.setattr(execute_module, "_join_tables", wrong)
 
 
 def looks_up_the_first_boundary_for_every_identifier(mp):

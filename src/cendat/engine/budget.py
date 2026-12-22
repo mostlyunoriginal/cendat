@@ -32,11 +32,18 @@ and the two limits in bytes the account holds (the third,
 ``bytes_in_flight``  the bodies of table replies held and not yet settled:
                      a data or confirmation reply's from the moment it
                      arrives until its rows are committed or discarded, and
-                     a chunk's until its join is settled
-``retained_bytes``   the rows held for publication (as the store counts
-                     them, carried ones included), used once committed;
-                     and, reserved, the private storage a reply's rows are
-                     written to before every check has passed
+                     a chunk's until its join is settled; and the workspace
+                     of sealing a segment of stored rows and of joining a
+                     leaf's chunks, reserved before it is used
+``retained_bytes``   what the run's result holds, as the store counts it
+                     (:func:`cendat.engine.store.held_bytes`): its rows and
+                     the index that places them, the fragments kept for
+                     inspection, the boundary features, and what a retry
+                     carries from its parent (in full, from the first
+                     moment), used once committed; and, reserved, the
+                     private storage a reply's rows are written to, in the
+                     form they keep, before every check has passed. The
+                     result gives back what it holds when it is closed.
 ===================  =====================================================
 
 and two that are not settings: ``planned_sends``, the ceiling on the sends

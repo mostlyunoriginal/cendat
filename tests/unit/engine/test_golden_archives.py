@@ -146,3 +146,37 @@ def test_a_folder_of_the_development_schema_is_refused_in_plain_words(tmp_path, 
     assert info.value.codes == ("file.malformed",)
     assert "development version" in str(info.value) and "cannot read it" in str(info.value)
     assert not A.is_archive_folder(folder)  # nor is it replaced by a save
+
+
+EARLIER = HERE / "earlier_forms"
+
+
+def _kinds(result):
+    return [[type(c).__name__ for c in p.segment.columns] for s in result.sets for p in s.pieces]
+
+
+def _cells(result):
+    out = []
+    for s in result.sets:
+        out.append((s.columns, s.n_rows, s.page(0, s.n_rows).rows, s.page(0, s.n_rows, typed=True).rows,
+                    [(f.id, f.columns, f.page(0, f.n_rows).rows) for f in s.fragments],
+                    None if s.geometry is None else sorted((f.geoid, f.geojson, f.bounds) for f in s.geometry.features())))
+    return out
+
+
+@pytest.mark.parametrize("name", G.NAMES)
+def test_an_archive_written_before_columns_took_their_smallest_form_loads_cell_for_cell(name):
+    """The archives as the store wrote them when every column of a small
+    segment was a dictionary (the same format, the same version) load, and
+    read the same as those it writes now: the forms differ, the cells,
+    columns, fragments, boundaries and ledger do not."""
+    earlier, now = load_result(EARLIER / name), load_result(HERE / name)
+    try:
+        assert _kinds(earlier) != _kinds(now)
+        assert all(kind == "DictColumn" for kinds in _kinds(earlier) for kind in kinds)
+        assert _cells(earlier) == _cells(now)
+        assert earlier.coverage == now.coverage and earlier.failures == now.failures and earlier.notices == now.notices
+        assert earlier.retained_bytes > now.retained_bytes  # the same rows, held smaller
+    finally:
+        earlier.close()
+        now.close()

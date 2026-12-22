@@ -49,7 +49,7 @@ def test_few_distinct_values_become_a_dictionary():
 
 
 def test_many_distinct_values_use_two_byte_codes():
-    cells = [str(i % 600) for i in range(3000)]
+    cells = [f"value number {i % 300:04d}" for i in range(20_000)]
     col = roundtrip(cells)
     assert isinstance(col, DictColumn) and col.codes.itemsize == 2
 
@@ -80,8 +80,11 @@ def test_text_keeps_unicode_nulls_and_empty_strings():
     assert col.nbytes > 0 and dict(col.buffers()).keys() == {"ends", "blob"}
 
 
-def test_small_segments_always_use_a_dictionary_and_all_null_columns_work():
-    assert isinstance(roundtrip(["a", "b", "c"]), DictColumn)
+def test_a_column_takes_its_smallest_form_and_all_null_columns_work():
+    # three distinct texts: a dictionary would hold each one and a code besides
+    small = roundtrip(["a", "b", "c"])
+    assert isinstance(small, TextColumn) and small.nbytes == 3 + 3 * 4
+    assert isinstance(roundtrip(["a", "b", "a"] * 40), DictColumn)
     assert isinstance(roundtrip([None] * 500), DictColumn)
     assert roundtrip([]).cells(0, 0) == []
 

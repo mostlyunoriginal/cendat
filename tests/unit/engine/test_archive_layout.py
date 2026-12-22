@@ -189,8 +189,9 @@ def test_a_layout_past_its_limit_is_refused(golden, monkeypatch):
 def test_an_edit_of_the_layout_without_its_checksum_is_damage(golden):
     """The dictionaries moved from the manifest into the data files, whose
     checksums the manifest holds: changing one is damage unless the
-    inventory is changed too."""
-    folder = golden()
+    inventory is changed too. (The archive as written when its small
+    columns were dictionaries: the same format.)"""
+    folder = golden("earlier_forms/complete_geometry")
     e = Edit(folder)
     values = next(c["values"] for c in e.layout(0)["segments"][0]["columns"] if c["kind"] == "dict"
                   and any("US" in (v or "") for v in c["values"]))
@@ -409,7 +410,8 @@ def test_an_open_segment_is_written_encoded(tmp_path):
     piece = b.append([("1", "10", "001"), ("2", "10", "003")], range(3), partition="p000001", work="w000001")
     writer = A._Writer()
     _counts, layout = A._set_layout(_set_of([piece]), writer)
-    assert [c["kind"] for c in layout["segments"][0]["columns"]] == ["dict", "dict", "dict"] and not piece.segment.sealed
+    # written in each column's smallest form; the open segment itself is left as it is
+    assert [c["kind"] for c in layout["segments"][0]["columns"]] == ["int", "int", "text"] and not piece.segment.sealed
 
 
 def test_rows_set_aside_at_publication_are_not_saved_and_the_rest_loads(tmp_path, monkeypatch, key):

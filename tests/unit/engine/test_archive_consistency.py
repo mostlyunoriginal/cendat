@@ -29,6 +29,16 @@ def complete(tmp_path):
 
 
 @pytest.fixture
+def with_dictionaries(tmp_path):
+    """The complete reference archive as the store wrote it when its small
+    columns were dictionaries (the same format): the edits below change a
+    dictionary's codes or values."""
+    folder = tmp_path / "complete"
+    shutil.copytree(HERE / "earlier_forms" / "complete_geometry", folder)
+    return folder
+
+
+@pytest.fixture
 def incomplete(tmp_path):
     folder = tmp_path / "incomplete"
     shutil.copytree(HERE / "incomplete", folder)
@@ -60,9 +70,10 @@ def test_the_reference_archives_load_unedited(complete, incomplete):
 # --------------------------------------------------------------------------
 
 
-def test_two_rows_with_one_identifier_leave_a_declared_feature_unused(complete):
+def test_two_rows_with_one_identifier_leave_a_declared_feature_unused(with_dictionaries):
     """The second row gets the first row's identifier.
     The rows then use four of the five features the folder declares."""
+    complete = with_dictionaries
     with Edit(complete) as e:
         desc = e.layout(0)["segments"][0]["columns"][column_index(e, "GEO_ID")]
         offset = desc["codes"]["offset"]
@@ -94,17 +105,19 @@ def test_the_overall_bounds_are_the_union_of_the_features(complete):
 
 
 @pytest.mark.parametrize("code", ["", " ", "  "])
-def test_a_geography_code_must_be_a_code(complete, code):
+def test_a_geography_code_must_be_a_code(with_dictionaries, code):
+    complete = with_dictionaries
     with Edit(complete) as e:
         values = e.layout(0)["segments"][0]["columns"][column_index(e, "county")]["values"]
         values[0] = code
     refused(complete, "county", "not a geography code")
 
 
-def test_a_coherent_permutation_of_opaque_identifiers_still_loads(complete):
+def test_a_coherent_permutation_of_opaque_identifiers_still_loads(with_dictionaries):
     """Authenticity is not promised: reversing the identifier dictionary
     (and so which row each feature belongs to) is a self-consistent
     rewrite the loader does not try to detect."""
+    complete = with_dictionaries
     with Edit(complete) as e:
         e.layout(0)["segments"][0]["columns"][column_index(e, "GEO_ID")]["values"].reverse()
     with load_result(complete) as r:

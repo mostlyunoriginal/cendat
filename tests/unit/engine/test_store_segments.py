@@ -1,5 +1,5 @@
-"""Rows consolidated into segments: replies appended to an open segment,
-sealed at its limits and encoded over all its rows; the index of pieces
+"""Rows consolidated into segments: replies appended to an open segment a
+block at a time, sealed at its limits and encoded over all its rows; the index of pieces
 that places each leaf's rows; reading across pieces; a retry sharing a
 parent's sealed segments."""
 
@@ -8,9 +8,10 @@ import pytest
 from cendat.contracts import Column, RunStateError, Target, Variables
 from cendat.engine import store as S
 from cendat.engine.store import (
+    Block,
+    BlockColumn,
     DictColumn,
     IntColumn,
-    OpenColumn,
     Piece,
     Segment,
     SegmentBuilder,
@@ -34,26 +35,35 @@ def reply(state, n, start=0):
     return [(str(1000 + i), f"County {i} – ñ", state, f"{i:03d}") for i in range(start, start + n)]
 
 
-def test_an_open_column_reads_as_text_and_grows_and_shrinks():
-    col = OpenColumn.empty()
-    col.extend(["a", None, "ñé"])
-    col.extend([None, "zz"])
-    assert col.cells(0, 5) == ["a", None, "ñé", None, "zz"] and col.cells(2, 4) == ["ñé", None]
-    assert col.bad_rows("int") == S.array("I", [0, 2, 4])
-    col.truncate(3)
-    assert col.cells(0, 3) == ["a", None, "ñé"] and len(col.blob) == 5
-    col.truncate(0)
-    assert len(col) == 0 and len(col.blob) == 0
+def _block(*columns):
+    return Block.of(len(columns[0]), columns, [S._utf8(c) for c in columns])
 
 
-def test_an_open_column_widens_its_offsets_past_two_gigabytes_of_text(monkeypatch):
-    col = OpenColumn.empty()
-    col.extend(["ab", None, "c"])
-    col._widen()
-    assert col.ends.typecode == "Q" and col.null_bit == 1 << 63
-    assert col.cells(0, 3) == ["ab", None, "c"]
-    col.extend([None, "d"])
-    assert col.cells(0, 5) == ["ab", None, "c", None, "d"]
+def test_a_block_holds_every_column_of_its_rows_as_text_and_reads_any_range():
+    block = _block(["a", None, "ñé"], [None, "zz", ""])
+    assert block.n_rows == 3 and block.width == 2 and not block.wide
+    assert block.cells(0, 0, 3) == ["a", None, "ñé"] and block.cells(1, 0, 3) == [None, "zz", ""]
+    assert block.cells(1, 1, 2) == ["zz"] and block.cells(0, 2, 2) == []
+    assert block.span(0) == (0, 5) and block.span(1) == (5, 7)
+    assert block.nbytes == len(block.blob) + 6 * 4 + S.BLOCK_BYTES == S.Block.size(3, 2, 7)
+    with pytest.raises(TypeError):
+        block.blob[0] = 1  # immutable
+
+
+def test_blocks_of_either_width_of_offsets_read_and_join_as_one_column(monkeypatch):
+    narrow = _block(["ab", None, "c"])
+    monkeypatch.setattr(S, "_BLOCK_WIDE", 1)  # every block with text is wide now
+    wide = _block([None, "d"])
+    assert wide.wide and not narrow.wide and wide.cells(0, 0, 2) == [None, "d"]
+    column = BlockColumn([narrow, wide], S.array("q", [0, 3, 5]), 0)
+    assert column.cells(0, 5) == ["ab", None, "c", None, "d"] and column.cells(2, 4) == ["c", None]
+    for wide_text in (False, True):
+        parts = list(S.text_parts([narrow, wide], 0, wide_text))
+        ends = S.array("Q" if wide_text else "I", [e for offsets, _ in parts for e in offsets])
+        text = b"".join(bytes(t) for _, t in parts)
+        null = S.NULL64 if wide_text else S.NULL32
+        assert S.TextColumn(ends, text, null).cells(0, 5) == ["ab", None, "c", None, "d"]
+    assert column.type_errors("int") == 3 and list(column.bad_rows("int")) == [0, 2, 4]
 
 
 def test_replies_are_appended_to_one_segment_and_encoded_when_it_is_sealed():
@@ -70,14 +80,15 @@ def test_replies_are_appended_to_one_segment_and_encoded_when_it_is_sealed():
     b.seal()
     seg = first.segment
     assert seg.sealed and b.open is None and seg.n_rows == 7
-    assert [type(c) for c in seg.columns] == [DictColumn, DictColumn, DictColumn, DictColumn]  # few rows: dictionaries
+    # each column in its smallest form: few rows make a dictionary dearer than the text
+    assert [type(c) for c in seg.columns] == [IntColumn, TextColumn, IntColumn, TextColumn]
     assert s.page(0, 7).rows == StoredSet(target=TARGET, columns=COLUMNS, segments=[first, second]).page(0, 7).rows
     assert s.page(2, 5).rows[1] == ("1000", None, "44", "000")
-    assert b.nbytes == seg.nbytes + 2 * S.PIECE_BYTES and b.nbytes != open_bytes
+    assert b.nbytes == seg.nbytes + 2 * S.PIECE_BYTES and b.nbytes < open_bytes
     with pytest.raises(RunStateError):
-        seg.append(reply("10", 1), range(4))
+        seg.add(_block(["1"], ["x"], ["10"], ["001"]))
     with pytest.raises(RunStateError):
-        seg.truncate(1)
+        seg.take(S.Segment.open(4))
     b.seal()  # nothing open: nothing happens
     assert b.open is None
 
@@ -98,7 +109,9 @@ def test_a_segment_is_sealed_at_its_row_limit_and_a_reply_is_never_split(monkeyp
 
 
 def test_a_segment_is_sealed_at_its_size_limit(monkeypatch):
-    monkeypatch.setattr(S, "SEGMENT_BYTES", 200)
+    probe = SegmentBuilder(4)
+    probe.append(reply("10", 3), range(4), partition="p000001", work="w000001")
+    monkeypatch.setattr(S, "SEGMENT_BYTES", probe.open._held + 1)  # one reply's blocks do not reach it, two do
     b = SegmentBuilder(4)
     p1 = b.append(reply("10", 3), range(4), partition="p000001", work="w000001")
     assert not p1.segment.sealed
@@ -190,19 +203,34 @@ def test_a_text_column_sealed_from_an_open_one_keeps_every_cell():
     assert isinstance(p.segment.columns[0], TextColumn) and p.cells(0) == cells
 
 
-def test_a_large_reply_is_a_segment_of_its_own_and_the_open_one_stays_open(monkeypatch):
-    monkeypatch.setattr(S, "DIRECT_ROWS", 6)
+def test_a_reply_that_fills_segments_while_staged_is_a_piece_in_each(monkeypatch):
+    monkeypatch.setattr(S, "SEGMENT_ROWS", 6)
     b = SegmentBuilder(4)
     small = b.append(reply("10", 3), range(4), partition="p000001", work="w000001")
-    large = b.append(reply("44", 8), range(4), partition="p000002", work="w000002")
-    assert large.segment is not small.segment and large.segment.sealed and not small.segment.sealed
-    assert (large.first, large.n_rows) == (0, 8) and b.open is small.segment
-    after = b.append(reply("10", 2, 3), range(4), partition="p000003", work="w000003")
-    assert after.segment is small.segment and after.first == 3
+    staged = S.StagedRows(4, range(4))
+    rows = reply("44", 8)
+    for a in range(0, 8, 3):  # blocks of 3, 3 and 2 rows: the third starts a second segment
+        staged.write(staged.prepare(rows[a:a + 3]))
+    assert [s.n_rows for s in staged.segments] == [6, 2] and staged.segments[0].sealed
+    assert b.growth(staged) <= staged.nbytes
+    before = b.nbytes
+    large, rest = b.commit(staged, partition="p000002", work="w000002")
+    assert large.segment.sealed and (large.first, large.n_rows) == (0, 6) and large.segment is not small.segment
+    # the last segment's blocks join the open one, which the room allowed
+    assert rest.segment is small.segment and (rest.first, rest.n_rows) == (3, 2)
+    assert b.nbytes - before <= staged_bytes(rows, 3) and b.pieces == 3
     assert b.nbytes == large.segment.nbytes + small.segment.nbytes + 3 * S.PIECE_BYTES
     before = b.nbytes
     assert b.append(reply("44", 9), range(4), partition="p000004", work="w000004", room=before + 10) is None
     assert b.nbytes == before
     b.seal()
-    s = StoredSet(target=TARGET, columns=COLUMNS, segments=[small, after, large])
-    assert [r[3] for r in s.page(0, s.n_rows).rows] == ["000", "001", "002", "003", "004"] + [f"{i:03d}" for i in range(8)]
+    s = StoredSet(target=TARGET, columns=COLUMNS, segments=[small, large, rest])
+    assert [r[3] for r in s.page(0, s.n_rows).rows] == ["000", "001", "002"] + [f"{i:03d}" for i in range(8)]
+
+
+def staged_bytes(rows, size):
+    """What staging ``rows`` in batches of ``size`` reserves."""
+    staged = S.StagedRows(4, range(4))
+    for a in range(0, len(rows), size):
+        staged.write(staged.prepare(rows[a:a + size]))
+    return staged.nbytes

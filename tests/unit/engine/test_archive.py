@@ -414,6 +414,21 @@ def _first_column(layout, kind):
     raise LookupError(kind)
 
 
+@pytest.fixture
+def saved_with_a_dictionary(key, tmp_path):
+    """A saved result of forty counties of one state: its state column is
+    a dictionary (one value, forty one-byte codes), its smallest form."""
+    case = county_case({"10": [f"{i:03d}" for i in range(1, 81, 2)]})
+    engine = ReferenceEngine(Scenario(case), key)
+    try:
+        result = engine.start(case.query).result(timeout=10)
+        result.save(tmp_path / "a")
+        result.close()
+    finally:
+        engine.close()
+    return tmp_path / "a"
+
+
 @pytest.mark.parametrize(
     "change",
     [
@@ -429,7 +444,8 @@ def _first_column(layout, kind):
         lambda L: L["ranges"].update(count=L["ranges"]["count"] + 5),
     ],
 )
-def test_buffers_outside_their_file_or_out_of_range_are_damage(saved, change):
+def test_buffers_outside_their_file_or_out_of_range_are_damage(saved_with_a_dictionary, change):
+    saved = saved_with_a_dictionary
     with Edit(saved) as e:
         change(e.layout(0))
     with pytest.raises(QueryFileError):

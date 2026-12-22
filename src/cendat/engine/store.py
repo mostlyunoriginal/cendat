@@ -7,13 +7,17 @@ interfaces of :mod:`cendat.contracts` (re-exported by
 :mod:`cendat.engine`).
 
 Rows are stored by column in :class:`Segment` objects, many replies to a
-segment. A run appends each reply's rows to the open segment of its set,
-held as UTF-8 text with an end offset per cell (the cheapest form that can
-still be read). A segment is sealed when it reaches :data:`SEGMENT_ROWS`
-rows or :data:`SEGMENT_BYTES` bytes, and when its result is published; its
-columns are then encoded, each on its own, in the smallest of three
-layouts (measured by ``benchmarks/storage_layouts.py``), so the encoding is
-chosen over many rows:
+segment. A reply's rows are written a batch at a time as :class:`Block`
+objects, every column's UTF-8 text with an end offset per cell, each block
+exactly as large as its rows: the plain form, which needs no workspace
+beyond the rows themselves, and the form rows are reserved in before they
+are written. Blocks go to segments of at most :data:`SEGMENT_ROWS` rows
+and :data:`SEGMENT_BYTES` bytes; a full segment is sealed (and so is every
+open one when its result is published): each column is then encoded, read
+:data:`SEAL_ROWS` rows at a time, in the smallest of three layouts
+(measured by ``benchmarks/storage_layouts.py``), when the workspace for it
+is free and the encoded segment is no larger, else the blocks stay as they
+are, read-only:
 
 * :class:`DictColumn`: a table of the distinct values and one small integer
   per row, for columns with few distinct values (codes, annotations,
@@ -25,17 +29,18 @@ chosen over many rows:
   offset of each cell (a high bit marks a null).
 
 A reply's rows reach a segment through :class:`StagedRows`: written there
-a batch at a time, in the open layout, where nothing else can see them,
-and made a piece in one step (:meth:`SegmentBuilder.commit`) once every
-check of the reply has passed, or let go.
+a batch at a time, where nothing else can see them, and made pieces in one
+step (:meth:`SegmentBuilder.commit`) once every check of the reply has
+passed, or let go. What a result holds, in every state from staged rows to
+a result loaded from disk, is counted by one function, :func:`held_bytes`.
 
-Where a leaf's rows are is an index: a :class:`Piece` per reply (and leaf),
-naming a segment and the range of its rows that hold them. A set is its
-pieces in the ledger's order of leaves, then the reply's order, whatever
-order the replies arrived in. Cells read back are ``str`` or ``None``
-exactly as received. The layout is private to this module and to the
-archive, which writes the same buffers to disk and reads them back through
-memory maps. Everything else reads rows through :class:`StoredSet`,
+Where a leaf's rows are is an index: a :class:`Piece` per reply (and leaf)
+and segment, naming a segment and the range of its rows that hold them. A
+set is its pieces in the ledger's order of leaves, then the reply's order,
+whatever order the replies arrived in. Cells read back are ``str`` or
+``None`` exactly as received. The layout is private to this module and to
+the archive, which writes the same buffers to disk and reads them back
+through memory maps. Everything else reads rows through :class:`StoredSet`,
 :class:`StoredView` and :class:`StoredResult`, which implement
 :class:`~cendat.contracts.ResultSet`, :class:`~cendat.contracts.TableView`
 and :class:`~cendat.contracts.Result`.
@@ -53,9 +58,9 @@ import contextlib
 import itertools
 import math
 import re
-import sys
 import threading
 from array import array
+from collections.abc import Mapping
 from typing import Any, Iterator, Optional, Sequence
 
 from cendat.contracts import (
@@ -158,8 +163,75 @@ def convert(cells: list, kind: str) -> list:
 
 
 # --------------------------------------------------------------------------
+# What storage costs
+# --------------------------------------------------------------------------
+
+
+#: What one block of rows (:class:`Block`) costs beyond its text and end
+#: offsets: the block, the headers of its two buffers, and its place in its
+#: segment's lists of blocks and of first rows.
+BLOCK_BYTES = 160
+#: What one column of a segment costs beyond its buffers, whatever its form:
+#: the column, the headers of its buffers and the read-only view of each.
+COLUMN_BYTES = 384
+#: What a segment costs beyond its columns: the segment and its tuple of
+#: columns.
+SEGMENT_FIXED = 256
+#: The memory one :class:`Piece` of the index takes: the piece, its place in
+#: its set's tuple of pieces and in the index of spans the set reads by
+#: (:class:`_Rows`), and its entry in the result's index of pieces by
+#: partition (:meth:`StoredResult.segments_of`).
+PIECE_BYTES = 256
+#: What a fragment costs beyond its segment: the fragment and its columns.
+FRAGMENT_BYTES = 256
+#: What one boundary feature costs beyond the UTF-8 of its two texts: the
+#: feature, its bounds, its entry in its set's map of features and the two
+#: text objects.
+FEATURE_BYTES = 384
+#: The scratch of encoding one block of one column (its cells as Python
+#: text, and a block of numbers or codes), whatever the table.
+SEAL_SCRATCH = 1024 * 1024
+#: A block whose text reaches this many bytes has 64-bit end offsets, so a
+#: segment of blocks of 32-bit offsets never holds 2 GiB of text in a column.
+_BLOCK_WIDE = 1 << 30
+
+
+#: What one distinct value of a dictionary column costs beyond its text:
+#: its place in the tuple of values (8 bytes) and a text object (56).
+VALUE_BYTES = 64
+
+
+def _utf8_length(text: str) -> int:
+    return len(text) if text.isascii() else len(text.encode("utf-8"))
+
+
+def _value_bytes(value: Any) -> int:
+    """What one distinct value of a dictionary column takes: its place in
+    the tuple of values, and (for text) :data:`VALUE_BYTES` and its UTF-8.
+    A function of the data alone, the same on every Python and platform."""
+    return 8 if value is None else VALUE_BYTES + _utf8_length(value)
+
+
+def feature_bytes(feature: Any) -> int:
+    """What one boundary feature held by a result takes: a fixed
+    :data:`FEATURE_BYTES` and the UTF-8 of its identifier and its GeoJSON.
+    A function of the data alone, the same on every Python and platform."""
+    return FEATURE_BYTES + _utf8_length(feature.geoid) + _utf8_length(feature.geojson)
+
+
+# --------------------------------------------------------------------------
 # Column encodings
 # --------------------------------------------------------------------------
+
+
+def _bad_count(column: Any, kind: str, start: int, stop: int) -> int:
+    """How many non-null cells of rows ``start`` to ``stop`` of ``column``
+    do not parse as ``kind``, read :data:`SEAL_ROWS` rows at a time."""
+    check = _PARSERS[kind]
+    bad = 0
+    for a in range(start, stop, SEAL_ROWS):
+        bad += sum(1 for c in column.cells(a, min(stop, a + SEAL_ROWS)) if c is not None and not check(c))
+    return bad
 
 
 class TextColumn:
@@ -176,14 +248,9 @@ class TextColumn:
 
     @classmethod
     def encode(cls, cells: Sequence) -> "TextColumn":
-        parts = [b"" if c is None else c.encode("utf-8") for c in cells]
-        total = sum(map(len, parts))
-        wide = total >= NULL32
-        null_bit = NULL64 if wide else NULL32
-        ends = array("Q" if wide else "I", itertools.accumulate(map(len, parts)))
-        for i in [i for i, c in enumerate(cells) if c is None]:
-            ends[i] |= null_bit
-        return cls(ends, b"".join(parts), null_bit)
+        """The cells as text and offsets (whatever form would be smaller)."""
+        column = _encode_blocks(_one_column_blocks(cells), 0, len(cells), forms=("text",))
+        return cls(column.ends, column.blob, column.null_bit)
 
     def __len__(self) -> int:
         return len(self.ends)
@@ -203,8 +270,8 @@ class TextColumn:
                 prev = e
         return out
 
-    def type_errors(self, kind: str) -> int:
-        return len(self.bad_rows(kind))
+    def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
+        return _bad_count(self, kind, start, len(self) if stop is None else stop)
 
     def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
         """The rows from ``start`` to ``stop`` (the end) whose cell is not
@@ -219,79 +286,6 @@ class TextColumn:
 
     def buffers(self) -> tuple:
         return (("ends", self.ends), ("blob", self.blob))
-
-
-class OpenColumn(TextColumn):
-    """A column of a segment still open: text that grows reply by reply, in
-    the layout of :class:`TextColumn` (so it reads as one), until the
-    segment is sealed and the column encoded."""
-
-    __slots__ = ()
-
-    @classmethod
-    def empty(cls) -> "OpenColumn":
-        return cls(array("I"), bytearray(), NULL32)
-
-    def extend(self, cells: Sequence) -> None:
-        self.extend_encoded(cells, self.encoded(cells))
-
-    @staticmethod
-    def encoded(cells: Sequence) -> list:
-        """The UTF-8 of each cell (``b""`` for a null): what :meth:`extend`
-        appends, made first so its size is known (:meth:`cost`)."""
-        return [b"" if c is None else c.encode("utf-8") for c in cells]
-
-    def cost(self, parts: Sequence) -> int:
-        """The bytes this column would grow by if ``parts`` were appended:
-        their text and one end offset each (and, when the text would pass
-        what 32-bit offsets hold, every offset widened to 64 bits)."""
-        base = (self.ends[-1] & (self.null_bit - 1)) if len(self.ends) else 0
-        text = sum(map(len, parts))
-        if self.null_bit == NULL32 and base + text >= NULL32 - 1:
-            return text + 8 * len(parts) + 4 * len(self.ends)
-        return text + self.ends.itemsize * len(parts)
-
-    def extend_encoded(self, cells: Sequence, parts: Sequence) -> None:
-        """Append ``cells``, whose UTF-8 is ``parts`` (:meth:`encoded`)."""
-        ends = self.ends
-        base = (ends[-1] & (self.null_bit - 1)) if len(ends) else 0
-        lengths = list(map(len, parts))
-        if base + sum(lengths) >= self.null_bit - 1 and self.null_bit == NULL32:
-            self._widen()
-            ends = self.ends
-        start = len(ends)
-        ends.extend(itertools.islice(itertools.accumulate(lengths, initial=base), 1, None))
-        null = self.null_bit
-        for i, c in enumerate(cells):
-            if c is None:
-                ends[start + i] |= null
-        self.blob += b"".join(parts)
-
-    def extend_column(self, other: "OpenColumn") -> None:
-        """Append every cell of another open column, by its buffers: its end
-        offsets moved past this column's text, its text after this one's."""
-        n = len(other.ends)
-        if not n:
-            return
-        base = (self.ends[-1] & (self.null_bit - 1)) if len(self.ends) else 0
-        text = len(other.blob)
-        if other.null_bit != self.null_bit or (self.null_bit == NULL32 and base + text >= NULL32 - 1):
-            self.extend(other.cells(0, n))  # offsets of another width: cell by cell
-            return
-        # A null cell's end is the end before it with the null bit set; with
-        # the sum below the null bit, adding the base keeps the bit as it is.
-        self.ends.extend(map(base.__add__, other.ends))
-        self.blob += other.blob
-
-    def _widen(self) -> None:
-        self.ends = array("Q", ((e & MASK32) | (NULL64 if e & NULL32 else 0) for e in self.ends))
-        self.null_bit = NULL64
-
-    def truncate(self, n: int) -> None:
-        """Keep only the first ``n`` cells."""
-        del self.ends[n:]
-        size = (self.ends[-1] & (self.null_bit - 1)) if n else 0
-        del self.blob[size:]
 
 
 class DictColumn:
@@ -312,21 +306,25 @@ class DictColumn:
         values = self.values
         return [values[c] for c in self.codes[start:stop]]
 
-    def type_errors(self, kind: str) -> int:
-        return len(self.bad_rows(kind))
+    def _bad_values(self, kind: str) -> set:
+        check = _PARSERS[kind]
+        return {i for i, v in enumerate(self.values) if v is not None and not check(v)}
+
+    def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
+        bad = self._bad_values(kind)
+        if not bad:
+            return 0
+        return sum(1 for c in self.codes[start:stop] if c in bad)
 
     def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
-        check = _PARSERS[kind]
-        bad = {i for i, v in enumerate(self.values) if v is not None and not check(v)}
+        bad = self._bad_values(kind)
         if not bad:
             return array("I")
         return array("I", (i for i, c in enumerate(self.codes[start:stop], start) if c in bad))
 
     @property
     def nbytes(self) -> int:
-        return len(self.codes) * self.codes.itemsize + sum(
-            sys.getsizeof(v) for v in self.values if v is not None
-        ) + 8 * len(self.values)
+        return len(self.codes) * self.codes.itemsize + sum(map(_value_bytes, self.values))
 
     def buffers(self) -> tuple:
         return (("codes", self.codes),)
@@ -354,7 +352,7 @@ class IntColumn:
         null = self.null
         return [None if v == null else v for v in self.data[start:stop]]
 
-    def type_errors(self, kind: str) -> int:
+    def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
         return 0
 
     def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
@@ -368,10 +366,159 @@ class IntColumn:
         return (("data", self.data),)
 
 
-def _try_ints(cells: Sequence) -> Any:
+class Block:
+    """One batch of rows of every column of a segment, in the plain form:
+    the UTF-8 text of every cell, column after column, as one ``bytes``,
+    and the end offset of each cell in that text (``n_rows * width`` of
+    them, column after column) as the ``bytes`` of 32-bit unsigned integers
+    (64-bit when the block's text reaches 1 GiB); a null's end has the high
+    bit set and takes no text. Immutable, and exactly as large as its rows:
+    rows are written a block at a time, so nothing grows by doubling."""
+
+    __slots__ = ("n_rows", "width", "wide", "ends", "blob")
+
+    def __init__(self, n_rows: int, width: int, wide: bool, ends: bytes, blob: bytes) -> None:
+        self.n_rows = n_rows
+        self.width = width
+        self.wide = wide
+        self.ends = ends
+        self.blob = blob
+
+    @staticmethod
+    def size(n_rows: int, width: int, text: int) -> int:
+        """The memory a block of ``n_rows`` rows of ``width`` columns and
+        ``text`` bytes of text takes (:attr:`nbytes`)."""
+        return text + n_rows * width * (8 if text >= _BLOCK_WIDE else 4) + BLOCK_BYTES
+
+    @classmethod
+    def of(cls, n_rows: int, cells: Sequence, parts: Sequence) -> "Block":
+        """A block of ``n_rows`` rows: ``cells[j]`` is column ``j``'s cells
+        (text or ``None``) and ``parts[j]`` their UTF-8 (``b""`` for a
+        null)."""
+        text = sum(sum(map(len, p)) for p in parts)
+        wide = text >= _BLOCK_WIDE
+        code, null = ("Q", NULL64) if wide else ("I", NULL32)
+        offsets = array(code)
+        base = 0
+        for column, p in zip(cells, parts):
+            start = len(offsets)
+            offsets.extend(itertools.islice(itertools.accumulate(map(len, p), initial=base), 1, None))
+            if n_rows:
+                base = offsets[-1]
+            if None in column:
+                for i, c in enumerate(column):
+                    if c is None:
+                        offsets[start + i] |= null
+        return cls(n_rows, len(parts), wide, offsets.tobytes(), b"".join(itertools.chain.from_iterable(parts)))
+
+    @property
+    def nbytes(self) -> int:
+        return len(self.ends) + len(self.blob) + BLOCK_BYTES
+
+    def _view(self) -> tuple:
+        null = NULL64 if self.wide else NULL32
+        return memoryview(self.ends).cast("Q" if self.wide else "I"), null
+
+    def span(self, j: int) -> tuple:
+        """``(start, stop)`` of column ``j``'s text in the block's text."""
+        view, null = self._view()
+        n = self.n_rows
+        mask = null - 1
+        start = (view[j * n - 1] & mask) if j else 0
+        stop = (view[(j + 1) * n - 1] & mask) if n else start
+        return start, stop
+
+    def cells(self, j: int, a: int, b: int) -> list:
+        """Rows ``a`` to ``b`` of column ``j``."""
+        view, null = self._view()
+        mask = null - 1
+        lo = j * self.n_rows + a
+        prev = (view[lo - 1] & mask) if lo else 0
+        blob = self.blob
+        out = []
+        append = out.append
+        for e in view[lo:j * self.n_rows + b]:
+            if e & null:
+                append(None)
+                prev = e & mask
+            else:
+                append(str(blob[prev:e], "utf-8"))
+                prev = e
+        return out
+
+
+class BlockColumn:
+    """Column ``j`` of a segment held as blocks (:class:`Block`): the form a
+    segment's rows are written in, and the plain form it keeps when no
+    workspace is free to encode it. Reads as a :class:`TextColumn`."""
+
+    __slots__ = ("blocks", "starts", "j")
+    kind = "text"
+
+    def __init__(self, blocks: Sequence, starts: Any, j: int) -> None:
+        self.blocks = blocks
+        self.starts = starts
+        self.j = j
+
+    def __len__(self) -> int:
+        return self.starts[-1]
+
+    def cells(self, start: int, stop: int) -> list:
+        blocks, starts, j = self.blocks, self.starts, self.j
+        out: list = []
+        if start >= stop:
+            return out
+        k = bisect.bisect_right(starts, start) - 1
+        while start < stop:
+            base = starts[k]
+            end = min(stop, starts[k + 1])
+            out.extend(blocks[k].cells(j, start - base, end - base))
+            start = end
+            k += 1
+        return out
+
+    def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
+        return _bad_count(self, kind, start, len(self) if stop is None else stop)
+
+    def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
+        check = _PARSERS[kind]
+        stop = len(self) if stop is None else stop
+        return array("I", (i for i, c in enumerate(self.cells(start, stop), start) if c is not None and not check(c)))
+
+    @property
+    def nbytes(self) -> int:
+        """Nothing of its own: the blocks are the segment's (:attr:`Segment.nbytes`)."""
+        return 0
+
+    def buffers(self) -> tuple:
+        """The first rows of the blocks, and each block's offsets and text
+        (``bytes``: immutable)."""
+        out: list = [("starts", self.starts)]
+        for block in self.blocks:
+            out.append(("ends", block.ends))
+            out.append(("blob", block.blob))
+        return tuple(out)
+
+
+def _one_column_blocks(cells: Sequence) -> list:
+    """``cells`` as blocks of one column, :data:`SEAL_ROWS` rows each."""
+    out = []
+    for a in range(0, len(cells), SEAL_ROWS):
+        part = cells[a:a + SEAL_ROWS]
+        out.append(Block.of(len(part), [part], [_utf8(part)]))
+    return out
+
+
+def _utf8(cells: Sequence) -> list:
+    """The UTF-8 of each cell (``b""`` for a null)."""
+    return [b"" if c is None else c.encode("utf-8") for c in cells]
+
+
+def _ints(cells: Sequence) -> Optional[tuple]:
+    """``(numbers, low, high, any)`` when every non-null cell is a 64-bit
+    integer written canonically (a null is :data:`INT64_NULL` in
+    ``numbers``), else None."""
     present = [c for c in cells if c is not None]
-    if not present:
-        return None
     # A canonical 64-bit integer has at most 20 characters (sign included);
     # anything longer is text, and is never handed to int().
     if any(len(c) > 20 for c in present):
@@ -382,22 +529,148 @@ def _try_ints(cells: Sequence) -> Any:
         return None
     if any(map(str.__ne__, map(str, values), present)):
         return None
+    if not values:
+        return array("q", [INT64_NULL]) * len(cells), INT64_MAX, INT64_MIN, False
     low, high = min(values), max(values)
-    if INT32_NULL < low and high < (1 << 31):
-        code, null = "i", INT32_NULL
-    elif INT64_NULL < low and high <= INT64_MAX:
-        code, null = "q", INT64_NULL
-    else:
+    if low <= INT64_NULL or high > INT64_MAX:
         return None
     it = iter(values)
-    data = array(code, [null if c is None else next(it) for c in cells])
-    return IntColumn(data, null)
+    return array("q", [INT64_NULL if c is None else next(it) for c in cells]), low, high, True
+
+
+def _column_chunks(blocks: Sequence, j: int) -> Iterator[list]:
+    """Column ``j``'s cells, in order, :data:`SEAL_ROWS` rows at a time or
+    the rows of one block when it holds more: small blocks (a reply of a
+    few rows each) are read together, so the work of a trial is not paid
+    once a block."""
+    out: list = []
+    for b in blocks:
+        out.extend(b.cells(j, 0, b.n_rows))
+        if len(out) >= SEAL_ROWS:
+            yield out
+            out = []
+    if out:
+        yield out
+
+
+def _encode_blocks(blocks: Sequence, j: int, n: int, forms: tuple = ("dict", "int", "text")) -> Any:
+    """Column ``j`` of ``blocks`` (``n`` rows in all) in the smallest of the
+    ``forms``, read and written a bounded number of rows at a time
+    (:func:`_column_chunks`): no more of the column is ever held as Python
+    objects than :data:`SEAL_ROWS` rows, or one block when it holds more.
+
+    A first pass reads the cells once, and builds, while each can
+    still win, the dictionary's values and codes and the column as 64-bit
+    integers; a trial stops as soon as it cannot be smaller than the text
+    (or cannot be at all). The smallest form is then made: the dictionary
+    or the integers from what the first pass built, the text and offsets
+    by copying each block's text and offsets into place. Ties go to the
+    dictionary, then the integers."""
+    text = text_bytes(blocks, j)
+    wide = text >= NULL32 - 1
+    text_size = text + n * (8 if wide else 4)
+    values: Optional[dict] = {} if "dict" in forms else None
+    cost = 0
+    codes: Any = array("H", [0]) * n if values is not None else None
+    numbers: Any = array("q", [0]) * n if "int" in forms else None
+    low, high, present = INT64_MAX, INT64_MIN, False
+    row = 0
+    for cells in _column_chunks(blocks, j):
+        if values is None and numbers is None:
+            break
+        m = len(cells)
+        if values is not None:
+            fresh = [v for v in dict.fromkeys(cells) if v not in values]
+            for v in fresh:
+                values[v] = len(values)
+            cost += sum(map(_value_bytes, fresh))
+            if len(values) > DICT_MAX or cost + n >= text_size:
+                values = codes = None
+            else:
+                codes[row:row + m] = array("H", map(values.__getitem__, cells))
+        if numbers is not None:
+            got = _ints(cells)
+            if got is None:
+                numbers = None
+            else:
+                numbers[row:row + m] = got[0]
+                low, high, present = min(low, got[1]), max(high, got[2]), present or got[3]
+        row += m
+    candidates = [(text_size, 2, "text")] if "text" in forms else []
+    if values is not None:
+        candidates.append((n * (1 if len(values) <= 256 else 2) + cost, 0, "dict"))
+    if numbers is not None and present:
+        candidates.append((n * (4 if INT32_NULL < low and high < (1 << 31) else 8), 1, "int"))
+    kind = min(candidates)[2]
+    if kind == "dict":
+        assert values is not None
+        if len(values) <= 256:
+            codes = array("B", codes)
+        return DictColumn(tuple(values), codes)
+    if kind == "int":
+        if INT32_NULL < low and high < (1 << 31):
+            if INT64_NULL in numbers:
+                small = array("i", [0]) * n
+                for a in range(0, n, SEAL_ROWS):
+                    small[a:a + SEAL_ROWS] = array("i", [INT32_NULL if v == INT64_NULL else v for v in numbers[a:a + SEAL_ROWS]])
+                return IntColumn(small, INT32_NULL)
+            return IntColumn(array("i", numbers), INT32_NULL)
+        return IntColumn(numbers, INT64_NULL)
+    values = codes = numbers = None
+    return _text_of_blocks(blocks, j, n, wide)
+
+
+def text_parts(blocks: Sequence, j: int, wide: bool) -> Iterator[tuple]:
+    """Column ``j`` of ``blocks`` as one run of text and offsets, a block at
+    a time: ``(offsets, text)`` per block, the offsets (an ``array`` of
+    ``"Q"`` when ``wide``, else ``"I"``) continuing from the block before,
+    the text a view of the block's. Writing them one after another gives
+    the buffers of a :class:`TextColumn`."""
+    code, null = ("Q", NULL64) if wide else ("I", NULL32)
+    base = 0
+    for b in blocks:
+        m = b.n_rows
+        view, bnull = b._view()
+        start, stop = b.span(j)
+        mine = view[j * m:(j + 1) * m]
+        if bnull == null:
+            # The null bit stays as it is when the same amount is added to
+            # every offset (none passes the bit).
+            ends = array(code, map((base - start).__add__, mine))
+        else:
+            bmask = bnull - 1
+            ends = array(code, [((e & bmask) - start + base) | (null if e & bnull else 0) for e in mine])
+        yield ends, memoryview(b.blob)[start:stop]
+        base += stop - start
+
+
+def _text_of_blocks(blocks: Sequence, j: int, n: int, wide: bool) -> TextColumn:
+    """Column ``j`` of ``blocks`` as one :class:`TextColumn`, each block's
+    text and offsets copied into place."""
+    code, null = ("Q", NULL64) if wide else ("I", NULL32)
+    ends = array(code, [0]) * n
+    parts = []
+    row = 0
+    for offsets, text in text_parts(blocks, j, wide):
+        ends[row:row + len(offsets)] = offsets
+        row += len(offsets)
+        parts.append(text)
+    return TextColumn(ends, b"".join(parts), null)
+
+
+def text_bytes(blocks: Sequence, j: int) -> int:
+    """The bytes of text of column ``j`` of ``blocks``."""
+    total = 0
+    for b in blocks:
+        start, stop = b.span(j)
+        total += stop - start
+    return total
 
 
 def encode_column(cells: Sequence) -> Any:
     """Encode one column of cells (``str`` or ``None``) in the smallest of the
     three layouts, its buffers read-only (:func:`_read_only`)."""
-    return _read_only(_encode(cells))
+    return _read_only(_encode_blocks(_one_column_blocks(cells), 0, len(cells)))
 
 
 def _read_only(column: Any) -> Any:
@@ -411,23 +684,6 @@ def _read_only(column: Any) -> Any:
     return column
 
 
-def _encode(cells: Sequence) -> Any:
-    n = len(cells)
-    probe = cells[:2048]
-    distinct_probe = len(set(probe))
-    if n <= _SMALL or distinct_probe * 2 <= len(probe) or distinct_probe <= 16:
-        values = tuple(dict.fromkeys(cells))
-        k = len(values)
-        if k <= DICT_MAX and (n <= _SMALL or k * 4 <= n):
-            position = {v: i for i, v in enumerate(values)}
-            code = "B" if k <= 256 else "H"
-            return DictColumn(values, array(code, map(position.__getitem__, cells)))
-    as_ints = _try_ints(cells)
-    if as_ints is not None:
-        return as_ints
-    return TextColumn.encode(cells)
-
-
 # --------------------------------------------------------------------------
 # Segments
 # --------------------------------------------------------------------------
@@ -437,17 +693,18 @@ def _encode(cells: Sequence) -> Any:
 #: are encoded over many replies, few enough that a dictionary's codes fit
 #: in 16 bits and a page touches one or two segments.
 SEGMENT_ROWS = 65_536
-#: ... or when its open form (text and offsets) holds this many bytes, which
-#: bounds the memory a set's open segment takes before it is encoded.
-SEGMENT_BYTES = 16 * 1024 * 1024
-#: A reply of at least this many rows is a segment of its own, encoded at
-#: once: it has rows enough for its encoding to be chosen well, and passing
-#: it through the open form would only double the work.
-DIRECT_ROWS = 8_192
-#: The memory one :class:`Piece` of the index takes, counted in
-#: :attr:`StoredResult.retained_bytes`: the object and its place in its
-#: set's tuple of pieces and run arrays.
-PIECE_BYTES = 96
+#: ... or when its blocks hold this many bytes, which bounds the memory
+#: sealing a segment takes (its old form, its new form and the scratch of
+#: one block), whatever the size of the table. A segment passes it by at
+#: most the reply (or, for a reply staged in several segments, the
+#: segment) that reached it.
+SEGMENT_BYTES = 2 * 1024 * 1024
+#: ... or when it holds this many blocks, which bounds what the blocks of
+#: many small replies cost before they are sealed.
+SEGMENT_BLOCKS = 1024
+#: How many rows of a column are read as Python objects at once, at most,
+#: when a column is encoded or checked.
+SEAL_ROWS = 256
 
 
 def _sealed_error() -> RunStateError:
@@ -457,11 +714,19 @@ def _sealed_error() -> RunStateError:
 class Segment:
     """Rows by column, in the set's column order: the rows of many replies
     appended one after another, or (labelled with ``partition`` and
-    ``work``) the rows of one reply or chunk. A segment built from rows is
-    sealed; one made by :meth:`open` grows by :meth:`append` until
-    :meth:`seal` encodes its columns, and never changes after that."""
+    ``work``) the rows of one reply or chunk.
 
-    __slots__ = ("columns", "n_rows", "partition", "work", "_bad", "holder", "sealed", "__weakref__")
+    A segment made by :meth:`open` is written a block at a time
+    (:meth:`add`, :class:`Block`), and reads as text while it grows; it is
+    then sealed (:meth:`seal`) and never changes after that. Sealing
+    encodes each column in its smallest form (:func:`_encode_blocks`) when
+    the workspace for it is free and the result is no larger; otherwise the
+    blocks stay as they are, read-only, which is a final form too (the
+    plain one). A segment built from encoded columns (an archive's, say) is
+    sealed."""
+
+    __slots__ = ("columns", "n_rows", "partition", "work", "holder", "sealed", "blocks", "starts", "_held",
+                 "_workspace", "__weakref__")
 
     def __init__(self, columns: tuple, n_rows: int, partition: Optional[str] = None, work: Optional[str] = None,
                  holder: Any = None) -> None:
@@ -471,75 +736,133 @@ class Segment:
         self.n_rows = n_rows
         self.partition = partition
         self.work = work
-        #: Per (column, type): the rows counted so far and those of them
-        #: whose cell does not parse.
-        self._bad: dict = {}
         self.holder = holder
         self.sealed = True
+        self.blocks: Any = None
+        self.starts: Any = None
+        #: The bytes of its blocks, kept as they are added; or of its
+        #: encoded columns, which never change (counted once; a column
+        #: that says nothing of its size counts none).
+        self._held = sum(getattr(c, "nbytes", 0) for c in columns)
+        self._workspace: Any = None
 
     @classmethod
     def from_rows(cls, rows: Sequence, positions: Sequence, *, partition: Optional[str] = None,
                   work: Optional[str] = None) -> "Segment":
-        """Build from reply rows. ``positions[j]`` is where the set's column
-        ``j`` is found in a reply row (``None``: not in the reply, all null)."""
-        n = len(rows)
-        by_position = list(zip(*rows)) if n else []
-        columns = []
-        for p in positions:
-            cells = (None,) * n if p is None else by_position[p] if n else ()
-            columns.append(encode_column(cells))
-        return cls(tuple(columns), n, partition, work)
-
-    @classmethod
-    def open(cls, width: int) -> "Segment":
-        """An open segment of ``width`` columns and no rows."""
-        segment = cls(tuple(OpenColumn.empty() for _ in range(width)), 0)
-        segment.sealed = False
+        """Build from reply rows, sealed and encoded. ``positions[j]`` is
+        where the set's column ``j`` is found in a reply row (``None``: not
+        in the reply, all null)."""
+        if not rows:
+            return cls(tuple(encode_column(()) for _ in positions), 0, partition, work)
+        staged = StagedRows(len(positions), positions, bounded=False)
+        for a in range(0, len(rows), SEAL_ROWS):
+            staged.write(staged.prepare(rows[a:a + SEAL_ROWS]))
+        (segment,) = staged.segments
+        segment.seal()
+        segment.partition, segment.work = partition, work
         return segment
 
-    def append(self, rows: Sequence, positions: Sequence) -> int:
-        """Append reply rows to an open segment (``positions`` as for
-        :meth:`from_rows`); returns the first of the rows appended."""
+    @classmethod
+    def open(cls, width: int, workspace: Any = None) -> "Segment":
+        """An open segment of ``width`` columns and no rows. ``workspace``:
+        the account that the workspace of sealing it is reserved in
+        (``bytes_in_flight``), or None (no limit)."""
+        segment = cls((), 0)
+        segment.sealed = False
+        segment.blocks = []
+        segment.starts = array("q", [0])
+        segment._workspace = workspace
+        segment.columns = tuple(BlockColumn(segment.blocks, segment.starts, j) for j in range(width))
+        return segment
+
+    @property
+    def width(self) -> int:
+        return len(self.columns)
+
+    def add(self, block: Block) -> int:
+        """Append a block of rows to an open segment; the first of its rows."""
         if self.sealed:
             raise _sealed_error()
-        n = len(rows)
         first = self.n_rows
-        if n:
-            by_position = list(zip(*rows))
-            nulls = (None,) * n
-            for column, p in zip(self.columns, positions):
-                column.extend(nulls if p is None else by_position[p])
-        self.n_rows = first + n
+        self.blocks.append(block)
+        self.starts.append(first + block.n_rows)
+        self.n_rows = first + block.n_rows
+        self._held += block.nbytes
         return first
 
-    def append_segment(self, other: "Segment") -> int:
-        """Append every row of another open segment of the same columns, by
-        its buffers; returns the first of the rows appended."""
+    def take(self, other: "Segment") -> int:
+        """Append every block of another open segment of the same columns
+        (they are moved, not copied); the first of the rows appended."""
         if self.sealed or other.sealed:
             raise _sealed_error()
         first = self.n_rows
-        for column, more in zip(self.columns, other.columns):
-            column.extend_column(more)
-        self.n_rows = first + other.n_rows
+        for block in other.blocks:
+            self.add(block)
         return first
 
-    def truncate(self, n: int) -> None:
-        """Keep the first ``n`` rows of an open segment."""
-        if self.sealed:
-            raise _sealed_error()
-        for column in self.columns:
-            column.truncate(n)
-        self.n_rows = n
-        self._bad.clear()
+    @property
+    def full(self) -> bool:
+        """Whether an open segment has reached one of its limits: its rows,
+        the bytes of its blocks, or their number."""
+        return (self.n_rows >= SEGMENT_ROWS or (self.blocks is not None and (self._held >= SEGMENT_BYTES
+                                                                              or len(self.blocks) >= SEGMENT_BLOCKS)))
+
+    def seal_workspace(self) -> int:
+        """The workspace sealing this segment may take, reserved before it
+        starts: the new form (never more than the old), what the trials of
+        a column may hold (a dictionary of at most the column's text, and
+        the codes and numbers made as they go) and one block's scratch."""
+        return 3 * self.nbytes + 10 * self.n_rows + SEAL_SCRATCH
 
     def seal(self) -> None:
-        """Encode the columns of an open segment, each in its smallest
-        layout, chosen over all its rows. Safe to repeat."""
+        """Seal an open segment: each column in its smallest form when the
+        workspace for it is free (:meth:`seal_workspace`, reserved in the
+        account the segment was opened with) and the encoded segment is no
+        larger than its blocks; otherwise its blocks, read-only. Safe to
+        repeat. If encoding fails (out of memory, say), the segment is left
+        open as it was, and sealing again finishes it."""
+        self._seal(encode=True)
+
+    def seal_plain(self) -> None:
+        """Seal an open segment in the plain form, its blocks read-only,
+        with no workspace at all."""
+        self._seal(encode=False)
+
+    def _seal(self, *, encode: bool) -> None:
         if self.sealed:
             return
-        n = self.n_rows
-        self.columns = tuple(encode_column(c.cells(0, n)) for c in self.columns)
+        columns = self._encoded() if self.n_rows and encode else None
+        width = len(self.columns)
+        if columns is None:
+            blocks = tuple(self.blocks)
+            starts = memoryview(self.starts).toreadonly()
+            self.columns = tuple(BlockColumn(blocks, starts, j) for j in range(width))
+            self.blocks, self.starts = blocks, starts
+        else:
+            self.columns = columns
+            self.blocks = self.starts = None
+            self._held = sum(c.nbytes for c in columns)
+        self._workspace = None
         self.sealed = True
+
+    def _encoded(self) -> Optional[tuple]:
+        """Every column encoded, or None: no workspace, or no smaller."""
+        account, held = self._workspace, None
+        if account is not None:
+            held = account.reserve({"bytes_in_flight": self.seal_workspace()})
+            if not held:
+                return None
+        try:
+            n, blocks = self.n_rows, self.blocks
+            columns = []
+            for j in range(len(self.columns)):
+                columns.append(_encode_blocks(blocks, j, n))
+            if sum(c.nbytes for c in columns) > self._held:
+                return None
+            return tuple(_read_only(c) for c in columns)
+        finally:
+            if held:
+                held.release()
 
     def cells(self, j: int) -> list:
         """Every cell of column ``j``."""
@@ -547,29 +870,16 @@ class Segment:
 
     def type_errors(self, j: int, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
         """How many non-null cells of column ``j`` (rows ``start`` to
-        ``stop``) do not parse as ``kind``. The rows that do not are found
-        once per column and type, and only new rows are read as an open
-        segment grows.
-
-        Safe to call from several threads: an entry of the cache is a pair
-        built in full before one assignment publishes it, and never changed
-        afterwards; two threads that compute the same entry compute equal
-        ones."""
-        n = self.n_rows
-        stop = n if stop is None else stop
-        key = (j, kind)
-        done, bad = self._bad.get(key, (0, None))
-        if bad is None or done < n:
-            more = self.columns[j].bad_rows(kind, done, n)
-            bad = more if bad is None else bad + more  # a new array: the published one never changes
-            self._bad[key] = (n, bad)
-        if not bad:
-            return 0
-        return bisect.bisect_left(bad, stop) - bisect.bisect_left(bad, start)
+        ``stop``) do not parse as ``kind``: counted as asked, a bounded
+        number of rows at a time, and never kept (a published segment holds
+        nothing it did not hold when it was sealed)."""
+        return self.columns[j].type_errors(kind, start, self.n_rows if stop is None else stop)
 
     @property
     def nbytes(self) -> int:
-        return sum(c.nbytes for c in self.columns)
+        """The memory the segment takes: its blocks (or its encoded
+        columns), a fixed amount for each column, and its own."""
+        return SEGMENT_FIXED + COLUMN_BYTES * len(self.columns) + self._held
 
     def __repr__(self) -> str:
         state = "" if self.sealed else ", open"
@@ -581,16 +891,24 @@ class Segment:
 class Piece:
     """Where one leaf's rows from one reply are: rows ``first`` to
     ``first + n_rows`` of a segment. A set is its pieces in order; this is
-    the index that places every row in exactly one leaf."""
+    the index that places every row in exactly one leaf. A piece never
+    changes (a retry's result and its parent's may share it)."""
 
     __slots__ = ("segment", "first", "n_rows", "partition", "work")
 
     def __init__(self, segment: Segment, first: int, n_rows: int, partition: str, work: str) -> None:
-        self.segment = segment
-        self.first = first
-        self.n_rows = n_rows
-        self.partition = partition
-        self.work = work
+        setattr_ = object.__setattr__
+        setattr_(self, "segment", segment)
+        setattr_(self, "first", first)
+        setattr_(self, "n_rows", n_rows)
+        setattr_(self, "partition", partition)
+        setattr_(self, "work", work)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        raise AttributeError("a piece does not change")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError("a piece does not change")
 
     @classmethod
     def of(cls, item: Any) -> "Piece":
@@ -619,175 +937,245 @@ class Piece:
 
 class StagedBatch:
     """One batch of rows made ready for :class:`StagedRows`: each column's
-    cells and their UTF-8, and :attr:`nbytes`, what writing it adds."""
+    cells and their UTF-8, and :attr:`nbytes`, what writing it adds (its
+    block, and a new segment when it starts one)."""
 
-    __slots__ = ("n_rows", "cells", "parts", "nbytes")
+    __slots__ = ("n_rows", "cells", "parts", "nbytes", "new_segment")
 
-    def __init__(self, n_rows: int, cells: list, parts: list, nbytes: int) -> None:
+    def __init__(self, n_rows: int, cells: list, parts: list, nbytes: int, new_segment: bool = False) -> None:
         self.n_rows, self.cells, self.parts, self.nbytes = n_rows, cells, parts, nbytes
+        self.new_segment = new_segment
 
 
 class StagedRows:
-    """One reply's rows, written a batch at a time to storage that nothing
-    else can see: an open segment of the set's columns that no ledger,
-    result, fragment or export holds, until :meth:`SegmentBuilder.commit`
-    makes it a piece in one step, or :meth:`discard` lets it go.
+    """One reply's rows (or a join's, or a chunk kept for inspection),
+    written a batch at a time to storage that nothing else can see, until
+    :meth:`SegmentBuilder.commit` makes them pieces in one step, or
+    :meth:`discard` lets them go.
+
+    Each batch is one :class:`Block` in the plain form (text and offsets),
+    the form the rows can always keep: what is reserved for it is all they
+    will ever hold. The blocks go to segments of at most
+    :data:`SEGMENT_ROWS` rows, :data:`SEGMENT_BYTES` bytes and
+    :data:`SEGMENT_BLOCKS` blocks (``bounded``; else one segment); when one
+    is full it is sealed before the next is started (:meth:`Segment.seal`,
+    which encodes it only when its workspace is free in ``account``), so a
+    reply of many rows is sealed a bounded segment at a time and never as
+    one piece of work.
 
     A batch is made ready first (:meth:`prepare`, which says how many bytes
-    writing it adds), so its storage can be reserved before it is written
-    (:meth:`write`). ``positions[j]`` is where the set's column ``j`` is in
-    a reply row (``None``: not in the reply, all null), as for
-    :meth:`Segment.from_rows`."""
+    writing it adds, :meth:`nbytes` counting a segment's piece-to-be), so
+    its storage can be reserved before it is written (:meth:`write`).
+    ``positions[j]`` is where the set's column ``j`` is in a reply row
+    (``None``: not in the reply, all null), as for :meth:`Segment.from_rows`."""
 
-    __slots__ = ("segment", "positions")
+    __slots__ = ("width", "positions", "segments", "account", "bounded")
 
-    def __init__(self, width: int, positions: Sequence) -> None:
-        self.segment: Optional[Segment] = Segment.open(width)
+    def __init__(self, width: int, positions: Sequence, account: Any = None, *, bounded: bool = True) -> None:
+        self.width = width
         self.positions = list(positions)
+        self.segments: Optional[list] = []
+        self.account = account
+        self.bounded = bounded
 
     @property
     def n_rows(self) -> int:
-        return self.segment.n_rows if self.segment is not None else 0
+        return sum(s.n_rows for s in self.segments) if self.segments is not None else 0
+
+    @property
+    def segment(self) -> Optional[Segment]:
+        """The segment being written (None before the first batch, and once
+        the rows were committed or discarded)."""
+        return self.segments[-1] if self.segments else None
 
     @property
     def nbytes(self) -> int:
-        """The memory the staged rows take now."""
-        return self.segment.nbytes if self.segment is not None else 0
+        """What the staged rows hold, and the pieces committing them makes:
+        :func:`held_bytes` of them."""
+        return held_bytes(self)
+
+    def _segment_cost(self) -> int:
+        return SEGMENT_FIXED + COLUMN_BYTES * self.width + PIECE_BYTES
 
     def prepare(self, rows: Sequence) -> StagedBatch:
         """A batch of reply rows made ready to write, and what writing it
         adds to :attr:`nbytes`."""
-        if self.segment is None:
+        if self.segments is None:
             raise ValueError("these staged rows were already committed or discarded")
         n = len(rows)
         by_position = list(zip(*rows)) if n else []
         nulls = (None,) * n
         cells = [nulls if p is None else by_position[p] for p in self.positions]
-        parts = [OpenColumn.encoded(c) for c in cells]
-        nbytes = sum(column.cost(p) for column, p in zip(self.segment.columns, parts))
-        return StagedBatch(n, cells, parts, nbytes)
+        parts = [_utf8(c) for c in cells]
+        text = sum(sum(map(len, p)) for p in parts)
+        current = self.segment
+        new = current is None or (self.bounded and current.full)
+        nbytes = Block.size(n, self.width, text) + (self._segment_cost() if new else 0)
+        return StagedBatch(n, cells, parts, nbytes, new)
 
-    def write(self, batch: StagedBatch) -> None:
-        """Write a batch made ready by :meth:`prepare` (the next, in order)."""
-        segment = self.segment
-        if segment is None:
+    def write(self, batch: StagedBatch) -> int:
+        """Write a batch made ready by :meth:`prepare` (the next, in order).
+        When it starts a new segment, the full one is sealed first; what
+        sealing gave back (bytes no longer held) is returned."""
+        if self.segments is None:
             raise ValueError("these staged rows were already committed or discarded")
-        for column, cells, parts in zip(segment.columns, batch.cells, batch.parts):
-            column.extend_encoded(cells, parts)
-        segment.n_rows += batch.n_rows
+        freed = 0
+        if batch.new_segment:
+            current = self.segment
+            if current is not None:
+                before = current.nbytes
+                current.seal()
+                freed = before - current.nbytes
+            self.segments.append(Segment.open(self.width, self.account))
+        if batch.n_rows:
+            self.segment.add(Block.of(batch.n_rows, batch.cells, batch.parts))
+        return freed
 
     def discard(self) -> None:
         """Let the staged rows go (safe to repeat; nothing after a commit)."""
-        self.segment = None
+        self.segments = None
 
 
 class SegmentBuilder:
-    """Where a run stores one set's rows: each reply is appended to the open
-    segment, which is sealed once it holds :data:`SEGMENT_ROWS` rows or
-    :data:`SEGMENT_BYTES` bytes (a reply is never split: a segment passes
-    the limits by at most the reply that reached them), and by
-    :meth:`seal`; a reply of :data:`DIRECT_ROWS` rows or more is a sealed
-    segment of its own. Its size is kept as a running total."""
+    """Where a run stores one set's rows: each reply's staged rows
+    (:class:`StagedRows`) are committed to the open segment, which is
+    sealed once it is full (:attr:`Segment.full`; a block is never split,
+    so a segment passes the limits by at most one block), and by
+    :meth:`seal`. The segments a reply's rows filled while they were staged
+    are pieces of their own. ``account``: where the workspace of sealing is
+    reserved (``bytes_in_flight``); None for no limit."""
 
-    __slots__ = ("width", "open", "sealed_bytes", "pieces")
+    __slots__ = ("width", "open", "segments", "pieces", "account", "_sealed")
 
-    def __init__(self, width: int) -> None:
+    def __init__(self, width: int, account: Any = None) -> None:
         self.width = width
         self.open: Optional[Segment] = None
-        self.sealed_bytes = 0
+        #: Every segment the builder's pieces use, in order.
+        self.segments: list = []
+        #: How many pieces it made.
         self.pieces = 0
+        self.account = account
+        #: The bytes of its sealed segments (which never change), kept as
+        #: they are sealed.
+        self._sealed = 0
 
     @property
     def nbytes(self) -> int:
-        """The memory the builder's segments and pieces take now."""
+        """The memory the builder's segments and pieces take now: what
+        :func:`held_bytes` counts of it, kept as a running total (its
+        sealed segments never change) so a commit costs the same however
+        many segments came before."""
         held = self.open.nbytes if self.open is not None else 0
-        return self.sealed_bytes + held + PIECE_BYTES * self.pieces
+        return self._sealed + held + PIECE_BYTES * self.pieces
+
+    def growth(self, staged: StagedRows) -> int:
+        """What committing ``staged`` would add to :attr:`nbytes`, before
+        any segment it fills is sealed: never more than ``staged.nbytes``."""
+        segments = staged.segments
+        if segments is None:
+            raise ValueError("these staged rows were already committed or discarded")
+        if not segments:
+            return 0
+        added = staged.nbytes
+        if self._merges(segments[-1]):
+            added -= SEGMENT_FIXED + COLUMN_BYTES * self.width
+        return added
+
+    def _merges(self, last: Segment) -> bool:
+        """Whether a reply's last staged segment joins the open segment: the
+        open segment is not full, and their rows (which a dictionary's
+        16-bit codes must hold) and blocks together stay within the limits."""
+        segment = self.open
+        if segment is None or last.sealed or segment.full:
+            return False
+        return (segment.n_rows + last.n_rows <= SEGMENT_ROWS
+                and len(segment.blocks) + len(last.blocks) <= SEGMENT_BLOCKS)
 
     def append(self, rows: Sequence, positions: Sequence, *, partition: str, work: str,
-               room: Optional[int] = None) -> Optional[Piece]:
-        """Store one reply's rows for ``partition``; the piece that holds
-        them, or None (and nothing stored) when the builder would then take
-        more than ``room`` bytes."""
-        n = len(rows)
-        if n >= DIRECT_ROWS:
-            segment = Segment.from_rows(rows, positions)
-            if room is not None and self.nbytes + segment.nbytes + PIECE_BYTES > room:
-                return None
-            self.sealed_bytes += segment.nbytes
-            self.pieces += 1
-            return Piece(segment, 0, n, partition, work)
-        if self.open is not None and self.open.n_rows and self.open.n_rows + n > SEGMENT_ROWS:
-            self.seal()
-        if self.open is None:
-            self.open = Segment.open(self.width)
-        segment = self.open
-        first = segment.append(rows, positions)
-        self.pieces += 1
-        if room is not None and self.nbytes > room:
-            segment.truncate(first)
-            self.pieces -= 1
+               room: Optional[int] = None) -> Any:
+        """Stage and commit one reply's rows (:meth:`commit`): the piece
+        that holds them (a tuple of pieces when they filled more than one
+        segment), or None, and nothing stored, when the builder would then
+        take more than ``room`` bytes."""
+        staged = StagedRows(self.width, positions, self.account)
+        for a in range(0, len(rows), SEAL_ROWS):
+            staged.write(staged.prepare(rows[a:a + SEAL_ROWS]))
+        pieces = self.commit(staged, partition=partition, work=work, room=room)
+        if pieces is None:
+            staged.discard()
             return None
-        piece = Piece(segment, first, n, partition, work)
-        if segment.n_rows >= SEGMENT_ROWS or segment.nbytes >= SEGMENT_BYTES:
-            self.seal()
-        return piece
+        return pieces[0] if len(pieces) == 1 else pieces
 
-    def commit(self, staged: "StagedRows", *, partition: str, work: str, room: Optional[int] = None) -> Optional[Piece]:
-        """Make one reply's staged rows (:class:`StagedRows`) the piece of
-        ``partition``, in one step, as :meth:`append` stores rows: a reply of
-        :data:`DIRECT_ROWS` rows or more is a sealed segment of its own,
-        encoded from the staged columns; any other is appended to the open
-        segment by its buffers (or becomes the open segment when there is
-        none). The piece, or None, and nothing stored, when the builder
-        would then take more than ``room`` bytes; the staged rows are the
-        builder's once a piece is returned, and the caller's to discard
-        otherwise."""
-        segment = staged.segment
-        if segment is None:
+    def commit(self, staged: StagedRows, *, partition: str, work: str, room: Optional[int] = None) -> Optional[tuple]:
+        """Make one reply's staged rows the pieces of ``partition``, in one
+        step: each segment the rows filled while staged is a piece of its
+        own (sealed already); the segment still being written joins the
+        open segment by its blocks (or becomes the open segment, the open
+        one sealed first when the two would pass a limit). The pieces, in
+        row order; or None, and nothing stored, when the builder would then
+        take more than ``room`` bytes (the staged rows are then the
+        caller's to discard). Committing never needs more memory than the
+        staged rows hold (:meth:`growth`)."""
+        segments = staged.segments
+        if segments is None:
             raise ValueError("these staged rows were already committed or discarded")
-        n = segment.n_rows
-        if n >= DIRECT_ROWS:
-            segment.seal()
-            if room is not None and self.nbytes + segment.nbytes + PIECE_BYTES > room:
-                return None
-            staged.segment = None
-            self.sealed_bytes += segment.nbytes
-            self.pieces += 1
-            return Piece(segment, 0, n, partition, work)
-        if self.open is not None and self.open.n_rows and self.open.n_rows + n > SEGMENT_ROWS:
-            self.seal()
-        adopted = self.open is None
-        if adopted:
-            self.open = segment
-            first = 0
-        else:
-            first = self.open.append_segment(segment)
-        self.pieces += 1
-        if room is not None and self.nbytes > room:
-            self.pieces -= 1
-            if adopted:
-                self.open = None
-            else:
-                self.open.truncate(first)
+        if room is not None and self.nbytes + self.growth(staged) > room:
             return None
-        staged.segment = None
-        piece = Piece(self.open, first, n, partition, work)
-        if self.open.n_rows >= SEGMENT_ROWS or self.open.nbytes >= SEGMENT_BYTES:
+        staged.segments = None
+        pieces = []
+        last = segments[-1] if segments else None
+        for segment in segments[:-1]:
+            segment.seal()
+            self.segments.append(segment)
+            self._sealed += segment.nbytes
+            pieces.append(Piece(segment, 0, segment.n_rows, partition, work))
+        if last is not None:
+            if self._merges(last):
+                first = self.open.take(last)
+            else:
+                if self.open is not None:
+                    self.seal()
+                last._workspace = self.account
+                self.open = last
+                self.segments.append(last)
+                first = 0
+            pieces.append(Piece(self.open, first, last.n_rows, partition, work))
+        self.pieces += len(pieces)
+        if self.open is not None and self.open.full:
             self.seal()
-        return piece
+        return tuple(pieces)
 
     def seal(self) -> None:
         """Seal the open segment, if any. The builder keeps hold of it until
-        its columns are encoded: if encoding fails (out of memory, say), the
-        segment is still the builder's open segment, and sealing again
-        finishes it, so the pieces that point at it are never left pointing
-        at a segment nobody will seal."""
+        it is sealed: if sealing fails (out of memory, say), the segment is
+        still the builder's open segment, and sealing again finishes it, so
+        the pieces that point at it are never left pointing at a segment
+        nobody will seal."""
         segment = self.open
         if segment is None:
             return
         segment.seal()
         self.open = None
-        self.sealed_bytes += segment.nbytes
+        self._sealed += segment.nbytes
+
+
+def copy_rows(segment: Segment, ranges: Sequence) -> Segment:
+    """A sealed segment of rows ``ranges`` (``(first, stop)`` pairs) of
+    ``segment``, in order: read and written :data:`SEAL_ROWS` rows at a
+    time, then encoded (no limit on its workspace)."""
+    width = len(segment.columns)
+    staged = StagedRows(width, range(width), bounded=False)
+    for first, stop in ranges:
+        for a in range(first, stop, SEAL_ROWS):
+            b = min(stop, a + SEAL_ROWS)
+            columns = [segment.columns[j].cells(a, b) for j in range(width)]
+            rows = list(zip(*columns)) if width else [()] * (b - a)
+            staged.write(staged.prepare(rows))
+    if not staged.segments:
+        return Segment(tuple(encode_column([]) for _ in range(width)), 0)
+    (out,) = staged.segments
+    out.seal()
+    return out
 
 
 def open_segment_problems(sets: Sequence) -> list:
@@ -800,7 +1188,7 @@ def open_segment_problems(sets: Sequence) -> list:
             if not p.segment.sealed:
                 out.append(f"set {i}: the rows of {p.partition} are in a segment that was never sealed")
         for f in s.fragments:
-            if not f.segment.sealed:
+            if f.segment is not None and not f.segment.sealed:
                 out.append(f"set {i}: fragment {f.id} is in a segment that was never sealed")
     return out
 
@@ -813,7 +1201,7 @@ def geography_problems(sets: Sequence) -> list:
     aside, as for rows that disagree with the ledger) and could not be
     saved: the loader refuses such a cell. A dictionary column whose values
     are all codes is checked by its values alone, once however many pieces
-    share it; any other column cell by cell."""
+    share it; any other column a bounded number of cells at a time."""
     codes_only: dict = {}  # id of a dictionary column: whether all its values are codes
 
     def bad(column: Any, first: int, stop: int) -> bool:
@@ -823,7 +1211,8 @@ def geography_problems(sets: Sequence) -> list:
                 known = codes_only[id(column)] = all(is_code(v) for v in column.values)
             if known:
                 return False
-        return not all(is_code(c) for c in column.cells(first, stop))
+        return any(not all(is_code(c) for c in column.cells(a, min(stop, a + SEAL_ROWS)))
+                   for a in range(first, stop, SEAL_ROWS))
 
     out = []
     for s in sets:
@@ -839,17 +1228,74 @@ def geography_problems(sets: Sequence) -> list:
     return out
 
 
-def retained_of(pieces: Any) -> int:
-    """The memory ``pieces`` hold: each segment they use once, and the
-    pieces themselves."""
+def held_bytes(*items: Any) -> int:
+    """What ``items`` hold, in bytes: the one count of retained storage.
+
+    Every segment once, however many pieces use it (:attr:`Segment.nbytes`:
+    its blocks or its encoded columns, whatever their form), every piece
+    once (:data:`PIECE_BYTES`, which covers its place in the indexes a set
+    and a result build of it), every fragment (:data:`FRAGMENT_BYTES` and
+    its segment) and every boundary feature (:func:`feature_bytes`). An
+    item is a :class:`Segment`, :class:`Piece`, :class:`StagedRows` (its
+    segments, and the piece each will be), :class:`SegmentBuilder`,
+    :class:`StoredFragment`, a boundary feature, :class:`StoredSet`,
+    :class:`StoredResult` (nothing once its storage is released), or a
+    mapping or iterable of them. A result builds no other index or copy of
+    its rows that it keeps: the rows of a boundary
+    (:meth:`StoredGeometry.rows`) and the identifiers of a set are read for
+    the call and let go."""
+    segments: set = set()
     seen: set = set()
     total = 0
-    for p in pieces:
-        total += PIECE_BYTES
-        if id(p.segment) not in seen:
-            seen.add(id(p.segment))
-            total += p.segment.nbytes
+    stack: list = list(items)
+    while stack:
+        item = stack.pop()
+        if isinstance(item, Segment):
+            if id(item) not in segments:
+                segments.add(id(item))
+                total += item.nbytes
+            continue
+        if isinstance(item, (Piece, StoredFragment, StagedRows, StoredSet, StoredResult, SegmentBuilder)):
+            if id(item) in seen:
+                continue
+            seen.add(id(item))
+        if isinstance(item, Piece):
+            total += PIECE_BYTES
+            stack.append(item.segment)
+        elif isinstance(item, StoredFragment):
+            if item.segment is not None:
+                total += FRAGMENT_BYTES
+                stack.append(item.segment)
+        elif isinstance(item, StagedRows):
+            if item.segments:
+                total += PIECE_BYTES * len(item.segments)
+                stack.extend(item.segments)
+        elif isinstance(item, SegmentBuilder):
+            total += PIECE_BYTES * item.pieces
+            stack.extend(item.segments)
+        elif isinstance(item, StoredSet):
+            stack.extend(item._rows.pieces)
+            stack.extend(item.fragments)
+            geometry = item.geometry
+            if geometry is not None and geometry._features is not None:
+                stack.extend(geometry._features.values())
+        elif isinstance(item, StoredResult):
+            if not item._released:
+                stack.extend(item.sets)
+        elif isinstance(item, Mapping):
+            stack.extend(item.values())
+        elif isinstance(item, Feature):
+            total += feature_bytes(item)
+        elif isinstance(item, (str, bytes)) or item is None:
+            continue
+        else:
+            stack.extend(item)
     return total
+
+
+def retained_of(pieces: Any) -> int:
+    """The memory ``pieces`` hold (:func:`held_bytes`)."""
+    return held_bytes(pieces)
 
 
 def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list:
@@ -894,7 +1340,8 @@ class _Rows:
 
     @property
     def nbytes(self) -> int:
-        return PIECE_BYTES * len(self.pieces) + 24 * len(self.segments)
+        """What the index takes: within :data:`PIECE_BYTES` a piece."""
+        return PIECE_BYTES * len(self.pieces)
 
     def spans(self, start: int, stop: int) -> Iterator[tuple]:
         """(segment, first row, stop row within it) covering the set's rows
@@ -1073,20 +1520,19 @@ class StoredGeometry:
 
     def __init__(self, features: dict, rows_set: "StoredSet") -> None:
         self._set = rows_set
-        self._index: Optional[dict] = None
-        ids = rows_set._geoids()
         used = {}
         matched = 0
-        for g in ids:
-            if g is not None and g in features:
-                matched += 1
-                used[g] = features[g]
+        for ids in rows_set._geoid_blocks():
+            for g in ids:
+                if g is not None and g in features:
+                    matched += 1
+                    used[g] = features[g]
         self._features: Optional[dict] = used
         #: How many of the features given no row uses (they are dropped).
         self.unused = len(features) - len(used)
         self.n_features = len(used)
         self.matched_rows = matched
-        self.unmatched_rows = len(ids) - matched
+        self.unmatched_rows = rows_set.n_rows - matched
         if used:
             b = list(zip(*(f.bounds for f in used.values())))
             self.bounds = (min(b[0]), min(b[1]), max(b[2]), max(b[3]))
@@ -1109,17 +1555,18 @@ class StoredGeometry:
         """Let go of the features (their result was closed and released);
         the counts and bounds stay, reading a feature raises."""
         self._features = None
-        self._index = None
 
     def rows(self, geoid: str) -> tuple:
+        """The rows whose identifier is ``geoid``, in order: read from the
+        set's identifiers a bounded number at a time for each call, and not
+        kept (a result holds no index it did not hold when published)."""
         self._held()
-        if self._index is None:
-            index: dict = {}
-            for i, g in enumerate(self._set._geoids()):
-                if g is not None:
-                    index.setdefault(g, []).append(i)
-            self._index = {k: tuple(v) for k, v in index.items()}
-        return self._index.get(geoid, ())
+        out = []
+        row = 0
+        for ids in self._set._geoid_blocks():
+            out.extend(row + i for i, g in enumerate(ids) if g == geoid)
+            row += len(ids)
+        return tuple(out)
 
     def __repr__(self) -> str:
         return f"GeometrySet(features={self.n_features}, matched={self.matched_rows}, unmatched={self.unmatched_rows})"
@@ -1166,7 +1613,6 @@ class StoredSet:
         self._geoid_column = None
         if columns is not None:
             self._geoid_column = next((c.index for c in columns if c.role == "geoid"), None)
-        self._geoid_cache: Optional[list] = None
         self.geometry = None if features is None else StoredGeometry(features, self)
 
     @property
@@ -1209,7 +1655,6 @@ class StoredSet:
         self._rows.n_rows = n
         for f in self.fragments:
             f._release()
-        self._geoid_cache = None
         if self.geometry is not None:
             self.geometry._release()
 
@@ -1222,13 +1667,25 @@ class StoredSet:
         if self.columns is None:
             raise _bad("This result set's columns were never learned; it has no rows to read.")
 
-    def _geoids(self) -> list:
-        if self._geoid_cache is None:
+    def _geoid_blocks(self) -> Iterator[list]:
+        """The set's identifiers, in row order, a bounded number at a time
+        (``None`` throughout when it has no identifier column): read for
+        the caller, never kept."""
+        n = self.n_rows
+        for a in range(0, n, SEAL_ROWS * 16):
+            b = min(n, a + SEAL_ROWS * 16)
             if self._geoid_column is None:
-                self._geoid_cache = [None] * self.n_rows
-            else:
-                self._geoid_cache = list(self.column(self._geoid_column))
-        return self._geoid_cache
+                yield [None] * (b - a)
+                continue
+            with self._read():
+                out: list = []
+                for seg, x, y in self._rows.spans(a, b):
+                    out.extend(seg.columns[self._geoid_column].cells(x, y))
+            yield out
+
+    def _geoids(self) -> list:
+        """Every identifier of the set, built for the caller and not kept."""
+        return [g for ids in self._geoid_blocks() for g in ids]
 
     def geoid(self, row: int) -> Optional[str]:
         with self._read():
@@ -1513,6 +1970,14 @@ class StoredView:
 # --------------------------------------------------------------------------
 
 
+def _is_int_column(item: Any, j: int) -> bool:
+    """Whether column ``j`` of a piece's (or segment's) rows is held as
+    integers, whose cells are all numbers."""
+    segment = item.segment if isinstance(item, Piece) else item
+    columns = getattr(segment, "columns", None)
+    return columns is not None and isinstance(columns[j], IntColumn)
+
+
 def effective_columns(columns: tuple, segments: Sequence) -> tuple:
     """The columns with their effective types, and the notices for columns
     that fell back to text: ``(columns, ((name, bad cells), ...))``.
@@ -1527,7 +1992,7 @@ def effective_columns(columns: tuple, segments: Sequence) -> tuple:
         declared = c.declared_type
         effective = "string"
         if c.role == "measure" and declared in ("int", "float"):
-            bad = sum(seg.type_errors(c.index, declared) for seg in segments)
+            bad = sum(seg.type_errors(c.index, declared) for seg in segments if not _is_int_column(seg, c.index))
             if bad:
                 fallbacks.append((c.name, bad))
             else:
@@ -1728,8 +2193,13 @@ class StoredResult(Leasable):
         self._holders = list(holders)
         for h in self._holders:
             h.acquire()
-        #: The pieces of each leaf partition, built on first use.
+        #: The pieces of each leaf partition, built on first use (counted
+        #: in :data:`PIECE_BYTES`).
         self._segment_index: Optional[dict] = None
+        #: The run's account and the bytes it holds for this result
+        #: (:meth:`_charged`), given back when the storage is released.
+        self._account: Any = None
+        self._charge = 0
 
     # -- state ---------------------------------------------------------------
 
@@ -1782,8 +2252,30 @@ class StoredResult(Leasable):
             self._segment_index = None
             for s in self.sets:
                 s._release()
+            account, charge = self._account, self._charge
+            self._account, self._charge = None, 0
+            if account is not None and charge:
+                account.reduce({"retained_bytes": charge})
             return holders
         return []
+
+    def _charged(self, account: Any) -> int:
+        """Make ``account`` (the run's) hold exactly what this result
+        holds (:func:`held_bytes`) as ``retained_bytes``, from what it
+        held before, and give it back when the result's storage is
+        released. The bytes held."""
+        held = held_bytes(self)
+        used = account.used("retained_bytes")
+        if held > used:
+            account.preload({"retained_bytes": held - used})
+        elif held < used:
+            account.reduce({"retained_bytes": used - held})
+        with self._lock:
+            if self._released:  # pragma: no cover - a result is charged before anyone can close it
+                account.reduce({"retained_bytes": held})
+                return 0
+            self._account, self._charge = account, held
+        return held
 
     def lease(self) -> ResultLease:
         with self._lock:
@@ -1890,23 +2382,16 @@ class StoredResult(Leasable):
 
     @property
     def retained_bytes(self) -> int:
-        """The bytes of memory the rows hold now: also while a closed result
-        is kept by a lease, and 0 once the storage is released. Never
-        raises."""
+        """The bytes of memory the result holds now (:func:`held_bytes`:
+        its rows in their segments, the index of its pieces, its fragments
+        and its boundary features): also while a closed result is kept by a
+        lease, and 0 once the storage is released. Never raises."""
         with self._lock:
             if self._released:
                 return 0
             self._readers += 1
         try:
-            seen: set = set()
-            total = 0
-            for s in self.sets:
-                total += s._rows.nbytes
-                for seg in s._rows.segments:
-                    if id(seg) not in seen:
-                        seen.add(id(seg))
-                        total += seg.nbytes
-            return total
+            return held_bytes(self)
         finally:
             self._end_use("_readers")
 

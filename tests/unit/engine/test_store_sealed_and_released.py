@@ -9,7 +9,7 @@ import pytest
 from cendat.contracts import RunState, RunStateError
 from cendat.engine import load_result
 from cendat.engine import store as S
-from cendat.engine.store import OpenColumn, Segment, SegmentBuilder
+from cendat.engine.store import Block, Segment, SegmentBuilder
 from cendat.testing import ReferenceEngine, Retryable, Scenario, county_case
 
 from .test_store_published import segments_of
@@ -33,7 +33,7 @@ def make(key):
 
 def every_segment_sealed(result):
     segments = segments_of(result)
-    return all(s.sealed and not any(isinstance(c, OpenColumn) for c in s.columns) for s in segments)
+    return all(s.sealed and not isinstance(s.blocks, list) for s in segments)
 
 
 # --------------------------------------------------------------------------
@@ -97,7 +97,7 @@ def test_publication_refuses_a_segment_left_open(make, monkeypatch):
 
 def test_the_check_names_every_open_segment():
     seg = Segment.open(2)
-    seg.append([("1", "10")], range(2))
+    seg.add(Block.of(1, [("1",), ("10",)], [[b"1"], [b"10"]]))
     piece = S.Piece(seg, 0, 1, "p000001", "w000001")
     from .test_store import COLUMNS, TARGET
 
@@ -145,9 +145,15 @@ def test_a_retry_cannot_change_its_parents_rows_through_a_shared_piece(make):
     shared = [p for p in child[0].pieces if any(p.segment is q.segment for q in parent[0].pieces)]
     assert shared
     before = parent[0].page(0, parent[0].n_rows).rows
-    codes = next(c for c in shared[0].segment.columns if c.kind == "dict").codes
-    with pytest.raises(TypeError):
-        codes[0] = (codes[0] + 1) % 2
+    buffers = _write_attempts(shared[0].segment)
+    assert buffers
+    for buffer in buffers:
+        with pytest.raises(TypeError):
+            buffer[0] = 0
+    with pytest.raises(AttributeError):
+        shared[0].first = 1  # nor is the index of a shared piece changed
+    with pytest.raises(RunStateError):
+        shared[0].segment.add(Block.of(1, [("1",)] * 7, [[b"1"]] * 7))
     assert parent[0].page(0, parent[0].n_rows).rows == before
     child.close()
     parent.close()

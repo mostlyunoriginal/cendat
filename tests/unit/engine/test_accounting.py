@@ -561,23 +561,30 @@ def test_every_account_is_settled_when_its_run_ends_with_bodies_and_storage_held
     """The limits in bytes too: a reply's body, the chunks of a join (the
     wide case asks for its columns in chunks) and the private storage of
     rows are all given back when the run ends, whether a limit stopped it
-    or not; what was committed stays used. Each limit is set below what a
-    healthy run of the same query used (for bodies: one more byte than its
-    largest reply, so the chunks of a join cannot all be held)."""
+    or not; what the published result holds stays used, until it is closed.
+    Each limit is set below what a healthy run of the same query used (for
+    bodies: one more byte than its largest reply, so the chunks of a join
+    cannot all be held)."""
     policy = PlanPolicy(max_columns=3)
     for name in ("wide", "counties"):
         healthy = h.engine.start(case_query(name), settings=RunSettings(plan=policy))
-        healthy.result(timeout=WAIT).close()
+        held = healthy.result(timeout=WAIT)
         used = [a for a in accounts if a.used("work")][-1]
+        retained = used.used("retained_bytes")
+        assert retained == held.retained_bytes > 0
+        held.close()
+        assert used.used("retained_bytes") == 0  # given back with the result's storage
         largest = max(x.nbytes for x in run_sends(h, healthy) if x.kind == "data")
-        amount = {"bytes_in_flight": largest + 1, "retained_bytes": used.used("retained_bytes") // 2,
+        amount = {"bytes_in_flight": largest + 1, "retained_bytes": retained // 2,
                   "rows": used.used("rows") // 2}.get(limit)
         budgets = Budgets(**{limit: amount}) if limit else Budgets()
         run = h.engine.start(case_query(name), settings=RunSettings(plan=policy, budgets=budgets))
         result = run.result(timeout=WAIT)
         assert accounts and all(a.outstanding() == {} for a in accounts), [a.outstanding() for a in accounts]
         stored = [a for a in accounts if a.used("work")][-1].used("retained_bytes")
-        assert (stored > 0) == (result[0].n_rows > 0), (name, stored, result[0].n_rows)
+        # what the account holds is what the result holds (rows, and chunks kept for inspection)
+        assert stored == result.retained_bytes and (stored > 0) == (result[0].n_rows > 0 or bool(result[0].fragments)), (
+            name, stored, result[0].n_rows)
         stopped = {w.failure.limit for w in result.coverage.work if w.state == "limit_exceeded"}
         assert stopped == ({limit} if limit else set()), (name, stopped)
         result.close()

@@ -6,7 +6,7 @@ data and confirmation tables settle into stored rows (a batch missing some
 codes is split and each missing code confirmed on its own; an asserted
 code or pattern missing from a wildcard reply is carved out; a leaf whose
 request is too long is divided), column chunks are joined
-(:func:`_join_rows`), and boundaries are fetched and reconciled after the
+(:func:`_join_tables`), and boundaries are fetched and reconciled after the
 data.
 
 A table reply is read a batch of rows at a time (:class:`_Intake`): each
@@ -14,13 +14,19 @@ batch is checked (:class:`cendat.engine.checks.TableCheck`) and, for a
 reply that settles a leaf, written to private storage
 (:class:`cendat.engine.store.StagedRows`) that no ledger, result, fragment
 or export can see; only when the last check has passed are the rows
-committed, in one step, as the leaf's piece. A check that fails, a cancel,
+committed, in one step, as the leaf's pieces. A check that fails, a cancel,
 a limit or an exception discards them. Chunks of columns wait for their
-join as their replies' bodies (:class:`_Chunk`). What is held is reserved
-in the run's account before it is held and given back when it goes: a
-reply's body (``bytes_in_flight``) until its rows are committed or
-discarded, a chunk's until its join is settled, and the private storage
-(``retained_bytes`` and ``rows``) before each batch is written.
+join as their replies' bodies (:class:`_Chunk`), and are joined a batch at
+a time (:func:`_join_tables`). What is held is reserved in the run's
+account before it is held and given back when it goes: a reply's body
+(``bytes_in_flight``) until its rows are committed or discarded, a chunk's
+until its join is settled, the workspace of sealing and joining
+(``bytes_in_flight``) while it is used, and the private storage
+(``retained_bytes`` and ``rows``) before each batch is written, in the
+form the rows keep, so committing and publishing them never needs more.
+Fragments and boundary features are retained too; at publication the
+account holds exactly what the result holds
+(:func:`cendat.engine.store.held_bytes`).
 
 Every counted limit is decided by the run's account
 (:class:`cendat.engine.budget.Account`). Expansion is made whole or not at
@@ -40,7 +46,9 @@ boundaries and notices), so it stays a part of :class:`_Execution`.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import json
+from array import array
 import logging
 import operator
 from collections import deque
@@ -85,16 +93,16 @@ from . import checks as C
 from . import ledger as L
 from . import planner as P
 from .store import (
-    Segment,
     SegmentBuilder,
     StagedRows,
     StoredFragment,
     StoredResult,
     StoredSet,
     effective_columns,
+    feature_bytes,
     geography_problems,
+    held_bytes,
     open_segment_problems,
-    retained_of,
 )
 from .resolve import _evidence
 from .work import _Cancelled, _Internal, _WorkState, _failure, _issue, _redacted
@@ -218,7 +226,7 @@ class _Intake:
         self.refused: Optional[str] = None
         self.body: Any = None
         self.storage: Any = None
-        self.staged = StagedRows(width, positions) if positions is not None else None
+        self.staged = StagedRows(width, positions, account) if positions is not None else None
         self.returned: set = set()
         self.hit: set = set()
         self._excluded = self._ex_key = self._wanted = self._asserted = self._as_key = self._level = None
@@ -293,7 +301,10 @@ class _Intake:
             batch = self.staged.prepare(rows)
             refused = self.storage.add({"retained_bytes": batch.nbytes})
             if refused is None:
-                self.staged.write(batch)
+                # What sealing a full segment gave back is no longer held.
+                freed = self.staged.write(batch)
+                if freed:
+                    self.storage.release({"retained_bytes": freed})
                 return
         self.refused = refused.limit
         self._let_go()
@@ -350,11 +361,18 @@ class _Chunk:
         """A chunk holding ``rows`` themselves."""
         return cls(header, ReplyTable(header=tuple(header), rows=tuple(rows)) if rows else None)
 
+    @property
+    def n_rows(self) -> int:
+        return self.table.n_rows if self.table is not None else 0
+
+    def batches(self) -> Any:
+        """The chunk's rows, a batch at a time (none for HTTP 204)."""
+        return self.table.batches() if self.table is not None else iter(())
+
     def rows(self) -> list:
-        """Every row of the chunk, read from its table a batch at a time."""
-        if self.table is None:
-            return []
-        return [row for batch in self.table.batches() for row in batch]
+        """Every row of the chunk as one list (for tests; the engine reads
+        a chunk by :meth:`batches`)."""
+        return [row for batch in self.batches() for row in batch]
 
     def release(self) -> None:
         if self.held is not None:
@@ -416,8 +434,6 @@ class _Execution:
         self.geometry_queue: deque = deque()
         self.cancelled = False
         self.rows_total = sum(s.n_rows for v in self.segments.values() for s in v)
-        #: Bytes of the rows held, kept as a running total.
-        self.retained = retained_of(s for v in self.segments.values() for s in v)
         self.failures = 0
         self.done = 0
         self.join_of: dict = {}
@@ -426,6 +442,9 @@ class _Execution:
         #: The limits that stopped work in this run, each named once in a
         #: notice.
         self.limits_reached: set = set()
+        #: The leaves whose chunks were not kept for want of room, each named
+        #: once in a notice.
+        self.fragments_left_out: set = set()
         #: Unfinished work that may add work: whether the progress is an
         #: estimate, kept as a running count.
         self.expandable = 0
@@ -814,25 +833,34 @@ class _Execution:
             return refused
         builder = self.builders.get(target)
         if builder is None:
-            builder = self.builders[target] = SegmentBuilder(len(self.columns[target]))
+            builder = self.builders[target] = SegmentBuilder(len(self.columns[target]), self.account)
+        # The rows were reserved in the form they keep as they were staged
+        # (with the pieces they will be): committing them never needs more
+        # (:meth:`SegmentBuilder.growth`), and sealing a segment only ever
+        # gives memory back.
         before = builder.nbytes
-        # What the staging reserved is given back; the store's own count
-        # then decides, as it always has.
-        intake.storage.release({"retained_bytes": intake.staged_bytes()})
-        left = self.account.left("retained_bytes")
-        piece = builder.commit(intake.staged, partition=pid, work=wid, room=None if left is None else left + before)
-        if piece is None:
-            return "retained_bytes"
+        reserved = intake.staged_bytes()
+        pieces = builder.commit(intake.staged, partition=pid, work=wid)
         intake.storage.commit()
-        grown = builder.nbytes - before
-        if grown > 0:
-            self.account.preload({"retained_bytes": grown})
-        elif grown < 0:
-            self.account.reduce({"retained_bytes": -grown})
-        self.segments.setdefault(pid, []).append(piece)
-        self.retained += grown
+        self._held_changed(builder.nbytes - before - reserved)
+        self.segments.setdefault(pid, []).extend(pieces)
         self.rows_total += intake.kept
         return None
+
+    def _held_changed(self, delta: int) -> None:
+        """Count ``delta`` more bytes (or fewer) as held, after the fact: only
+        ever fewer (storage sealed smaller, or let go), as every growth is
+        reserved before it is made."""
+        if delta > 0:
+            self.account.preload({"retained_bytes": delta})
+        elif delta < 0:
+            self.account.reduce({"retained_bytes": -delta})
+
+    def held(self) -> int:
+        """What the execution holds for its result now (:func:`held_bytes`):
+        the pieces of every leaf (carried ones included) and their
+        segments, the fragments and the boundary features."""
+        return held_bytes(self.segments, self.fragments, self.features)
 
     def _settle_rows(self, ws: _WorkState, p: Partition, header: Sequence[str], intake: _Intake,
                      replies: Optional[list] = None) -> None:
@@ -861,7 +889,7 @@ class _Execution:
             return
         # The leaf's rows have arrived whole: chunks kept for inspection are
         # spent, whatever request brought them.
-        self.fragments.pop(p.id, None)
+        self._drop_fragments(p.id)
         target = self.query.targets[p.target]
         # What the request carved out belongs to other partitions: those rows
         # were dropped as they passed.
@@ -1001,12 +1029,12 @@ class _Execution:
 
     def _join(self, ws: _WorkState) -> None:
         """Join a leaf's chunks and settle the leaf. The chunks waited as
-        their replies' bodies; their rows are read here, the joined rows of
-        the one leaf are made (as many as one request returns), and the
-        chunks are dropped, and their bodies given back, once the join is
-        settled, whatever it came to (when something stops the run in the
-        middle, they stay for the run's ending, which keeps them as
-        fragments or drops them)."""
+        their replies' bodies; their rows are read from them a batch at a
+        time (:func:`_join_tables`), the joined rows are staged as a reply's
+        are, and the chunks are dropped, and their bodies given back, once
+        the join is settled, whatever it came to (when something stops the
+        run in the middle, they stay for the run's ending, which keeps them
+        as fragments or drops them)."""
         self._join_chunks(ws)
         for d in ws.work.depends_on:
             self._drop_chunk(d)
@@ -1016,45 +1044,64 @@ class _Execution:
         p = self.by_id[w.partitions[0]]
         target = self.query.targets[p.target]
         deps = [self.states[d] for d in w.depends_on]
-        replies = []
-        for d in deps:
-            if d.state in ("answered", "empty") and d.work.id in self.chunks:
-                chunk = self.chunks[d.work.id]
-                replies.append((d.work.id, chunk.header, chunk.rows()))
+        chunks = [(d.work.id, self.chunks[d.work.id]) for d in deps
+                  if d.state in ("answered", "empty") and d.work.id in self.chunks]
         failed = [d for d in deps if d.state not in ("answered", "empty")]
         if failed:
-            self._keep_fragments(p, replies)
+            self._keep_fragments(p, chunks)
             self._end(ws, "cancelled" if any(d.state == "cancelled" for d in failed) else "not_attempted",
                       reason="Not joined: a chunk of columns did not arrive.")
             return
-        if all(not rows for _, _, rows in replies):
-            self.fragments.pop(p.id, None)
+        if all(not chunk.n_rows for _, chunk in chunks):
+            self._drop_fragments(p.id)
             self._end(ws, "empty", rows=0)
             return
-        joined = _join_rows(replies, target)
-        if isinstance(joined, str):
-            self._keep_fragments(p, replies)
-            self._end(ws, "failed", kind="chunk_join_failed", reason=joined)
+        # The join's workspace (its index of places, and the window of rows
+        # it reads out of order) is reserved before it is built.
+        workspace = self.account.reserve({"bytes_in_flight": _join_workspace(chunks)})
+        if not workspace:
+            self._keep_fragments(p, chunks)
+            self._limited(ws, workspace)
             return
-        header, rows = joined
-        lacking = set(w.expects.columns) - set(header)
-        if lacking:
-            # A join stands for the whole reply only when every expected
-            # column arrived in a validated chunk or a kept fragment.
-            self._keep_fragments(p, replies)
-            self._end(ws, "failed", kind="chunk_join_failed",
-                      reason=f"The chunks do not hold every column asked for (without {', '.join(sorted(lacking)[:5])}).")
-            return
+        header = _joined_header(chunks)
         # Joined rows are no reply: no reply's size is compared with them.
         # They are staged and committed as a reply's are.
-        intake = self._intake(p, header, None, store=True, nbytes=None)
+        intakes = [self._intake(p, header, None, store=True, nbytes=None)]
+
+        def restart() -> None:
+            # Two places with one hash: what was staged is let go, and the
+            # join is made again by the exact rule, from the start.
+            intakes[-1].close()
+            intakes.append(self._intake(p, header, None, store=True, nbytes=None))
+
+        def reserve(nbytes: int) -> Any:
+            return self.account.reserve({"bytes_in_flight": nbytes})
+
         try:
-            for i in range(0, len(rows), REPLY_BATCH_ROWS):
-                intake.feed(rows[i:i + REPLY_BATCH_ROWS])
-            del rows
-            self._settle_rows(ws, p, header, intake, replies)
+            with workspace:
+                problem = _join_tables(chunks, target, lambda rows: intakes[-1].feed(rows), restart=restart,
+                                       reserve=reserve)
+            intake = intakes[-1]
+            if isinstance(problem, B.Refused):
+                self._keep_fragments(p, chunks)
+                self._limited(ws, problem)
+                return
+            if problem is not None:
+                self._keep_fragments(p, chunks)
+                self._end(ws, "failed", kind="chunk_join_failed", reason=problem)
+                return
+            lacking = set(w.expects.columns) - set(header)
+            if lacking:
+                # A join stands for the whole reply only when every expected
+                # column arrived in a validated chunk or a kept fragment.
+                self._keep_fragments(p, chunks)
+                self._end(ws, "failed", kind="chunk_join_failed",
+                          reason=f"The chunks do not hold every column asked for (without {', '.join(sorted(lacking)[:5])}).")
+                return
+            self._settle_rows(ws, p, header, intake, chunks)
         finally:
-            intake.close()
+            for intake in intakes:
+                intake.close()
 
     def _drop_chunk(self, wid: str) -> None:
         """Drop a chunk waiting for its join, and give back its body."""
@@ -1076,30 +1123,80 @@ class _Execution:
             if ws.finished or w.kind != "join":
                 continue
             p = self.by_id[w.partitions[0]]
-            replies = [(d, self.chunks[d].header, self.chunks[d].rows()) for d in w.depends_on
-                       if d in self.chunks and self.states[d].state in ("answered", "empty")]
-            if replies:
-                self._keep_fragments(p, replies)
+            chunks = [(d, self.chunks[d]) for d in w.depends_on
+                      if d in self.chunks and self.states[d].state in ("answered", "empty")]
+            if chunks:
+                self._keep_fragments(p, chunks)
 
-    def _keep_fragments(self, p: Partition, replies: list) -> None:
+    def _keep_fragments(self, p: Partition, chunks: list) -> None:
+        """Keep the chunks that arrived for ``p`` as its fragments, for
+        inspection: each written from its chunk's batches to storage in the
+        plain form, reserved as retained before it is written. A fragment
+        that does not fit is not kept (nor any after it), and the result
+        says so: one ``plan.too_large`` notice for the leaf, naming
+        ``retained_bytes`` and the chunks not kept."""
+        self._drop_fragments(p.id)
         frags = []
+        left_out: list = []
         names = {c.name: c for c in self.columns[p.target]}
         geo = set(self.query.targets[p.target].level.hierarchy)
-        for wid, header, rows in replies:
-            if not rows:
+        for wid, chunk in chunks:
+            if not chunk.n_rows:
                 # A chunk that came back without rows holds nothing to
                 # inspect (and a saved result cannot hold an empty column).
                 continue
+            header = chunk.header
             cols = tuple(
                 Column(index=i, name=h, role="geography" if h in geo else names[h].role if h in names else "measure")
                 for i, h in enumerate(header)
             )
-            seg = Segment.from_rows(rows, list(range(len(header))), partition=p.id, work=wid)
-            frags.append(StoredFragment(wid, p.id, cols, seg))
+            fragment = self._fragment(p, wid, cols, chunk) if not left_out else None
+            if fragment is None:
+                left_out.append(wid)
+                continue
+            frags.append(fragment)
         if frags:
             self.fragments[p.id] = frags
-        else:
-            self.fragments.pop(p.id, None)
+        if left_out and p.id not in self.fragments_left_out:
+            self.fragments_left_out.add(p.id)
+            limit = self.settings.budgets.retained_bytes
+            self._notice(_issue("plan.too_large",
+                                f"Partition {p.id}: the chunks of columns that arrived for it ({', '.join(left_out)}) were "
+                                f"not kept for inspection: the run's limit on bytes of retained rows of {limit:,} "
+                                "(budgets.retained_bytes) has no room for them.",
+                                field="settings", path=("budgets", "retained_bytes"), value="retained_bytes"))
+
+    def _fragment(self, p: Partition, wid: str, cols: tuple, chunk: "_Chunk") -> Optional[StoredFragment]:
+        """One chunk as a fragment, its storage charged as retained; None
+        (and nothing held) when it does not fit."""
+        width = len(cols)
+        staged = StagedRows(width, range(width), bounded=False)
+        held = self.account.reserve({})
+        try:
+            for batch in chunk.batches():
+                ready = staged.prepare(batch)
+                if held.add({"retained_bytes": ready.nbytes}) is not None:
+                    staged.discard()
+                    return None
+                staged.write(ready)
+            segment = staged.segment
+            segment.seal_plain()
+            segment.partition, segment.work = p.id, wid
+            fragment = StoredFragment(wid, p.id, cols, segment)
+            more = held_bytes(fragment) - staged.nbytes
+            if more > 0 and held.add({"retained_bytes": more}) is not None:
+                return None
+            held.commit()
+            self._held_changed(-max(0, -more))
+            return fragment
+        finally:
+            held.release()
+
+    def _drop_fragments(self, pid: str) -> None:
+        """Let ``pid``'s fragments go, and what they held."""
+        frags = self.fragments.pop(pid, None)
+        if frags:
+            self._held_changed(-held_bytes(frags))
 
     # -- geometry ------------------------------------------------------------
 
@@ -1140,7 +1237,15 @@ class _Execution:
         n = len({g for g, _ in pairs if isinstance(g, str) and g in merged})
         quantity = ("features", p.target)
         grown = len(merged) - self.account.used(quantity)
-        over = self.account.charge({quantity: grown}) if grown > 0 else None
+        # The boundaries a result holds are retained, as its rows are.
+        added = sum(feature_bytes(f) for g, f in merged.items() if held.get(g) is not f)
+        removed = sum(feature_bytes(f) for g, f in held.items() if merged.get(g) is not f)
+        charge = {}
+        if grown > 0:
+            charge[quantity] = grown
+        if added > removed:
+            charge["retained_bytes"] = added - removed
+        over = self.account.charge(charge) if charge else None
         if over is not None:
             # The reply arrived (and was counted); the limit refuses it.
             self.ctx.attempt(ws, "ok", status=http, rows=n, nbytes=reply.bytes, started=started)
@@ -1148,6 +1253,8 @@ class _Execution:
             return
         if grown < 0:
             self.account.reduce({quantity: -grown})
+        if removed > added:
+            self._held_changed(added - removed)
         self.features[p.target] = merged
         self.refused_features[p.target] = refused
         nbytes = reply.bytes
@@ -1222,6 +1329,13 @@ class _Execution:
         except BaseException:
             result.close()
             raise
+        # The account holds what the published result holds, and is given
+        # it back when the result's storage is released.
+        try:
+            result._charged(self.account)
+        except BaseException:
+            result.close()
+            raise
         if cancelled_lookups or digest is None:
             state = RunState.CANCELLED
         elif result.coverage.complete:
@@ -1273,9 +1387,12 @@ class _Execution:
         self.partitions[:] = [p if p.reason is None else replace(p, reason=_redacted(p.reason, redact)) for p in self.partitions]
         self.by_id = {p.id: p for p in self.partitions}
         # The result holds sealed segments only: what is still open is
-        # encoded now, over all its rows.
+        # sealed now (encoded when the workspace is free), which only ever
+        # gives memory back.
         for builder in self.builders.values():
+            before = builder.nbytes
             builder.seal()
+            self._held_changed(builder.nbytes - before)
         segments = {pid: segs for pid, segs in self.segments.items() if pid not in broken}
         rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
         facts = self._geometry_facts(records, rows, segments)
@@ -1344,39 +1461,379 @@ def _describe(exc: BaseException) -> str:
         return type(exc).__name__
 
 
-def _join_rows(replies: list, target: Any) -> Any:
-    """Join chunk replies on the geography (and GEO_ID where present): the
-    joined ``(header, rows)``, or why the join is refused."""
+#: The workspace a join reserves for each row of its first chunk: the
+#: place's hash (8 bytes), its row in the table of buckets (4) and the
+#: buckets' bounds (at most 8, and 4 while they are built).
+JOIN_ROW_BYTES = 24
+#: ... and for each row of every other chunk: the first chunk's row it
+#: joins (4 bytes) and whether that row was met (1).
+JOIN_CHUNK_ROW_BYTES = 5
+#: The workspace of the exact join, made only when two places have one
+#: hash (or a place comes twice): an index of each place's codes as text.
+EXACT_JOIN_ROW_BYTES = 256
+#: The rows a join reads out of order are read a window at a time, at most
+#: this many bytes of them as Python objects at once.
+JOIN_WINDOW_BYTES = 8 * 1024 * 1024
+#: Codes of the grammar never hold this character: it joins a place's codes
+#: into one text.
+_KEY_SEP = "\x1f"
+#: The hash of a place (its codes as one text): Python's own, 64 bits on
+#: every supported platform. Two places with one hash are told apart by
+#: reading them again (the exact join).
+_place_hash = hash
+
+
+class _Collision(Exception):
+    """Two places with one hash, or a place that may come twice: the join
+    is made again by the exact rule."""
+
+
+def _joined_header(chunks: Sequence) -> list:
+    """The columns of a join: every chunk's, in order, each name once."""
+    out: list = []
+    for _wid, chunk in chunks:
+        for name in chunk.header:
+            if name not in out:
+                out.append(name)
+    return out
+
+
+def _join_workspace(chunks: Sequence) -> int:
+    """What a join of ``chunks`` reserves: :data:`JOIN_ROW_BYTES` a row of
+    its first chunk, :data:`JOIN_CHUNK_ROW_BYTES` a row of each other, and
+    its window."""
+    first = chunks[0][1].n_rows if chunks else 0
+    others = sum(chunk.n_rows for _wid, chunk in chunks[1:])
+    return first * JOIN_ROW_BYTES + others * JOIN_CHUNK_ROW_BYTES + JOIN_WINDOW_BYTES
+
+
+def _exact_workspace(chunks: Sequence) -> int:
+    """What the exact join reserves beyond the hashed one's."""
+    rows = max((chunk.n_rows for _wid, chunk in chunks), default=0)
+    return rows * (EXACT_JOIN_ROW_BYTES + 4 * len(chunks))
+
+
+def _row_bytes(chunk: Any) -> int:
+    """About what one of a chunk's rows takes as Python objects."""
+    n = max(1, chunk.n_rows)
+    body = getattr(chunk.table, "body_bytes", 0) if chunk.table is not None else 0
+    return 8 * (body // n) + 64 * len(chunk.header) + 64
+
+
+def _rows_of(chunk: Any) -> Any:
+    """A chunk's rows, one at a time, from its batches."""
+    for batch in chunk.batches():
+        yield from batch
+
+
+def _key(codes: list) -> Any:
+    """A place's codes as one text (a tuple for codes not of the grammar)."""
+    key: Any = _KEY_SEP.join(codes)
+    if key.count(_KEY_SEP) != len(codes) - 1:
+        key = tuple(codes)
+    return key
+
+
+def _join_tables(chunks: Sequence, target: Any, feed: Any, *, window_bytes: Optional[int] = None,
+                 restart: Any = None, reserve: Any = None) -> Any:
+    """Join chunk replies (``(work id, chunk)`` pairs, each chunk with a
+    ``header``, ``n_rows`` and ``batches()``) on the geography, giving the
+    joined rows to ``feed`` a batch at a time in the first chunk's order:
+    None, or why the join is refused (and the rows fed are not to be kept),
+    or the :class:`~cendat.engine.budget.Refused` of ``reserve`` when the
+    exact join's workspace does not fit.
+
+    The rule is the one joins have always kept, and so is the order in
+    which it is checked: each chunk in turn holds the geography columns,
+    no null code, no place twice; then every chunk holds the same places;
+    then the chunks agree on ``GEO_ID``, then on ``NAME``, where every
+    chunk has it.
+
+    The join is made first with an index of the first chunk's places by
+    their hashes (:data:`JOIN_ROW_BYTES` a row, :data:`JOIN_CHUNK_ROW_BYTES`
+    a row of each other chunk), checking as it goes that every row it joins
+    holds the place of the first chunk's row. When two places have one hash,
+    or a place may come twice, what was fed is let go (``restart``) and the
+    join is made by the exact rule, with an index of each place's codes
+    (its workspace reserved by ``reserve``, :func:`_exact_workspace`). A
+    chunk whose rows come in the first chunk's order is read alongside it;
+    one in another order is read again for each window of rows (at most
+    ``window_bytes`` of its rows as Python objects)."""
+    try:
+        return _join_hashed(chunks, target, feed, window_bytes)
+    except _Collision:
+        pass
+    if restart is not None:
+        restart()
+    if reserve is None:
+        return _join_exact(chunks, target, feed, window_bytes)
+    held = reserve(_exact_workspace(chunks))
+    if not held:
+        return held
+    with held:
+        return _join_exact(chunks, target, feed, window_bytes)
+
+
+def _first_index(chunk: Any, pos: list) -> tuple:
+    """The first chunk's places by hash: ``(null, hashes, rows, starts,
+    mask)``: ``hashes[r]`` of row ``r``, and the rows of bucket ``b`` (the
+    hash's low bits) at ``rows[starts[b]:starts[b + 1]]``. Raises
+    :class:`_Collision` when two rows have one hash."""
+    n = chunk.n_rows
+    hashes = array("q", [0]) * n
+    null = False
+    r = 0
+    for row in _rows_of(chunk):
+        codes = [row[q] for q in pos]
+        if None in codes:
+            null = True
+        else:
+            hashes[r] = _place_hash(_key(codes))
+        r += 1
+    if r != n:  # pragma: no cover - a table gives the rows it counts
+        raise _Collision()
+    size = 1 << max(0, (n // 2).bit_length())
+    mask = size - 1
+    counts = array("I", [0]) * (size + 1)
+    for h in hashes:
+        counts[(h & mask) + 1] += 1
+    starts = array("I", itertools.accumulate(counts))
+    del counts
+    fill = starts[:-1]
+    rows = array("I", [0]) * n
+    for r, h in enumerate(hashes):
+        b = h & mask
+        rows[fill[b]] = r
+        fill[b] += 1
+    del fill
+    if not null:
+        for b in range(size):
+            a, z = starts[b], starts[b + 1]
+            if z - a > 1 and len({hashes[rows[t]] for t in range(a, z)}) < z - a:
+                raise _Collision()  # a place twice, or two places with one hash
+    return null, hashes, rows, starts, mask
+
+
+def _join_hashed(chunks: Sequence, target: Any, feed: Any, window_bytes: Optional[int]) -> Optional[str]:
     geo = list(target.level.hierarchy)
-    ident = [n for n in ("GEO_ID", "NAME") if all(n in h for _, h, _ in replies)]
-    keyed = []
-    for wid, header, rows in replies:
+    headers = [list(chunk.header) for _wid, chunk in chunks]
+    ident = [n for n in ("GEO_ID", "NAME") if all(n in h for h in headers)]
+    positions: list = []
+    orders: list = []  # per chunk after the first: its rows' rows of the first chunk, or None when the same
+    different = False
+    n_first = 0
+    hashes = rows_by = starts = None
+    mask = 0
+    for k, (wid, chunk) in enumerate(chunks):
+        header = headers[k]
         if any(g not in header for g in geo):
             return f"Chunk {wid} lacks the geography columns to join on."
-        pos = [list(header).index(g) for g in geo]
-        keys = [tuple(r[q] for q in pos) for r in rows]
-        if any(None in k for k in keys):
+        pos = [header.index(g) for g in geo]
+        positions.append(pos)
+        if not k:
+            null, hashes, rows_by, starts, mask = _first_index(chunk, pos)
+            if null:
+                return f"Chunk {wid} has a null geography code."
+            n_first = chunk.n_rows
+            continue
+        null = twice = False
+        order = array("I")
+        seen = bytearray(n_first)
+        foreign: set = set()
+        same = True
+        r = 0
+        for row in _rows_of(chunk):
+            codes = [row[q] for q in pos]
+            if None in codes:
+                null = True
+                r += 1
+                continue
+            h = _place_hash(_key(codes))
+            b = h & mask
+            i = next((rows_by[t] for t in range(starts[b], starts[b + 1]) if hashes[rows_by[t]] == h), None)
+            if i is None:
+                if h in foreign:
+                    twice = True
+                foreign.add(h)
+                different = True
+                same = False
+            else:
+                if seen[i]:
+                    twice = True
+                seen[i] = 1
+                order.append(i)
+                if i != r:
+                    same = False
+            r += 1
+        if null:
             return f"Chunk {wid} has a null geography code."
-        if len(set(keys)) != len(keys):
-            return f"Chunk {wid} repeats a geography, so its rows cannot be joined."
-        keyed.append((header, dict(zip(keys, rows)), keys))
-    first_keys = keyed[0][2]
-    if any(set(k[2]) != set(first_keys) for k in keyed[1:]):
+        if twice:
+            raise _Collision()  # a place twice, or two places with one hash: the exact rule decides
+        if r != n_first:
+            different = True
+        orders.append(None if same and r == n_first else order)
+    if different:
         return "The chunks hold different geographies."
-    for name in ident:
-        values = None
-        for header, by_key, _ in keyed:
-            q = list(header).index(name)
-            mine = {k: r[q] for k, r in by_key.items()}
-            if values is not None and mine != values:
-                return f"The chunks disagree on {name}."
-            values = mine
+    hashes = rows_by = starts = None
+    return _produce(chunks, headers, ident, positions, orders, n_first, feed, window_bytes, verify=True)
+
+
+def _produce(chunks: Sequence, headers: list, ident: list, positions: list, orders: list, n_first: int, feed: Any,
+             window_bytes: Optional[int], *, verify: bool) -> Optional[str]:
+    """Give the joined rows to ``feed``, in the first chunk's order; check
+    that the chunks agree on the identifiers, and (``verify``) that every
+    row joined holds the place of the first chunk's row (else
+    :class:`_Collision`)."""
     out_header: list = []
     sources = []
-    for k, (header, _by_key, _) in enumerate(keyed):
-        for i, h in enumerate(header):
-            if h not in out_header:
-                out_header.append(h)
-                sources.append((k, i))
-    rows = [tuple(keyed[k][1][key][i] for k, i in sources) for key in first_keys]
-    return out_header, rows
+    for k, header in enumerate(headers):
+        for q, name in enumerate(header):
+            if name not in out_header:
+                out_header.append(name)
+                sources.append((k, q))
+    at = [[h.index(name) for name in ident] for h in headers]
+    disagree = [False] * len(ident)
+    later = list(range(1, len(chunks)))
+    window_bytes = JOIN_WINDOW_BYTES if window_bytes is None else window_bytes
+    unordered = [k for k in later if orders[k - 1] is not None]
+    window = max(1, n_first)
+    if unordered:
+        per_row = max(_row_bytes(chunks[k][1]) for k in unordered)
+        window = max(REPLY_BATCH_ROWS, window_bytes // per_row)
+    streams = {k: _rows_of(chunks[k][1]) for k in [0] + [k for k in later if orders[k - 1] is None]}
+    first_pos = positions[0]
+    out: list = []
+    for a in range(0, n_first, window):
+        b = min(n_first, a + window)
+        held: dict = {}
+        for k in unordered:
+            rows: list = [None] * (b - a)
+            order = orders[k - 1]
+            for r, row in enumerate(_rows_of(chunks[k][1])):
+                i = order[r]
+                if a <= i < b:
+                    rows[i - a] = row
+            held[k] = rows
+        for i in range(a, b):
+            parts = [next(streams[k]) if k in streams else held[k][i - a] for k in range(len(chunks))]
+            first = parts[0]
+            if verify:
+                for k in later:
+                    mine, pos = parts[k], positions[k]
+                    if any(mine[pos[q]] != first[first_pos[q]] for q in range(len(pos))):
+                        raise _Collision()
+            for t, places in enumerate(zip(*at)) if ident else ():
+                if not disagree[t]:
+                    value = first[places[0]]
+                    if any(parts[k][places[k]] != value for k in later):
+                        disagree[t] = True
+            out.append(tuple(parts[k][q] for k, q in sources))
+            if len(out) == REPLY_BATCH_ROWS:
+                feed(out)
+                out = []
+        held.clear()
+    if out:
+        feed(out)
+    for t, name in enumerate(ident):
+        if disagree[t]:
+            return f"The chunks disagree on {name}."
+    return None
+
+
+def _join_exact(chunks: Sequence, target: Any, feed: Any, window_bytes: Optional[int] = None) -> Optional[str]:
+    """The join by the exact rule: an index of each of the first chunk's
+    places by its codes as text (:data:`EXACT_JOIN_ROW_BYTES` a row)."""
+    geo = list(target.level.hierarchy)
+    headers = [list(chunk.header) for _wid, chunk in chunks]
+    ident = [n for n in ("GEO_ID", "NAME") if all(n in h for h in headers)]
+    index: dict = {}
+    positions: list = []
+    orders: list = []
+    different = False
+    n_first = 0
+    for k, (wid, chunk) in enumerate(chunks):
+        header = headers[k]
+        if any(g not in header for g in geo):
+            return f"Chunk {wid} lacks the geography columns to join on."
+        pos = [header.index(g) for g in geo]
+        positions.append(pos)
+        null = repeat = False
+        order = array("I")
+        seen = bytearray(n_first) if k else None
+        foreign: set = set()
+        same = True
+        r = 0
+        for row in _rows_of(chunk):
+            codes = [row[q] for q in pos]
+            if None in codes:
+                null = True
+                r += 1
+                continue
+            key = _key(codes)
+            if not k:
+                if key in index:
+                    repeat = True
+                else:
+                    index[key] = r
+            else:
+                i = index.get(key)
+                if i is None:
+                    if key in foreign:
+                        repeat = True
+                    foreign.add(key)
+                    different = True
+                    same = False
+                else:
+                    if seen[i]:
+                        repeat = True
+                    seen[i] = 1
+                    order.append(i)
+                    if i != r:
+                        same = False
+            r += 1
+        if null:
+            return f"Chunk {wid} has a null geography code."
+        if repeat:
+            return f"Chunk {wid} repeats a geography, so its rows cannot be joined."
+        if not k:
+            n_first = r
+        else:
+            if r != n_first:
+                different = True
+            orders.append(None if same and r == n_first else order)
+        foreign.clear()
+    if different:
+        return "The chunks hold different geographies."
+    index.clear()
+    return _produce(chunks, headers, ident, positions, orders, n_first, feed, window_bytes, verify=False)
+
+
+class _Rows:
+    """Rows as a chunk: a header, their number and their batches."""
+
+    __slots__ = ("header", "rows", "table")
+
+    def __init__(self, header: Sequence, rows: Sequence) -> None:
+        self.header = list(header)
+        self.rows = list(rows)
+        self.table = None
+
+    @property
+    def n_rows(self) -> int:
+        return len(self.rows)
+
+    def batches(self) -> Any:
+        rows = self.rows
+        return (rows[i:i + REPLY_BATCH_ROWS] for i in range(0, len(rows), REPLY_BATCH_ROWS))
+
+
+def _join_rows(replies: list, target: Any) -> Any:
+    """Join chunk replies given as ``(work id, header, rows)`` on the
+    geography (:func:`_join_tables`): the joined ``(header, rows)``, or why
+    the join is refused."""
+    chunks = [(wid, _Rows(header, rows)) for wid, header, rows in replies]
+    out: list = []
+    problem = _join_tables(chunks, target, out.extend, restart=out.clear)
+    if problem is not None:
+        return problem
+    return _joined_header(chunks), out
