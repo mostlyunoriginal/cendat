@@ -10,7 +10,8 @@ request):
 * :meth:`MetadataService.serve`: answer a path with a fixed response from
   now on (a recorded document, a document of another product, a 404);
 * :meth:`MetadataService.script`: answer the next requests to a path with
-  the given responses, one each, then as before;
+  the given responses, one each in the order the requests arrive (not the
+  order a hold releases them), then as before;
 * :meth:`MetadataService.hold`: hold every request to a path at a
   :class:`~cendat.testing.scenario.Gate` until it is released (with the
   gate's safety net, so a test that forgets cannot hang).
@@ -84,13 +85,14 @@ class MetadataService(FakeCensusAPI):
 
     def script(self, path: str, *responses: HttpResponse) -> None:
         """Answer the next requests to ``path`` with ``responses``, one
-        each, then as before."""
+        each in the order the requests arrive, then as before."""
         with self._lock:
             self._scripts.setdefault(path, []).extend(responses)
 
     def hold(self, path: str, *, safety_net: bool = True) -> Gate:
         """Hold every request to ``path`` until the returned gate is
-        released."""
+        released. A held request's answer (scripted or served) is chosen
+        when it arrives, before it waits."""
         gate = Gate(f"hold:{path}", safety_net=safety_net)
         with self._lock:
             self._holds[path] = gate
@@ -116,16 +118,19 @@ class MetadataService(FakeCensusAPI):
         parts = urlsplit(request.url)
         path = parts.path
         params = frozenset((n, v) for n, v in parse_qsl(parts.query, keep_blank_values=True) if n != "key")
+        # What answers a request is decided when it arrives, in the order
+        # requests arrive: a scripted response goes to the request that
+        # arrived first, however the requests are then released from a hold.
         with self._lock:
             self._requests.append((path, request.url))
             gate = self._holds.get(path)
+            queue = self._scripts.get(path)
+            scripted = queue.pop(0) if queue else None
+            fixed = self._served.get((path, params), self._served.get(path))
         if gate is not None:
             gate.enter(None)
-        with self._lock:
-            queue = self._scripts.get(path)
-            if queue:
-                return queue.pop(0)
-            fixed = self._served.get((path, params), self._served.get(path))
+        if scripted is not None:
+            return scripted
         if fixed is not None:
             return fixed
         return super().__call__(request)

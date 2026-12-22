@@ -843,7 +843,8 @@ def test_a_long_list_of_parent_codes_is_sent_in_bounded_requests_and_listed_in_f
     assert len([s for s in transport.sends() if s.endpoint == "data"]) == 3  # each list remembered
 
 
-def test_a_list_of_long_codes_is_split_by_bytes():
+def test_a_list_of_long_codes_is_split_by_the_length_of_the_whole_url():
+    from cendat.contracts import PlanPolicy
     from cendat.testing.world import World
 
     counties = {f"C{i:019d}": ("000100",) for i in range(200)}  # 20 characters each
@@ -851,7 +852,10 @@ def test_a_list_of_long_codes_is_split_by_bytes():
     cat, _, transport = catalog(service)
     listing = cat.codes(ACS5_2023, TRACT, within={"state": "10", "county": sorted(counties)})
     lists = [dict(s.in_)["county"] for s in transport.sends() if s.endpoint == "data"]
-    assert len(lists) == 2 and all(len(",".join(c)) <= 3000 for c in lists) and len(listing) == 200
+    urls = [url for path, url in service.requests() if path == path_of(ACS5_2023)]
+    # Each whole URL, the key included, within the planner's URL budget.
+    assert len(lists) == 2 and all(len(url.encode("ascii")) <= PlanPolicy().url_budget for url in urls)
+    assert len(listing) == 200
 
 
 def test_the_requests_of_a_long_list_count_against_the_budget(budget):

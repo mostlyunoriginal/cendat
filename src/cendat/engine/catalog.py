@@ -21,10 +21,16 @@ the codes of one level             a data request (see ``codes``)   yes
 =================================  ===============================  ==========
 
 Every method but :meth:`MetadataCatalog.products` reads the product list
-first (a product the catalog does not list is ``selection.unknown_product``).
+first (a product the catalog does not list is ``selection.unknown_product``);
+a search reads it once, and fails once when it cannot be read.
 :meth:`~MetadataCatalog.group_schema` reads the group's own document and
-nothing else of the product, so a workflow that selects whole groups never
-downloads the full variable list. ``search`` reads only what its kind needs.
+nothing else of the product. A workflow that selects whole groups downloads
+the full variable list only when it must learn which identifier columns
+the product has (:meth:`~MetadataCatalog.identifiers`, and the first
+listing of codes of an aggregate product): that is settled without it when
+the product's first group's own document lists the columns asked about,
+and reads ``variables.json`` otherwise. ``search`` reads only what its kind
+needs.
 
 **Records** are built from the documents as the live service writes them,
 and each is keyed by the product it was asked for, never by a position in a
@@ -46,8 +52,15 @@ endpoint share one fetch. The fetch is an activity of its own on the
 supervisor's register (kind :data:`FETCH_KIND`, named ``cendat-fetch-…``),
 carried by a thread of its own, never by a caller's thread: a caller waits
 for its outcome, and a caller that cancels stops waiting while the fetch goes
-on for the others and for the cache. When every caller has gone the fetch
-still completes and its answer is kept. ``close()`` of the supervisor
+on for the others and for the cache (a caller that cancelled before its wait
+ended gets ``OperationCancelled`` even when the answer arrived at the same
+moment). When every caller has gone the fetch still completes and its
+answer is kept. A fetch others can see is always settled: whatever stops
+its start, an interruption included, ends it for its waiters (retryable,
+not remembered). Each send of a fetch takes a place under the supervisor's
+limit on sends in flight, exactly as an engine's send does, and holds it
+until the transport returns; waiting for a place ends when the fetch is
+cancelled or the register closes. ``close()`` of the supervisor
 reports the fetch by name and cancels its token: the fetch makes no further
 send and no further wait, and ends when the send on the wire returns. A
 catalog made without a supervisor keeps a register of its own (the same
@@ -55,11 +68,14 @@ catalog made without a supervisor keeps a register of its own (the same
 :meth:`MetadataCatalog.close` closes.
 
 **What is remembered** (per generation): every definite answer, an empty one
-included: a product with no levels (``geography.json`` without ``fips``), no
+included, but only the service's own evidence of "none": a product with no
+levels (``geography.json`` with its ``default`` entry and no ``fips``), no
 groups (``groups.json`` answering an empty list), a group the product does
-not have (HTTP 404 on the group's own document: the only endpoint where a
-404 is an answer), a level with no codes under the parents asked for (HTTP
-204, or a table without rows). A document the parser refuses is reported at
+not have (a plain HTTP 404 on the group's own document, the service's page
+for it: the only endpoint where a 404 is an answer; a 404 whose reply repeats
+a key, or fails any other way, is that failure), a level with no codes under
+the parents asked for (HTTP 204, or a table without rows). A document the
+parser refuses is reported at
 once, after one send, not retryable and not remembered: valid JSON of the
 wrong shape is the same on the next send. A failure that may pass (no reply,
 a timeout, HTTP 429 or 5xx, a metadata endpoint answering with no content or
@@ -143,13 +159,16 @@ from cendat.contracts.catalog import (
 )
 from cendat.contracts.errors import clipped, describe_value
 from cendat.contracts.ids import SUMLEV_RE
+from cendat.contracts.plan import PlanPolicy, is_safe_name
 from cendat.contracts.records import DECLARED_TYPES
-from cendat.contracts.transport import MAX_RETRY_WAIT, SendContext, SendTrace
+from cendat.contracts.settings import EngineSettings
+from cendat.contracts.transport import MAX_KEY_LENGTH, MAX_RETRY_WAIT, SendContext, SendTrace, encode_value
 
 from .checks import ReplyProblem, check_lookup
 from .clock import Clock
-from .credential import CancelToken
-from .supervisor import Handoff, Supervisor
+from .credential import CancelToken, Credential, reply_echoes
+from .planner import url_length
+from .supervisor import Handoff, Supervisor, SupervisorClosing
 
 __all__ = [
     "CatalogSnapshot",
@@ -158,7 +177,6 @@ __all__ = [
     "MAX_CATALOG_ENTRIES",
     "MAX_CODES",
     "MAX_CODES_IN_REQUEST",
-    "MAX_CODE_LIST_BYTES",
     "MAX_CODE_REQUESTS",
     "MAX_GROUPS",
     "MAX_LEVELS",
@@ -191,8 +209,9 @@ MAX_VARIABLES = 250_000
 MAX_VALUE_LABELS = 100_000
 #: The most codes one listing holds.
 MAX_CODES = 2_000_000
-#: The most data requests one :meth:`MetadataCatalog.codes` call sends
-#: (each a shared fetch), parents listed to name them included.
+#: The most sends of data requests one :meth:`MetadataCatalog.codes` call
+#: makes of the service, every retry counted, the listings of parents made
+#: to name them included (a remembered listing costs nothing).
 MAX_CODE_REQUESTS = 1_000
 #: The identifier columns a product may offer, in the order they are told.
 IDENTIFIER_COLUMNS = ("NAME", "GEO_ID")
@@ -219,15 +238,24 @@ MAX_LISTING_BYTES = 64 * 1024 * 1024
 #: service answered a list of 1,000 codes in full and cut a list of 1,001
 #: to its first 999 without a sign (HTTP 200).
 MAX_CODES_IN_REQUEST = 500
-#: The most bytes of codes, commas counted, one listing request names in a
-#: list. When measured, a URL of 7,498 bytes was accepted and one of 7,830
-#: refused (HTTP 520 or 400 with an HTML page).
-MAX_CODE_LIST_BYTES = 3000
+#: The most bytes the whole URL of one listing request may take, the key in
+#: use included and every character encoded as it is sent: the planner's
+#: URL budget (:class:`~cendat.contracts.PlanPolicy`), measured by the
+#: planner's own function. When measured, a URL of 7,498 bytes was
+#: accepted and one of 7,830 refused (HTTP 520 or 400 with an HTML page).
+_URL_BUDGET = PlanPolicy().url_budget
 #: The most parent paths one call of :meth:`MetadataCatalog.codes` builds
-#: at one level, remembered listings included.
+#: at one level, remembered listings included; counted before they are built.
 _MAX_PATHS = 100_000
-#: How often a waiting caller looks at its cancel token, in seconds.
+#: How often a waiting caller without a token that can notify looks at its
+#: cancel token, in seconds; and how often a send waiting for a place under
+#: the supervisor's limit looks again.
 _POLL = 0.02
+_PLACE_POLL = 0.05
+#: The longest a caller's thread blocks at once while waiting (so that an
+#: interruption such as Ctrl+C reaches it on every platform); waking is
+#: never by this timeout but by the fetch or the token.
+_INTERRUPTIBLE = 0.25
 #: The trace of every send the catalog makes.
 _TRACE_RUN = "catalog"
 _NONE = "N/A"
@@ -287,6 +315,14 @@ class _Retry(Exception):
 
 #: A definite answer: the product has no group of this name.
 _NO_SUCH_GROUP = object()
+#: The failure kinds of an HTTP 404 that is the service saying "there is
+#: none" (its HTML page, or its error text), and nothing stronger.
+_NOT_FOUND_KINDS = ("unexpected_status", "error_object")
+
+
+def _plain_not_found(reply: Any) -> bool:
+    return (reply.status == 404 and reply.outcome == "final" and reply.failure is not None
+            and reply.failure.kind in _NOT_FOUND_KINDS)
 
 
 # --------------------------------------------------------------------------
@@ -396,14 +432,22 @@ def parse_levels(product: ProductRef, document: Any) -> tuple:
     level: 385 levels have none, and when measured ten products (old
     ``cbp``, ``ewks`` and ``nonemp``) wrote one level's as ``"08,09"`` or
     ``"(008,009)"``. ``wildcard`` is a list of parents, or ``false`` for none;
-    ``optionalWithWCFor`` and ``referenceDate`` are read when present. A
-    document without ``fips`` has no levels."""
+    ``optionalWithWCFor`` and ``referenceDate`` are read when present.
+
+    A product with no levels is the service's own answer for one: a
+    document with a ``default`` entry and no ``fips`` (42 products when
+    measured). Any other document without a list of levels (no ``fips``
+    and no ``default``, ``fips`` null, a document of another endpoint's
+    shape) is not in the expected form."""
     what = "geography metadata"
     if not isinstance(document, Mapping):
         raise _malformed(what, "it is not a JSON object", product)
-    entries = document.get("fips")
-    if entries is None:
-        return ()
+    if "fips" not in document:
+        if "default" in document:
+            return ()
+        raise _malformed(what, "it has neither a list of levels nor the default entry of a product without levels",
+                         product)
+    entries = document["fips"]
     if not _sequence(entries):
         raise _malformed(what, "its levels are not a list", product)
     _capped(entries, MAX_LEVELS, what, product)
@@ -582,15 +626,18 @@ def parse_variables(product: ProductRef, document: Any) -> tuple:
     return tuple(out)
 
 
-def parse_group_schema(product: ProductRef, group: str, document: Any) -> Optional[GroupSchema]:
+def parse_group_schema(product: ProductRef, group: str, document: Any) -> GroupSchema:
     """The schema of ``group(NAME)`` from the group's own document: its
     members by name, each a variable of that group with its label and type.
-    None when the document lists no member (the product has no such
-    group)."""
+
+    A document that lists no member is not in the expected form: the
+    service answers a group a product does not have with HTTP 404, and
+    when measured every one of the 71,017 groups the products list was
+    named by at least one of their variables."""
     what = "group's metadata"
     variables = _variables_of(document, what, product)
     if not variables:
-        return None
+        raise _malformed(what, "it lists no member", product)
     members = tuple(_variable(product, name, details, what, group=group) for name, details in variables.items())
     try:
         return GroupSchema(product=product, group=group, members=members)
@@ -617,9 +664,11 @@ class _Generation:
 
 class _Fetch:
     """One shared fetch: its outcome once ``done`` is set, the token
-    ``close()`` cancels it by, and how many callers wait for it."""
+    ``close()`` cancels it by, the hand-over to its thread, the events of
+    the callers waiting for it (``wakes``), and how many callers wait."""
 
-    __slots__ = ("key", "name", "generation", "done", "value", "error", "token", "waiters", "activity")
+    __slots__ = ("key", "name", "generation", "done", "value", "error", "token", "waiters", "activity", "handoff",
+                 "wakes")
 
     def __init__(self, key: tuple, name: str, generation: _Generation) -> None:
         self.key = key
@@ -631,6 +680,8 @@ class _Fetch:
         self.token = CancelToken()
         self.waiters = 0
         self.activity: Any = None
+        self.handoff = Handoff()
+        self.wakes: set = set()
 
 
 def _label(key: tuple) -> str:
@@ -642,8 +693,8 @@ def _label(key: tuple) -> str:
     if kind == "group":
         parts.append(key[2])
     elif kind == "codes":
-        level, path = key[2], key[3]
-        parts.append(level.name.replace(" ", "_"))
+        name, path = key[2], key[3]
+        parts.append(name.replace(" ", "_"))
         parts += [f"{n.replace(' ', '_')}:{'*' if c is ALL else ','.join(c)}" for n, c in path]
     return "-".join(parts)
 
@@ -703,8 +754,10 @@ class _Reader:
 
         Then one data request per parent path (parents that must be named
         and are not are listed first), all of them, parents included,
-        within one budget of :data:`MAX_CODE_REQUESTS`; a remembered listing
-        costs nothing and needs no key."""
+        within one budget of :data:`MAX_CODE_REQUESTS` sends of the
+        service, every retry counted (the refusal names the ceiling); a
+        remembered listing costs nothing and needs no key. ``pattern`` is
+        one text."""
         return self._owner._codes(self._generation(), product, level, within, pattern, cancel)
 
     def search(self, kind: str, *, products: Any = None, patterns: Any = None, logic: Any = "all", match_in: Optional[str] = None,
@@ -762,16 +815,24 @@ class MetadataCatalog(_Reader):
       ``retries``, ``timeout``, ``deadline`` and ``budgets.reply_bytes``
       every send of the catalog follows (the defaults when None).
     * ``supervisor``: the engine's register, where each shared fetch is an
-      activity; None makes a register of the catalog's own.
+      activity and each of its sends takes a place under the limit on sends
+      in flight; None makes a register of the catalog's own, whose limit is
+      the engine's default (``EngineSettings.max_in_flight``).
     * ``clock``: the clock retries wait on and a search's time budget is
       measured on (:class:`~cendat.engine.clock.Clock` when None).
     * ``credential``: the key :meth:`codes` sends, a
       :class:`~cendat.engine.Credential` or a function of no arguments
       returning one (or None), read at each call; metadata requests never
       carry it.
-    * ``held``: every key a reply is searched for
-      (:attr:`~cendat.contracts.transport.SendContext.held`): a tuple of
-      credentials or a function returning one.
+    * ``held``: the keys a reply is searched for
+      (:attr:`~cendat.contracts.transport.SendContext.held`) besides the
+      catalog's own ``credential``, which is always searched for: a tuple
+      of credentials or a function returning one. Every text a caller gives
+      that could reach a request, a fetch's name, a log or an error (a
+      product's path, a level's names, a group's name, the codes and names
+      of ``within``, a pattern, the groups a search filters by) is looked
+      for these keys and the catalog's own before anything is built: one
+      found is ``QueryError`` (``query.contains_key``), and nothing is sent.
     * ``rng``: the random numbers the backoff's jitter is drawn from.
     """
 
@@ -783,7 +844,7 @@ class MetadataCatalog(_Reader):
         self._transport = transport
         self._settings = settings or RunSettings()
         self._own_register = supervisor is None
-        self._supervisor = Supervisor(1) if supervisor is None else supervisor
+        self._supervisor = Supervisor(EngineSettings().max_in_flight) if supervisor is None else supervisor
         self._clock = clock if clock is not None else Clock()
         self._credential = credential
         self._held = held
@@ -853,99 +914,206 @@ class MetadataCatalog(_Reader):
             token.cancel()
         return self._supervisor.wait_empty(lambda: end - time.monotonic())
 
+    # -- the keys ------------------------------------------------------------------
+
+    def _current_credential(self) -> Any:
+        """The key :meth:`codes` would send now, or None."""
+        return self._credential() if callable(self._credential) else self._credential
+
+    def _held_now(self) -> tuple:
+        """Every key a reply and a caller's text are searched for: ``held``
+        and the catalog's own credential."""
+        held = self._held() if callable(self._held) else self._held
+        out = [c for c in (held or ()) if isinstance(c, Credential)]
+        own = self._current_credential()
+        if isinstance(own, Credential) and not any(c is own for c in out):
+            out.append(own)
+        return tuple(out)
+
+    def _refuse_keyed(self, *values: Any) -> None:
+        """Refuse a call any of whose ``values`` (texts, at any depth of
+        lists, tuples and mappings) holds a key the catalog holds, in any
+        form :func:`~cendat.engine.credential.reply_echoes` finds: nothing
+        is built from it, nothing is sent, and the issue never repeats it."""
+        keys = self._held_now()
+        if keys and reply_echoes(keys, parsed=list(values)):
+            raise QueryError(Issue(code="query.contains_key",
+                                   message="The call contains the API key. Remove the key's value from every product, "
+                                           "level, group, code and pattern given to the catalog."))
+
     # -- one shared fetch ----------------------------------------------------------
 
-    def _shared(self, generation: _Generation, key: tuple, work: Callable[[Any], Any], cancel: Any) -> Any:
+    def _shared(self, generation: _Generation, key: tuple, work: Callable[[_Fetch], Any], cancel: Any) -> Any:
         """The value of ``key`` in ``generation``: remembered, else from the
         fetch in flight for it, else from a new fetch carried by a thread
-        of its own. ``work(token)`` reads it (on that thread) and returns a
-        definite answer, or raises."""
-        check_cancel(cancel)
-        with self._lock:
-            if key in generation.values:
-                return generation.values[key]
-            fetch = generation.fetching.get(key)
-            new = fetch is None
-            if new:
-                fetch = _Fetch(key, f"cendat-fetch-{_label(key)}-g{generation.number}", generation)
-                generation.fetching[key] = fetch
-            fetch.waiters += 1
-        try:
-            if new:
-                self._start(fetch, work)
-            return self._wait(fetch, cancel)
-        finally:
-            with self._lock:
-                fetch.waiters -= 1
+        of its own. ``work(fetch)`` reads it (on that thread) and returns a
+        definite answer, or raises.
 
-    def _start(self, fetch: _Fetch, work: Callable[[Any], Any]) -> None:
-        """Register ``fetch`` and hand it to a thread of its own
-        (:class:`~cendat.engine.supervisor.Handoff`). Whatever fails or
-        interrupts before the thread has taken it over, the fetch ends for
-        its waiters (``metadata.unavailable``, retryable), leaves the
-        fetches in flight and the register, and the next caller starts a new
-        one; an interruption is then raised to this caller. Once the thread
-        has taken it over, the thread ends it."""
-        handoff = Handoff()
+        **A fetch others can see is always settled.** From the moment a new
+        fetch is published (``generation.fetching``) until its thread has
+        taken it over (:class:`~cendat.engine.supervisor.Handoff`), the
+        caller that made it owns it: any exit before the hand-over, an
+        interruption included, settles it for its waiters (a retryable
+        ``metadata.unavailable``, not remembered: the next caller starts a
+        new fetch) and ends its activity if it was admitted."""
+        check_cancel(cancel)
+        mine: Optional[_Fetch] = None
+        counted: Optional[_Fetch] = None
         try:
-            thread = threading.Thread(target=self._carry, args=(fetch, work, handoff), name=fetch.name, daemon=True)
-        except BaseException as exc:  # noqa: BLE001 - its waiters get the library's error
-            self._settle(fetch, None, _unavailable("The metadata could not be read: no thread could be made.",
-                                                   retryable=True))
-            if not isinstance(exc, Exception):
-                raise
+            with self._lock:
+                if key in generation.values:
+                    return generation.values[key]
+                fetch = generation.fetching.get(key)
+                if fetch is None:
+                    mine = fetch = _Fetch(key, f"cendat-fetch-{_label(key)}-g{generation.number}", generation)
+                    generation.fetching[key] = fetch
+                counted, fetch.waiters = fetch, fetch.waiters + 1
+            if mine is not None:
+                self._start(mine, work)
+                mine = None  # handed over (or already ended by _start): from here its thread ends it
+            return self._wait(fetch, cancel)
+        except BaseException:
+            if mine is not None:
+                self._abandon(mine, _unavailable("The metadata could not be read: its fetch was not started.",
+                                                 retryable=True))
+            raise
+        finally:
+            if counted is not None:
+                with self._lock:
+                    counted.waiters -= 1
+
+    def _start(self, fetch: _Fetch, work: Callable[[_Fetch], Any]) -> None:
+        """Register ``fetch`` and hand it to a thread of its own. A thread
+        that cannot be made or started, or a register that is closing, ends
+        the fetch for its waiters with the library's error; any other
+        exception or interruption is left to :meth:`_shared`, which ends
+        it. Once the thread has taken it over, the thread ends it."""
+        try:
+            thread = threading.Thread(target=self._carry, args=(fetch, work), name=fetch.name, daemon=True)
+        except Exception:  # noqa: BLE001 - its waiters get the library's error
+            self._abandon(fetch, _unavailable("The metadata could not be read: no thread could be made.", retryable=True))
             return
         try:
+            # The one moment no Python code can protect: an interruption after
+            # admit has registered the fetch and before its result is assigned
+            # leaves the activity on the register. From the assignment on, an
+            # interruption reaches _shared, whose _abandon ends it (it ends
+            # fetch.activity whenever that is set).
             (fetch.activity,) = self._supervisor.admit((FETCH_KIND, fetch.name, fetch.token, thread))
         except RunStateError as exc:
-            self._settle(fetch, None, exc)
+            self._abandon(fetch, exc)
             return
         try:
             thread.start()
-        except BaseException as exc:  # noqa: BLE001 - its waiters get the library's error
-            if handoff.take_back():
-                try:
-                    self._settle(fetch, None, _unavailable("The metadata could not be read: no thread could be started.",
-                                                           retryable=True))
-                finally:
-                    fetch.activity.end()
-            if not isinstance(exc, Exception):
-                raise
+        except Exception:  # noqa: BLE001 - its waiters get the library's error
+            self._abandon(fetch, _unavailable("The metadata could not be read: no thread could be started.",
+                                              retryable=True))
 
-    def _carry(self, fetch: _Fetch, work: Callable[[Any], Any], handoff: Optional[Handoff] = None) -> None:
-        """The fetch's own thread: read, keep a definite answer, wake the
-        waiters, then end the activity (its last act). It does nothing when
-        its starter took the fetch back first."""
-        if handoff is not None and not handoff.take():
+    def _abandon(self, fetch: _Fetch, error: CendatError) -> None:
+        """End a fetch its thread never took over: its waiters get ``error``
+        (nothing is remembered) and its activity, if admitted, ends. Does
+        nothing once the thread has taken it, or once it is ended."""
+        if not fetch.handoff.take_back():
             return
-        activity = fetch.activity
-        activity.running()
-        value, error = None, None
         try:
-            value = work(fetch.token)
+            self._settle(fetch, None, error)
+        finally:
+            if fetch.activity is not None:
+                fetch.activity.end()
+
+    def _carry(self, fetch: _Fetch, work: Callable[[_Fetch], Any]) -> None:
+        """The fetch's own thread: take the fetch over, read, keep a definite
+        answer, wake the waiters, then end the activity (its last act). It
+        does nothing when its starter took the fetch back first. Whatever
+        interrupts it before its protected body, the fetch is ended: as its
+        starter would have ended it when the thread had not taken it yet,
+        with the internal error once it had."""
+        try:
+            if not fetch.handoff.take():
+                return
+            self._carry_taken(fetch, work)
+        except BaseException:  # noqa: BLE001 - the waiters are answered whatever happened
+            if fetch.handoff.take_back():
+                self._settle(fetch, None, _unavailable("The metadata could not be read: its fetch was not started.",
+                                                       retryable=True))
+                if fetch.activity is not None:
+                    fetch.activity.end()
+            else:
+                try:
+                    self._settle(fetch, None, _unavailable("The metadata could not be read: an internal error stopped "
+                                                           "the fetch."))
+                finally:
+                    if fetch.activity is not None:
+                        fetch.activity.end()
+
+    def _carry_taken(self, fetch: _Fetch, work: Callable[[_Fetch], Any]) -> None:
+        """The body of a fetch its thread has taken over."""
+        value: Any = None
+        error: Optional[CendatError] = None
+        try:
+            fetch.activity.running()
+            value = work(fetch)
         except CendatError as exc:
             error = exc
         except BaseException:  # noqa: BLE001 - a defect is still an answer for the waiters
             error = _unavailable("The metadata could not be read: an internal error stopped the fetch.")
         finally:
-            self._settle(fetch, value, error)
-            activity.end()
+            try:
+                self._settle(fetch, value, error)
+            finally:
+                fetch.activity.end()
 
     def _settle(self, fetch: _Fetch, value: Any, error: Optional[CendatError]) -> None:
+        """Give the fetch its outcome, once: a definite answer is remembered
+        in its own generation; every waiter is woken."""
         generation = fetch.generation
         with self._lock:
+            if fetch.done.is_set():
+                return
             if generation.fetching.get(fetch.key) is fetch:
                 del generation.fetching[fetch.key]
             if error is None:
                 generation.values[fetch.key] = value
             fetch.value, fetch.error = value, error
             fetch.done.set()
+            wakes, fetch.wakes = fetch.wakes, set()
+        for wake in wakes:
+            wake.set()
 
-    @staticmethod
-    def _wait(fetch: _Fetch, cancel: Any) -> Any:
-        while not fetch.done.wait(_POLL):
-            if cancel is not None and cancel.cancelled:
+    def _wait(self, fetch: _Fetch, cancel: Any) -> Any:
+        """The outcome of ``fetch`` for one caller. The caller wakes when the
+        fetch is settled or its token is cancelled (at once, for a token
+        that notifies, as the engine's does; else within :data:`_POLL`
+        seconds), then looks at its token first: a caller that cancelled
+        before its wait ended gets ``OperationCancelled``, even when the
+        answer has arrived (the fetch goes on, and its answer is remembered
+        for the next caller); a cancel after that look changes nothing."""
+        if cancel is not None:
+            subscribe = getattr(cancel, "on_cancel", None)
+            if callable(subscribe):
+                wake = threading.Event()
+                with self._lock:
+                    if not fetch.done.is_set():
+                        fetch.wakes.add(wake)
+                    else:
+                        wake.set()
+                unsubscribe = subscribe(wake.set)
+                try:
+                    while not wake.wait(_INTERRUPTIBLE):
+                        pass
+                finally:
+                    with self._lock:
+                        fetch.wakes.discard(wake)
+                    if callable(unsubscribe):
+                        unsubscribe()
+            else:
+                while not fetch.done.wait(_POLL) and not cancel.cancelled:
+                    pass
+            if cancel.cancelled:
                 raise cancelled_error("The catalog call was cancelled; the metadata is still being read for others.")
+        else:
+            while not fetch.done.wait(_INTERRUPTIBLE):
+                pass
         if fetch.error is not None:
             raise _fresh(fetch.error)
         return fetch.value
@@ -957,26 +1125,60 @@ class MetadataCatalog(_Reader):
         settings = self._settings
         return SendContext(credential=credential, timeout=settings.timeout, deadline=settings.deadline,
                            max_reply_bytes=settings.budgets.reply_bytes if max_bytes is None else max_bytes,
-                           cancel=token, held=self._held,
+                           cancel=token, held=self._held_now,
                            trace=SendTrace(run=_TRACE_RUN, attempt=attempt, kind=kind))
 
     def _backoff(self, attempt: int) -> float:
         return min(MAX_RETRY_WAIT, float(2 ** (attempt - 1))) * (0.5 + 0.5 * self._rng.random())
 
-    def _attempts(self, request: Request, token: Any, interpret: Callable[[Any], Any], *, what: str,
+    def _send(self, fetch: _Fetch, request: Request, attempt: int, context: SendContext) -> Any:
+        """One send, holding a place under the supervisor's limit on sends in
+        flight (the engine's sends and the catalog's share it) until the
+        transport returns. Waiting for a place, while every one is held,
+        ends with ``OperationCancelled`` when the fetch is cancelled or the
+        register is closing."""
+        supervisor = self._supervisor
+        name = f"cendat-send-{fetch.name[len('cendat-'):]}-{attempt:d}"
+        token = fetch.token
+        place = None
+        try:
+            while place is None:
+                if token.cancelled:
+                    raise cancelled_error("The metadata fetch was cancelled.")
+                try:
+                    # The one moment no Python code can protect: an
+                    # interruption after admit_send has registered the send
+                    # and before its result is assigned leaves the send on
+                    # the register. Everything after the assignment ends it.
+                    place = supervisor.admit_send(name, run_id=None, cancel=token)
+                except SupervisorClosing:
+                    raise cancelled_error("The metadata fetch was cancelled: the engine is closing.") from None
+                if place is None:
+                    supervisor.wait_changed(_PLACE_POLL)
+            place.running()
+            return self._transport.send(request, context)
+        finally:
+            if place is not None:
+                place.end()
+
+    def _attempts(self, request: Request, fetch: _Fetch, interpret: Callable[[Any], Any], *, what: str,
                   product: Optional[ProductRef], kind: str = "metadata", credential: Any = None,
-                  max_bytes: Optional[int] = None) -> Any:
+                  max_bytes: Optional[int] = None, budget: Optional["_Budget"] = None) -> Any:
         """Send ``request`` until ``interpret(reply)`` gives an answer:
         ``1 + retries`` sends at most. A retryable reply, or one
         ``interpret`` finds may be right the next time (:class:`_Retry`), is
         sent again after a wait; once the sends are spent it is
         ``MetadataUnavailableError``, retryable. ``interpret`` raises for a
-        failure that will not pass."""
-        budget = 1 + self._settings.retries
-        for attempt in range(1, budget + 1):
+        failure that will not pass. With ``budget`` (a listing of codes),
+        every send, a retry included, is spent from it first."""
+        token = fetch.token
+        limit = 1 + self._settings.retries
+        for attempt in range(1, limit + 1):
             if token.cancelled:
                 raise cancelled_error("The metadata fetch was cancelled.")
-            reply = self._transport.send(request, self._context(token, attempt, kind, credential, max_bytes))
+            if budget is not None:
+                budget.spend()
+            reply = self._send(fetch, request, attempt, self._context(token, attempt, kind, credential, max_bytes))
             if reply.outcome == "retryable":
                 reason, wait = reply.failure.kind, reply.retry_after
             else:
@@ -984,8 +1186,8 @@ class MetadataCatalog(_Reader):
                     return interpret(reply)
                 except _Retry as again:
                     reason, wait = again.reason, again.wait
-            if attempt == budget:
-                raise _unavailable(f"The {clipped(what)}{_of(product)} could not be read after {budget:d} attempts: "
+            if attempt == limit:
+                raise _unavailable(f"The {clipped(what)}{_of(product)} could not be read after {limit:d} attempts: "
                                    f"{clipped(reason)}.",
                                    product=product, retryable=True, status=reply.status)
             delay = min(MAX_RETRY_WAIT, wait) if wait is not None else self._backoff(attempt)
@@ -1000,32 +1202,34 @@ class MetadataCatalog(_Reader):
         return _unavailable(f"The {clipped(what)}{_of(product)} could not be read: {clipped(kind)}.", product=product,
                             status=reply.status)
 
-    def _document(self, request: Request, token: Any, parse: Callable[[Any], Any], *, what: str,
+    def _document(self, request: Request, fetch: _Fetch, parse: Callable[[Any], Any], *, what: str,
                   product: Optional[ProductRef], absent: Any = None) -> Any:
         """A metadata document, parsed. A document the parser refuses is
         reported at once (one send; not retryable: the next send gives the
-        same document). HTTP 404 is ``absent()`` when given (a definite
-        "there is none", used for a group's own document only), else a
-        failure that will not pass."""
+        same document). A plain HTTP 404 (the service's page for something
+        that does not exist) is ``absent()`` when given (a definite "there
+        is none", used for a group's own document only), else a failure
+        that will not pass; a 404 classified as anything stronger (a reply
+        that repeats a key, one over the ceiling) is that failure."""
 
         def interpret(reply: Any) -> Any:
             if reply.outcome == "document":
                 return parse(reply.document)
             if reply.outcome == "empty" or reply.outcome == "table":
                 raise _Retry("the reply is not a document")
-            if reply.status == 404 and absent is not None:
+            if absent is not None and _plain_not_found(reply):
                 return absent()
             raise self._final(reply, what, product)
 
-        return self._attempts(request, token, interpret, what=what, product=product)
+        return self._attempts(request, fetch, interpret, what=what, product=product)
 
     # -- what each endpoint gives ---------------------------------------------------
 
     def _products(self, generation: _Generation, cancel: Any) -> tuple:
         """``(records, by product)`` of the product list."""
 
-        def work(token: Any) -> tuple:
-            records = self._document(Request(endpoint="catalog"), token, parse_catalog, what="product list", product=None)
+        def work(fetch: _Fetch) -> tuple:
+            records = self._document(Request(endpoint="catalog"), fetch, parse_catalog, what="product list", product=None)
             return records, {r.ref: r for r in records}
 
         return self._shared(generation, ("catalog",), work, cancel)
@@ -1035,6 +1239,7 @@ class MetadataCatalog(_Reader):
         listed."""
         if not isinstance(product, ProductRef):
             raise _bad_value("A product is a ProductRef.", "products", product)
+        self._refuse_keyed(product.dataset)
         record = self._products(generation, cancel)[1].get(product)
         if record is None:
             raise _unknown_product(product)
@@ -1043,8 +1248,8 @@ class MetadataCatalog(_Reader):
     def _levels(self, generation: _Generation, product: Any, cancel: Any) -> tuple:
         self._record(generation, product, cancel)
 
-        def work(token: Any) -> tuple:
-            return self._document(Request(endpoint="geography", product=product), token,
+        def work(fetch: _Fetch) -> tuple:
+            return self._document(Request(endpoint="geography", product=product), fetch,
                                   lambda d: parse_levels(product, d), what="geography metadata", product=product)
 
         return self._shared(generation, ("geography", product), work, cancel)
@@ -1052,8 +1257,8 @@ class MetadataCatalog(_Reader):
     def _groups(self, generation: _Generation, product: Any, cancel: Any) -> tuple:
         self._record(generation, product, cancel)
 
-        def work(token: Any) -> tuple:
-            return self._document(Request(endpoint="groups", product=product), token, lambda d: parse_groups(product, d),
+        def work(fetch: _Fetch) -> tuple:
+            return self._document(Request(endpoint="groups", product=product), fetch, lambda d: parse_groups(product, d),
                                   what="group list", product=product)
 
         return self._shared(generation, ("groups", product), work, cancel)
@@ -1061,8 +1266,8 @@ class MetadataCatalog(_Reader):
     def _variables(self, generation: _Generation, product: Any, cancel: Any) -> tuple:
         self._record(generation, product, cancel)
 
-        def work(token: Any) -> tuple:
-            return self._document(Request(endpoint="variables", product=product), token,
+        def work(fetch: _Fetch) -> tuple:
+            return self._document(Request(endpoint="variables", product=product), fetch,
                                   lambda d: parse_variables(product, d), what="variable list", product=product)
 
         return self._shared(generation, ("variables", product), work, cancel)
@@ -1070,6 +1275,7 @@ class MetadataCatalog(_Reader):
     def _group_schema(self, generation: _Generation, product: Any, group: Any, cancel: Any) -> GroupSchema:
         if not isinstance(group, str):
             raise _bad_value("A group is named by text.", "groups", group)
+        self._refuse_keyed(group)
         self._record(generation, product, cancel)
 
         def unknown() -> SelectionError:
@@ -1081,10 +1287,9 @@ class MetadataCatalog(_Reader):
         except CendatError:
             raise unknown() from None  # not a name a group can have: nothing to read
 
-        def work(token: Any) -> Any:
-            found = self._document(request, token, lambda d: parse_group_schema(product, group, d),
-                                   what="group's metadata", product=product, absent=lambda: _NO_SUCH_GROUP)
-            return _NO_SUCH_GROUP if found is None else found
+        def work(fetch: _Fetch) -> Any:
+            return self._document(request, fetch, lambda d: parse_group_schema(product, group, d),
+                                  what="group's metadata", product=product, absent=lambda: _NO_SUCH_GROUP)
 
         schema = self._shared(generation, ("group", product, group), work, cancel)
         if schema is _NO_SUCH_GROUP:
@@ -1092,6 +1297,8 @@ class MetadataCatalog(_Reader):
         return schema
 
     def _level_record(self, generation: _Generation, product: Any, level: Any, cancel: Any) -> LevelRecord:
+        if isinstance(level, LevelRef):
+            self._refuse_keyed(level.name, level.sumlev or "", list(level.requires))
         self._record(generation, product, cancel)
         if not isinstance(level, LevelRef):
             raise _bad_value("A level is a LevelRef.", "levels", level)
@@ -1108,11 +1315,11 @@ class MetadataCatalog(_Reader):
         """The columns ``record``'s product offers, from its metadata: the
         members of its first group's own document (an aggregate product with
         groups), and, unless those are ``enough``, every entry of its full
-        variable list and every name an entry gives as an attribute (when
-        measured, ``NAME`` was only an attribute of ``GEO_ID`` in 525
-        aggregate products). What is read is fixed by the product and by
-        ``enough``, never by what happens to be in memory, so the answer is
-        always the same."""
+        variable list that is not predicate-only and every name an entry
+        gives as an attribute (when measured, ``NAME`` was only an attribute
+        of ``GEO_ID`` in 525 aggregate products). What is read is fixed by
+        the product and by ``enough``, never by what happens to be in
+        memory, so the answer is always the same."""
         seen: set = set()
         if record.kind == "aggregate":
             groups = self._groups(generation, record.ref, cancel)
@@ -1124,12 +1331,16 @@ class MetadataCatalog(_Reader):
                 if enough(frozenset(seen)):
                     return frozenset(seen)
         for v in self._variables(generation, record.ref, cancel):
-            seen.add(v.name)
+            if not v.predicate_only:
+                seen.add(v.name)
             seen.update(v.attributes)
         return frozenset(seen)
 
     def _any_variable(self, generation: _Generation, product: ProductRef, cancel: Any) -> str:
-        usable = sorted(v.name for v in self._variables(generation, product, cancel) if not v.predicate_only)
+        """The first variable by name that can be asked for: not
+        predicate-only, and a name a request can carry."""
+        usable = sorted(v.name for v in self._variables(generation, product, cancel)
+                        if not v.predicate_only and is_safe_name(v.name))
         if not usable:
             raise _unavailable("The codes of this product cannot be listed: it has no variable to ask for.", product=product)
         return usable[0]
@@ -1143,11 +1354,12 @@ class MetadataCatalog(_Reader):
 
         An aggregate product is asked for the first of
         :data:`NAME_COLUMNS` it offers, else ``GEO_ID`` (names None), else
-        its first variable by name that is not predicate-only (names
-        None). A microdata product is asked for ``NAME`` if it offers it,
-        else for the first of the level's :data:`MICRODATA_GEOGRAPHY`
-        variables it has, whose value labels name the codes, else for its
-        first variable by name that is not predicate-only (names None)."""
+        its first variable by name that can be asked for (names None). A
+        microdata product is asked for ``NAME`` if it offers it, else for
+        the first of the level's :data:`MICRODATA_GEOGRAPHY` variables it
+        has, whose value labels name the codes, else for its first variable
+        by name that can be asked for (names None). A predicate-only
+        variable is never chosen: it cannot be asked for in ``get``."""
         product = record.ref
         if record.kind != "microdata":
             offered = self._offered(generation, record, cancel, lambda names: NAME_COLUMNS[0] in names)
@@ -1157,7 +1369,7 @@ class MetadataCatalog(_Reader):
             if "GEO_ID" in offered:
                 return "GEO_ID", False, None, False
             return self._any_variable(generation, product, cancel), False, None, False
-        variables = {v.name: v for v in self._variables(generation, product, cancel)}
+        variables = {v.name: v for v in self._variables(generation, product, cancel) if not v.predicate_only}
         if "NAME" in variables or any("NAME" in v.attributes for v in variables.values()):
             return "NAME", True, None, True
         for column in MICRODATA_GEOGRAPHY.get(level.name, ()):
@@ -1165,16 +1377,22 @@ class MetadataCatalog(_Reader):
                 return column, False, _label_namer(variables[column].value_labels), True
         return self._any_variable(generation, product, cancel), False, None, True
 
-    def _paths(self, generation: _Generation, record: LevelRecord, constraint: tuple, cancel: Any, budget: "_Budget") -> list:
+    def _paths(self, generation: _Generation, record: LevelRecord, constraint: tuple, cancel: Any, budget: "_Budget",
+               measure: Callable[[tuple, str], tuple]) -> list:
         """The parent predicates (``in``) of the requests that list the
         level's codes under ``constraint``: given codes as given (a list of
         several kept as lists only at the last parent, each list of at most
-        :data:`MAX_CODES_IN_REQUEST` codes and :data:`MAX_CODE_LIST_BYTES`
-        bytes; split into single codes otherwise), a
-        trailing run of open parents the level lets stay a wildcard written
-        ``*``, and every other open parent listed first, under the parents
-        above it, so that it can be named (those listings spend the same
-        ``budget``)."""
+        :data:`MAX_CODES_IN_REQUEST` codes in a request whose whole URL,
+        measured by ``measure``, stays within the URL budget; split into
+        single codes otherwise), a trailing run of open parents the level
+        lets stay a wildcard written ``*``, and every other open parent
+        listed first, under the parents above it, so that it can be named
+        (those listings spend the same ``budget``).
+
+        The paths are counted before they are built: an expansion by given
+        codes is refused (``query.too_large``) when the count of paths times
+        the count of codes passes the bound, and paths grown from listed or
+        chunked codes are refused as soon as one more would pass it."""
         level = record.level
         requires = level.requires
         given = dict(constraint)
@@ -1187,18 +1405,19 @@ class MetadataCatalog(_Reader):
             if codes is not ALL:
                 codes = tuple(sorted(set(codes)))
                 if i == tail - 1 and tail == len(requires):
-                    paths = [p + ((parent, chunk),) for p in paths for chunk in _code_chunks(codes)]
+                    paths = _grow(paths, parent, lambda p, codes=codes, parent=parent: measure(p, parent, codes), budget)
                 else:
-                    paths = [p + ((parent, (c,)),) for p in paths for c in codes]
+                    budget.check_paths(len(paths) * len(codes))
+                    singles = [(c,) for c in codes]
+                    paths = _grow(paths, parent, lambda p, singles=singles: singles, budget)
             else:
                 above = self._parent_level(generation, record, i, cancel)
-                grown = []
-                for p in paths:
+
+                def listed(p: tuple, above: LevelRef = above) -> list:
                     listing = self._codes(generation, record.product, above, {n: c[0] for n, c in p}, None, cancel, budget)
-                    grown += [p + ((parent, (r.code,)),) for r in listing]
-                    budget.check_paths(len(grown))
-                paths = grown
-            budget.check_paths(len(paths))
+                    return [(r.code,) for r in listing]
+
+                paths = _grow(paths, parent, listed, budget)
         return [p + tuple((n, ALL) for n in requires[tail:]) for p in paths]
 
     def _parent_level(self, generation: _Generation, record: LevelRecord, index: int, cancel: Any) -> LevelRef:
@@ -1215,7 +1434,7 @@ class MetadataCatalog(_Reader):
                                value=describe_value(name)))
 
     def _credential_now(self) -> Any:
-        credential = self._credential() if callable(self._credential) else self._credential
+        credential = self._current_credential()
         if credential is None:
             raise CredentialError(Issue(code="credential.missing", field="key",
                                         message="Listing codes sends a data request, which needs an API key; none is set."))
@@ -1224,37 +1443,65 @@ class MetadataCatalog(_Reader):
     def _codes(self, generation: _Generation, product: Any, level: Any, within: Any, pattern: Any, cancel: Any,
                budget: Optional["_Budget"] = None) -> Listing:
         check_cancel(cancel)
+        if pattern is not None and not isinstance(pattern, str):
+            raise QueryError(Issue(code="query.bad_pattern", field="levels", path=("pattern",),
+                                   message="pattern is one text: the codes' names are matched against one pattern.",
+                                   value=describe_value(type(pattern).__name__)))
+        if pattern is not None:
+            self._refuse_keyed(pattern)
         budget = budget if budget is not None else _Budget()
+        if isinstance(within, Mapping):  # looked at as given, before it is read or echoed in an error
+            self._refuse_keyed([[name, codes if isinstance(codes, (str, list, tuple)) else ""]
+                                for name, codes in within.items()])
         record = self._level_record(generation, product, level, cancel)
         constraint = normalize_within(level, within)
+        self._refuse_keyed([[name, "*" if codes is ALL else list(codes)] for name, codes in constraint])
         regexes = compile_patterns(pattern, kind="codes", name="pattern")
         column, from_column, namer, microdata = self._naming(generation, self._record(generation, product, cancel), level,
                                                               cancel)
-        paths = self._paths(generation, record, constraint, cancel, budget)
-        keys = [("codes", product, level, path, column) for path in paths]
+        self._refuse_keyed(column)
+        current = self._current_credential()
+        key_length = current.length if isinstance(current, Credential) else MAX_KEY_LENGTH
+
+        def measure(path: tuple, parent: str, codes: tuple) -> list:
+            return _code_chunks(Request(endpoint="data", product=product, get=(column,), for_=(level.name, ALL),
+                                        in_=path + ((parent, codes[:1]),)), codes, key_length)
+
+        paths = self._paths(generation, record, constraint, cancel, budget, measure)
+        keys = [("codes", product, level.name, path, column) for path in paths]
         with self._lock:
             to_send = sum(1 for k in keys if k not in generation.values)
-        budget.take(to_send)  # refused before anything of it is sent
+        budget.expect(to_send)  # refused before anything of it is sent
         credential = self._credential_now() if to_send else None
         found: list = []
         for path, key in zip(paths, keys):
-            work = self._lister(product, level, path, column, from_column, namer, microdata, credential)
-            found += self._shared(generation, key, work, cancel)
+            work = self._lister(product, level, path, column, from_column, namer, microdata, credential, budget)
+            while True:
+                try:
+                    found += self._shared(generation, key, work, cancel)
+                    break
+                except QueryError as exc:
+                    # A fetch this call joined was stopped by the ceiling of
+                    # the call that started it (not remembered): list again,
+                    # under this call's own budget. Each such refusal is
+                    # another call's ceiling spent, so this ends.
+                    if not budget.refused(exc):
+                        raise
             if len(found) > MAX_CODES:
                 raise _unavailable(f"The listing holds more than {MAX_CODES:,} codes.", product=product)
         deadline = SearchDeadline(kind="codes", clock=self._clock.monotonic) if regexes else None
         out = []
-        for n, r in enumerate(found):
+        for n, (code, name, parents) in enumerate(found):
             if n % CANCEL_EVERY == 0:
                 check_cancel(cancel)
-            if not within_admits(constraint, r.parents):
+            if not within_admits(constraint, parents):
                 continue
             if deadline is not None:
-                matched = bool(r.name) and pattern_search(regexes[0], r.name)
+                matched = bool(name) and pattern_search(regexes[0], name)
                 deadline.check()
                 if not matched:
                     continue
-            out.append(r)
+            out.append(CodeRecord(product=product, level=level, code=code, name=name, parents=parents))
         check_cancel(cancel)
         filters = (("within", repr(constraint)),) if constraint else ()
         if regexes:
@@ -1263,8 +1510,11 @@ class MetadataCatalog(_Reader):
                        filters=filters)
 
     def _lister(self, product: ProductRef, level: LevelRef, path: tuple, column: str, from_column: bool, namer: Any,
-                microdata: bool, credential: Any) -> Callable[[Any], tuple]:
-        """The work of one listing request: its codes as records."""
+                microdata: bool, credential: Any, budget: "_Budget") -> Callable[[_Fetch], tuple]:
+        """The work of one listing request: its codes, as ``(code, name,
+        parents)``. Two levels that share a name and parents (and differ
+        only in summary level) make the same request: one fetch serves both,
+        and each caller labels the codes with its own level."""
         try:
             request = Request(endpoint="data", product=product, get=(column,), for_=(level.name, ALL), in_=path)
         except CendatError:
@@ -1284,19 +1534,22 @@ class MetadataCatalog(_Reader):
                                                f"of the parents in within."))
             if reply.outcome != "table":
                 raise self._final(reply, "listing of codes", product)
-            header, rows = reply.table.header, reply.table.rows
+            table = reply.table
+            header = table.header
             if microdata:
-                rows = _one_row_per_place(header, rows, request)
+                rows = _one_row_per_place(header, table.batches(), request)
+            else:
+                rows = tuple(row for batch in table.batches() for row in batch)
             checked = check_lookup(header, rows, request)
             if isinstance(checked, ReplyProblem):
                 if checked.retryable:
                     raise _Retry(checked.reason)
                 raise _unavailable(f"The listing of codes was refused: {clipped(checked.reason)}", product=product)
-            return _code_records(product, level, header, rows, column if from_column else None, namer)
+            return _code_rows(product, level, header, rows, column if from_column else None, namer)
 
-        def work(token: Any) -> tuple:
-            return self._attempts(request, token, interpret, what="listing of codes", product=product, kind="lookup",
-                                  credential=credential, max_bytes=ceiling)
+        def work(fetch: _Fetch) -> tuple:
+            return self._attempts(request, fetch, interpret, what="listing of codes", product=product, kind="lookup",
+                                  credential=credential, max_bytes=ceiling, budget=budget)
 
         return work
 
@@ -1305,16 +1558,22 @@ class MetadataCatalog(_Reader):
     def _search(self, generation: _Generation, kind: str, products: Any, patterns: Any, logic: Any, match_in: Any,
                 years: Any, groups: Any, cancel: Any) -> Listing:
         # Each argument is read once (an iterator gives what a list would),
-        # and everything is refused before anything is read.
+        # and everything is refused before anything is read: a filter the
+        # kind of search cannot apply is refused, never ignored
+        # (check_search_filters).
         years = None if years is None else sorted(normalize_years(years)) if kind == "products" else years
         groups = None if groups is None else sorted(normalize_groups(groups)) if kind == "variables" else groups
         refs = check_search_filters(kind, products=products, years=years, groups=groups)
         field = check_match_in(kind, match_in)
         logic = check_logic(logic)
         compiled = compile_patterns(patterns, kind=kind)
+        self._refuse_keyed(list(compiled.texts), list(groups or ()), [r.dataset for r in refs or ()])
         problems: list = []
+        # The product list is read once, for every kind: when it cannot be
+        # read, the search fails here, once, with that one error.
+        catalog_records = self._products(generation, cancel)[0]
         if kind == "products":
-            records = self._products(generation, cancel)[0]
+            records = catalog_records
             if years is not None:
                 wanted = set(years)
                 records = tuple(r for r in records if r.ref.vintage in wanted)
@@ -1356,24 +1615,36 @@ class MetadataCatalog(_Reader):
 # --------------------------------------------------------------------------
 
 
-def _one_row_per_place(header: Any, rows: Any, request: Request) -> Any:
-    """A microdata reply's rows, the first of each place only (its rows are
-    observations: many share a place). A reply that is not a table of the
-    expected columns is passed on as it is, for the check to refuse."""
+def _one_row_per_place(header: tuple, batches: Any, request: Request) -> tuple:
+    """A microdata reply's rows, read a batch at a time, the first of each
+    place only (its rows are observations: many share a place). Every row
+    is checked as it arrives, before it is collapsed: a row whose length is
+    not the header's, or whose repeated columns disagree, makes the reply
+    one that may be right the next time (:class:`_Retry`), even when it is
+    a row collapsing would discard. A header without the expected columns
+    gives no rows, for the lookup check to refuse."""
     try:
         places = [header.index(n) for n, _ in request.in_] + [header.index(request.for_[0])]
-        seen: dict = {}
-        for row in rows:
+    except ValueError:
+        return ()
+    width = len(header)
+    repeats = [(i, header.index(h)) for i, h in enumerate(header) if header.index(h) != i]
+    seen: dict = {}
+    for batch in batches:
+        for row in batch:
+            if len(row) != width:
+                raise _Retry("A row is not as long as the header.")
+            for i, j in repeats:
+                if row[i] != row[j]:
+                    raise _Retry(f"The repeated column {clipped(header[i])} holds different values.")
             seen.setdefault(tuple(row[q] for q in places), row)
-        return tuple(seen.values())
-    except (ValueError, TypeError, IndexError, AttributeError):
-        return rows
+    return tuple(seen.values())
 
 
-def _code_records(product: ProductRef, level: LevelRef, header: tuple, rows: tuple, column: Optional[str], namer: Any) -> tuple:
-    """The codes of a reply that passed the lookup check, each with its
-    name (from ``column``, else from ``namer``, else None) and its full
-    parent path."""
+def _code_rows(product: ProductRef, level: LevelRef, header: tuple, rows: tuple, column: Optional[str], namer: Any) -> tuple:
+    """The codes of a reply that passed the lookup check, as ``(code, name,
+    parents)``: the name from ``column``, else from ``namer``, else None,
+    and the full parent path."""
     if len(rows) > MAX_CODES:
         raise _unavailable(f"The listing holds more than {MAX_CODES:,} codes.", product=product)
     at = header.index(level.name)
@@ -1383,27 +1654,52 @@ def _code_records(product: ProductRef, level: LevelRef, header: tuple, rows: tup
     for row in rows:
         code = row[at]
         name = row[named] if named is not None else (namer(code) if namer is not None else None)
-        out.append(CodeRecord(product=product, level=level, code=code, name=name, parents=tuple((n, row[q]) for n, q in parents)))
+        out.append((code, name, tuple((n, row[q]) for n, q in parents)))
     return tuple(out)
 
 
-def _code_chunks(codes: tuple) -> list:
+def _code_chunks(first: Request, codes: tuple, key_length: int) -> list:
     """``codes`` (sorted) as lists of at most :data:`MAX_CODES_IN_REQUEST`
-    codes and :data:`MAX_CODE_LIST_BYTES` bytes, commas counted, in order;
-    each list is one request, remembered under its own path."""
+    codes, each list as long as the URL budget allows, in order; each list
+    is one request, remembered under its own path. ``first`` is the request
+    with the list's first code alone: its whole URL, the key of
+    ``key_length`` characters included, is measured by the planner's
+    :func:`~cendat.engine.planner.url_length`, and each further code adds
+    its encoded bytes and a comma (percent-encoding is character by
+    character, so the sum is exact). A single code that does not fit is a
+    list of its own."""
+    base = url_length(first, key_length) - len(encode_value(codes[0]))
     chunks: list = []
     current: list = []
-    size = 0
+    size = base
     for code in codes:
-        cost = len(code.encode("utf-8")) + (1 if current else 0)
-        if current and (len(current) >= MAX_CODES_IN_REQUEST or size + cost > MAX_CODE_LIST_BYTES):
+        cost = len(encode_value(code)) + (1 if current else 0)
+        if current and (len(current) >= MAX_CODES_IN_REQUEST or size + cost > _URL_BUDGET):
             chunks.append(tuple(current))
-            current, size, cost = [], 0, len(code.encode("utf-8"))
+            current, size, cost = [], base, len(encode_value(code))
         current.append(code)
         size += cost
     if current:
         chunks.append(tuple(current))
     return chunks
+
+
+def _grow(paths: list, parent: str, values_of: Callable[[tuple], Any], budget: "_Budget") -> list:
+    """Every path of ``paths`` extended by ``parent`` with each of its
+    ``values_of(path)`` (a tuple of codes each), in order; refused
+    (``query.too_large``) before the path that would pass the bound on
+    paths is built."""
+    out: list = []
+    for p in paths:
+        for value in values_of(p):
+            budget.check_paths(len(out) + 1)
+            out.append(p + ((parent, value),))
+    return out
+
+
+def _digits(text: str) -> str:
+    """A text of ASCII digits without its leading zeros (``"0"`` for zero)."""
+    return text.lstrip("0") or "0"
 
 
 def _label_namer(pairs: tuple) -> Optional[Callable[[str], Optional[str]]]:
@@ -1412,50 +1708,82 @@ def _label_namer(pairs: tuple) -> Optional[Callable[[str], Optional[str]]]:
     is the same text, as the 1,150 labels of ``PUMA`` were when measured).
     A label names a code when its key is the code or, both being all
     digits, the same number (``'1'`` names ``'01'``: the labels of
-    ``GESTFIPS`` are not padded)."""
+    ``GESTFIPS`` are not padded). Numbers are compared as digit strings
+    without leading zeros, never converted, so no length of digits can
+    fail."""
     labels = dict(pairs)
     if not labels or (len(labels) > 1 and len(set(labels.values())) == 1):
         return None
     by_number: dict = {}
     for key, label in labels.items():
         if key.isascii() and key.isdigit():
-            by_number.setdefault(int(key), label)
+            by_number.setdefault(_digits(key), label)
 
     def name(code: str) -> Optional[str]:
         if code in labels:
             return labels[code]
         if code.isascii() and code.isdigit():
-            return by_number.get(int(code))
+            return by_number.get(_digits(code))
         return None
 
     return name
 
 
 class _Budget:
-    """The requests one :meth:`MetadataCatalog.codes` call may cause, its
-    listings of parents included (:data:`MAX_CODE_REQUESTS`, read when the
-    call begins); a remembered listing costs nothing."""
+    """The sends one :meth:`MetadataCatalog.codes` call may make
+    (:data:`MAX_CODE_REQUESTS`, read when the call begins): every send of a
+    listing request, each retry counted, its listings of parents included;
+    a remembered listing costs nothing, and a fetch another call started
+    costs this one nothing. Spent from the fetches' threads, under a lock.
 
-    __slots__ = ("limit", "spent")
+    A shared listing fetch spends the budget of the call that started it.
+    When that budget refuses a send, the fetch fails for its waiters with a
+    refusal marked as that budget's (not remembered); a joined call that
+    receives another call's refusal lists again under its own budget, so a
+    call is only ever refused by its own ceiling. (The other choice, a
+    budget of the fetch's own with each call charged after the fact, would
+    let a call pass its ceiling before it learned of it.)"""
+
+    __slots__ = ("limit", "spent", "_lock")
 
     def __init__(self) -> None:
         self.limit = MAX_CODE_REQUESTS
         self.spent = 0
+        self._lock = threading.Lock()
 
     def _refuse(self) -> QueryError:
-        return QueryError(Issue(code="query.too_large", field="within",
-                                message=f"Listing these codes would take more than {self.limit:,} requests; "
-                                        f"name more of the parents in within."))
+        error = QueryError(Issue(code="query.too_large", field="within",
+                                 message=f"Listing these codes would take more than {self.limit:,} requests of the "
+                                         f"service, retries counted; name more of the parents in within."))
+        error._cendat_budget = self  # whose ceiling it is: a caller is refused only by its own
+        return error
 
-    def take(self, n: int) -> None:
-        """Spend ``n`` requests, or refuse before any of them is sent."""
-        if self.spent + n > self.limit:
-            raise self._refuse()
-        self.spent += n
+    def refused(self, error: BaseException) -> bool:
+        """Whether ``error`` is another call's budget refusing a fetch this
+        call had joined (never this call's own)."""
+        owner = getattr(error, "_cendat_budget", None)
+        return owner is not None and owner is not self
+
+    def expect(self, n: int) -> None:
+        """Refuse, before any of them is sent, ``n`` listings that cannot
+        all be made within what is left (each takes at least one send)."""
+        with self._lock:
+            if self.spent + n > self.limit:
+                raise self._refuse()
+
+    def spend(self) -> None:
+        """Spend one send, or refuse it."""
+        with self._lock:
+            if self.spent + 1 > self.limit:
+                raise self._refuse()
+            self.spent += 1
 
     def check_paths(self, n: int) -> None:
-        """Refuse a call whose parent paths at one level number more than
-        :data:`_MAX_PATHS` (a bound on memory; requests are counted by
-        :meth:`take`, where a remembered listing costs nothing)."""
+        """Refuse a call whose parent paths at one level would number more
+        than :data:`_MAX_PATHS` (a bound on memory, checked before the
+        paths are built; sends are counted by :meth:`spend`, where a
+        remembered listing costs nothing)."""
         if n > max(self.limit, _MAX_PATHS):
-            raise self._refuse()
+            raise QueryError(Issue(code="query.too_large", field="within",
+                                   message=f"Listing these codes would build more than {max(self.limit, _MAX_PATHS):,} "
+                                           f"parent paths; name fewer parent codes in within."))

@@ -153,7 +153,9 @@ def test_a_wildcard_written_false_is_no_wildcard_and_a_level_without_a_summary_l
     levels = parse_levels(ACS5_2023, {"fips": [{"name": "us", "geoLevelDisplay": "010", "wildcard": False},
                                                {"name": "zone", "requires": ["state"]}]})
     assert levels[0].wildcard == () and levels[1].level == LevelRef(name="zone", sumlev=None, requires=("state",))
-    assert parse_levels(ACS5_2023, {}) == () and parse_levels(ACS5_2023, {"fips": []}) == ()
+    # The service's own answer for a product without levels: a default entry and no fips.
+    assert parse_levels(ACS5_2023, {"default": [{"isDefault": "true"}]}) == ()
+    assert parse_levels(ACS5_2023, {"fips": []}) == ()
 
 
 def test_the_recorded_groups_and_their_universes():
@@ -205,7 +207,6 @@ def test_a_groups_own_document_is_its_schema_with_types_and_no_attribute_links()
     assert isinstance(schema, GroupSchema) and schema.names == ("B1_001E", "NAME")
     assert schema.members[0].declared_type == "int" and schema.members[0].groups == ("B1",)
     assert not schema.members[0].predicate_only and schema.members[0].attributes == ()
-    assert parse_group_schema(ACS5_2023, "B1", {"variables": {}}) is None
 
 
 # --------------------------------------------------------------------------
@@ -230,6 +231,13 @@ BAD = [
     ("geography", {"fips": [{"name": "county", "requires": ["state"], "wildcard": ["tract"]}]}),
     ("geography", {"fips": [{"name": "state", "geoLevelDisplay": "040"}] * 2}),
     ("geography", {"fips": [{"name": "x"}] * (MAX_LEVELS + 1)}),
+    # Only a default entry without fips says "no levels"; nothing else does.
+    ("geography", {}),
+    ("geography", {"fips": None}),
+    ("geography", {"fips": None, "default": [{"isDefault": "true"}]}),
+    ("geography", {"groups": []}),
+    ("geography", {"variables": {}}),
+    ("geography", {"message": "The service is down for maintenance."}),
     ("groups", []),
     ("groups", {}),
     ("groups", {"groups": [{"name": "B 1", "description": "x"}]}),
@@ -267,6 +275,12 @@ def test_a_groups_document_whose_members_break_the_rules_is_refused():
         parse_group_schema(ACS5_2023, "B1", {"variables": {"A": {"label": "a", "group": "B1", "is-weight": 1}}})
     with pytest.raises(MetadataUnavailableError):
         parse_group_schema(ACS5_2023, "B1", [])
+    # A group the product lists is named by its variables (every one of the
+    # measured products' groups is): a document of it without members is
+    # not in the expected form, never "no such group".
+    with pytest.raises(MetadataUnavailableError) as caught:
+        parse_group_schema(ACS5_2023, "B1", {"variables": {}})
+    assert "not in the expected form" in caught.value.issues[0].message and not caught.value.retryable
 
 
 def test_unknown_extra_fields_are_ignored():

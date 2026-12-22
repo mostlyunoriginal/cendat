@@ -22,6 +22,9 @@ from .catalog_support import WAIT, Caller, catalog, path_of, until, waiters
 
 VARIABLES = path_of(ACS5_2023, "variables.json")
 NAME = "cendat-fetch-variables-acs/acs5@2023-g1"
+#: The register name of the fetch's first send, which holds a place under
+#: the supervisor's limit on sends while it is on the wire.
+SEND = "cendat-send-fetch-variables-acs/acs5@2023-g1-1"
 HTTP = pytest.mark.parametrize("http", [False, True], ids=["fake", "http"])
 
 
@@ -49,7 +52,7 @@ def test_twenty_callers_at_once_share_one_request(http):
         # Every caller waits on the one fetch; a second request ends the wait at once.
         assert until(lambda: waiters(cat, "variables") == 20 or service.count(VARIABLES) > 1)
         assert service.count(VARIABLES) == 1
-        assert waiters(cat, "variables") == 20 and cat.supervisor.names() == (NAME,)
+        assert waiters(cat, "variables") == 20 and cat.supervisor.names() == (NAME, SEND)
     finally:
         gate.release()  # also when an assertion fails, so that no held fetch outlives the test
     results = [c.outcome() for c in callers]
@@ -69,9 +72,11 @@ def test_the_fetch_runs_on_a_thread_of_its_own_registered_on_the_supervisor():
     caller = Caller(cat.variables, ACS5_2023)
     caller.start()
     assert gate.wait_entered(WAIT)
-    (activity,) = supervisor.snapshot()
+    activity, send = supervisor.snapshot()
     assert activity.kind == "fetch" and activity.name == NAME and activity.state == "running"
     assert activity.thread is not caller and activity.thread.name == NAME
+    # Its send holds a place under the limit on sends, on the fetch's thread.
+    assert send.kind == "send" and send.name == SEND and send.thread is activity.thread and supervisor.count("send") == 1
     gate.release()
     assert caller.outcome()[1] is None
     assert supervisor.wait_until(lambda state, acts: not acts, WAIT)
@@ -91,7 +96,7 @@ def test_a_caller_that_cancels_returns_promptly_while_the_fetch_completes_for_an
     token.cancel()
     value, error = leaving.outcome(timeout=2.0)
     assert isinstance(error, OperationCancelled) and value is None
-    assert cat.supervisor.names() == (NAME,)  # the fetch goes on
+    assert cat.supervisor.names() == (NAME, SEND)  # the fetch goes on
     gate.release()
     value, error = staying.outcome()
     assert error is None and len(value) == 78
@@ -126,20 +131,33 @@ def test_a_caller_cancelled_before_it_asks_sends_nothing():
     assert service.count() == 0
 
 
+class _HeldClock(Clock):
+    """A clock whose retry wait the test controls: a sleep says it has begun
+    (``sleeping``) and ends only when its token is cancelled."""
+
+    def __init__(self):
+        self.sleeping = threading.Event()
+
+    def sleep(self, seconds, cancel=None):
+        self.sleeping.set()
+        return cancel.wait(WAIT)
+
+
 def test_close_during_a_fetch_reports_it_by_name_and_the_fetch_makes_no_further_send():
     supervisor = Supervisor(4)
-    cat, service, _ = catalog(supervisor=supervisor, clock=Clock(), retries=3)  # a real wait between attempts
+    clock = _HeldClock()
+    cat, service, _ = catalog(supervisor=supervisor, clock=clock, retries=3)
     _ready(cat)
     service.script(VARIABLES, status(503))
     caller = Caller(cat.variables, ACS5_2023)
     caller.start()
-    assert until(lambda: service.count(VARIABLES) == 1)
+    assert clock.sleeping.wait(WAIT)  # the fetch is waiting to try again
     tokens = supervisor.begin_close()
     assert supervisor.wait_empty(lambda: 0.0) == (NAME,)
     for token in tokens:
         token.cancel()
-    assert supervisor.wait_until(lambda state, acts: state == "closed" and not acts, 2.0)
-    value, error = caller.outcome(timeout=2.0)
+    assert supervisor.wait_until(lambda state, acts: state == "closed" and not acts, WAIT)
+    value, error = caller.outcome()
     assert isinstance(error, OperationCancelled)
     assert service.count(VARIABLES) == 1
     with pytest.raises(RunStateError):
@@ -153,7 +171,7 @@ def test_close_during_a_send_on_the_wire_waits_for_the_send_and_then_the_fetch_e
     caller = Caller(cat.variables, ACS5_2023)
     caller.start()
     assert gate.wait_entered(WAIT)
-    assert cat.close(timeout=0.05) == (NAME,)  # the send is on the wire: a cancel does not interrupt it
+    assert cat.close(timeout=0.05) == (NAME, SEND)  # the send is on the wire: a cancel does not interrupt it
     gate.release()
     assert _no_activity(cat)
     assert cat.close(timeout=0.05) == () and cat.supervisor.state == "closed"

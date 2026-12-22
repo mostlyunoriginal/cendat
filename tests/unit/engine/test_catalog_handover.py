@@ -4,8 +4,8 @@ fetch ends for its waiters (the library's error, never a hang), leaves the
 fetches in flight and the register, and the next caller starts a new one;
 once the thread has taken it over, the thread ends it.
 
-Order is fixed with the supervisor's own account (``wait_until``) and
-bounded waits; nothing rests on a sleep."""
+Order is fixed with the supervisor's own account (``wait_until``), gates
+the test kit notifies, and bounded waits; nothing rests on a sleep."""
 
 import threading
 
@@ -90,17 +90,19 @@ def test_a_fetch_whose_start_is_interrupted_after_its_thread_took_it_is_ended_by
     gate = service.hold(VARIABLES)
 
     def taken():
-        return supervisor.wait_until(lambda state, acts: any(a.kind == "fetch" and a.state == "running" for a in acts),
-                                     WAIT)
+        # The request reaching the service is something the test can observe
+        # (the gate notifies it), and only a thread that has taken the fetch
+        # over sends it.
+        return gate.wait_entered(WAIT)
 
     once, real_thread = _failing_fetch_thread(monkeypatch, "interrupted-after", after=taken)
     try:
         with pytest.raises(Interrupt):
             cat.variables(ACS5_2023)
         assert not once
-        # The fetch goes on, on its own thread, still registered and in flight.
-        assert gate.wait_entered(WAIT)
-        assert [a.kind for a in supervisor.snapshot()] == ["fetch"] and len(cat.pending()) == 1
+        # The fetch goes on, on its own thread, still registered and in flight,
+        # its send holding a place on the wire.
+        assert [a.kind for a in supervisor.snapshot()] == ["fetch", "send"] and len(cat.pending()) == 1
     finally:
         gate.release()
     assert supervisor.wait_until(lambda state, acts: not acts, WAIT) and cat.pending() == ()

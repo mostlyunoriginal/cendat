@@ -32,8 +32,13 @@ patterns than :data:`MAX_PATTERNS`
 A search that used up its time budget                  ``QueryError`` ``query.pattern_too_slow``
 (:data:`SEARCH_TIME_BUDGET`)
 An unknown ``kind``, ``logic`` or ``match_in``; a      ``QueryError`` ``query.bad_value``
-filter given for a kind it does not apply to, or a
-filter value of the wrong type
+filter given for a kind it does not apply to
+(``products`` on a search of products included:
+never silently ignored), or a filter value of the
+wrong type
+A text given to the catalog (a product, level, group,  ``QueryError`` ``query.contains_key``
+code or pattern) that holds an API key the catalog
+holds; nothing is sent
 Metadata that cannot be read                           ``MetadataUnavailableError``
                                                        ``metadata.unavailable``; ``retryable`` says
                                                        whether trying again can help; ``partial``
@@ -812,8 +817,13 @@ def check_search_filters(kind: str, *, products: Any, years: Any, groups: Any) -
     products needs one or more products. ``years`` and ``groups`` are
     checked too (:func:`normalize_years`, :func:`normalize_groups`); an
     iterator given for one of them is read here, so normalize it first.
-    Returns the products (None for a product search)."""
+    Returns the products (None for a product search). ``products`` given
+    to a search of products is refused: it would be ignored, and a filter
+    is never silently ignored."""
     check_kind(kind)
+    if products is not None and kind == "products":
+        raise _bad(E.QUERY_BAD_VALUE, "products filters the other kinds of search, not a search of products; use years or "
+                   "patterns.", field="products", path=("products",))
     if years is not None and kind != "products":
         raise _bad(E.QUERY_BAD_VALUE, "years filters products only.", field="years", path=("years",))
     if groups is not None and kind != "variables":
@@ -923,8 +933,9 @@ class Catalog(Protocol):
       returns, by name.
     * :meth:`codes`: the codes of one level of one product, optionally under
       parent codes (``within``: a parent name to one code, a list or
-      ``"*"``) and filtered by a pattern on the name (a code without a name
-      never matches a pattern); a :class:`~.records.Listing` of
+      ``"*"``) and filtered by one pattern (a text; anything else is
+      ``query.bad_pattern``) on the name (a code without a name never
+      matches a pattern); a :class:`~.records.Listing` of
       :class:`~.records.CodeRecord`, each with its full parent path, unique
       by :func:`code_identity`, in :func:`code_order`. Reading codes sends a
       data request, so it needs the key; without one it raises
