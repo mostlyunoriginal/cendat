@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from cendat.contracts import FailureInfo, Reply, RetryScheduled
-from cendat.contracts.transport import SendContext, SendTrace, encoded_length
+from cendat.contracts.transport import CANCELLED_REASON, SendContext, SendTrace, encoded_length
 
 from . import checks as C
 from .inflight import AttemptCancel
@@ -78,10 +78,7 @@ class Outcome:
 class _Call:
     """One ``Transport.send``, made on the send's own thread. Before the
     send's claim, the engine's observer (when there is one) is told what
-    the send is for (:meth:`observe`), and the send is prepared
-    (:meth:`prepare`) with the attempt's own cancel and the time left of
-    its deadline; nothing but the entry into the transport follows the
-    claim."""
+    the send is for. The claim supplies the time left to :meth:`prepare`."""
 
     __slots__ = ("transport", "request", "context", "observer", "what", "send_reservation")
 
@@ -102,7 +99,14 @@ class _Call:
         transport, request = self.transport, self.request
 
         def send() -> Any:
-            return transport.send(request, context)
+            reply = transport.send(request, context)
+            # The transport's own last look can refuse a claimed attempt.
+            # Refund here even if the run has already stopped waiting.
+            if (reply.outcome == "retryable" and reply.failure.kind == "connection_error"
+                    and reply.failure.reason == CANCELLED_REASON):
+                self.send_reservation.refund_send()
+                cancel.abandon()
+            return reply
 
         return send
 
@@ -235,6 +239,13 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
     # What a failed attempt records: its reply's bytes, None when no body
     # arrived.
     nbytes = reply.bytes or None
+    if kind in ("data", "confirm", "geometry") and (
+            reply.bytes > ctx.settings.budgets.reply_bytes
+            or (reply.failure is not None and reply.failure.kind == "reply_too_large")):
+        # Apply the ceiling before checking, retrying or staging any part
+        # of the reply, even for a transport that did not enforce it.
+        ctx.attempt(ws, "fatal", status=reply.status, kind="reply_too_large", nbytes=nbytes, started=started)
+        return Outcome("limit", "reply_bytes", started)
     if reply.outcome == "retryable":
         failure = _Failure.of(reply)
         if last:

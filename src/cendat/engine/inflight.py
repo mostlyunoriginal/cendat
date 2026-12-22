@@ -51,8 +51,8 @@ stopped waiting for it, the engine is closing). It is what the transport is
 given (``SendContext.cancel``), with the time that is *left* of the
 attempt's deadline (its absolute deadline less the clock when its thread
 dispatches it) as the send's deadline, never the full duration again. The
-engine's observer of sends runs before the claim, so nothing but the entry
-into ``Transport.send`` stands between the claim and the send. **Where
+engine's observer of sends runs before the claim. The claim supplies the
+time left to the transport's context. **Where
 dispatch becomes irrevocable:** at the transport's last look at its cancel
 before it puts the request on the wire (a transport looks when ``send`` is
 entered; the HTTP transport looks again just before the adapter sends). An
@@ -426,8 +426,8 @@ class _Attempt:
     ``withdrawn``), whether its thread has taken it over, the outcome its
     thread recorded, when, and whether the attempt was cancelled then, and
     whether the run gave it up. Every change is made under :attr:`lock`; the
-    clock is read under it only by the send's own thread, when it records
-    its completion."""
+    clock is read under it by the send's own thread at the claim and when
+    it records its completion."""
 
     __slots__ = ("lock", "phase", "taken", "given_up", "outcome", "completed_at", "cancelled_then", "deadline",
                  "token", "clock", "send_reservation")
@@ -467,31 +467,29 @@ class _Attempt:
             self.phase = "withdrawn"
             return True
 
-    def dispatch(self) -> bool:
-        """The send's thread, immediately before ``Transport.send``: whether
-        it may enter it (the run has not given the attempt up). An attempt
-        given up first is abandoned: it never becomes a request."""
+    def dispatch(self) -> Optional[float]:
+        """Claim the send and return the remaining time, or abandon it.
+        The run may not yet have observed cancellation or expiry."""
         with self.lock:
             if self.given_up is not None:
                 self.phase = "abandoned"
-                return False
+                return None
+            now = self.clock.monotonic()
+            left = self.deadline - now
+            cancelled = self.cancelled()
+            if cancelled or left <= 0:
+                self.cancelled_then = cancelled
+                self.outcome = ("cancelled" if cancelled else "deadline", None)
+                self.completed_at = now
+                self.phase = "abandoned"
+                return None
             # Account for the send in the same decision as the claim.
             # The starter cannot give it up and release the reservation
             # between the two, even when thread.start() was interrupted.
             if self.send_reservation is not None:
                 self.send_reservation.commit()
             self.phase = "dispatched"
-            return True
-
-    def expire(self, now: Any) -> None:
-        """The send's thread, when nothing of the attempt's time was left
-        to send it in: abandoned, never sent; a timeout, unless the run gave
-        it up first."""
-        with self.lock:
-            if self.given_up is None and self.outcome is None:
-                self.outcome = ("deadline", None)
-                self.completed_at = now
-            self.phase = "abandoned"
+            return left
 
     def complete(self, outcome: tuple) -> bool:
         """The send's thread, once ``Transport.send`` returned or raised
@@ -602,7 +600,7 @@ def carry(activity: Any, call: Callable[[], Any], *, cancel: Any, clock: Any, de
     never made, as is one whose thread finds nothing of its time left.
 
     ``call`` is a function of no arguments, or an object whose
-    ``prepare(cancel, left)`` is called on the send's thread before the
+    ``prepare(cancel, left)`` is called on the send's thread at the
     claim and returns that function (it is given the attempt's own cancel
     and the seconds left of its deadline); its ``observe()``, when it has
     one, is called before the time left is read. If the call carries a
@@ -719,20 +717,21 @@ def _late_failure(attempt: _Attempt) -> Any:
 
 def _send(attempt: _Attempt, call: Any) -> bool:
     """The send's thread, once it has taken the attempt over: observe, read
-    the time left, prepare, claim, and enter the transport. Returns whether
+    the time left at the claim, prepare and enter the transport. Returns whether
     the run had given the attempt up when its completion was recorded."""
     observe = getattr(call, "observe", None)
     if observe is not None:
         observe()
-    now = attempt.clock.monotonic()
-    left = attempt.deadline - now
-    if left <= 0:
-        attempt.expire(now)  # nothing of its time is left: never sent
-        return False
     prepare = getattr(call, "prepare", None)
-    send = prepare(attempt.token, left) if prepare is not None else call
-    if not attempt.dispatch():
-        return False  # given up first: abandoned, never sent
+    left = attempt.dispatch()
+    if left is None:
+        return False
+    try:
+        send = prepare(attempt.token, left) if prepare is not None else call
+    except BaseException:
+        if attempt.send_reservation is not None:
+            attempt.send_reservation.refund_send()
+        raise
     try:
         outcome: tuple = ("reply", send())
     except BaseException as exc:  # noqa: BLE001 - handed to the run, or discarded if it lingers

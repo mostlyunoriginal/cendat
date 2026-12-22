@@ -81,11 +81,10 @@ class Budgets:
       (joins included) and whatever expansion adds at run time (a batch
       split for codes it left out, with a confirmation for each; a request
       divided because it was too long). Not lookups, and not sends;
-    * ``attempts`` counts each dispatch to the transport once, including
+    * ``attempts`` counts each send accepted by the transport once, including
       metadata, lookups, data, confirmations, boundary pages and resends.
-      The dispatch claim counts even if the sender's start is interrupted
-      and the transport may have been entered. Cancellation or expiry
-      before the claim costs no send.
+      Cancellation or expiry at the claim costs no send. A transport
+      refusing entry as cancelled returns the provisional charge.
     * ``rows``: data rows held for publication across every set of the run,
       the rows a retry carries from its parent included;
     * ``features``: for each set, the distinct boundary identifiers held
@@ -94,7 +93,8 @@ class Budgets:
     And the limits in bytes, each counting exactly one thing:
 
     * ``reply_bytes``: one HTTP reply as decompressed, a failed one
-      included (the transport enforces it);
+      included. The transport enforces it while reading and the engine
+      checks planned replies before processing or retrying them.
     * ``bytes_in_flight``: the bodies of table replies that have arrived
       and are not yet settled (a reply's until its rows are committed or
       let go, a chunk's until its join is settled), and the workspace of

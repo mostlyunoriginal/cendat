@@ -52,15 +52,17 @@ def test_unresolved_work_is_held_even_with_no_retained_rows(key):
             assert len(result.failures) == 1
             assert result.retained_bytes == store.retained_of(result) == 0
             assert result.held_bytes == store.held_bytes(result) > 0
-            # An intent, a partition, one item and its two sends. A failure
-            # is kept in the history and another copy in the current report.
-            expected = (
-                2 * store.COVERAGE_BYTES
-                + store.WORK_BYTES
-                + 2 * store.ATTEMPT_BYTES
-                + 2 * store.FAILURE_BYTES
-            )
-            assert result.held_bytes == expected
+            # The work history, including both attempts, survives even
+            # after the current failure report is removed.
+            from dataclasses import replace
+
+            expected = result.held_bytes
+            failures, coverage = result.failures, result.coverage
+            result.failures = ()
+            history = result.held_bytes
+            result.coverage = replace(coverage, work=(replace(work, attempts=()),))
+            assert 0 < result.held_bytes < history < expected
+            result.failures, result.coverage = failures, coverage
         assert result.held_bytes == expected
 
 
@@ -228,3 +230,66 @@ def test_estimate_includes_no_data_notices_and_parent_index(key, shape):
         assert released <= 1.25 * held + 64 * 1024
     finally:
         tracemalloc.stop()
+
+
+def test_failure_text_cost_tracks_all_150_reasons():
+    from cendat.contracts import FailureRecord
+
+    from .test_store import make_set, result_of
+
+    def size(width):
+        with result_of([make_set(segs=[])]) as result:
+            result.failures = tuple(
+                FailureRecord(stage="data", kind="malformed_reply", reason=str(i).ljust(width))
+                for i in range(150)
+            )
+            return result.held_bytes
+
+    assert size(20_010) - size(10) >= 150 * 20_000
+
+
+def test_column_metadata_cost_tracks_value_label_text():
+    from dataclasses import replace
+
+    from .test_store import COLUMNS, make_set, result_of
+
+    def size(width):
+        labels = tuple((str(i), str(i).ljust(width) + "🙂") for i in range(1000))
+        table = make_set(segs=[])
+        table.columns = (replace(COLUMNS[0], value_labels=labels), *COLUMNS[1:])
+        with result_of([table]) as result:
+            assert result.retained_bytes == 0
+            return result.held_bytes
+
+    assert size(110) - size(10) >= 1000 * 4 * 100
+
+
+@pytest.mark.parametrize("field", ["value", "message"])
+def test_notice_cost_tracks_each_diagnostic_text(field):
+    from cendat.contracts import Issue
+
+    from .test_store import make_set, result_of
+
+    def size(width):
+        fields = {"message": "Same message", "value": "Same value", field: "🙂" * width}
+        with result_of([make_set(segs=[])]) as result:
+            result.notices = (Issue(code="plan.too_large", **fields),)
+            return result.held_bytes, len(getattr(result.notices[0], field))
+
+    short, before = size(5)
+    long, after = size(60)
+    assert after > before and long - short >= 4 * (after - before)
+
+
+def test_partition_cache_counts_every_piece_reference_of_one_leaf():
+    from .test_store import make_set, result_of, rows
+
+    def cost(count):
+        pieces = [store.Segment.from_rows(rows("10", 1), range(7), partition="p000001", work="w000001")
+                  for _ in range(count)]
+        with result_of([make_set(segs=pieces)]) as result:
+            before = result.held_bytes
+            assert len(result.segments_of("p000001")) == count
+            return result.held_bytes - before
+
+    assert cost(101) - cost(1) == 100 * 8

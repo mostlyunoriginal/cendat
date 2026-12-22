@@ -879,7 +879,9 @@ def _rows_problems(result: Any) -> tuple:
         geoid_columns[i] = geoid
         held = s.geometry
         if held is not None:
-            features[i] = _FeatureIds(held)
+            # The whole check already owns the read guard. A second
+            # public lookup could be refused if close began meanwhile.
+            features[i] = held._held() if hasattr(held, "_held") else _FeatureIds(held)
         if s.columns is None and segs:
             out.append((None, f"set {i} holds rows but its columns were never learned"))
             continue
@@ -923,7 +925,7 @@ def _rows_problems(result: Any) -> tuple:
                 out.append((p.id, problem))
             if pc.geometry == "answered" and held is not None and geoid is not None:
                 ids = [g for seg in mine for g in seg.cells(geoid)]
-                lacking = sum(1 for g in ids if g is None or held.feature(g) is None)
+                lacking = sum(1 for g in ids if g is None or g not in features[i])
                 if lacking:
                     out.append((p.id, f"partition {p.id} has answered geometry, but {lacking} of its rows have no boundary"))
         if total != s.n_rows:

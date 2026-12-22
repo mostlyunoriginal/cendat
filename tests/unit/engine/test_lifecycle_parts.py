@@ -205,11 +205,12 @@ def test_an_attempt_record_keeps_what_came_first():
     run = CancelToken()
     attempt = inflight_module._Attempt(inflight_module.AttemptCancel(run), clock, 1.0)
     attempt.give_up()  # nothing recorded yet: withdrawn
-    attempt.expire(0.5)  # given up first: no timeout is recorded over it
+    clock.advance(2.0)
+    assert attempt.dispatch() is None  # given up first: no timeout is recorded over it
     assert attempt.outcome is None and attempt.phase == "abandoned"
     assert attempt.decide(0.0) == ("withdrawn", None)
     later = inflight_module._Attempt(inflight_module.AttemptCancel(run), clock, 1.0)
-    later.expire(2.0)
+    assert later.dispatch() is None
     assert later.decide(2.0) == ("deadline", None)
     assert inflight_module._late_failure(later) is None
 

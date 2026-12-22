@@ -494,3 +494,75 @@ def test_fault_during_expansion_keeps_earlier_leaf_and_work_history(key, monkeyp
             assert {p.segment.n_rows for p in result[0].pieces} == {result[0].n_rows}
             assert result._account.used("retained_bytes") == result.retained_bytes
             assert result._account.outstanding() == {}
+
+
+@pytest.mark.parametrize("method", ["_store", "commit", "_held_changed", "_end", "_emit"])
+def test_plain_leaf_commit_and_answer_survive_the_same_fault(key, monkeypatch, method):
+    from cendat.testing import ReferenceEngine, Scenario, county_case
+
+    case = county_case({"10": ["001", "003", "005"], "44": ["001", "003", "005", "007"]})
+    owner = execute_module.SegmentBuilder if method == "commit" else execute_module._Execution
+    original = getattr(owner, method)
+    calls = []
+
+    def interrupt(self, *args, **kwargs):
+        if method == "_emit" and args[0] is not execute_module.WorkFinished:
+            return original(self, *args, **kwargs)
+        calls.append(method)
+        if len(calls) == 2 and method in ("_end", "_emit"):
+            raise MemoryError("before recording progress")
+        outcome = original(self, *args, **kwargs)
+        if len(calls) == 2:
+            raise MemoryError("after storing rows")
+        return outcome
+
+    monkeypatch.setattr(owner, method, interrupt)
+    with ReferenceEngine(Scenario(case), key) as engine:
+        with engine.start(case.query).result(timeout=WAIT) as result:
+            assert len(calls) >= 2
+            assert result[0].column("state") == ("10",) * 3 + ("44",) * 4
+            assert [(r.state, r.rows) for r in result.coverage.work] == [("answered", 3), ("answered", 4)]
+            assert result.complete and not result._account.outstanding()
+            assert result.retained_bytes == result._account.used("retained_bytes")
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_last_consistent_leaf_survives_when_both_assemblies_reject_the_next_one(key, monkeypatch, split):
+    from cendat.testing import Drop, ReferenceEngine, Scenario, county_case
+
+    states = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007"]}
+    case = county_case(states, codes=states)
+    if split:
+        case.on("data", Drop(("007",)), where={"state": "44"})
+    execution = execute_module._Execution
+    build = execution._build
+    emit = execution._emit
+    rejected = []
+
+    def reject(self, *args, **kwargs):
+        result = build(self, *args, **kwargs)
+        if result[0].n_rows > 3:
+            rejected.append(result[0].n_rows)
+            result.close()
+            raise MemoryError("cannot publish the newest leaf")
+        return result
+
+    def interrupt(self, event, **kwargs):
+        if event is execute_module.WorkAdded:
+            raise MemoryError("stop before the new work starts")
+        return emit(self, event, **kwargs)
+
+    monkeypatch.setattr(execution, "_build", reject)
+    monkeypatch.setattr(execution, "_emit", interrupt)
+    with ReferenceEngine(Scenario(case), key) as engine:
+        with engine.start(case.query).result(timeout=WAIT) as result:
+            assert len(rejected) >= 2
+            assert result[0].column("state") == ("10",) * 3
+            first, second = result.coverage.work
+            assert first.state == "answered" and first.rows == 3
+            assert second.state == "failed" and second.failure.kind == "exception" and not second.children
+            assert len(result.coverage.partitions) == 2
+            assert result[0].pieces[0].segment.n_rows == 3
+            assert result._account.used("rows") == 3
+            assert not result.complete and not result._account.outstanding()
+            assert result.retained_bytes == result._account.used("retained_bytes")

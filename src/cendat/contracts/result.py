@@ -767,10 +767,12 @@ class GeometrySet(Protocol):
         union of their bounds), or None when there are none."""
         ...
 
-    def feature(self, geoid: str) -> Optional[Feature]: ...
+    def feature(self, geoid: str) -> Optional[Feature]:
+        """A single lookup admitted before close finishes."""
+        ...
 
     def features(self) -> Iterator[Feature]:
-        """Only the features some row uses."""
+        """Yield only features some row uses. Close refuses the next step."""
         ...
 
     def rows(self, geoid: str) -> tuple:
@@ -843,7 +845,9 @@ class TableView(ViewExports, Protocol):
 
     def column(self, which: Any, start: int = 0, stop: Optional[int] = None, *, typed: bool = False) -> tuple: ...
 
-    def batches(self, size: int = 10_000, *, columns: Optional[Sequence] = None, typed: bool = False) -> Iterator[Page]: ...
+    def batches(self, size: int = 10_000, *, columns: Optional[Sequence] = None, typed: bool = False) -> Iterator[Page]:
+        """Yield one page per step. Close refuses the next page."""
+        ...
 
     def row_id(self, row: int) -> tuple:
         """``(set index, row index within the set)``."""
@@ -896,12 +900,23 @@ class ResultSet(Protocol):
 
     def column(self, which: Any, start: int = 0, stop: Optional[int] = None, *, typed: bool = False) -> tuple: ...
 
-    def batches(self, size: int = 10_000, *, columns: Optional[Sequence] = None, typed: bool = False) -> Iterator[Page]: ...
+    def batches(self, size: int = 10_000, *, columns: Optional[Sequence] = None, typed: bool = False) -> Iterator[Page]:
+        """Yield one page per step. Close refuses the next page."""
+        ...
 
 
 @runtime_checkable
 class Result(ResultExports, Protocol):
     """What a run returns: one set per query target, with its coverage.
+
+    A read with one answer (a page, column, feature or boundary lookup)
+    admitted before close finishes. Its storage stays live until the last
+    reader and retry lease finish. New reads after close raise
+    :class:`RunStateError` even while that storage remains. Iterators read
+    one step at a time. Close refuses the next set, batch, feature or
+    record, including buffered records. A CSV export stops at the next row
+    without publishing a partial file. Counts, schema and history remain
+    available after close.
 
     This is the whole interface a front end may use on a result, statically
     and at run time: the members below, the exports and conversions of
@@ -985,9 +1000,17 @@ class Result(ResultExports, Protocol):
 
     @property
     def held_bytes(self) -> int:
-        """Estimated memory in bytes, including :attr:`retained_bytes`, the
-        ledger, notices and any indexes built for boundary or partition
-        lookups. Notices and history remain counted after storage is released."""
+        """Estimated bytes held by this result. This includes retained rows,
+        fragments and boundaries, the query, policy, resolution, coverage,
+        work history, failures, notices, column metadata and value labels.
+        Text is measured by length and character width, including failure
+        reasons and diagnostic values. Records and container slots use
+        estimates. Lazy boundary and partition indexes count once built,
+        including every reference to a piece.
+
+        Each result counts shared storage in full, including rows shared
+        with a retry. Closing one result may free less. Metadata still
+        accessible after storage is released remains in the estimate."""
         ...
 
     def raise_for_incomplete(self, *, geometry: bool = True) -> "Result": ...
@@ -1001,17 +1024,23 @@ class Result(ResultExports, Protocol):
 
     def __getitem__(self, i: int) -> ResultSet: ...
 
-    def __iter__(self) -> Iterator[ResultSet]: ...
+    def __iter__(self) -> Iterator[ResultSet]:
+        """Yield sets in query order. Close refuses the next set."""
+        ...
 
     def view(self, sets: Optional[Sequence[int]] = None) -> TableView: ...
 
     def save(self, folder: Any, *, overwrite: bool = False, app_files: Optional[Mapping] = None) -> ArchiveInfo:
         """Save the result to ``folder``; ``app_files`` (``{name: bytes}``)
         are a front end's own files, kept in the folder's ``app/``, never
-        interpreted and never searched for a key by the library."""
+        interpreted and never searched for a key by the library. Closing
+        during feature output stops the next feature with ``RunStateError``
+        and leaves no partial archive."""
         ...
 
-    def estimate_archive_bytes(self) -> int: ...
+    def estimate_archive_bytes(self) -> int:
+        """An admitted size estimate finishes even if close begins meanwhile."""
+        ...
 
     def close(self) -> None: ...
 

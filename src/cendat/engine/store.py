@@ -56,6 +56,7 @@ from __future__ import annotations
 import abc
 import bisect
 import contextlib
+import dataclasses
 import itertools
 import math
 import re
@@ -1130,6 +1131,18 @@ class SegmentBuilder:
             return None
         return pieces[0] if len(pieces) == 1 else pieces
 
+    def _checkpoint(self) -> tuple:
+        """Only the open segment can change under an earlier piece."""
+        layout = self.open._checkpoint() if self.open is not None else None
+        return len(self.segments), self.pieces, self._sealed, self.open, layout
+
+    def _restore(self, checkpoint: tuple) -> None:
+        """Drop a new tail, including any blocks appended to a shared segment."""
+        count, self.pieces, self._sealed, self.open, layout = checkpoint
+        del self.segments[count:]
+        if self.open is not None:
+            self.open._restore(layout)
+
     def commit(self, staged: StagedRows, *, partition: str, work: str, room: Optional[int] = None,
                publish: Any = None) -> Optional[tuple]:
         """Make one reply's staged rows the pieces of ``partition``, in one
@@ -1148,21 +1161,13 @@ class SegmentBuilder:
             raise ValueError("these staged rows were already committed or discarded")
         if room is not None and self.nbytes + self.growth(staged) > room:
             return None
-        # Only the open segment can change under an earlier piece. A seal
-        # may fail after both appending to it and adding entire segments.
-        previous = self.open
-        if previous is not None:
-            checkpoint = previous._checkpoint()
-        count, pieces, sealed = len(self.segments), self.pieces, self._sealed
+        checkpoint = self._checkpoint()
         try:
             committed = self._commit(segments, partition, work)
             if publish is not None:
                 publish(committed)
         except BaseException:
-            del self.segments[count:]
-            self.open, self.pieces, self._sealed = previous, pieces, sealed
-            if previous is not None:
-                previous._restore(checkpoint)
+            self._restore(checkpoint)
             raise
         staged.segments = None
         return committed
@@ -1274,39 +1279,45 @@ def geography_problems(sets: Sequence) -> list:
     return out
 
 
-# The ledger estimate allows for each record and its usual supporting
-# objects. Variable-length collections and diagnostic text can differ.
-WORK_BYTES = 768  # work record, work, request, expectation and their tuples
-ATTEMPT_BYTES = 192  # attempt, timing values and counts
-FAILURE_BYTES = 512  # failure record, reason and request details
-COVERAGE_BYTES = 384  # intent or partition with its coverage and work ids
-NOTICE_BYTES = 320  # issue record, tuple slots and references to shared metadata
-
-
-def _notice_bytes(issue: Any) -> int:
-    """Count the message, diagnostic value and path of each notice.
-    The fixed allowance covers code and field labels and references to
-    shared metadata. Integer path entries include their slot."""
-    parts = sum(_value_bytes(p) if isinstance(p, str) else 40 for p in issue.path)
-    return NOTICE_BYTES + _value_bytes(issue.message) + _value_bytes(issue.value) + parts
-
-
 def _ledger_bytes(result: "StoredResult") -> int:
-    """Estimate the ledger still accessible after closing a result.
+    """Measure immutable result metadata, including history and columns.
 
-    Work history and the report of current failures hold separate records.
-    A retry keeps the history even after a successful repeat.
+    Walk only the metadata roots. Rows, boundary payloads and dynamic
+    indexes have their own storage counts. A record referenced by both
+    query and work, or a text shared by many records, is held only once.
+    Record headers, fixed fields and container slots use estimates.
     """
-    coverage = result.coverage
-    attempts = 0
-    failures = len(result.failures)
-    for record in coverage.work:
-        attempts += len(record.attempts)
-        if record.failure is not None:
-            failures += 1
-    return ((len(coverage.intents) + len(coverage.partitions)) * COVERAGE_BYTES
-            + len(coverage.work) * WORK_BYTES + attempts * ATTEMPT_BYTES + failures * FAILURE_BYTES
-            + sum(map(_notice_bytes, result.notices)))
+    stack = [result.run_id, result.parent_run_id, result.plan_digest, result.query,
+             result.policy, result.resolution, result.coverage, result.failures, result.notices]
+    for table in result.sets:
+        stack.extend((table.target, table.columns))
+        for fragment in table.fragments:
+            stack.extend((fragment.id, fragment.partition, fragment.work_id, fragment.columns))
+    seen: set = set()
+    total = 0
+    while stack:
+        item = stack.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, str):
+            total += _value_bytes(item)
+        elif isinstance(item, (tuple, list, frozenset)):
+            total += 48 + 8 * len(item)
+            stack.extend(item)
+        elif dataclasses.is_dataclass(item):
+            # FailureRecord is also a mapping. Its fields hold the actual
+            # data, including identifiers outside the mapping interface.
+            fields = dataclasses.fields(item)
+            total += 64 + 8 * len(fields)
+            stack.extend(getattr(item, field.name) for field in fields)
+        elif isinstance(item, Mapping):
+            total += 64 + 48 * len(item)
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        else:
+            total += 32
+    return total
 
 
 def held_bytes(*items: Any) -> int:
@@ -1646,14 +1657,28 @@ class StoredGeometry:
         return features
 
     def feature(self, geoid: str) -> Optional[Feature]:
-        return self._held().get(geoid)
+        with self._set._read():
+            return self._held().get(geoid)
 
     def features(self) -> Iterator[Feature]:
-        return iter(tuple(self._held().values()))
+        """Yield one feature at a time. Close refuses the next step."""
+        with self._set._read():
+            values = iter(self._held().values())
+        return self._iterate(values)
+
+    def _iterate(self, values: Iterator[Feature]) -> Iterator[Feature]:
+        while True:
+            with self._set._read():
+                item = next(values, None)
+            if item is None:
+                return
+            yield item
 
     def _release(self) -> None:
         """Drop the features and index once the last read and lease end.
         Counts and bounds remain available."""
+        # A suspended iterator may still reference this private dictionary.
+        self._held().clear()
         self._features = None
         self._row_index = None
 
@@ -1853,6 +1878,7 @@ class StoredSet:
         return self.columns is not None
 
     def batches(self, size: int = 10_000, *, columns: Any = None, typed: bool = False) -> Iterator[Page]:
+        """Read one page per step. Close refuses the next page."""
         with self._read():
             self._check()
         size = _batch_size(size)
@@ -1898,8 +1924,11 @@ class StoredView:
     leaves them empty; :meth:`column_sources` gives each set's own column.
     """
 
-    def __init__(self, sets: Sequence[StoredSet], indices: Sequence[int]) -> None:
+    def __init__(self, sets: Sequence[StoredSet], indices: Sequence[int], *, owner: Any = None) -> None:
         self._sets = [s for s in sets]
+        self._owners = tuple(dict.fromkeys(s._owner for s in sets if s._owner is not None))
+        if not self._owners and owner is not None:
+            self._owners = (owner,)  # even an empty selection belongs to its result
         self._indices = list(indices)
         keys: list = []
         first: dict = {}
@@ -1978,24 +2007,30 @@ class StoredView:
         or ``unresolved``), in order."""
         return tuple(s.state for s in self._sets)
 
+    def _check_open(self) -> None:
+        for owner in self._owners:
+            owner._check_open()
+
     def to_records(self, *, typed: bool = True, context: bool = True, allow_incomplete: bool = False) -> Iterator[dict]:
-        """One dictionary per row (rules in :mod:`cendat.contracts.convert`)."""
+        """Yield dictionaries until close, which refuses the next record."""
         from .export import records
 
+        self._check_open()
         owner = self._sets[0]._owner if self._sets else None
         return records(owner, self, typed=typed, context=context, allow_incomplete=allow_incomplete)
 
     def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, spreadsheet_safe: bool = False,
                allow_incomplete: bool = False, cancel: Any = None) -> Any:
-        """Write the rows to ``path`` as CSV, atomically (rules in
-        :mod:`cendat.contracts.convert`)."""
+        """Write CSV atomically. Close stops the export at the next row."""
         from .export import write_csv
 
+        self._check_open()
         owner = self._sets[0]._owner if self._sets else None
         return write_csv(owner, self, path, typed=typed, context=context, spreadsheet_safe=spreadsheet_safe,
                          allow_incomplete=allow_incomplete, cancel=cancel)
 
     def row_id(self, row: int) -> tuple:
+        self._check_open()
         row = _int_arg(row, "row")
         if row >= self.n_rows:
             raise _bad(f"Row {row:d} is out of range ({self.n_rows:d} rows).", row)
@@ -2023,7 +2058,7 @@ class StoredView:
         with contextlib.ExitStack() as guards:
             # A close after admission must not reject a later set of the
             # same result. A view can also stack sets from distinct owners.
-            for owner in dict.fromkeys(s._owner for s in self._sets):
+            for owner in self._owners:
                 guards.enter_context(_reading_of(owner))
             return self._page(start, stop, columns, typed)
 
@@ -2053,6 +2088,7 @@ class StoredView:
         """For a data column: ``(set index, that set's own column or None)``
         per stacked set, None where the set lacks the column. A context
         column is every set's own: ``(set index, None)`` throughout."""
+        self._check_open()
         j = _one_column(self.columns, which)
         if j < 4:
             return tuple((i, None) for i in self._indices)
@@ -2066,6 +2102,7 @@ class StoredView:
         """Per row from ``start`` to ``stop`` (clipped as :meth:`page`
         clips), whether the row's set has the column: a ``None`` cell where
         this is False is an absent column, not a null."""
+        self._check_open()
         j = _one_column(self.columns, which)
         a, b = _clip(start, stop, self.n_rows)
         out: list = []
@@ -2080,6 +2117,8 @@ class StoredView:
         return tuple(out)
 
     def batches(self, size: int = 10_000, *, columns: Any = None, typed: bool = False) -> Iterator[Page]:
+        """Read one stacked page per step. Close refuses the next page."""
+        self._check_open()
         size = _batch_size(size)
         columns = _columns_arg(columns)
         _select(self.columns, columns)
@@ -2204,7 +2243,8 @@ class ResultLease:
         geometry = self._check().sets[i].geometry
         if geometry is None:
             return None
-        return {f.geoid: f for f in geometry.features()}
+        with self._result._reading(leased=True):
+            return dict(geometry._held())
 
     @property
     def holders(self) -> tuple:
@@ -2457,7 +2497,10 @@ class StoredResult(Leasable):
         return self.sets[i]
 
     def __iter__(self) -> Iterator[StoredSet]:
-        return iter(self.sets)
+        """Yield sets while open. Close refuses the next step."""
+        for table in self.sets:
+            self._check_open()
+            yield table
 
     @property
     def column_names(self) -> tuple:
@@ -2476,7 +2519,7 @@ class StoredResult(Leasable):
                     raise _bad(f"Set index {quoted(i)} is out of range (0 to {len(self.sets) - 1}).", i)
             if len(set(indices)) != len(indices):
                 raise _bad("A set appears twice in the view.", indices)
-        return StoredView([self.sets[i] for i in indices], indices)
+        return StoredView([self.sets[i] for i in indices], indices, owner=self)
 
     def segments_of(self, partition: str) -> tuple:
         """The pieces holding one leaf partition's rows, in row order."""
@@ -2494,7 +2537,8 @@ class StoredResult(Leasable):
         return index.get(partition, ())
 
     def fragments_of(self, partition: str) -> tuple:
-        return tuple(f for s in self.sets for f in s.fragments if f.partition == partition)
+        with self._reading():
+            return tuple(f for s in self.sets for f in s.fragments if f.partition == partition)
 
     @property
     def holders(self) -> tuple:
@@ -2528,16 +2572,14 @@ class StoredResult(Leasable):
 
     def to_records(self, *, typed: bool = True, context: bool = True, sets: Optional[Sequence[int]] = None,
                    allow_incomplete: bool = False) -> Iterator[dict]:
-        """One dictionary per row of the chosen sets (rules in
-        :mod:`cendat.contracts.convert`)."""
+        """Yield dictionaries until close, which refuses the next record."""
         from .export import records
 
         return records(self, self.view(sets), typed=typed, context=context, allow_incomplete=allow_incomplete)
 
     def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, sets: Optional[Sequence[int]] = None,
                spreadsheet_safe: bool = False, allow_incomplete: bool = False, cancel: Any = None) -> Any:
-        """Write the chosen sets' rows to ``path`` as CSV, atomically (rules
-        in :mod:`cendat.contracts.convert`)."""
+        """Write CSV atomically. Close stops the export at the next row."""
         from .export import write_csv
 
         return write_csv(self, self.view(sets), path, typed=typed, context=context, spreadsheet_safe=spreadsheet_safe,

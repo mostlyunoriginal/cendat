@@ -910,9 +910,34 @@ class MetadataCatalog(_Reader):
         if not self._own_register:
             return ()
         end = time.monotonic() + max(0.0, float(timeout))
-        for token in self._supervisor.begin_close():
-            token.cancel()
-        return self._supervisor.wait_empty(lambda: end - time.monotonic())
+        supervisor = self._supervisor
+        me = threading.current_thread()
+
+        def remaining() -> float:
+            return max(0.0, end - time.monotonic())
+
+        with supervisor.closer(me):
+            for token in supervisor.begin_close():
+                token.cancel()
+            left = supervisor.wait_empty(remaining, me)
+            pending = list(left)
+            # A starter can take a fetch back before its thread announces
+            # itself. Its activity has ended but its life is still tracked.
+            for life in supervisor.lives():
+                if life.thread is me:
+                    continue
+                if not left:
+                    life.join(remaining())
+                if life.alive() and life.name not in pending:
+                    pending.append(life.name)
+            for thread in supervisor.ended_threads():
+                if thread is me:
+                    continue
+                if not left:
+                    thread.join(remaining())
+                if thread.is_alive() and thread.name not in pending:
+                    pending.append(thread.name)
+            return tuple(pending)
 
     # -- the keys ------------------------------------------------------------------
 

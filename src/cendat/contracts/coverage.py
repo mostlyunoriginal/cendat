@@ -102,8 +102,9 @@ def _tuple(value: Any, what: str) -> tuple:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Attempt:
-    """One send of one work item, and what came back. ``at`` is seconds since
-    the run started."""
+    """One attempt at a work item and its outcome. A cancellation or timeout
+    can be recorded before the transport accepts a send. Such an attempt
+    costs no send. ``at`` is seconds since the run started."""
 
     n: int
     at: float

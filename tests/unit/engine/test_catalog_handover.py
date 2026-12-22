@@ -149,3 +149,41 @@ def test_close_names_only_fetch_threads_that_might_still_return(key, monkeypatch
                 fetches[0].join(WAIT)
         assert engine.close(WAIT) == () and not engine.supervisor.lives()
         assert service.count(VARIABLES) == 0
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_standalone_catalog_close_tracks_fetch_through_bootstrap(monkeypatch, interrupted):
+    cat, service, _ = catalog()
+    _ready(cat)
+    for life in cat.supervisor.lives():
+        life.join(WAIT)
+    original = threading.Thread
+    pending = []
+
+    class Fetch(original):
+        def start(self):
+            pending.append(self)
+            if interrupted:
+                raise Interrupt()
+            raise RuntimeError("could not start")
+
+    monkeypatch.setattr(threading, "Thread", Fetch)
+    try:
+        with pytest.raises(Interrupt if interrupted else MetadataUnavailableError):
+            cat.variables(ACS5_2023)
+        (thread,) = pending
+        assert cat.close(0) == ((thread.name,) if interrupted else ())
+        assert cat.supervisor.state == ("closing" if interrupted else "closed")
+    finally:
+        if interrupted and pending:
+            original.start(pending[0])
+            pending[0].join(WAIT)
+    assert cat.close(WAIT) == () and cat.supervisor.state == "closed"
+    assert service.count(VARIABLES) == 0
+
+
+def test_catalog_with_a_shared_supervisor_leaves_shutdown_to_the_engine():
+    supervisor = Supervisor(1)
+    cat, _, _ = catalog(supervisor=supervisor)
+    assert cat.close(0) == () and supervisor.state == "open"
+    _ready(cat)
+    assert cat.close(WAIT) == () and supervisor.state == "open"

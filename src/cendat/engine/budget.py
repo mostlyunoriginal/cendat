@@ -16,17 +16,17 @@ The quantities (:data:`COUNTED`, the limits of
 ``work``        logical work created for this execution: its planned items
                 (joins included) and whatever expansion adds; not lookups,
                 and not sends
-``attempts``    one charge at each dispatch claim, including metadata,
-                lookups, data, confirmations, boundary pages and resends.
-                An attempt given up before its claim returns its reservation
+``attempts``    one charge per send accepted by the transport, including
+                metadata, lookups, data, confirmations, boundary pages and
+                resends. Entry refusal returns the provisional charge
 ``rows``        data rows held for publication across every set of the run,
                 carried rows included
 ``features``    for each set, the distinct boundary identifiers held with a
                 boundary (carried ones included); a quantity per set
 ==============  ==========================================================
 
-and the two limits in bytes the account holds (the third,
-``reply_bytes``, is the transport's):
+and the two byte limits tracked by the account. The transport enforces
+``reply_bytes`` while reading. The engine checks it on planned replies.
 
 ===================  =====================================================
 ``bytes_in_flight``  the bodies of table replies held and not yet settled:
@@ -173,9 +173,27 @@ class Reservation:
         with self._account._lock:
             if any(self._left[q] != len(work_ids) for q in _SEND):
                 raise ValueError("The expansion built a different number of requests than it reserved")
-            self._account._first_sends.update(work_ids)
-            for q in _SEND:
-                del self._left[q]
+            promises = self._account._first_sends
+            if any(wid in promises for wid in work_ids):
+                raise ValueError("A first send is already reserved for this work")
+            remaining = {q: n for q, n in self._left.items() if q not in _SEND}
+            try:
+                promises.update(work_ids)
+            except BaseException:
+                # A set update may have inserted a prefix before failing.
+                # The reservation still owns all the sends in this case.
+                for wid in work_ids:
+                    promises.discard(wid)
+                raise
+            self._left = remaining
+
+    def refund_send(self) -> None:
+        """Undo a dispatch charge refused on entry. The reservation still
+        names the counters it committed, one unit of each."""
+        with self._account._lock:
+            for q in self._left:
+                self._account._used[q] -= 1
+            self._left.clear()
 
     def release(self, amounts: Optional[Mapping[Hashable, int]] = None) -> None:
         """Give back ``amounts`` (by default everything left)."""

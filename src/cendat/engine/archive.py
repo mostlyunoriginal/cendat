@@ -162,7 +162,7 @@ import threading
 from array import array
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 from cendat.contracts import (
     ArchiveInfo,
@@ -540,15 +540,19 @@ def _set_layout(rows_set: StoredSet, writer: _Writer) -> tuple:
     return counts, layout
 
 
-def _feature_lines(rows_set: StoredSet) -> list:
-    if rows_set.geometry is None:
-        return []
-    return [
-        json.dumps({"geoid": f.geoid, "bounds": list(f.bounds), "geojson": f.geojson}, separators=(",", ":"), ensure_ascii=False)
-        .encode("utf-8")
-        + b"\n"
-        for f in rows_set.geometry.features()
-    ]
+def _feature_line(f: Any) -> bytes:
+    record = {"geoid": f.geoid, "bounds": list(f.bounds), "geojson": f.geojson}
+    return json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode("utf-8") + b"\n"
+
+
+def _feature_lines(result: StoredResult, i: int) -> Iterator[bytes]:
+    """The save owns a read guard. Check close at each output step."""
+    for feature in result.sets[i].geometry._held().values():
+        result._check_open()
+        line = _feature_line(feature)
+        if len(line) > MAX_GEOMETRY_LINE:
+            raise _too_large(f"A feature of set {i} is longer than an archive holds ({MAX_GEOMETRY_LINE:,} bytes).", len(line))
+        yield line
 
 
 def _ledger_records(result: StoredResult, emit: Any) -> dict:
@@ -688,10 +692,10 @@ def _estimate(result: StoredResult) -> int:
             total += writer.pos
             data_file = f"sets/{i:04d}.bin"
             files.append({"path": data_file, "bytes": writer.pos, "sha256": "0" * 64})
-        lines = _feature_lines(s)
         if s.geometry is not None:
             geometry_file = f"geometry/{i:04d}.jsonl"
-            size = sum(len(x) for x in lines)
+            # A size estimate is one answer under the original guard.
+            size = sum(len(_feature_line(f)) for f in s.geometry._held().values())
             total += size
             files.append({"path": geometry_file, "bytes": size, "sha256": "0" * 64})
         sets.append(_set_entry(i, s, counts, data_file, geometry_file))
@@ -725,6 +729,9 @@ class _HashingFile:
 def save_result(result: StoredResult, folder: Any, *, overwrite: bool = False, created_at: Optional[datetime] = None,
                 app_files: Optional[Mapping] = None) -> ArchiveInfo:
     """Write ``result`` to ``folder`` (see the module docstring).
+
+    Features are written one at a time. Closing the result stops the next
+    feature with ``RunStateError`` and discards the unfinished archive.
 
     ``created_at`` (a UTC time) is the time the manifest records, now by
     default; a fixed time makes the archive byte-stable for golden tests.
@@ -950,11 +957,7 @@ def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetim
             files.append({"path": data_file, "bytes": writer.pos, "sha256": hashing.digest.hexdigest()})
         if s.geometry is not None:
             geometry_file = f"geometry/{i:04d}.jsonl"
-            lines = _feature_lines(s)
-            longest = max(map(len, lines), default=0)
-            if longest > MAX_GEOMETRY_LINE:
-                raise _too_large(f"A feature of set {i} is longer than an archive holds ({MAX_GEOMETRY_LINE:,} bytes).", longest)
-            size, digest = _write_file(tmp / geometry_file, lines)
+            size, digest = _write_file(tmp / geometry_file, _feature_lines(result, i))
             geometry_bytes += size
             if geometry_bytes > MAX_GEOMETRY_BYTES:
                 raise _too_large(f"This result's boundaries would pass {MAX_GEOMETRY_BYTES:,} bytes.", geometry_bytes)

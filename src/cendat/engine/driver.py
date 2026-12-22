@@ -503,8 +503,8 @@ class _Driver:
 
     def _assemble(self, execution: "_Execution") -> tuple:
         """The result and its state: assembled normally; else again with
-        every measure read as text; else as an empty result whose targets
-        are unresolved with ``exception``."""
+        every measure read as text, then from before the last step. Only
+        if all fail are the targets left unresolved with ``exception``."""
         now = self.engine.clock.now
         try:
             return execution.assemble(self.started_at, now())
@@ -514,8 +514,13 @@ class _Driver:
         try:
             return execution.assemble(self.started_at, now(), safe=True)
         except BaseException as exc:  # noqa: BLE001
-            self.engine._log_internal(f"cendat: run {self.control.run_id} could not assemble its result; "
-                                      "publishing an empty result", exc)
+            self.engine._log_internal(f"cendat: run {self.control.run_id} could not assemble its result as text", exc)
+        if execution.previous is not None:
+            try:
+                execution.previous.restore(execution)
+                return execution.assemble(self.started_at, now(), safe=True)
+            except BaseException as exc:  # noqa: BLE001
+                self.engine._log_internal(f"cendat: run {self.control.run_id} could not restore earlier work", exc)
         return execution.placeholder(self.started_at, now()), RunState.INCOMPLETE
 
     def _finish_cancelled_before_plan(self, stop: _CancelledBeforePlan) -> None:

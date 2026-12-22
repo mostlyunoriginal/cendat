@@ -196,29 +196,17 @@ def test_a_tight_grant_has_room_for_the_exact_pass(key, monkeypatch):
 
 
 @pytest.mark.parametrize("room", [0, -1])
-def test_exact_pass_reserves_its_keys_before_indexing(monkeypatch, room):
+def test_exact_pass_checks_its_keys_before_indexing(room):
     chunks = _chunks(8, 2, "reverse")
-    needed = X._exact_workspace(chunks)
-    account = X.B.Account({"bytes_in_flight": needed + room})
-    monkeypatch.setattr(X, "_place_hash", lambda key: 1)
-    original = X._join_indexed
-    observed = []
-
-    def check(*args, exact):
-        if exact:
-            observed.append(account.reserved("bytes_in_flight"))
-        return original(*args, exact=exact)
-
-    monkeypatch.setattr(X, "_join_indexed", check)
+    readers = [(wid, X._JoinReader(chunk, 1)) for wid, chunk in chunks]
+    needed = sum(X._key_bytes(X._key(["01", str(i)])) for i in range(8))
     rows = []
-    problem = X._join_tables(chunks, _target(ACS5_2023, COUNTY), rows.extend,
-                             reserve=lambda n: account.reserve({"bytes_in_flight": n}))
-    assert account.outstanding() == {}
+    problem = X._join_indexed(readers, _target(ACS5_2023, COUNTY), rows.extend, 1, key_room=needed + room)
     if room == 0:
-        assert problem is None and len(rows) == 8 and observed == [needed]
+        assert problem is None and len(rows) == 8
     else:
         assert isinstance(problem, X.B.Refused) and problem.limit == "bytes_in_flight"
-        assert not rows and not observed
+        assert not rows
 
 
 @pytest.mark.parametrize("grant", [512 * 1024, 16 * 1024 * 1024])
@@ -235,3 +223,85 @@ def test_county_missing_from_one_chunk_is_a_join_failure(key, grant):
             assert join.failure.kind == "chunk_join_failed"
             assert sorted(f.n_rows for f in result[0].fragments) == [7, 8]
             assert result._account.outstanding() == {}
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["collision", "missing"])
+@pytest.mark.parametrize("extra", [-1, 0, 1, 4095, 4096, 256 * 1024])
+def test_exact_join_from_the_first_fitting_grant(key, monkeypatch, missing, extra):
+    from cendat.testing import Drop
+
+    counties = [f"{i:03d}" for i in range(1, 16, 2)]
+    case = wide_case(65, {"04": counties})
+    if missing:
+        case.on("data", Drop(("013",)), chunk=1)
+    else:
+        monkeypatch.setattr(X, "_place_hash", lambda key: 0)
+    # Measure the actual bodies and the one-row minimum, independent of
+    # the transport's JSON encoding.
+    minimum = []
+    original = X._join_workspace
+
+    def observe(chunks, available=None):
+        minimum.append(sum(c.table.body_bytes for _, c in chunks) + sum(X._join_layout(chunks)))
+        return original(chunks, available)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(X, "_join_workspace", observe)
+        with ReferenceEngine(Scenario(case), key) as engine:
+            with engine.start(case.query).result(timeout=60):
+                pass
+    case = wide_case(65, {"04": counties})
+    if missing:
+        case.on("data", Drop(("013",)), chunk=1)
+    settings = RunSettings(budgets=Budgets(bytes_in_flight=minimum[0] + extra))
+    with ReferenceEngine(Scenario(case), key) as engine:
+        with engine.start(case.query, settings=settings).result(timeout=60) as result:
+            (join,) = [r for r in result.coverage.work if r.work.kind == "join"]
+            if extra < 0:
+                assert join.state == "limit_exceeded" and join.failure.limit == "bytes_in_flight"
+            elif missing:
+                assert join.failure.kind == "chunk_join_failed"
+            else:
+                assert result.complete and result[0].n_rows == 8
+            assert result._account.outstanding() == {}
+
+
+def test_healthy_join_can_use_the_whole_window():
+    chunks = []
+    for k in range(2):
+        cols = ("state", "county", *(f"M{k}_{j}" for j in range(10)))
+        rows = [("06", str(i), *("12",) * 10) for i in range(1900)]
+        body = json.dumps([cols, *rows], separators=(",", ":")).encode()
+        chunks.append((str(k), X._Chunk(cols, R.decode_reply(status=200, body=body).table)))
+    batches = []
+    grant = X._join_workspace(chunks, 600_000)
+    assert X._join_tables(chunks, _target(ACS5_2023, COUNTY), lambda rows: batches.append(len(rows)),
+                          workspace_bytes=grant) is None
+    assert max(batches) == 44 and sum(batches) == 1900
+
+
+@pytest.mark.parametrize("grant", [1_650_000, 8 * 1024 * 1024])
+def test_deep_exact_keys_fit_or_stop_before_the_grant_is_spent(grant):
+    from cendat.contracts import LevelRef
+
+    names = tuple(f"level{i}" for i in range(24))
+    level = LevelRef(name=names[-1], requires=names[:-1])
+    target = _target(ACS5_2023, level)
+    chunks = []
+    for k in range(2):
+        cols = (*names, f"measure{k}")
+        rows = [(str(i + k * 2700).zfill(20), *("a" * 20,) * 23, "4") for i in range(2700)]
+        body = json.dumps([cols, *rows], separators=(",", ":")).encode()
+        chunks.append((str(k), X._Chunk(cols, R.decode_reply(status=200, body=body).table)))
+    gc.collect()
+    tracemalloc.start()
+    try:
+        problem = X._join_tables(chunks, target, pytest.fail, workspace_bytes=grant)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak <= grant
+    if isinstance(problem, X.B.Refused):
+        assert grant == 1_650_000 and problem.limit == "bytes_in_flight"
+    else:
+        assert "different geographies" in problem

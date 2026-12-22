@@ -218,7 +218,8 @@ def test_a_result_that_cannot_be_assembled_at_all_is_published_empty(make, monke
 
     def broken(*args, **kw):
         calls.append(1)
-        if len(calls) <= 2:
+        # Normal assembly, text fallback and the preceding step all fail.
+        if len(calls) <= 3:
             raise RuntimeError("ledger broken")
         return real(*args, **kw)
 

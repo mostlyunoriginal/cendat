@@ -98,6 +98,7 @@ from .store import (
     StoredFragment,
     StoredResult,
     StoredSet,
+    _text_bytes,
     effective_columns,
     feature_bytes,
     geography_problems,
@@ -389,6 +390,71 @@ class _Chunk:
             self.held = None
 
 
+class _Step:
+    """The last work item's starting point, kept until the next item starts.
+
+    A step appends to one builder and may add a tail of new partitions
+    and work. Fragments and boundary maps are replaced, never edited in
+    place. Keep only lengths and references, including the open segment's
+    original blocks, so an assembly failure can still recover earlier work.
+    """
+
+    def __init__(self, run: "_Execution", ws: _WorkState) -> None:
+        self.ws = ws
+        self.pid = ws.work.partitions[0]
+        self.rows = run.rows_total
+        self.work = len(run.order)
+        self.partitions = len(run.partitions)
+        self.notices = len(run.notices)
+        self.pieces = len(run.segments.get(self.pid, ()))
+        self.fragments = run.fragments.get(self.pid)
+        self.features = run.features.get(ws.target)
+        builder = run.builders.get(ws.target)
+        self.layout = builder._checkpoint() if builder is not None else None
+
+    def restore(self, run: "_Execution") -> None:
+        ws = self.ws
+        for wid in run.order[self.work:]:
+            run.states.pop(wid, None)
+            run.join_of.pop(wid, None)
+        del run.order[self.work:]
+        del run.notices[self.notices:]
+        while len(run.partitions) > self.partitions:
+            pid = run.partitions.pop().id
+            run.by_id.pop(pid, None)
+            run.segments.pop(pid, None)
+            run.fragments.pop(pid, None)
+        if self.pieces:
+            del run.segments[self.pid][self.pieces:]
+        else:
+            run.segments.pop(self.pid, None)
+        if self.layout is None:
+            run.builders.pop(ws.target, None)
+        else:
+            run.builders[ws.target]._restore(self.layout)
+        if self.fragments is None:
+            run.fragments.pop(self.pid, None)
+        else:
+            run.fragments[self.pid] = self.fragments
+        if self.features is None:
+            run.features.pop(ws.target, None)
+        else:
+            run.features[ws.target] = self.features
+        # A seal or a replacement may already have returned bytes. The
+        # original layout fitted before this step, including on a retry.
+        restored = {"retained_bytes": run.held(), "rows": self.rows,
+                    ("features", ws.target): len(self.features or ())}
+        delta = {q: n - run.account.used(q) for q, n in restored.items()}
+        run.account.reduce({q: -n for q, n in delta.items() if n < 0})
+        if run.account.charge({q: n for q, n in delta.items() if n > 0}) is not None:
+            raise _Internal("cannot restore the earlier storage charge")
+        ws.children = []
+        ws.rows = None
+        ws.state = "failed"
+        ws.failure = _failure(ws, "exception", "An internal error prevented publication of this work.",
+                              redact=run.ctx.redact)
+
+
 class _Execution:
     """The work of one run after its plan is fixed, and the assembly of its
     result."""
@@ -404,6 +470,7 @@ class _Execution:
         self.control = driver.control
         self.lease = driver.lease
         self.current: Optional[_WorkState] = None  # the work in hand
+        self.previous: Optional[_Step] = None
         self.interrupted = False
         self.quiet = False  # set when an event cannot be emitted while interrupted
         self.settings = driver.settings
@@ -657,6 +724,7 @@ class _Execution:
             while self.queue:
                 self.current = self.queue.popleft()
                 if not self.current.finished:
+                    self.previous = _Step(self, self.current)
                     self._do(self.current)
             self.current = None
             if self.geometry_queue:
@@ -664,6 +732,7 @@ class _Execution:
             while self.geometry_queue:
                 self.current = self.geometry_queue.popleft()
                 if not self.current.finished:
+                    self.previous = _Step(self, self.current)
                     self._geometry(self.current)
             self.current = None
         except _Cancelled:
@@ -770,9 +839,6 @@ class _Execution:
             return
         if status == "failed":
             fkind = outcome.kind
-            if fkind == "reply_too_large":
-                self._limited(ws, "reply_bytes")
-                return
             if fkind == "invalid_key":
                 self.ctx.key_refused = True
             if w.kind == "confirm" and fkind != "credential_echo":
@@ -889,6 +955,9 @@ class _Execution:
         before = builder.nbytes
         reserved = intake.staged_bytes()
         total = self.rows_total + intake.kept
+        ws = self.states[wid]
+        whole = pid == ws.work.partitions[0]
+        expandable = self.expandable - 1 if whole and ws.work.may_expand else self.expandable
 
         def publish(pieces: tuple) -> None:
             # Until the charge succeeds the builder can still restore a
@@ -903,8 +972,15 @@ class _Execution:
                 if not dest:
                     self.segments.pop(pid, None)
                 raise
+            # Publish the answer with its rows, before accounting for
+            # compression or reporting progress. A split publishes through
+            # its parent's children in _admit_expansion instead.
             self.rows_total = total
             intake.committed = True
+            if whole:
+                ws.rows = intake.kept
+                ws.state = "answered"
+                self.expandable = expandable
 
         builder.commit(intake.staged, partition=pid, work=wid, publish=publish)
         self._held_changed(builder.nbytes - before - reserved)
@@ -1127,10 +1203,8 @@ class _Execution:
             intakes[-1].close()
             intakes.append(self._intake(p, header, None, store=True, nbytes=None))
 
-        def reserve(nbytes: int) -> Any:
-            return self.account.reserve({"bytes_in_flight": nbytes})
-
-        workspace = reserve(_join_workspace(chunks, self.account.left("bytes_in_flight")))
+        grant = _join_workspace(chunks, self.account.left("bytes_in_flight"))
+        workspace = self.account.reserve({"bytes_in_flight": grant})
         if not workspace:
             self._keep_fragments(p, chunks)
             self._limited(ws, workspace)
@@ -1142,7 +1216,7 @@ class _Execution:
                 # and committed the same way as a reply's rows.
                 intakes.append(self._intake(p, header, None, store=True, nbytes=None))
                 problem = _join_tables(chunks, target, lambda rows: intakes[-1].feed(rows), restart=restart,
-                                       reserve=reserve, workspace_bytes=workspace.left["bytes_in_flight"])
+                                       workspace_bytes=grant)
             intake = intakes[-1]
             if isinstance(problem, B.Refused):
                 self._keep_fragments(p, chunks)
@@ -1285,9 +1359,6 @@ class _Execution:
             self._limited(ws, outcome)
             return
         if status != "ok":
-            if outcome.kind == "reply_too_large":
-                self._limited(ws, "reply_bytes")
-                return
             if outcome.kind == "credential_echo":
                 self._end(ws, "failed", kind="credential_echo", reason=outcome.reason)
                 return
@@ -1536,9 +1607,9 @@ def _describe(exc: BaseException) -> str:
 JOIN_ROW_BYTES = 24
 #: For each later chunk, the partner's offset (4 bytes) and a seen flag.
 JOIN_CHUNK_ROW_BYTES = 5
-#: The workspace of the exact join, made only when two places have one
-#: hash (or a place comes twice): an index of each place's codes as text.
-EXACT_JOIN_ROW_BYTES = 256
+#: During exact indexing one reader runs at a time. Half of the fixed
+#: parser and output allowance can be reused for keys even at one row.
+JOIN_KEY_SCRATCH = 64 * 1024
 #: Usual space for all decoded streams, the output batch and parser buffers.
 JOIN_WINDOW_BYTES = 8 * 1024 * 1024
 #: Codes of the grammar never hold this character: it joins a place's codes
@@ -1603,17 +1674,16 @@ def _join_workspace(chunks: Sequence, available: Optional[int] = None) -> int:
     """Reduce the batch to fit the grant, down to one complete row."""
     indexes, overhead, row = _join_layout(chunks)
     usual = indexes + JOIN_WINDOW_BYTES
-    # Leave room for the exact index before choosing the hashed pass's
-    # batch size. Reserve those extra bytes only if the fallback runs.
-    # When only the hashed pass fits it can still try a single row.
-    wanted = usual if available is None else min(available - _exact_workspace(chunks), usual)
+    wanted = usual if available is None else min(available, usual)
     return max(indexes + overhead + row, wanted)
 
 
-def _exact_workspace(chunks: Sequence) -> int:
-    """Exact keys of the first chunk and the current chunk's foreign keys."""
-    rows = max((chunk.n_rows for _wid, chunk in chunks), default=0)
-    return 2 * rows * EXACT_JOIN_ROW_BYTES
+def _key_bytes(key: Any) -> int:
+    """Text plus the key object, row number, hash entry and resize room.
+    A non-grammar tuple keeps each of its component strings alive."""
+    if isinstance(key, str):
+        return 256 + _text_bytes(key)
+    return 256 + sum(96 + _text_bytes(code) for code in key)
 
 
 class _JoinReader:
@@ -1664,15 +1734,15 @@ def _key(codes: list) -> Any:
 
 
 def _join_tables(chunks: Sequence, target: Any, feed: Any, *, window_bytes: Optional[int] = None,
-                 restart: Any = None, reserve: Any = None, workspace_bytes: Optional[int] = None) -> Any:
+                 restart: Any = None, workspace_bytes: Optional[int] = None) -> Any:
     """Feed checked chunks joined in first-chunk order, or return a problem.
 
     The grant pays for indexes first. Divide the rest across all input
     streams and the output. Each later chunk is indexed in a single pass,
     and decoded once more, in sequence or by offset. Check exact geography
     codes before accepting a hash match. A collision starts over with an
-    exact index, after releasing the provisional rows and reserving the
-    extra space. The optional window limits output even on an unbudgeted
+    exact index, after releasing the hash tables and provisional rows.
+    The optional window limits output even on an unbudgeted
     join of already materialised rows.
     """
     indexes, overhead, row = _join_layout(chunks)
@@ -1685,16 +1755,17 @@ def _join_tables(chunks: Sequence, target: Any, feed: Any, *, window_bytes: Opti
         batch = min(batch, max(1, window_bytes // row))
     readers = [(wid, _JoinReader(chunk, batch)) for wid, chunk in chunks]
     try:
-        return _join_indexed(readers, target, feed, batch, exact=False)
+        return _join_indexed(readers, target, feed, batch)
     except _Collision:
         pass
     if restart is not None:
         restart()
-    held = nullcontext() if reserve is None else reserve(_exact_workspace(chunks))
-    if not held:
-        return held
-    with held:
-        return _join_indexed(readers, target, feed, batch, exact=True)
+    # Trade the unused batch space for exact keys. The offsets and
+    # reader storage remain charged throughout both passes.
+    for _, reader in readers:
+        reader.batch = 1
+    room = grant - fixed - row + JOIN_KEY_SCRATCH
+    return _join_indexed(readers, target, feed, batch, key_room=room)
 
 
 def _first_index(chunk: Any, pos: list) -> tuple:
@@ -1739,7 +1810,9 @@ def _first_index(chunk: Any, pos: list) -> tuple:
     return null, hashes, rows, starts, mask
 
 
-def _join_indexed(chunks: Sequence, target: Any, feed: Any, batch: int, *, exact: bool) -> Optional[str]:
+def _join_indexed(chunks: Sequence, target: Any, feed: Any, batch: int, *, key_room: Optional[int] = None) -> Any:
+    exact = key_room is not None
+    first_bytes = 0
     geo = list(target.level.hierarchy)
     headers = [chunk.header for _wid, chunk in chunks]
     ident = [n for n in ("GEO_ID", "NAME") if all(n in h for h in headers)]
@@ -1765,6 +1838,7 @@ def _join_indexed(chunks: Sequence, target: Any, feed: Any, batch: int, *, exact
         offsets = chunk.offsets(n) if k and same else None
         seen = bytearray(n) if k else None
         foreign: set = set()
+        key_bytes = first_bytes
         for r, (offset, row) in enumerate(chunk.indexed()):
             codes = [row[q] for q in pos]
             if None in codes:
@@ -1774,6 +1848,10 @@ def _join_indexed(chunks: Sequence, target: Any, feed: Any, batch: int, *, exact
             if not k:
                 if key in index:
                     twice = True
+                    continue
+                key_bytes += _key_bytes(key)
+                if key_bytes > key_room:
+                    return B.Refused("bytes_in_flight", key_bytes, key_room)
                 index[key] = r
                 continue
             if exact:
@@ -1784,11 +1862,15 @@ def _join_indexed(chunks: Sequence, target: Any, feed: Any, batch: int, *, exact
                 i = next((rows_by[t] for t in range(starts[b], starts[b + 1]) if hashes[rows_by[t]] == h), None)
             if i is None:
                 if not exact:
-                    # Foreign places can also repeat. Only the exact
-                    # reservation allows a set of their keys.
+                    # Foreign places can also repeat. The exact pass
+                    # keeps their keys for this chunk only.
                     raise _Collision()
                 if key in foreign:
                     twice = True
+                    continue
+                key_bytes += _key_bytes(key)
+                if key_bytes > key_room:
+                    return B.Refused("bytes_in_flight", key_bytes, key_room)
                 foreign.add(key)
                 different = True
             else:
@@ -1807,10 +1889,14 @@ def _join_indexed(chunks: Sequence, target: Any, feed: Any, batch: int, *, exact
             return f"Chunk {wid} repeats a geography, so its rows cannot be joined."
         if k:
             orders.append(None if same else offsets)
+        else:
+            first_bytes = key_bytes
     if different:
         return "The chunks hold different geographies."
     hashes = rows_by = starts = None
     index.clear()
+    for _, reader in chunks:
+        reader.batch = batch
     return _produce(chunks, headers, ident, positions, orders, n, feed, batch, verify=not exact)
 
 
