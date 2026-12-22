@@ -44,6 +44,11 @@ from cendat.engine.dispatch import EventDispatcher
 from cendat.engine.supervisor import Supervisor
 from cendat.testing import TEST_KEY, Gate, ReferenceEngine, Scenario, Stall, county_case
 
+from .scheduling import delayed_threads  # noqa: F401 - the fixture, by name
+
+#: Late thread entry and cleanup, when CENDAT_TEST_DELAY_THREADS is set.
+pytestmark = pytest.mark.usefixtures("delayed_threads")
+
 THREE = {"01": ["001"], "10": ["001"], "44": ["001"]}
 ONE = {"10": ["001"]}
 #: The outer limit on a wait for something that must happen.
@@ -247,17 +252,13 @@ def test_a_reply_recorded_in_time_is_the_reply_even_if_the_clock_moved_while_the
 
 
 def test_a_reply_completed_exactly_at_its_deadline_is_the_reply():
-    clock = _PausingClock()
-    clock.paused.set()  # nothing is held: the clock only counts the run's readings
+    clock = VirtualClock()
     s, token = _bare()
     watch = inflight_module.Watch(clock, s)
-    clock.thread = threading.current_thread()
-    clock.advance(1.0)  # at the deadline already: equality goes to the reply
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
 
     def call():
-        # The run has looked at the clock (at the deadline) at least once.
-        assert _until(lambda: clock.reads >= 1)
+        clock.advance(1.0)  # the reply completes at the deadline: equality goes to the reply
         return "reply"
 
     assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=1.0, watch=watch) == ("reply", "reply")
@@ -285,8 +286,7 @@ def test_an_exception_after_the_run_gave_up_is_always_told_once(monkeypatch):
     s, token = _bare()
     watch = inflight_module.Watch(clock, s)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
-    clock.advance(5.0)  # past the deadline: the run gives up at its first look
-    marking, told = threading.Event(), []
+    entered, marking, told = threading.Event(), threading.Event(), []
     real_mark = s._mark_lingering
 
     def mark_late(a):
@@ -300,10 +300,23 @@ def test_an_exception_after_the_run_gave_up_is_always_told_once(monkeypatch):
     error = ValueError("late")
 
     def call():
+        entered.set()  # on the wire; only now does the clock pass the deadline
         assert marking.wait(WAIT)
         raise error
 
-    assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=1.0, watch=watch, late=told.append) == ("deadline", None)
+    def past_the_deadline():
+        assert entered.wait(WAIT)
+        clock.advance(5.0)
+
+    mover = threading.Thread(target=past_the_deadline)
+    mover.start()
+    try:
+        assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=1.0, watch=watch,
+                                     late=told.append) == ("deadline", None)
+    finally:
+        entered.set()
+        marking.set()
+        mover.join(WAIT)
     assert s.wait_until(lambda state, acts: activity not in acts, WAIT)
     assert told == [error]
     watch.stop_when_idle()
@@ -410,7 +423,8 @@ def test_a_send_whose_hand_over_fails_at_any_step_gives_back_its_place(make, mon
     assert _no_sends(e) and _accounted(e) and e.in_flight() == 0
     # The place came back: under a limit of one, the next run sends.
     assert ended(e.start(case.query)).state == RunState.COMPLETED
-    assert _accounted(e) and e.close(WAIT) == ()
+    # Its last send's thread may still be ending it when the run ends.
+    assert _no_sends(e) and _accounted(e) and e.close(WAIT) == ()
 
 
 # --------------------------------------------------------------------------
@@ -468,20 +482,46 @@ def test_a_run_whose_thread_cannot_be_handed_over_fails_with_its_events_in_order
     assert [type(x) for x in events.events] == [RunStarted, RunFinished]
     assert event_problems(events.events, "run") == []
     assert e.supervisor.wait_until(lambda state, acts: not acts, WAIT) and e.redactor.count == 1
-    assert e.close(WAIT) == ()
+    if at == "interrupted-before":
+        # An interrupted start may have made a thread that has not been
+        # scheduled yet: nothing tells it from one never made, so close()
+        # names it and the engine stays closing. (An ordinary exception
+        # from start() made none: "start" closes with nothing named.)
+        assert e.close(0.05) == (f"cendat-run-{run.id}",) and e.supervisor.state == "closing"
+    else:
+        assert e.close(WAIT) == () and e.supervisor.state == "closed"
+
+
+def _held_run_threads(monkeypatch):
+    """Hold every run's thread once it has taken its run over, until the
+    returned event is set: ``taken`` is set as each takes over, a barrier
+    that stays true however late the starter looks."""
+    from cendat.engine import driver as driver_module
+
+    taken, go = threading.Event(), threading.Event()
+    real_run = driver_module._Driver.run
+
+    def run(self):
+        taken.set()
+        go.wait(WAIT)
+        return real_run(self)
+
+    monkeypatch.setattr(driver_module._Driver, "run", run)
+    return taken, go
 
 
 def test_a_run_whose_start_is_interrupted_after_its_thread_took_it_goes_on(make, monkeypatch):
     case = county_case(THREE)
     e = make(case)
-
-    def running():
-        return any(a.kind == "run" and a.state == "running" for a in e.supervisor.snapshot())
-
-    _failing_thread(monkeypatch, "cendat-run-", at="interrupted-after", after=running)
-    with pytest.raises(Interrupt):
-        e.start(case.query)
-    (run,) = e.runs()
+    taken, go = _held_run_threads(monkeypatch)
+    _failing_thread(monkeypatch, "cendat-run-", at="interrupted-after", after=taken.is_set)
+    try:
+        with pytest.raises(Interrupt):
+            e.start(case.query)
+        (run,) = e.runs()
+        assert not run.state.terminal  # the thread has it and goes on
+    finally:
+        go.set()
     assert ended(run).state == RunState.COMPLETED
     assert e.supervisor.wait_until(lambda state, acts: not acts, WAIT) and e.close(WAIT) == ()
 
@@ -631,10 +671,12 @@ def test_close_names_a_thread_whose_activity_ended_but_that_has_not_returned(mak
         assert returning.wait(WAIT) and ended(run).state == RunState.COMPLETED
         assert e.supervisor.wait_until(lambda state, acts: not acts, WAIT)
         left = e.close(0.05)
-        assert names[0] in left and e.supervisor.state == "closed"
+        # The register is empty, but a thread of the engine is alive: the
+        # engine is still closing, and close() names it.
+        assert names[0] in left and e.supervisor.state == "closing"
     finally:
         go.set()
-    assert e.close(WAIT) == ()
+    assert e.close(WAIT) == () and e.supervisor.state == "closed"
 
 
 def test_the_timer_reads_its_clock_outside_its_lock():
@@ -848,7 +890,7 @@ def test_a_send_whose_transport_raises_gives_its_place_back(make, monkeypatch):
     assert _no_sends(e) and _accounted(e) and e.in_flight() == 0
     # Under a limit of one, the next send is admitted.
     assert ended(e.start(case.query)).state == RunState.COMPLETED
-    assert _accounted(e) and e.close(WAIT) == ()
+    assert _no_sends(e) and _accounted(e) and e.close(WAIT) == ()
 
 
 # --------------------------------------------------------------------------
@@ -856,9 +898,14 @@ def test_a_send_whose_transport_raises_gives_its_place_back(make, monkeypatch):
 # --------------------------------------------------------------------------
 
 
-def _asleep(watch):
-    """Wait until the timer's thread is asleep on its condition."""
-    return _until(lambda: len(watch._cond._waiters) == 1)
+def _asleep(watch, idle):
+    """Wait until the timer's thread says it is asleep: with nothing armed
+    (``idle``), or towards a real-clock deadline. It says so under its lock
+    and holds the lock until it waits, so a wait armed after this sees it
+    asleep."""
+    if idle:
+        return _until(lambda: watch._asleep == "idle")
+    return _until(lambda: isinstance(watch._asleep, float))
 
 
 def test_a_wait_armed_while_the_timer_sleeps_with_nothing_armed_wakes_it():
@@ -867,7 +914,7 @@ def test_a_wait_armed_while_the_timer_sleeps_with_nothing_armed_wakes_it():
     watch.IDLE = 3600.0  # unless woken, it sleeps for an hour with nothing armed
     first = threading.Event()
     watch.arm(Clock().monotonic() - 1.0, None, first)  # due at once: then nothing is armed
-    assert first.wait(WAIT) and _asleep(watch)
+    assert first.wait(WAIT) and _asleep(watch, idle=True)
     wake = threading.Event()
     watch.arm(Clock().monotonic() - 1.0, None, wake)  # already due
     assert wake.wait(WAIT), "the timer slept through a new wait"
@@ -880,7 +927,7 @@ def test_a_nearer_deadline_wakes_a_timer_sleeping_towards_a_later_one():
     watch = inflight_module.Watch(Clock(), s)
     watch.TICK = 3600.0  # it sleeps towards its deadline, an hour away
     disarm = watch.arm(Clock().monotonic() + 3600.0, None, threading.Event())
-    assert _asleep(watch)
+    assert _asleep(watch, idle=False)
     wake = threading.Event()
     later = watch.arm(Clock().monotonic() - 1.0, None, wake)
     assert wake.wait(WAIT), "the timer slept past a nearer deadline"
@@ -1020,13 +1067,14 @@ def test_the_error_of_a_send_whose_start_was_interrupted_after_its_thread_took_i
 
 
 def test_a_clock_that_raises_while_the_run_waits_gives_the_send_up_first():
-    failed = threading.Event()
+    failed, entered = threading.Event(), threading.Event()
 
     class FailsForTheRun(VirtualClock):
         run_thread = threading.current_thread()
 
         def monotonic(self):
-            if threading.current_thread() is self.run_thread and not failed.is_set():
+            # The run's reading fails once the send is on the wire.
+            if threading.current_thread() is self.run_thread and entered.is_set() and not failed.is_set():
                 failed.set()
                 raise OSError("the clock cannot be read")
             return super().monotonic()
@@ -1038,6 +1086,7 @@ def test_a_clock_that_raises_while_the_run_waits_gives_the_send_up_first():
     go, told = threading.Event(), []
 
     def call():
+        entered.set()
         go.wait(WAIT)
         return "reply"
 

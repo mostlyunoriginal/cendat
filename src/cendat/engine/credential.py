@@ -860,6 +860,16 @@ class CancelToken:
     lock. A callback that raises never stops the others or the cancellation:
     an ``Exception`` is ignored, and any other ``BaseException`` is raised
     again once every callback has run.
+
+    **Subscription is internal to the engine.** :meth:`on_cancel` is how the
+    engine's own waits (and a transport's) learn of a cancel; its callbacks
+    only wake a waiter (the ``set`` of a ``threading.Event``), never more. A
+    caller stops a run through :meth:`cendat.engine.Run.cancel` and a
+    preview through the token it passed to ``plan()``, and never subscribes
+    to a token the engine made. :meth:`cancel_and_wake` (what
+    ``Run.cancel()`` uses) runs only such wakes on the cancelling thread and
+    hands anything else to the caller to run elsewhere, so the thread that
+    cancels never runs another's code and never blocks.
     """
 
     __slots__ = ("_event", "_lock", "_callbacks")
@@ -901,6 +911,46 @@ class CancelToken:
 
         return run
 
+    def cancel_and_wake(self) -> Optional[Callable[[], None]]:
+        """Set the flag at once, wake every waiter subscribed with an
+        event's ``set`` (on this thread: it cannot block), and return a
+        function that runs every other callback that was registered (once),
+        or None when there is none. Safe to repeat: once cancelled, None.
+        For a caller that must never block or run another's code, such as
+        an application's user-interface thread cancelling a run."""
+        with self._lock:
+            if self._event.is_set():
+                return None
+            self._event.set()
+            callbacks, self._callbacks = self._callbacks, []
+        wakes = [c for c in callbacks if _is_wake(c)]
+        rest = [c for c in callbacks if not _is_wake(c)]
+        for wake in wakes:
+            wake()  # a plain event's set: it cannot block or raise
+        if not rest:
+            return None
+
+        def run() -> None:
+            taken = []
+            while True:  # list.pop is atomic: each callback runs once, whoever calls
+                try:
+                    taken.append(rest.pop(0))
+                except IndexError:
+                    break
+            _run_callbacks(taken)
+
+        return run
+
+    def off(self, callback: Callable[[], None]) -> None:
+        """Unregister ``callback`` (compared by equality, as a bound method
+        is), if it is registered: how a subscription is undone when the
+        function :meth:`on_cancel` returned was never received."""
+        with self._lock:
+            try:
+                self._callbacks.remove(callback)
+            except ValueError:
+                pass
+
     def wait(self, timeout: Optional[float] = None) -> bool:
         """Block until cancelled or ``timeout`` seconds pass. Returns whether
         the token is cancelled."""
@@ -937,3 +987,11 @@ def _run_callbacks(callbacks: list) -> None:
                 pending = exc
     if pending is not None:
         raise pending
+
+
+def _is_wake(callback: Any) -> bool:
+    """Whether ``callback`` only wakes a waiter: the ``set`` of a
+    ``threading.Event`` (not of a subclass that changes it). Such a
+    callback cannot block and runs no caller's code."""
+    return getattr(callback, "__func__", None) is threading.Event.set and isinstance(
+        getattr(callback, "__self__", None), threading.Event)

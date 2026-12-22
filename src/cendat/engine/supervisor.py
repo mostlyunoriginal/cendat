@@ -6,8 +6,22 @@ One :class:`Supervisor` per engine. It is in one of three states:
 * ``open``: work is admitted;
 * ``closing``: ``close()`` has begun; nothing new is admitted, and what is
   registered is ending;
-* ``closed``: ``close()`` has begun and the register is empty. Final: the
-  state never changes again, and nothing is registered into it.
+* ``closed``: ``close()`` has begun, the register is empty and every
+  thread the engine started has returned. Final: the state never changes
+  again, and nothing is registered into it.
+
+**Threads are tracked until they return.** An activity ends as the last act
+of its thread, and the thread then returns; a thread whose activity its
+starter took back (its start failed or was interrupted after the thread
+came up) is the engine's too, and does nothing but return. Every thread the
+engine starts is tracked from the call of its ``start()`` until it has
+marked itself returned (:class:`ThreadLife`; a start that raises an
+ordinary exception made no thread and is forgotten), and a thread that
+ended its activity but was started otherwise is tracked while it is alive
+(:meth:`Supervisor.ended_threads`): while one is alive the state stays
+``closing``, and ``close()`` joins it within its time and names it if it is
+still alive. An empty report therefore means that nothing of the engine is
+running.
 
 **The register.** Every activity the engine owns is an :class:`Activity` on
 the register, with a kind (:data:`KINDS`), a name a person can read (the
@@ -60,10 +74,21 @@ A preview's plan is returned only if :meth:`Supervisor.commit` finds the
 supervisor still open: a ``close()`` that began first wins.
 
 **It never blocks.** Under its lock it only reads and writes the register:
-it never starts or joins a thread, calls a callback, or waits on a gate or
-a clock while holding it. The two waits it offers
-(:meth:`Supervisor.wait_empty` and :meth:`Supervisor.wait_changed`) wait on
-its condition, which releases the lock while waiting.
+it never starts or joins a thread, calls a callback, a caller's predicate or
+a clock, or waits on a gate while holding it. Its waits
+(:meth:`Supervisor.wait_empty`, :meth:`Supervisor.wait_changed` and
+:meth:`Supervisor.wait_until`) wait on its condition, which releases the
+lock while waiting, and evaluate whatever they are given outside it.
+
+**Registration is all or nothing.** An activity becomes visible on the
+register, and a send is counted, in one step that either completes or
+leaves nothing behind; whoever registers an activity is given it and owns
+it from that moment until its thread has taken it over (:class:`Handoff`).
+
+**Closers do not wait for each other.** A thread inside ``close()`` is a
+closer (:meth:`Supervisor.closer`); another closer does not wait for the
+activity that thread carries (a delivery thread whose callback is closing
+the engine), and names it.
 
 **A known limit.** A send's deadline is measured on the engine's clock, and
 a run's backoff between attempts is a sleep on that same clock: with one
@@ -74,16 +99,19 @@ deadline sooner than real time would have it.
 
 from __future__ import annotations
 
+import contextlib
 import threading
-from typing import Any, Callable, Optional
+import time
+from typing import Any, Callable, Iterator, Optional
 
 from cendat.contracts import RunStateError
 
 from .work import _issue
 
-__all__ = ["Activity", "Handoff", "KINDS", "STATES", "Supervisor", "SupervisorClosing"]
+__all__ = ["Activity", "Handoff", "KINDS", "STATES", "Supervisor", "SupervisorClosing", "ThreadLife"]
 
 OPEN, CLOSING, CLOSED = "open", "closing", "closed"
+_monotonic = time.monotonic
 #: What an activity is.
 KINDS = ("run", "events", "preview", "send", "timer", "helper", "fetch")
 #: Where an activity is in its life.
@@ -131,6 +159,83 @@ class Handoff:
             return False
 
 
+class ThreadLife:
+    """The life of one thread the engine starts, from the call of its
+    ``start()`` until the thread marks itself returned (see the module
+    docstring). Made by :meth:`Supervisor.life`; the thread is made with
+    :meth:`wrap` of its target, and started with :meth:`start`.
+
+    ``Thread.is_alive()`` cannot tell a thread that has not announced itself
+    yet from one that has finished, so the thread settles its own life: the
+    wrapper around its target marks it returned in a ``finally``, as the
+    last act of the target. The thread counts as alive from the call of
+    :meth:`start` until it has marked itself returned (and, after that,
+    while ``is_alive()`` still says so). A start that raises an ordinary
+    exception made no thread (``RuntimeError: can't start new thread``):
+    the life is forgotten. A start that is interrupted may or may not have
+    made one: the life is kept until the thread, if there is one, marks
+    itself returned. An interruption that arrives before the native thread
+    was asked for (a few instructions at the top of ``Thread.start()``)
+    therefore leaves a life no thread will settle, and the engine stays
+    ``closing``, naming it: nothing observable tells that case from a
+    thread that has not been scheduled yet."""
+
+    __slots__ = ("_supervisor", "thread", "returned")
+
+    def __init__(self, supervisor: "Supervisor") -> None:
+        self._supervisor = supervisor
+        self.thread: Optional[threading.Thread] = None
+        self.returned = threading.Event()
+
+    def __repr__(self) -> str:
+        name = self.thread.name if self.thread is not None else None
+        return f"ThreadLife({name!r}, {'returned' if self.returned.is_set() else 'alive'})"
+
+    @property
+    def name(self) -> str:
+        return self.thread.name if self.thread is not None else ""
+
+    def wrap(self, target: Callable[..., Any]) -> Callable[..., Any]:
+        """``target``, marking the life returned as its last act."""
+
+        def run(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return target(*args, **kwargs)
+            finally:
+                self.mark_returned()
+
+        return run
+
+    def mark_returned(self) -> None:
+        """The thread's last act: it has returned from its work."""
+        self._supervisor._returned(self)
+
+    def start(self, thread: threading.Thread) -> None:
+        """Start ``thread``, tracked from this call. An ordinary exception
+        from ``start()`` (no thread was made) forgets it and is raised; an
+        interruption is raised and leaves it tracked."""
+        self.thread = thread
+        self._supervisor._track(self)
+        try:
+            thread.start()
+        except Exception:
+            self._supervisor._forget(self)
+            raise
+
+    def alive(self) -> bool:
+        """Started (or being started) and not yet returned."""
+        thread = self.thread
+        return thread is not None and (not self.returned.is_set() or thread.is_alive())
+
+    def join(self, timeout: float) -> None:
+        """Wait up to ``timeout`` seconds for the thread to return."""
+        end = _monotonic() + max(0.0, timeout)
+        self.returned.wait(max(0.0, timeout))
+        thread = self.thread
+        if thread is not None and self.returned.is_set():
+            thread.join(max(0.0, end - _monotonic()))
+
+
 class Activity:
     """One thing the engine owns, on its supervisor's register (see the
     module docstring). ``cancel`` is the cancel token ``close()`` cancels for
@@ -168,6 +273,11 @@ class Activity:
         """It has truly ended: off the register. Safe to repeat."""
         self._supervisor._end(self)
 
+    def life(self) -> "ThreadLife":
+        """A :class:`ThreadLife` on this activity's supervisor, for the
+        thread that will carry it."""
+        return self._supervisor.life()
+
     @property
     def ended(self) -> bool:
         return self.state == "ended"
@@ -178,6 +288,11 @@ class Supervisor:
     docstring). ``send_limit`` is the most sends that may be on the register
     at once, lingering ones included (``EngineSettings.max_in_flight``)."""
 
+    #: How often, in real seconds, a wait looks again by itself: a thread's
+    #: return, and what a predicate reads beyond the register, announce
+    #: nothing.
+    TICK = 0.01
+
     def __init__(self, send_limit: int) -> None:
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
@@ -186,16 +301,29 @@ class Supervisor:
         self._send_limit = int(send_limit)
         self._sends = 0
         self._peak_sends = 0
-        #: Threads the engine started whose activity has ended (its thread's
-        #: last act) and that may not have returned yet.
+        #: Threads the engine started whose activity has ended (as their
+        #: last act, or taken back by their starter) and that may not have
+        #: returned yet.
         self._ending: list = []
+        #: The lives of the threads the engine started (ThreadLife), from
+        #: the call of their start() until they have returned.
+        self._lives: list = []
+        #: Threads inside close() now, and how many times.
+        self._closers: dict = {}
+        #: Events set at every change, for waits that also wake on
+        #: something else (a cancel).
+        self._wakes: set = set()
+        #: Changes with every change a wait may be waiting for.
+        self._version = 0
 
     # -- reading ---------------------------------------------------------------
 
     @property
     def state(self) -> str:
         """``open``, ``closing`` or ``closed``."""
-        return self._state
+        with self._lock:
+            self._settle()
+            return self._state
 
     @property
     def is_open(self) -> bool:
@@ -230,31 +358,112 @@ class Supervisor:
                 self._peak_sends = self._sends
             return peak
 
+    # -- under the lock ------------------------------------------------------------
+
+    def _changed_now(self) -> None:
+        """Something a wait may be waiting for has changed. Called with the
+        lock held."""
+        self._version += 1
+        self._changed.notify_all()
+        for wake in self._wakes:
+            wake.set()
+
+    def _settle(self) -> None:
+        """Forget the tracked threads that have returned, and move from
+        ``closing`` to ``closed`` once the register is empty and none is
+        alive. Called with the lock held; it only reads each thread's
+        flag, never waits."""
+        if self._ending:
+            self._ending = [t for t in self._ending if t.is_alive()]
+        if self._lives:
+            self._lives = [life for life in self._lives if life.alive()]
+        if self._state == CLOSING and not self._register and not self._ending and not self._lives:
+            self._state = CLOSED
+            self._changed_now()
+
+    # -- the threads' lives ------------------------------------------------------
+
+    def life(self) -> ThreadLife:
+        """A new :class:`ThreadLife`, not tracked until its ``start()``."""
+        return ThreadLife(self)
+
+    def _track(self, life: ThreadLife) -> None:
+        with self._changed:
+            self._lives.append(life)
+            self._changed_now()
+
+    def _forget(self, life: ThreadLife) -> None:
+        with self._changed:
+            self._lives = [x for x in self._lives if x is not life]
+            self._changed_now()
+            self._settle()
+
+    def _returned(self, life: ThreadLife) -> None:
+        with self._changed:
+            life.returned.set()
+            self._changed_now()
+            self._settle()
+
+    def lives(self) -> tuple:
+        """The lives of the engine's threads that may not have returned
+        yet (:class:`ThreadLife`)."""
+        with self._lock:
+            self._settle()
+            return tuple(self._lives)
+
     # -- admission ---------------------------------------------------------------
 
     def _add(self, kind: str, name: str, run_id: Optional[str], cancel: Any, thread: Optional[threading.Thread]) -> Activity:
-        """Put an activity on the register. Called with the lock held."""
+        """Put an activity on the register, all or nothing: what can fail
+        is done before anything is visible, and a failure while it is made
+        visible takes it off again. Called with the lock held."""
         if kind not in KINDS:
             raise ValueError(f"an activity's kind is one of {KINDS}")
         activity = Activity(self, kind, name, run_id, cancel, thread)
-        self._register[id(activity)] = activity
-        if kind == "send":
-            self._sends += 1
-            self._peak_sends = max(self._peak_sends, self._sends)
+        key = id(activity)
+        sends, peak = self._sends, self._peak_sends
+        new_sends = sends + 1 if kind == "send" else sends
+        new_peak = max(peak, new_sends)
+        try:
+            self._register[key] = activity
+            self._sends = new_sends
+            self._peak_sends = new_peak
+        except BaseException:
+            if self._register.get(key) is activity:
+                del self._register[key]
+            self._sends, self._peak_sends = sends, peak
+            raise
+        self._changed_now()
         return activity
+
+    def _take_off(self, activities: list) -> None:
+        """Undo :meth:`_add` for ``activities`` that :meth:`admit` added in
+        the same locked step and never handed to anyone (never a send).
+        Called with the lock held."""
+        for activity in activities:
+            del self._register[id(activity)]
+            activity.state = "ended"
+        self._changed_now()
 
     def admit(self, *specs: tuple, run_id: Optional[str] = None) -> tuple:
         """Register and admit, in one step, every activity of ``specs``
         (``(kind, name, cancel, thread)`` each) while open; ``RunStateError``
         (``run.bad_state``), registering nothing, once closing or closed.
         Never a ``send`` (``ValueError``): only :meth:`admit_send` counts
-        one against the limit."""
+        one against the limit. All or nothing: a failure registers none."""
         if any(spec[0] == "send" for spec in specs):
             raise ValueError("a send is admitted by admit_send(), under the limit")
         with self._lock:
             if self._state != OPEN:
                 raise _closed_engine()
-            return tuple(self._add(kind, name, run_id, cancel, thread) for kind, name, cancel, thread in specs)
+            added: list = []
+            try:
+                for kind, name, cancel, thread in specs:
+                    added.append(self._add(kind, name, run_id, cancel, thread))
+                return tuple(added)
+            except BaseException:
+                self._take_off(added)
+                raise
 
     def register(self, kind: str, name: str, *, run_id: Optional[str] = None, cancel: Any = None,
                  thread: Optional[threading.Thread] = None) -> Activity:
@@ -264,6 +473,7 @@ class Supervisor:
         if kind == "send":
             raise ValueError("a send is admitted by admit_send(), under the limit")
         with self._lock:
+            self._settle()
             if self._state == CLOSED:
                 raise _closed_engine()
             return self._add(kind, name, run_id, cancel, thread)
@@ -293,11 +503,13 @@ class Supervisor:
                 activity.state = "running"
                 if activity.thread is None:
                     activity.thread = threading.current_thread()
+                self._changed_now()
 
     def _mark_lingering(self, activity: Activity) -> None:
         with self._lock:
             if activity.state != "ended":
                 activity.lingering = True
+                self._changed_now()
 
     def _end(self, activity: Activity) -> None:
         with self._changed:
@@ -307,19 +519,23 @@ class Supervisor:
             if activity.kind == "send":
                 self._sends -= 1
             thread = activity.thread
-            if activity.kind != "preview" and thread is not None and thread is threading.current_thread():
-                self._ending = [t for t in self._ending if t.is_alive()]
+            # The thread is the engine's until it returns: tracked whether
+            # it ends its own activity (its last act) or its starter took
+            # the activity back while the thread was coming up. The engine
+            # starts its threads as daemon threads; a preview's thread, and
+            # any other caller's thread, is the caller's.
+            if (activity.kind != "preview" and thread is not None and thread.daemon and thread not in self._ending
+                    and (thread is threading.current_thread() or thread.is_alive())):
                 self._ending.append(thread)
-            if self._state == CLOSING and not self._register:
-                self._state = CLOSED
-            self._changed.notify_all()
+            self._changed_now()
+            self._settle()
 
     # -- closing -----------------------------------------------------------------
 
     def begin_close(self) -> tuple:
         """Move to ``closing`` (``closed`` at once when nothing is
-        registered): admission stops. Returns the cancel tokens of everything
-        registered, each once."""
+        registered and no thread of the engine is alive): admission stops.
+        Returns the cancel tokens of everything registered, each once."""
         return self.begin_close_with_helper(None)[0]
 
     def begin_close_with_helper(self, helper: Optional[str]) -> tuple:
@@ -331,8 +547,9 @@ class Supervisor:
         ``(tokens, helper activity or None)``."""
         with self._changed:
             if self._state == OPEN:
-                self._state = CLOSING if self._register else CLOSED
-                self._changed.notify_all()
+                self._state = CLOSING
+                self._changed_now()
+                self._settle()
             tokens, seen = [], set()
             for activity in self._register.values():
                 token = activity.cancel
@@ -344,47 +561,74 @@ class Supervisor:
                 reserved = self._add("helper", helper, None, None, None)
             return tuple(tokens), reserved
 
+    @contextlib.contextmanager
+    def closer(self, thread: Optional[threading.Thread] = None) -> Iterator[None]:
+        """While inside, ``thread`` (the calling thread by default) is
+        closing the engine: another closer does not wait for the activity it
+        carries (see :meth:`wait_empty`)."""
+        thread = thread or threading.current_thread()
+        with self._changed:
+            self._closers[thread] = self._closers.get(thread, 0) + 1
+            self._changed_now()
+        try:
+            yield
+        finally:
+            with self._changed:
+                left = self._closers.get(thread, 1) - 1
+                if left:
+                    self._closers[thread] = left
+                else:
+                    self._closers.pop(thread, None)
+                self._changed_now()
+
     def _excluded(self, caller: threading.Thread) -> tuple:
         """What ``close()`` called on ``caller`` neither waits for nor
         reports (the caller's own activities), and what it does not wait for
-        but still reports (a preview whose events the caller delivers: the
-        preview waits for them). Called with the lock held."""
+        but still reports (the activity of another thread that is itself
+        closing the engine, and a preview whose events the caller, or such a
+        closer, delivers: the preview waits for them). Called with the lock
+        held."""
         own = {key for key, a in self._register.items() if a.thread is caller}
-        runs = {self._register[key].run_id for key in own if self._register[key].kind == "events"}
+        closing = {key for key, a in self._register.items()
+                   if key not in own and a.thread is not None and a.thread in self._closers}
+        runs = {self._register[key].run_id for key in own | closing if self._register[key].kind == "events"}
         delivered = {key for key, a in self._register.items()
                      if a.kind == "preview" and a.run_id in runs and key not in own}
-        return own, delivered
+        return own, closing | delivered
 
     def wait_empty(self, remaining: Callable[[], float], caller: Optional[threading.Thread] = None) -> tuple:
         """Wait until nothing is registered but what ``caller`` must not wait
         for (see :meth:`_excluded`), or until ``remaining()`` reaches zero;
-        the lock is released while waiting. Returns the names of everything
-        still registered then, but the caller's own, in the order
-        registered: a preview whose events the caller delivers is not waited
-        for, and is reported."""
+        the lock is released while waiting, and ``remaining`` is called
+        outside it. Returns the names of everything still registered then,
+        but the caller's own, in the order registered: the activity of
+        another closer, and a preview whose events the caller (or another
+        closer) delivers, are not waited for, and are reported."""
         caller = caller or threading.current_thread()
-        with self._changed:
-            while True:
-                own, delivered = self._excluded(caller)
-                waited = [a for key, a in self._register.items() if key not in own and key not in delivered]
-                if not waited:
-                    return tuple(a.name for key, a in self._register.items() if key not in own)
-                seconds = remaining()
-                if seconds <= 0:
-                    return tuple(a.name for key, a in self._register.items() if key not in own)
-                self._changed.wait(seconds)
+        while True:
+            with self._changed:
+                own, unwaited = self._excluded(caller)
+                waited = any(key not in own and key not in unwaited for key in self._register)
+                names = tuple(a.name for key, a in self._register.items() if key not in own)
+                version = self._version
+            if not waited:
+                return names
+            seconds = remaining()
+            if seconds <= 0:
+                return names
+            with self._changed:
+                if self._version == version:
+                    self._changed.wait(seconds)
 
     def ended_threads(self) -> tuple:
-        """The threads whose activity has ended as their last act and that
-        may still be returning (``close()`` joins them, and reports by name
-        any still alive at its deadline, so that an empty report means no
-        thread of the engine is still alive)."""
+        """The threads of the engine that may still be returning: their
+        activity has ended (as their last act, or taken back by their
+        starter) and they are alive. ``close()`` joins them, and reports by
+        name any still alive at its deadline, so that an empty report means
+        no thread of the engine is still alive."""
         with self._lock:
-            ending = list(self._ending)
-        alive = [t for t in ending if t.is_alive()]  # outside the lock
-        with self._lock:
-            self._ending = [t for t in self._ending if t in alive or t not in ending]
-        return tuple(alive)
+            self._settle()
+            return tuple(self._ending)
 
     def wait_changed(self, timeout: float) -> None:
         """Wait until something ends or the state changes, or ``timeout``
@@ -392,10 +636,58 @@ class Supervisor:
         with self._changed:
             self._changed.wait(timeout)
 
+    @property
+    def version(self) -> int:
+        """Changes with every change a wait may be waiting for: read it
+        before looking, and give it to :meth:`wait_for_change`, so that a
+        change made in between is not missed."""
+        with self._lock:
+            return self._version
+
+    def wait_for_change(self, since: int, cancel: Any = None, timeout: Optional[float] = None) -> None:
+        """Wait until something has changed since :attr:`version` was
+        ``since`` (at once if it already has), or ``cancel`` (a token with
+        ``on_cancel``, or None) is cancelled, or ``timeout`` seconds (by
+        default :attr:`TICK`: a net only; the change and the cancel each
+        wake the wait themselves)."""
+        wake = threading.Event()
+        with self._lock:
+            if self._version != since:
+                return
+            self._wakes.add(wake)
+        unlink: Any = None
+        try:
+            subscribe = getattr(cancel, "on_cancel", None)
+            if subscribe is not None:
+                unlink = subscribe(wake.set)
+            if not (cancel is not None and cancel.cancelled):
+                wake.wait(self.TICK if timeout is None else timeout)
+        finally:
+            with self._lock:
+                self._wakes.discard(wake)
+            if unlink is not None:
+                try:
+                    unlink()
+                except Exception:  # noqa: BLE001 - an unsubscribe never stops the wait's end
+                    pass
+
     def wait_until(self, predicate: Callable[[str, tuple], bool], timeout: float) -> bool:
         """Wait until ``predicate(state, activities)`` holds, or ``timeout``
         seconds: whether it holds. ``predicate`` is given the state and the
-        activities on the register, and must not call the supervisor. For
+        activities on the register, and is called outside the supervisor's
+        lock (it may take its time, and must not hold up the engine); it is
+        called again at every change, and every :attr:`TICK` seconds. For
         tests and diagnostics."""
-        with self._changed:
-            return self._changed.wait_for(lambda: predicate(self._state, tuple(self._register.values())), timeout)
+        end = _monotonic() + max(0.0, float(timeout))
+        while True:
+            with self._changed:
+                self._settle()
+                state, activities, version = self._state, tuple(self._register.values()), self._version
+            if predicate(state, activities):
+                return True
+            left = end - _monotonic()
+            if left <= 0:
+                return False
+            with self._changed:
+                if self._version == version:
+                    self._changed.wait(min(left, self.TICK))

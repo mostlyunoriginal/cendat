@@ -23,17 +23,42 @@ thread not yet in the transport), then *dispatched* (its thread claimed the
 right to enter ``Transport.send``, immediately before entering it) and
 *completed* (it returned or raised, at a moment its thread records on the
 engine's clock); or it is *abandoned*: the run gave it up while it was
-reserved, and it never becomes a request. The thread's claim, its record of
+reserved, or nothing of its time was left when its thread came to send it,
+and it never becomes a request. The thread's claim, its record of
 completion, and the run's decision to give it up are each taken under the
 attempt's one lock, so which came first is decided once:
 
-* a completion recorded at or before the deadline is the reply (or the
-  exception): equality goes to the reply;
+* a completion recorded at or before the deadline, with the attempt not
+  cancelled at that moment, is the reply (or the exception): equality goes
+  to the reply, and a cancel that comes after it changes nothing;
 * one recorded after the deadline is a timeout, whatever the run saw first;
-* a cancel that came before the completion was recorded wins over the
-  reply (``"cancelled"``);
+* a completion recorded while the attempt was already cancelled is
+  ``"cancelled"``;
 * with nothing recorded, the run gives the attempt up once it is cancelled
   or once the clock is past the deadline.
+
+The thread records its completion in one step under the attempt's lock:
+first whether the attempt was cancelled, then the moment on the engine's
+clock (a reply that truly completed before either reading is not made
+cancelled by a cancel that came between them). A completion whose moment
+cannot be read is given the run's own reading of the clock when it decides,
+so a reply cannot pass as in time after its deadline. A recorded outcome is
+never overridden.
+
+**Each attempt has its own cancel** (:class:`AttemptCancel`): set when the
+run's is, and when the attempt is given up (its deadline passed, the run
+stopped waiting for it, the engine is closing). It is what the transport is
+given (``SendContext.cancel``), with the time that is *left* of the
+attempt's deadline (its absolute deadline less the clock when its thread
+dispatches it) as the send's deadline, never the full duration again. The
+engine's observer of sends runs before the claim, so nothing but the entry
+into ``Transport.send`` stands between the claim and the send. **Where
+dispatch becomes irrevocable:** at the transport's last look at its cancel
+before it puts the request on the wire (a transport looks when ``send`` is
+entered; the HTTP transport looks again just before the adapter sends). An
+attempt given up before that look never becomes a request, even when its
+thread had already claimed it; after it, the send is on the wire and
+lingers if it is given up.
 
 A send given up while it was on the wire *lingers*: it stays on the
 register, holding its place under the limit, until ``Transport.send``
@@ -66,11 +91,13 @@ from __future__ import annotations
 
 import logging
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Optional
 
+from .credential import CancelToken
 from .supervisor import Handoff
 
-__all__ = ["SendNotHandedOver", "Watch", "Wire", "carry", "hold"]
+__all__ = ["AttemptCancel", "SendNotHandedOver", "Watch", "Wire", "carry", "hold"]
 
 logger = logging.getLogger("cendat.engine")
 
@@ -206,6 +233,13 @@ class Watch:
 
         return disarm
 
+    def forget(self, wake: threading.Event) -> None:
+        """Disarm every wait armed with ``wake``: how an arming is undone
+        when the function :meth:`arm` returned was never received."""
+        with self._cond:
+            for key in [k for k, (_, _, w) in self._waits.items() if w is wake]:
+                del self._waits[key]
+
     def stop_when_idle(self) -> None:
         """End the timer's thread as soon as nothing is armed (the engine is
         closing). Never waits for the clock: the timer reads it outside its
@@ -216,18 +250,22 @@ class Watch:
 
     def _start(self) -> None:
         # Registered before its thread starts; started outside every lock.
-        # Until the thread has taken the activity over, a failure here ends
-        # it (each wait then checks its own deadline), and a timer can be
-        # started again by the next wait armed.
-        handoff = Handoff()
+        # Until the thread has taken the activity over, a failure here
+        # (making the hand-over included) ends it and marks the timer not
+        # running (each wait then checks its own deadline), and a timer can
+        # be started again by the next wait armed. Once the thread has taken
+        # it over, only the thread ends it and marks the timer stopped.
+        handoff = None
         activity = None
         try:
+            handoff = Handoff()
             activity = self._supervisor.register("timer", self.NAME)
-            thread = threading.Thread(target=self._loop, args=(activity, handoff), name=self.NAME, daemon=True)
+            life = self._supervisor.life()
+            thread = threading.Thread(target=life.wrap(self._loop), args=(activity, handoff), name=self.NAME, daemon=True)
             activity.thread = thread
-            thread.start()
+            life.start(thread)
         except BaseException:  # noqa: BLE001 - a wait then checks its own deadline
-            if handoff.take_back():
+            if handoff is None or handoff.take_back():
                 with self._cond:
                     self._running = False
                     self._asleep = None
@@ -298,29 +336,116 @@ class Watch:
 _RECHECK = 0.25
 
 
+class AttemptCancel:
+    """The cancel of one attempt (see the module docstring): cancelled when
+    the run's token ``run`` is, or when the attempt is given up
+    (:meth:`abandon`, or ``close()`` cancelling the send's activity). It is
+    what the transport is given as ``SendContext.cancel``. Subscribing
+    (:meth:`on_cancel`) is for the engine's and the transport's own waits,
+    whose callbacks only wake a waiter: such a callback is subscribed to
+    both the run's token and the attempt's own flag, so it runs when either
+    is set (possibly once for each), or at once if one already is."""
+
+    __slots__ = ("_run", "_own")
+
+    def __init__(self, run: Any) -> None:
+        self._run = run
+        self._own = CancelToken()
+
+    def __repr__(self) -> str:
+        return f"AttemptCancel(cancelled={self.cancelled})"
+
+    @property
+    def cancelled(self) -> bool:
+        return self._own.cancelled or (self._run is not None and bool(self._run.cancelled))
+
+    @property
+    def abandoned(self) -> bool:
+        """Whether the attempt itself was given up (not only its run
+        cancelled)."""
+        return self._own.cancelled
+
+    def abandon(self) -> None:
+        """Give the attempt up: set its own flag and wake what waits on it.
+        Safe to repeat."""
+        self._own.cancel()
+
+    def cancel(self) -> None:
+        self._own.cancel()
+
+    def cancel_deferred(self) -> Callable[[], None]:
+        return self._own.cancel_deferred()
+
+    def cancel_and_wake(self) -> Optional[Callable[[], None]]:
+        return self._own.cancel_and_wake()
+
+    def on_cancel(self, callback: Callable[[], None]) -> Callable[[], None]:
+        if self.cancelled:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - as a token's own callbacks
+                pass
+            return lambda: None
+        own = self._own.on_cancel(callback)
+        subscribe = getattr(self._run, "on_cancel", None)
+        run = subscribe(callback) if subscribe is not None else (lambda: None)
+
+        def remove() -> None:
+            try:
+                own()
+            finally:
+                run()
+
+        return remove
+
+    def off(self, callback: Callable[[], None]) -> None:
+        self._own.off(callback)
+        off = getattr(self._run, "off", None)
+        if off is not None:
+            off(callback)
+
+    def wait(self, timeout: Optional[float] = None) -> bool:
+        """Block until cancelled or ``timeout`` seconds pass (looking at the
+        run's token every :attr:`Watch.TICK`). Returns whether it is."""
+        end = None if timeout is None else _now() + max(0.0, float(timeout))
+        while not self.cancelled:
+            step = Watch.TICK if end is None else min(Watch.TICK, end - _now())
+            if step <= 0:
+                break
+            self._own.wait(step)
+        return self.cancelled
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
 class _Attempt:
     """One attempt's decision (see the module docstring): its phase
     (``reserved``, ``dispatched``, ``completed``, ``abandoned`` or
     ``withdrawn``), whether its thread has taken it over, the outcome its
-    thread recorded and when, and whether the run gave it up. Every change
-    is made under :attr:`lock`; the clock is read under it only by the
-    send's own thread, when it records its completion."""
+    thread recorded, when, and whether the attempt was cancelled then, and
+    whether the run gave it up. Every change is made under :attr:`lock`; the
+    clock is read under it only by the send's own thread, when it records
+    its completion."""
 
-    __slots__ = ("lock", "phase", "taken", "given_up", "outcome", "completed_at", "deadline", "cancel", "clock")
+    __slots__ = ("lock", "phase", "taken", "given_up", "outcome", "completed_at", "cancelled_then", "deadline",
+                 "token", "clock")
 
-    def __init__(self, cancel: Any, clock: Any, deadline: float) -> None:
+    def __init__(self, token: AttemptCancel, clock: Any, deadline: float) -> None:
         self.lock = threading.Lock()
         self.phase = "reserved"
         self.taken = False
         self.given_up: Any = None
         self.outcome: Any = None
         self.completed_at: Any = None
+        self.cancelled_then = False
         self.deadline = deadline
-        self.cancel = cancel
+        self.token = token
         self.clock = clock
 
     def cancelled(self) -> bool:
-        return self.cancel is not None and bool(self.cancel.cancelled)
+        return self.token.cancelled
 
     def take(self) -> bool:
         """The send's thread, first: whether it owns the attempt (the
@@ -352,28 +477,49 @@ class _Attempt:
             self.phase = "dispatched"
             return True
 
-    def complete(self, outcome: tuple) -> bool:
-        """The send's thread, once ``Transport.send`` returned or raised:
-        record the outcome and the moment, on the engine's clock. Returns
-        whether the run had given the attempt up (its end is then told)."""
+    def expire(self, now: Any) -> None:
+        """The send's thread, when nothing of the attempt's time was left
+        to send it in: abandoned, never sent; a timeout, unless the run gave
+        it up first."""
         with self.lock:
+            if self.given_up is None and self.outcome is None:
+                self.outcome = ("deadline", None)
+                self.completed_at = now
+            self.phase = "abandoned"
+
+    def complete(self, outcome: tuple) -> bool:
+        """The send's thread, once ``Transport.send`` returned or raised
+        (or the send could not be prepared): record, in one step, whether
+        the attempt was cancelled, then the moment on the engine's clock,
+        and the outcome. Returns whether the run had given the attempt up
+        (its end is then told)."""
+        with self.lock:
+            cancelled = self.cancelled()
             try:
-                self.completed_at = float(self.clock.monotonic())
-            except BaseException:  # noqa: BLE001 - a moment that cannot be read is not late
-                self.completed_at = None
-            self.outcome = ("cancelled", None) if self.cancelled() else outcome
+                at: Any = float(self.clock.monotonic())
+            except BaseException:  # noqa: BLE001 - the run's own reading stands in for it
+                at = None
+            self.cancelled_then = cancelled
+            self.completed_at = at
+            self.outcome = outcome
             self.phase = "completed"
             return self.given_up is not None
 
     def decide(self, now: float) -> Any:
         """The run's decision, with ``now`` read from the clock just before:
-        the verdict, or None to go on waiting. Gives the attempt up when it
-        is cancelled or past its deadline with nothing recorded."""
+        the verdict, or None to go on waiting. A recorded outcome is the
+        verdict as it was recorded (cancelled then, late, or the outcome);
+        with nothing recorded, the attempt is given up when it is cancelled
+        or past its deadline."""
         with self.lock:
             if self.given_up is not None:
                 return self.given_up, None
             if self.outcome is not None:
-                if self.outcome[0] != "cancelled" and self.completed_at is not None and self.completed_at > self.deadline:
+                if self.cancelled_then:
+                    return "cancelled", None
+                if self.completed_at is None:
+                    self.completed_at = now  # unreadable: the run's reading stands in
+                if self.outcome[0] != "deadline" and self.completed_at > self.deadline:
                     return "deadline", None  # completed, but after its deadline
                 return self.outcome
             if self.cancelled():
@@ -385,8 +531,9 @@ class _Attempt:
             return self.given_up, None
 
     def give_up(self) -> None:
-        """The run stops waiting without a verdict (its own start was
-        interrupted after the thread had taken the attempt over)."""
+        """The run stops waiting without a verdict (its start was
+        interrupted after the thread had taken the attempt over, or it left
+        its wait exceptionally)."""
         with self.lock:
             if self.given_up is None and self.outcome is None:
                 self.given_up = "withdrawn"
@@ -424,75 +571,102 @@ def _quietly(fn: Callable[[], Any]) -> None:
         pass
 
 
+def _unsubscribe(cancel: Any, wake: threading.Event, unlink: Optional[Callable[[], Any]]) -> None:
+    """Undo a subscription of ``wake`` to ``cancel``, whether or not the
+    function that undoes it was received."""
+    if unlink is not None:
+        _quietly(unlink)
+    off = getattr(cancel, "off", None)
+    if off is not None:
+        _quietly(lambda: off(wake.set))
+
+
 def carry(activity: Any, call: Callable[[], Any], *, cancel: Any, clock: Any, deadline: float, watch: Watch,
-          release: Callable[[], None] = lambda: None, late: Any = None) -> tuple:
+          release: Callable[[], None] = lambda: None, late: Any = None, token: Optional[AttemptCancel] = None) -> tuple:
     """Run ``call`` (one ``Transport.send``) on a thread of its own, named
     after the send's ``activity``, and wait for it (see the module
     docstring). Returns ``("reply", value)``, ``("raised", exception)``,
     ``("cancelled", None)`` or ``("deadline", None)``, decided once: a reply
-    completed at or before ``deadline`` on ``clock`` is the reply (equality
-    goes to the reply), one completed after it is ``"deadline"``, and a
-    cancel before completion is ``"cancelled"``. When the run gives a send
-    up while it is on the wire, it lingers on the register until ``call``
-    returns; one given up before its thread entered ``call`` is abandoned
-    and ``call`` is never made. ``release`` (the send's hold on its
-    credential) and then the activity's end are the last acts of the send's
-    thread. ``late(exception or None)``, when given, is told how a send that
-    was given up on the wire ended (it raised, or it returned), on the
-    send's thread, just before those; always, once.
+    completed at or before ``deadline`` (absolute, on ``clock``) while the
+    attempt was not cancelled is the reply (equality goes to the reply), one
+    completed after it is ``"deadline"``, and one completed once the attempt
+    was cancelled is ``"cancelled"``. When the run gives a send up while it
+    is on the wire, it lingers on the register until ``call`` returns; one
+    given up before its thread entered ``call`` is abandoned and ``call`` is
+    never made, as is one whose thread finds nothing of its time left.
 
-    Raises :class:`SendNotHandedOver` (a ``RuntimeError``) when the thread
-    cannot be made or started (or its cancel subscription or deadline cannot
-    be set up): the activity has then ended and nothing was sent. If the
-    start was interrupted after the thread had taken the send over, the
-    thread ends it (and the send, if it was dispatched, lingers until it
-    returns), and :class:`SendNotHandedOver` says it may be on the wire.
-    A clock that raises while the run waits gives the attempt up first (the
-    send lingers, and how it ended is told), then the error is raised."""
-    wake = threading.Event()
-    attempt = _Attempt(cancel, clock, deadline)
+    ``call`` is a function of no arguments, or an object whose
+    ``prepare(cancel, left)`` is called on the send's thread before the
+    claim and returns that function (it is given the attempt's own cancel
+    and the seconds left of its deadline); its ``observe()``, when it has
+    one, is called before the time left is read. ``token`` is the attempt's
+    cancel (:class:`AttemptCancel` over ``cancel``, the run's token, by
+    default): given up with the attempt.
 
-    def work() -> None:
-        if not attempt.take():
-            return  # the starter took it back and ended it: nothing to do
-        failure = None
-        tell = False
-        try:
-            activity.running()
-            if attempt.dispatch():
-                try:
-                    outcome = ("reply", call())
-                except BaseException as exc:  # noqa: BLE001 - handed to the run, or discarded if it lingers
-                    failure = exc
-                    outcome = ("raised", exc)
-                tell = attempt.complete(outcome)
-                outcome = None
-        finally:
-            wake.set()
-            if tell and late is not None:
-                try:
-                    late(failure)
-                except BaseException:  # noqa: BLE001 - telling never stops the send's end
-                    pass
-            failure = None
-            try:
-                release()
-            finally:
-                activity.end()
+    ``release`` (the send's hold on its credential) and then the activity's
+    end are the last acts of the send's thread. ``late(exception or None)``,
+    when given, is told how a send that was given up on the wire ended (it
+    raised, or it returned), on the send's thread, just before those;
+    always, once.
 
-    unlink: Callable[[], Any] = lambda: None  # noqa: E731
-    disarm: Callable[[], Any] = lambda: None  # noqa: E731
+    From its entry, ``carry`` owns ``activity`` until the send's thread has
+    taken it over: a failure or an interruption before that (making the
+    attempt, subscribing to ``cancel``, arming the timer, making or starting
+    the thread) undoes what was set up, releases, ends the activity, and
+    raises :class:`SendNotHandedOver` (a ``RuntimeError``): nothing was sent.
+    If the start was interrupted after the thread had taken the send over,
+    the thread ends it (and the send, if it was dispatched, lingers until it
+    returns), and :class:`SendNotHandedOver` says it may be on the wire. Once
+    the run is waiting, leaving the wait by any exception (an interruption,
+    a clock that raises) gives the attempt up first (it is never sent if it
+    was not dispatched; if it was, it lingers and how it ended is told),
+    then the exception is raised."""
+    wake: Any = None
+    attempt: Any = None
+    unlink: Optional[Callable[[], Any]] = None
+    disarm: Optional[Callable[[], Any]] = None
     try:
-        thread = threading.Thread(target=work, name=activity.name, daemon=True)
+        wake = threading.Event()
+        attempt = _Attempt(token if token is not None else AttemptCancel(cancel), clock, deadline)
+
+        def work() -> None:
+            if not attempt.take():
+                return  # the starter took it back and ended it: nothing to do
+            failure = None
+            tell = False
+            try:
+                activity.running()
+                tell = _send(attempt, call)
+            except BaseException as exc:  # noqa: BLE001 - recorded for the run (or discarded if it lingers)
+                failure = exc
+                tell = attempt.complete(("raised", exc))
+            finally:
+                wake.set()
+                if tell and late is not None:
+                    try:
+                        late(failure if failure is not None else _late_failure(attempt))
+                    except BaseException:  # noqa: BLE001 - telling never stops the send's end
+                        pass
+                failure = None
+                try:
+                    release()
+                finally:
+                    activity.end()
+
+        life = activity.life()
+        thread = threading.Thread(target=life.wrap(work), name=activity.name, daemon=True)
         activity.thread = thread
         if cancel is not None and hasattr(cancel, "on_cancel"):
             unlink = cancel.on_cancel(wake.set)
         disarm = watch.arm(deadline, cancel, wake)
-        thread.start()
+        life.start(thread)
     except BaseException:  # noqa: BLE001 - the library's error, after the send is accounted for
-        _quietly(disarm)
-        _quietly(unlink)
-        if attempt.take_back():
+        if wake is not None:
+            if disarm is not None:
+                _quietly(disarm)
+            _quietly(lambda: watch.forget(wake))
+            _unsubscribe(cancel, wake, unlink)
+        if attempt is None or attempt.take_back():
             try:
                 release()
             finally:
@@ -500,26 +674,60 @@ def carry(activity: Any, call: Callable[[], Any], *, cancel: Any, clock: Any, de
             raise SendNotHandedOver(False) from None
         # The thread has it: it ends it. The run stops waiting.
         attempt.give_up()
+        _quietly(attempt.token.abandon)
         activity.linger()
         raise SendNotHandedOver(True) from None
+    decided = False
     try:
         while True:
             wake.clear()
-            try:
-                now = clock.monotonic()
-            except BaseException:
-                # The run stops waiting: the attempt is given up first, so
-                # the send lingers and its end is told.
-                attempt.give_up()
-                if attempt.live:
-                    activity.linger()
-                raise
+            now = clock.monotonic()
             verdict = attempt.decide(now)
             if verdict is not None:
+                decided = True
+                if attempt.given_up is not None:
+                    _quietly(attempt.token.abandon)  # the transport's last look refuses it
                 if attempt.live:
                     activity.linger()
                 return verdict
             wake.wait(watch.TICK if not watch.running else _RECHECK)
     finally:
-        _quietly(disarm)
-        _quietly(unlink)
+        if not decided:
+            # The run left its wait by an exception: the attempt is given
+            # up first, so an attempt not yet dispatched is never sent, and
+            # one on the wire lingers and its end is told.
+            attempt.give_up()
+            _quietly(attempt.token.abandon)
+            if attempt.live:
+                _quietly(activity.linger)
+        _quietly(disarm)  # set before the wait began
+        _unsubscribe(cancel, wake, unlink)
+
+
+def _late_failure(attempt: _Attempt) -> Any:
+    outcome = attempt.outcome
+    return outcome[1] if outcome is not None and outcome[0] == "raised" else None
+
+
+def _send(attempt: _Attempt, call: Any) -> bool:
+    """The send's thread, once it has taken the attempt over: observe, read
+    the time left, prepare, claim, and enter the transport. Returns whether
+    the run had given the attempt up when its completion was recorded."""
+    observe = getattr(call, "observe", None)
+    if observe is not None:
+        observe()
+    now = attempt.clock.monotonic()
+    left = attempt.deadline - now
+    if left <= 0:
+        attempt.expire(now)  # nothing of its time is left: never sent
+        return False
+    prepare = getattr(call, "prepare", None)
+    send = prepare(attempt.token, left) if prepare is not None else call
+    if not attempt.dispatch():
+        return False  # given up first: abandoned, never sent
+    try:
+        outcome: tuple = ("reply", send())
+    except BaseException as exc:  # noqa: BLE001 - handed to the run, or discarded if it lingers
+        outcome = ("raised", exc)
+    told = attempt.complete(outcome)
+    return told

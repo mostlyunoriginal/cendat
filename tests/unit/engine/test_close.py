@@ -3,8 +3,15 @@
 import threading
 import time
 
+import pytest
+
 from cendat.contracts import RunState
 from cendat.testing import Gate, ReferenceEngine, Scenario, Stall, county_case
+
+from .scheduling import delayed_threads  # noqa: F401 - the fixture, by name
+
+#: Late thread entry and cleanup, when CENDAT_TEST_DELAY_THREADS is set.
+pytestmark = pytest.mark.usefixtures("delayed_threads")
 
 STATES = {"10": ["001", "003"], "44": ["001"]}
 
@@ -65,16 +72,20 @@ def test_close_gives_up_on_a_callback_blocked_past_the_timeout_and_says_so(key, 
     took = time.monotonic() - start
     # close() waited its timeout (a lower bound, coarse timers allowed for),
     # then returned while the callback was still blocked (it is released
-    # only below), naming the delivery thread it gave up on.
+    # only below), naming the delivery thread it gave up on. What else was
+    # still ending at the deadline (the run, its dropped send, the timer)
+    # may be named too.
     assert took >= 0.2 and took < 60  # the upper bound guards against a hang only
-    assert not release.is_set() and len(left) == 1 and left[0].startswith("cendat-events-")
-    assert any(t.name == left[0] and t.is_alive() for t in threading.enumerate())
-    assert run.state == RunState.CANCELLED
+    delivery = [n for n in left if n.startswith("cendat-events-")]
+    assert not release.is_set() and len(delivery) == 1
+    assert {n.split("-")[1] for n in left} <= {"events", "run", "send", "timer"}
+    assert any(t.name == delivery[0] and t.is_alive() for t in threading.enumerate())
+    assert run.wait(60) and run.state == RunState.CANCELLED
     assert any("gave up" in r.getMessage() for r in caplog.records)
     release.set()
-    deadline = time.monotonic() + 60
-    while ours(e) and time.monotonic() < deadline:
-        time.sleep(0.01)
+    # Once the callback returns, everything ends: the next close() says so,
+    # having joined every thread of the engine.
+    assert e.close(timeout=60) == () and e.supervisor.state == "closed"
     assert ours(e) == []
 
 

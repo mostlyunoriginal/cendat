@@ -35,8 +35,15 @@ class Engine(abc.ABC):
     * :meth:`plan` resolves a query and returns its plan (the preview),
       blocking; it is cancellable through its token.
     * :meth:`start` returns a :class:`~cendat.engine.Run` at once. It raises
-      only for a malformed query, settings out of range, a missing key or a
-      closed engine; everything found later ends the run ``FAILED``.
+      at once only for: a malformed query, or a plan this engine cannot
+      start (``QueryError``); settings out of range; a query that holds a
+      key the engine holds (``query.contains_key``); a missing key; a
+      closed engine (``run.bad_state``); a run whose event delivery cannot
+      be made (``engine.internal``); and an interruption of the calling
+      thread (``KeyboardInterrupt`` and the like), raised as it is.
+      Everything found later ends the run ``FAILED``: a run whose own thread
+      (or whose delivery's thread) cannot be started is returned already
+      ``FAILED``.
     * :meth:`retry` starts a new run from a result's query and ledger. It
       takes a lease on the result's rows before it returns
       (:func:`cendat.engine.store.lease_result`) and holds it until the new
@@ -119,15 +126,32 @@ class Engine(abc.ABC):
 
         Returns the names of everything still outstanding at the deadline
         (the calling thread's own activity aside), threads still returning
-        included; empty only when nothing is. Called from an event callback,
-        it does not wait for the delivery it runs on, nor for a
-        :meth:`plan` call waiting on that delivery, but reports that call.
-        The engine stays closing until everything has ended: a second
-        call reports what is outstanding then, and reports nothing only once
-        it has ended. From the moment it is called, :meth:`start`,
-        :meth:`plan`, :meth:`retry` and :meth:`set_credential` raise
-        ``RunStateError`` (``run.bad_state``), and a :meth:`plan` call that
-        has not returned its plan by then raises the same instead."""
+        included (a thread the engine started is outstanding until it has
+        returned, even one whose start was taken back); empty only when
+        nothing is, and then nothing of the engine is running. Called from
+        an event callback, it does not wait for the delivery it runs on, nor
+        for a :meth:`plan` call waiting on that delivery, but reports that
+        call; two threads closing the engine at once do not wait for each
+        other's activity, and each reports the other's. The engine stays
+        closing until everything has ended and every thread it started has
+        returned, and only then is closed: a second call reports what is
+        outstanding then, and reports nothing only once it has ended.
+
+        ``timeout`` bounds the call for everything the engine controls. Two
+        things are outside it: the start of the thread that runs cancel
+        callbacks, and the logging handlers that write the warning about
+        what is outstanding (they run on the calling thread, once the report
+        is made, and are the caller's).
+
+        From the moment it is called, :meth:`start`, :meth:`plan`,
+        :meth:`retry` and :meth:`set_credential` raise ``RunStateError``
+        (``run.bad_state``). A :meth:`plan` call's plan is published at one
+        moment, its commit, taken while the engine is open: a plan
+        committed before ``close()`` began is returned (its call may still
+        be finishing, its ``PlanReady`` being delivered, and ``close()``
+        reports it meanwhile); a plan not yet committed when ``close()``
+        began is never returned, and that call raises the same
+        ``RunStateError`` instead."""
 
     def __enter__(self) -> "Engine":
         return self

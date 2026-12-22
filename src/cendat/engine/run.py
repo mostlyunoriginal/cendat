@@ -198,6 +198,16 @@ class _Core:
         self.result: Any = None
         self.error: Optional[_ErrorInfo] = None
         self.started = clock.monotonic()
+        #: Runs cancel callbacks that are more than a wake elsewhere than
+        #: on the thread that cancels (see :meth:`Run.cancel`).
+        self.defer: Callable[[Callable[[], None]], None] = _defer_on_a_thread
+
+
+def _defer_on_a_thread(pending: Callable[[], None]) -> None:
+    """Run ``pending`` on a thread of its own: what a run made without an
+    engine (only in tests) does with cancel callbacks that are more than a
+    wake. No engine owns that thread."""
+    threading.Thread(target=pending, name="cendat-cancel-callbacks", daemon=True).start()
 
 
 class Run:
@@ -230,8 +240,18 @@ class Run:
 
     def cancel(self) -> None:
         """Ask the run to stop. Returns at once; safe to repeat, and harmless
-        once the run has ended."""
-        self._core.cancel.cancel()
+        once the run has ended. It sets the run's flag and wakes what waits
+        on it, and nothing else: it runs no caller's code and nothing that
+        can block, so a user-interface thread may call it. Anything more
+        than a wake subscribed to the run's token goes to the engine's
+        helper for cancel callbacks."""
+        core = self._core
+        pending = core.cancel.cancel_and_wake()
+        if pending is not None:
+            try:
+                core.defer(pending)
+            except Exception:  # noqa: BLE001 - the flag is set; only those callbacks are lost
+                pass
 
     def wait(self, timeout: Optional[float] = None) -> bool:
         """Wait until the run ends. Returns whether it has."""
@@ -301,7 +321,12 @@ class RunControl:
     logs. With
     ``start_events=False`` the delivery thread is started later, by
     :meth:`start_events`, so that an engine can start it while it registers
-    the run."""
+    the run. ``defer(pending)`` runs, elsewhere than on the cancelling
+    thread, the cancel callbacks :meth:`Run.cancel` must not run itself. The
+    engine always gives it: they run on the engine's registered helper,
+    which ``close()`` waits for and names. The default (a thread of their
+    own, owned by no engine) is only for a control made without an engine,
+    which happens only in tests: no shipped path makes one."""
 
     def __init__(
         self,
@@ -316,12 +341,15 @@ class RunControl:
         dispatcher_options: Optional[dict] = None,
         redact: Optional[Callable[[Any], Any]] = None,
         start_events: bool = True,
+        defer: Optional[Callable[[Callable[[], None]], None]] = None,
     ) -> None:
         self._redact = redact or _identity
         options = dict(dispatcher_options or {})
         options.setdefault("redact", self._redact)
         dispatcher = EventDispatcher(run_id, on_event, start=start_events, **options)
         self._core = _Core(run_id, query, parent_run_id, clock, dispatcher, cancel or CancelToken())
+        if defer is not None:
+            self._core.defer = defer
         self.run = Run(self._core, retry)
 
     # -- reading -------------------------------------------------------------

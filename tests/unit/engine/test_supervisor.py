@@ -29,6 +29,11 @@ from cendat.engine.clock import Clock, VirtualClock
 from cendat.engine.dispatch import EventDispatcher
 from cendat.testing import TEST_KEY, Gate, ReferenceEngine, Scenario, Stall, county_case
 
+from .scheduling import delayed_threads  # noqa: F401 - the fixture, by name
+
+#: Late thread entry and cleanup, when CENDAT_TEST_DELAY_THREADS is set.
+pytestmark = pytest.mark.usefixtures("delayed_threads")
+
 THREE = {"01": ["001"], "10": ["001"], "44": ["001"]}
 #: The outer limit on a wait for something that must happen.
 WAIT = 10.0
@@ -87,6 +92,12 @@ def _register_is(e, kinds, timeout=WAIT):
     """Wait until the engine's register holds exactly activities of
     ``kinds`` (a sorted list)."""
     return e.supervisor.wait_until(lambda state, acts: sorted(a.kind for a in acts) == sorted(kinds), timeout)
+
+
+def _sends_are(e, n, timeout=WAIT):
+    """Wait until exactly ``n`` sends are on the engine's register: the
+    threads of sends that came before may still be ending theirs."""
+    return e.supervisor.wait_until(lambda state, acts: sum(a.kind == "send" for a in acts) == n, timeout)
 
 
 def _close_began(e, timeout=WAIT):
@@ -257,7 +268,7 @@ def test_close_names_a_held_send_every_time_until_it_returns(make):
     run = e.start(case.query)
     try:
         assert gate.wait_entered(WAIT)
-        assert e.in_flight() == 1
+        assert _sends_are(e, 1) and e.in_flight() == 1
         first = e.close(0.1)
         assert ended(run).state == RunState.CANCELLED
         assert _register_is(e, ["send"])
@@ -273,7 +284,8 @@ def test_close_names_a_held_send_every_time_until_it_returns(make):
 def test_a_live_send_past_its_deadline_is_a_timeout_and_lingers_until_it_returns(make, monkeypatch):
     case = county_case(THREE)
     gate = Gate()
-    case.on("data", Stall(gate), where={"state": "10"})
+    # A send that does not look at its cancel: given up, it lingers.
+    case.on("data", Stall(gate, ignore_cancel=True), where={"state": "10"})
     clock = VirtualClock()
     e = make(case, clock=clock)
     events = Events()
@@ -294,7 +306,7 @@ def test_a_live_send_past_its_deadline_is_a_timeout_and_lingers_until_it_returns
         assert late.outcome == "retryable" and late.kind == "connection_error" and late.status is None
         assert good.outcome == "ok" and work.state == "answered"
         # The abandoned send is still on the register, holding its place.
-        assert e.in_flight() == 1
+        assert _sends_are(e, 1) and e.in_flight() == 1
         (send,) = [a for a in e.supervisor.snapshot() if a.kind == "send"]
         assert send.lingering and send.run_id == run.id
         assert events.finished.wait(WAIT)
@@ -348,6 +360,7 @@ def test_a_send_that_never_returns_is_reported_by_every_close_until_it_is_releas
         run = e.start(case.query, settings=RunSettings(timeout=1.0, deadline=1.0), on_event=events)
         assert gate.wait_entered(WAIT)
         assert e.supervisor.wait_until(lambda state, acts: any(a.kind == "send" and "-w" in a.name for a in acts), WAIT)
+        assert _sends_are(e, 1)
         (send,) = [a for a in e.supervisor.snapshot() if a.kind == "send"]
         clock.advance(30.0)
         assert events.timed_out.wait(WAIT), "the attempt never timed out"
@@ -796,12 +809,17 @@ def test_closing_an_empty_supervisor_is_closed_at_once_and_waiting_never_blocks_
     assert s.begin_close() == () and s.state == "closed"
     s2 = Supervisor(1)
     a = s2.register("timer", "cendat-timer")
-    out = []
-    ended_it = threading.Thread(target=lambda: out.append(s2.wait_until(lambda state, acts: not acts, WAIT)))
+    out, looked = [], threading.Event()
+
+    def empty(state, acts):
+        looked.set()
+        return not acts
+
+    ended_it = threading.Thread(target=lambda: out.append(s2.wait_until(empty, WAIT)))
     ended_it.start()
-    # Once the waiter is waiting (on the condition, the lock released), the
+    # Once the waiter has looked (and is waiting, the lock released), the
     # register can still be changed, and the change wakes it.
-    assert _until(lambda: len(s2._changed._waiters) == 1)
+    assert looked.wait(WAIT)
     a.end()
     ended_it.join(WAIT)
     assert out == [True]
@@ -862,11 +880,22 @@ def test_carry_returns_a_reply_an_error_or_gives_up():
         raise error
 
     assert carry(send("b"), broken, cancel=token, clock=clock, deadline=10.0, watch=watch) == ("raised", error)
-    gate, released = threading.Event(), []
+    gate, entered, released = threading.Event(), threading.Event(), []
     activity = send("c")
-    clock.advance(11.0)
-    assert carry(activity, lambda: gate.wait(WAIT), cancel=token, clock=clock, deadline=10.0, watch=watch,
+
+    def held():
+        entered.set()  # on the wire; only now does the clock pass the deadline
+        return gate.wait(WAIT)
+
+    def past_the_deadline():
+        assert entered.wait(WAIT)
+        clock.advance(11.0)
+
+    mover = threading.Thread(target=past_the_deadline)
+    mover.start()
+    assert carry(activity, held, cancel=token, clock=clock, deadline=10.0, watch=watch,
                  release=lambda: released.append(1)) == ("deadline", None)
+    mover.join(WAIT)
     assert activity.lingering and not activity.ended and released == []
     gate.set()
     assert s.wait_until(lambda state, acts: not any(a.kind == "send" for a in acts), WAIT) and released == [1]

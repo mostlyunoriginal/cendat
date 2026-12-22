@@ -17,13 +17,15 @@ go through it.
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from cendat.contracts import FailureInfo, Reply, RetryScheduled
 from cendat.contracts.transport import SendContext, SendTrace, encoded_length
 
 from . import checks as C
+from .inflight import AttemptCancel
 from .work import SendDefect, SentRequest, _Cancelled, _Failure, _Internal
 
 MAX_RETRY_WAIT = 120.0
@@ -74,19 +76,34 @@ class Outcome:
 
 
 class _Call:
-    """One ``Transport.send``, made on the send's own thread: the engine's
-    observer (when there is one) is told what the send is for on that same
-    thread, just before it."""
+    """One ``Transport.send``, made on the send's own thread. Before the
+    send's claim, the engine's observer (when there is one) is told what
+    the send is for (:meth:`observe`), and the send is prepared
+    (:meth:`prepare`) with the attempt's own cancel and the time left of
+    its deadline; nothing but the entry into the transport follows the
+    claim."""
 
-    __slots__ = ("transport", "request", "context", "observe", "what")
+    __slots__ = ("transport", "request", "context", "observer", "what")
 
     def __init__(self, transport: Any, request: Any, context: Any, observe: Any, what: tuple) -> None:
-        self.transport, self.request, self.context, self.observe, self.what = transport, request, context, observe, what
+        self.transport, self.request, self.context, self.observer, self.what = transport, request, context, observe, what
 
-    def __call__(self) -> Any:
-        if self.observe is not None:
-            self.observe(*self.what)
-        return self.transport.send(self.request, self.context)
+    def observe(self) -> None:
+        if self.observer is not None:
+            self.observer(*self.what)
+
+    def prepare(self, cancel: Any, left: float) -> Callable[[], Any]:
+        """The send, given ``cancel`` (the attempt's) and ``left`` seconds:
+        its deadline is the time left (and its inactivity timeout no
+        longer)."""
+        context = dataclasses.replace(self.context, cancel=cancel, deadline=left,
+                                      timeout=min(self.context.timeout, left))
+        transport, request = self.transport, self.request
+
+        def send() -> Any:
+            return transport.send(request, context)
+
+        return send
 
 
 def send_name(run_id: str, ws: Any, request: Any, attempt_no: int) -> str:
@@ -157,9 +174,13 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
         return Outcome("limit", counted, ctx.clock.monotonic())
     with counted:
         name = send_name(ctx.run_id, ws, request, attempt_no)
+        # The attempt's own cancel: set when the run's is, or when the
+        # attempt is given up; it is what the transport is given.
+        token = AttemptCancel(ctx.cancel)
         # A place under the engine's limit is a send on its register, taken
-        # before Transport.send is entered and held until it returns.
-        activity = ctx.engine._take_place(name, ctx.run_id, ctx.cancel)
+        # before Transport.send is entered and held until it returns. From
+        # here until _carry has it, this function owns it.
+        activity = ctx.engine._take_place(name, ctx.run_id, token)
         try:
             ctx.checkpoint()
             started = ctx.clock.monotonic()
@@ -173,18 +194,20 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
                 timeout=ctx.settings.timeout,
                 deadline=ctx.settings.deadline,
                 max_reply_bytes=ctx.settings.budgets.reply_bytes,
-                cancel=ctx.cancel,
+                cancel=token,
                 held=ctx.keys,
                 trace=SendTrace(run=ctx.run_id, work=None if ws is None else ws.work.id, attempt=attempt_no,
                                 kind="metadata" if ws is None else ws.work.kind),
             )
+            call = _Call(ctx.engine._transport, request, context, ctx.observe, (kind, target, path, codes, chunk))
         except BaseException:
             activity.end()  # never sent
             raise
-        call = _Call(ctx.engine._transport, request, context, ctx.observe, (kind, target, path, codes, chunk))
         try:
+            # _carry owns the activity from its entry: it ends it, or hands
+            # it to the send's thread.
             verdict, value = ctx.engine._carry(activity, call, ctx.cancel, started + ctx.settings.deadline,
-                                               ctx.credential)
+                                               ctx.credential, token=token)
         except RuntimeError as exc:
             # The send could not be handed to its thread: either nothing was
             # sent (it has ended), or its start was interrupted after its

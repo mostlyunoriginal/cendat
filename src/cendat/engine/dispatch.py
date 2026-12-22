@@ -166,6 +166,8 @@ class EventDispatcher:
         self._on_stop: list = []
         self._on_exit = on_exit
         self._on_enter: Optional[Callable[[], None]] = None
+        #: The life its engine tracks the delivery thread by, or None.
+        self._life: Any = None
         self._started = False
         #: The delivery thread has taken delivery over (its first act).
         self._entered = False
@@ -182,7 +184,7 @@ class EventDispatcher:
             self._stopped.set()
         else:
             self._thread = threading.Thread(
-                target=self._deliver_loop, name=name or f"cendat-events-{run_id}", daemon=True
+                target=self._thread_main, name=name or f"cendat-events-{run_id}", daemon=True
             )
             if start:
                 self.start()
@@ -196,13 +198,23 @@ class EventDispatcher:
         hook run), and the error is raised. A start interrupted after the
         thread has taken delivery over raises the interruption and leaves
         delivery to the thread, which ends it as usual."""
-        with self._cond:
-            if self._thread is None or self._started or self._stopped.is_set():
-                return
-            self._started = True
+        marked = False
         try:
-            self._thread.start()
+            # Marking delivery started and starting its thread are covered
+            # by one cleanup: a failure between them cannot leave delivery
+            # marked started with no thread.
+            with self._cond:
+                if self._thread is None or self._started or self._stopped.is_set():
+                    return
+                self._started = marked = True
+                life = self._life
+            if life is not None:
+                life.start(self._thread)  # tracked from here until the thread has returned
+            else:
+                self._thread.start()
         except BaseException:
+            if not marked:
+                raise
             with self._cond:
                 mine = not self._entered
                 if mine:
@@ -219,6 +231,15 @@ class EventDispatcher:
         marks its delivery activity running. Set before :meth:`start`."""
         with self._cond:
             self._on_enter = fn
+
+    def track(self, life: Any) -> None:
+        """Have the delivery thread tracked by ``life`` (a
+        :class:`~cendat.engine.supervisor.ThreadLife`): started through it,
+        and marked returned as the thread's very last act. For an engine
+        that must know when the thread has truly returned. Set before
+        :meth:`start`."""
+        with self._cond:
+            self._life = life
 
     def on_exit(self, fn: Callable[[], None]) -> None:
         """Call ``fn`` once, as the last act of the delivery thread, or when
@@ -444,6 +465,14 @@ class EventDispatcher:
         at = max(event.at, self._last_at)
         self._last_at = at
         return dataclasses.replace(event, seq=self._seq, at=at)
+
+    def _thread_main(self) -> None:
+        try:
+            self._deliver_loop()
+        finally:
+            life = self._life
+            if life is not None:
+                life.mark_returned()  # the thread's very last act
 
     def _deliver_loop(self) -> None:
         with self._cond:
