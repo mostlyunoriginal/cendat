@@ -13,6 +13,7 @@ sleeps or depends on today's date.
 from __future__ import annotations
 
 import gzip
+import http.client
 import io
 import json
 import tracemalloc
@@ -729,3 +730,421 @@ def test_a_response_whose_cookie_jar_cannot_be_emptied_gets_an_empty_one():
     finally:
         transport.close()
     assert len(adapter.response.cookies) == 0
+
+
+# --------------------------------------------------------------------------
+# A declared length is honoured or the reply is refused
+# --------------------------------------------------------------------------
+
+
+class _Socket:
+    """What ``http.client`` reads a response from: a socket whose file holds
+    the whole message."""
+
+    def __init__(self, message):
+        self.message = message
+
+    def makefile(self, *args, **kwargs):
+        return io.BytesIO(self.message)
+
+
+def real_response(headers, body, status=200):
+    """A real ``http.client`` response over ``body``, wrapped by the
+    installed ``urllib3`` as its connection pool wraps one (on 1.26 by
+    ``from_httplib``, which leaves the length unchecked; on 2 with its own
+    check of the length)."""
+    head = [f"HTTP/1.1 {status} OK".encode()] + [f"{n}: {v}".encode("latin-1") for n, v in headers]
+    response = http.client.HTTPResponse(_Socket(b"\r\n".join(head) + b"\r\n\r\n" + body), method="GET")
+    response.begin()
+    if hasattr(urllib3.HTTPResponse, "from_httplib"):  # urllib3 1.26
+        return urllib3.HTTPResponse.from_httplib(response, preload_content=False, decode_content=False)
+    pairs = urllib3.HTTPHeaderDict()
+    for name, value in response.msg.items():
+        pairs.add(name, value)
+    return urllib3.HTTPResponse(body=response, headers=pairs, status=response.status, version=response.version,
+                                reason=response.reason, preload_content=False, decode_content=False,
+                                original_response=response, enforce_content_length=True)
+
+
+class RealServing(requests.adapters.BaseAdapter):
+    """An adapter answering each send with a new :func:`real_response`."""
+
+    def __init__(self, headers, body):
+        super().__init__()
+        self.headers, self.body = list(headers), body
+
+    def send(self, request, stream=False, timeout=None, verify=True, cert=None, proxies=None):
+        return requests.adapters.HTTPAdapter.build_response(self, request, real_response(self.headers, self.body))
+
+    def close(self):
+        pass
+
+
+#: A complete-looking table of 40 bytes.
+FORTY = b'[["NAME","state"],["Rhode Islan","44"]]'.ljust(40)
+assert len(FORTY) == 40
+
+
+def declared(form, n):
+    """The ``Content-Length`` headers that declare ``n`` in one written form."""
+    return {
+        "plain": [("Content-Length", str(n))],
+        "padded-to-19-digits": [("Content-Length", str(n).rjust(19, "0"))],
+        "repeated-in-one-header": [("Content-Length", f"{n}, {n}")],
+        "two-equal-headers": [("Content-Length", str(n)), ("Content-Length", str(n))],
+        "5000-leading-zeros": [("Content-Length", "0" * 5000 + str(n))],
+        "surrounding-space": [("Content-Length", f"  {n} ")],
+    }[form]
+
+
+FORMS = ["plain", "padded-to-19-digits", "repeated-in-one-header", "two-equal-headers", "5000-leading-zeros", "surrounding-space"]
+
+
+def _send_through(adapter, **kw):
+    transport = serve(adapter)
+    try:
+        return transport.send(data(), ctx(**kw))
+    finally:
+        transport.close()
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_body_short_of_its_declared_length_is_cut_short_whatever_form_the_length_takes(form):
+    """Over a real ``http.client`` response wrapped by the installed
+    ``urllib3``: 40 bytes where 42 were declared is never a table."""
+    reply = _send_through(RealServing(declared(form, 42), FORTY))
+    assert reply.table is None and reply.failure.kind == "connection_error", reply
+    assert "ended before" in reply.failure.reason
+
+
+@pytest.mark.parametrize("form", FORMS)
+def test_a_body_that_matches_its_declared_length_is_read_whole_whatever_form_the_length_takes(form):
+    assert _send_through(RealServing(declared(form, 40), FORTY)).outcome == "table"
+
+
+@pytest.mark.parametrize("value", ["abc", "-40", "+40", "", "40,", "4 0", "40.0", "0x28", "40, , 40"])
+def test_a_declared_length_that_is_not_a_length_is_refused_before_the_body_is_read(value):
+    reply = _send_through(RealServing([("Content-Length", value)], FORTY))
+    assert reply.table is None and reply.outcome == "retryable" and reply.failure.kind == "connection_error"
+    assert "declared length" in reply.failure.reason, reply.failure.reason
+
+
+class Headed(requests.adapters.BaseAdapter):
+    """An adapter whose response carries exactly ``headers`` (as a mapping,
+    which may hold what ``urllib3`` would refuse to build) over a body."""
+
+    def __init__(self, headers, body):
+        super().__init__()
+        self.headers, self.body = headers, body
+        self.bodies = []
+
+    def send(self, request, **kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        response.headers = requests.structures.CaseInsensitiveDict(self.headers)
+        response.raw = Wire(self.body)
+        self.bodies.append(response.raw)
+        return response
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("value", ["40, 41", "41, 40", "40, 40, 39"])
+def test_declared_lengths_that_disagree_are_refused_and_the_body_is_not_read(value):
+    adapter = Headed({"Content-Length": value}, FORTY)
+    reply = _send_through(adapter)
+    assert reply.table is None and reply.outcome == "retryable" and "declared length" in reply.failure.reason
+    assert adapter.bodies[0].reads == 0
+
+
+def test_the_length_is_compared_without_reading_its_digits_as_a_number(monkeypatch):
+    """Digits beyond any whole number the interpreter will read from text
+    are still compared, never converted."""
+    assert http_module._content_length(200, (("Content-Length", "0" * 10_000 + "40"),)) == "40"
+    assert http_module._content_length(200, (("Content-Length", "9" * 10_000),)) == "9" * 10_000
+    assert http_module._content_length(200, (("Content-Length", "000"),)) == "0"
+    assert http_module._content_length(200, (("Content-Length", "1, 01"),)) == "1"
+    assert http_module._content_length(204, (("Content-Length", "abc"),)) is None
+    assert http_module._content_length(200, (("Transfer-Encoding", "chunked"), ("Content-Length", "abc"))) is None
+    assert http_module._content_length(200, ()) is None
+    huge = _send_through(Headed({"Content-Length": "9" * 10_000}, FORTY))
+    assert huge.table is None and "ended before" in huge.failure.reason
+
+
+def _gzipped(payload):
+    return gzip.compress(payload, mtime=0)
+
+
+class OldServing(requests.adapters.BaseAdapter):
+    """An adapter whose ``urllib3`` response is shaped as 1.26's
+    (:class:`OldRaw`: read through the response under it), with headers."""
+
+    def __init__(self, headers, body):
+        super().__init__()
+        self.headers, self.body = list(headers), body
+
+    def send(self, request, **kwargs):
+        raw = OldRaw(body=Wire(self.body, piece=7), headers=self.headers, status=200, preload_content=False, decode_content=False)
+        return requests.adapters.HTTPAdapter.build_response(self, request, raw)
+
+    def close(self):
+        pass
+
+
+@pytest.mark.parametrize("reader", ["urllib3-unchecked", "older-urllib3", "real-response"])
+def test_a_compressed_body_short_of_its_declared_length_is_cut_short_on_every_reader(reader):
+    """The bytes counted are those off the wire, before decompression: a
+    compressed body whose every byte decodes, but which is shorter than
+    declared, was cut short."""
+    wire = _gzipped(FORTY)
+    headers = [("Content-Encoding", "gzip"), ("Content-Length", str(len(wire) + 2))]
+    adapter = {"urllib3-unchecked": lambda: Serving(200, headers, lambda: Wire(wire, piece=5), enforce=False),
+               "older-urllib3": lambda: OldServing(headers, wire),
+               "real-response": lambda: RealServing(headers, wire)}[reader]()
+    reply = _send_through(adapter)
+    assert reply.table is None and "ended before" in reply.failure.reason, reply
+    exact = [("Content-Encoding", "gzip"), ("Content-Length", str(len(wire)))]
+    whole = {"urllib3-unchecked": lambda: Serving(200, exact, lambda: Wire(wire, piece=5), enforce=False),
+             "older-urllib3": lambda: OldServing(exact, wire), "real-response": lambda: RealServing(exact, wire)}[reader]()
+    assert _send_through(whole).outcome == "table"
+
+
+# --------------------------------------------------------------------------
+# Every socket timeout is bounded by what is left of the deadline
+# --------------------------------------------------------------------------
+
+
+def test_connecting_and_waiting_for_headers_are_bounded_by_what_is_left_of_the_deadline(monkeypatch):
+    clock = VirtualClock()
+    adapter = FakeCensusAdapter(answering(200, [], TABLE))
+    transport = serve(adapter, clock=clock)
+    merge = requests.Session.merge_environment_settings
+
+    def slow(self, *args):
+        clock.advance(2.0)
+        return merge(self, *args)
+
+    try:
+        transport.send(data(), ctx(timeout=30.0, deadline=40.0))
+        transport.send(data(), ctx(timeout=30.0, deadline=5.0))
+        monkeypatch.setattr(requests.Session, "merge_environment_settings", slow)
+        transport.send(data(), ctx(timeout=30.0, deadline=5.0))
+    finally:
+        transport.close()
+    assert [s.timeout for s in adapter.seen()] == [(10.0, 30.0), (5.0, 5.0), (3.0, 3.0)]
+
+
+class Sock:
+    """A socket that records each timeout it is given; its own is 30
+    seconds. ``refuse``: ``settimeout`` raises; ``mute``: it has no
+    ``gettimeout``; ``refuse_back``: it refuses only its own timeout."""
+
+    def __init__(self, *, refuse=False, mute=False, refuse_back=False):
+        self.timeouts = []
+        self.refuse, self.refuse_back = refuse, refuse_back
+        if mute:
+            self.gettimeout = None
+
+    def gettimeout(self):
+        return 30.0
+
+    def settimeout(self, value):
+        if self.refuse or (self.refuse_back and value == 30.0):
+            raise OSError("bad file descriptor")
+        self.timeouts.append(value)
+
+
+class SocketConnection(Connection):
+    def __init__(self, sock=None):
+        super().__init__()
+        if sock is not None:
+            self.sock = sock
+
+
+def _socket_adapter(connection, body, clock, *, pool=None):
+    class Adapter(requests.adapters.BaseAdapter):
+        def send(self, request, **kwargs):
+            raw = urllib3.HTTPResponse(body=Wire(body, piece=10, clock=clock, step=0.1), headers=[], status=200,
+                                       preload_content=False, decode_content=False, connection=connection, pool=pool)
+            return requests.adapters.HTTPAdapter.build_response(self, request, raw)
+
+        def close(self):
+            pass
+
+    return Adapter()
+
+
+def test_each_read_of_the_body_is_bounded_by_what_is_left_of_the_deadline():
+    """Each byte arrives inside the no-bytes timeout; the socket's timeout
+    before each read is the lesser of that timeout and what is left, and
+    the socket's own timeout is given back afterwards."""
+    clock = VirtualClock()
+    connection = SocketConnection(Sock())
+    transport = serve(_socket_adapter(connection, FORTY, clock), clock=clock)
+    try:
+        reply = transport.send(data(), ctx(timeout=2.0, deadline=3.5))
+        whole = transport.send(data(), ctx(timeout=2.0, deadline=100.0))
+    finally:
+        transport.close()
+    assert "deadline" in reply.failure.reason and whole.outcome == "table"
+    assert connection.sock.timeouts == pytest.approx([2.0, 2.0, 1.5, 0.5, 30.0] + [2.0] * 5 + [30.0])
+    assert transport.unbounded_reads == 0
+
+
+@pytest.mark.parametrize("case", ["no-connection", "no-socket", "no-gettimeout", "settimeout-raises"])
+def test_a_read_that_cannot_be_bounded_goes_on_and_is_counted(case):
+    clock = VirtualClock()
+    sock = {"no-gettimeout": Sock(mute=True), "settimeout-raises": Sock(refuse=True)}.get(case)
+    connection = None if case == "no-connection" else SocketConnection(sock)
+    transport = serve(_socket_adapter(connection, FORTY, clock), clock=clock)
+    try:
+        reply = transport.send(data(), ctx(timeout=30.0, deadline=100.0))
+    finally:
+        transport.close()
+    assert reply.outcome == "table"
+    assert transport.unbounded_reads == 5  # four reads of ten bytes, and the read that found the end
+    if sock is not None:
+        assert sock.timeouts == []
+
+
+def test_a_socket_that_will_not_take_its_own_timeout_back_is_closed_not_reused():
+    clock = VirtualClock()
+    pool = Pool()
+    connection = SocketConnection(Sock(refuse_back=True))
+    transport = serve(_socket_adapter(connection, FORTY, clock, pool=pool), clock=clock)
+    try:
+        assert transport.send(data(), ctx(timeout=20.0, deadline=100.0)).outcome == "table"
+    finally:
+        transport.close()
+    assert connection.sock.timeouts == [20.0] * 5 and transport.unbounded_reads == 0
+    assert connection.closed and all(closed for _, closed in pool.returned), pool.returned
+
+
+def test_a_socket_that_times_out_because_the_deadline_was_near_is_reported_as_the_deadline():
+    clock = VirtualClock()
+
+    class Late(io.RawIOBase):
+        def readable(self):
+            return True
+
+        def read1(self, n=-1):
+            clock.advance(5.0)
+            raise TimeoutError("timed out")
+
+        read = read1
+
+    adapter = Serving(200, [], Late)
+    transport = serve(adapter, clock=clock)
+    try:
+        reply = transport.send(data(), ctx(timeout=30.0, deadline=4.0))
+    finally:
+        transport.close()
+    assert "deadline" in reply.failure.reason
+
+
+def chunked(*pieces):
+    return b"".join(f"{len(p):x}\r\n".encode() + p + b"\r\n" for p in pieces)
+
+
+@pytest.mark.parametrize("ending", ["whole", "no-last-blank-line"])
+def test_a_zero_chunk_then_the_end_of_the_connection_is_accepted(ending):
+    """A chunked body whose zero-length chunk is followed by the end of the
+    connection, without the last blank line, is accepted by the standard
+    library, and so by the transport: pinned, so that a change in either
+    shows here."""
+    tail = b"0\r\n\r\n" if ending == "whole" else b"0\r\n"
+    adapter = RealServing([("Transfer-Encoding", "chunked")], chunked(FORTY[:25], FORTY[25:]) + tail)
+    assert _send_through(adapter).outcome == "table"
+
+
+def test_a_chunked_body_without_its_zero_chunk_is_cut_short():
+    adapter = RealServing([("Transfer-Encoding", "chunked")], chunked(FORTY[:25], FORTY[25:]))
+    reply = _send_through(adapter)
+    assert reply.table is None and reply.failure.kind == "connection_error"
+
+
+# --------------------------------------------------------------------------
+# Interruption is noticed inside decompression, at every step
+# --------------------------------------------------------------------------
+
+
+class Counting:
+    """``zlib`` as the transport uses it, counting each step of
+    decompression and calling ``on_step(steps)`` after each."""
+
+    MAX_WBITS = zlib.MAX_WBITS
+    error = zlib.error
+
+    def __init__(self, on_step=lambda steps: None):
+        self.steps = 0
+        self.on_step = on_step
+
+    def decompressobj(self, *args):
+        return _CountingObject(zlib.decompressobj(*args), self)
+
+
+class _CountingObject:
+    def __init__(self, obj, counter):
+        self._obj, self._counter = obj, counter
+
+    def decompress(self, data, max_length=0):
+        out = self._obj.decompress(data, max_length)
+        self._counter.steps += 1
+        self._counter.on_step(self._counter.steps)
+        return out
+
+    def __getattr__(self, name):
+        return getattr(self._obj, name)
+
+
+def _empty_members(n):
+    return _gzipped(b"") * n
+
+
+#: A thousand empty gzip members, then the table.
+EMPTY_MEMBERS = _empty_members(1000) + _gzipped(TABLE)
+#: The same, encoded a second time.
+DOUBLE = _gzipped(EMPTY_MEMBERS)
+
+
+@pytest.mark.parametrize("body,encoding", [(EMPTY_MEMBERS, "gzip"), (DOUBLE, "gzip, gzip")], ids=["empty-members", "double"])
+@pytest.mark.parametrize("how", ["cancel", "close", "deadline"])
+def test_an_interruption_is_noticed_within_a_step_of_decompression(how, body, encoding, monkeypatch):
+    assert len(body) < CHUNK  # one read: only the decoder's own steps can notice
+    clock = VirtualClock()
+    holder = {}
+
+    class Token:
+        cancelled = False
+
+    token = Token()
+
+    def interrupt(steps):
+        if steps == 4:
+            if how == "cancel":
+                token.cancelled = True
+            elif how == "close":
+                holder["transport"].close()
+            else:
+                clock.advance(100.0)
+
+    counter = Counting(interrupt)
+    monkeypatch.setattr(http_module, "zlib", counter)
+    adapter = Serving(200, [("Content-Encoding", encoding)], lambda: Wire(body))
+    transport = holder["transport"] = serve(adapter, clock=clock)
+    try:
+        reply = transport.send(data(), ctx(timeout=10.0, deadline=50.0, cancel=token))
+    finally:
+        transport.close()
+    assert reply.table is None and {"cancel": "cancelled", "close": "closed", "deadline": "deadline"}[how] in reply.failure.reason
+    assert counter.steps <= 6, counter.steps
+
+
+def test_a_body_of_more_gzip_members_than_any_reply_holds_is_refused():
+    limit = http_module.MAX_GZIP_MEMBERS
+    over = _empty_members(limit) + _gzipped(TABLE)
+    reply = _send_through(Serving(200, [("Content-Encoding", "gzip")], lambda: Wire(over)))
+    assert reply.table is None and reply.outcome == "retryable" and "members" in reply.failure.reason
+    within = _empty_members(limit - 1) + _gzipped(TABLE)
+    assert _send_through(Serving(200, [("Content-Encoding", "gzip")], lambda: Wire(within))).outcome == "table"

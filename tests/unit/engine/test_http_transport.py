@@ -38,7 +38,7 @@ import urllib3.util.ssl_match_hostname
 
 import cendat.engine.http as http_module
 from cendat.contracts import EngineSettings, ProductRef, Reply, Request, TigerQuery, TransportPolicyError
-from cendat.contracts.transport import SendContext, request_url
+from cendat.contracts.transport import HostThrottle, SendContext, request_url
 from cendat.engine import Credential, HttpTransport
 from cendat.engine.clock import VirtualClock
 from cendat.engine.http import CHUNK, HEALTHY_TO_RAISE, REQUEST_LOGGER, USER_AGENT
@@ -1069,10 +1069,83 @@ def test_the_throttle_is_consistent_under_concurrent_replies():
         for t in threads:
             t.join(WAIT)
         assert not any(t.is_alive() for t in threads)
-        assert sorted(c[1] for c in changes) == [1, 2, 4, 8, 16, 32]
+        # The callbacks are advisory: each lowering is told once, in whatever
+        # order the threads reached them. What the host's limit is now is
+        # read from the transport.
+        assert len(changes) == 6 and {c[1] for c in changes} == {1, 2, 4, 8, 16, 32}
+        assert transport.throttle("api.census.gov") == HostThrottle(limit=1, pause_until=None)
         assert transport.throttle_limit("api.census.gov") == 1
     finally:
         transport.close()
+
+
+API = "api.census.gov"
+
+
+def _always(status, headers=(), body=b""):
+    response = HttpResponse(status, tuple(headers), body)
+    return lambda request: response
+
+
+def test_the_throttle_of_a_host_is_one_observation_of_its_limit_and_its_pause():
+    clock = VirtualClock()
+    adapter = FakeCensusAdapter(_always(429, [("Retry-After", "7")]))
+    transport = HttpTransport(clock=clock, max_in_flight=2, adapter=lambda origin: adapter)
+    changes = []
+    transport.on_throttle(lambda *c: changes.append(c))
+    try:
+        assert transport.throttle(API) == HostThrottle(limit=2, pause_until=None)
+        assert transport.send(data(), ctx()).retry_after == 7.0
+        assert transport.throttle(API) == HostThrottle(limit=1, pause_until=7.0)
+        clock.advance(3.0)
+        transport.send(data(), ctx())  # at the floor: the limit stays, the pause moves
+        assert transport.throttle(API) == HostThrottle(limit=1, pause_until=10.0)
+        assert changes == [(API, 1, "throttled")]
+        clock.advance(10.0)
+        assert transport.throttle(API) == HostThrottle(limit=1, pause_until=None)  # the pause has passed
+        assert transport.throttle("tigerweb.geo.census.gov") == HostThrottle(limit=2, pause_until=None)
+    finally:
+        transport.close()
+
+
+def test_a_shorter_wait_never_pulls_a_pause_forward():
+    clock = VirtualClock()
+    waits = ["60", "5"]
+    adapter = FakeCensusAdapter(lambda request: HttpResponse(503, (("Retry-After", waits.pop(0)),), b""))
+    transport = HttpTransport(clock=clock, max_in_flight=8, adapter=lambda origin: adapter)
+    try:
+        transport.send(data(), ctx())
+        transport.send(data(), ctx())
+        assert transport.throttle(API) == HostThrottle(limit=2, pause_until=60.0)
+    finally:
+        transport.close()
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("also", ["credential_echo", "key_refused"])
+def test_a_throttled_reply_keeps_its_wait_whatever_else_it_is_classified_as(status, also):
+    clock = VirtualClock()
+    extra = [("X-Note", f"key={TEST_KEY}")] if also == "credential_echo" else [("X-DataWebAPI-KeyError", "1")]
+    adapter = FakeCensusAdapter(_always(status, [("Retry-After", "9")] + extra))
+    transport = HttpTransport(clock=clock, max_in_flight=8, adapter=lambda origin: adapter)
+    try:
+        reply = transport.send(data(), ctx())
+        assert reply.status == status and (reply.failure.kind if also == "credential_echo" else reply.outcome) == also
+        assert transport.throttle(API) == HostThrottle(limit=4, pause_until=9.0)
+    finally:
+        transport.close()
+
+
+@pytest.mark.parametrize("headers,outcome", [((("X-Note", f"key={TEST_KEY}"),), "final"),
+                                             ((("X-DataWebAPI-KeyError", "1"),), "key_refused"),
+                                             ((), "empty")], ids=["echo", "refusal", "plain"])
+def test_an_empty_204_goes_through_the_common_decoder(headers, outcome):
+    transport, _ = http_transport(_always(204, headers), max_in_flight=8)
+    try:
+        reply = transport.send(data(), ctx())
+    finally:
+        transport.close()
+    assert reply.outcome == outcome and reply.status == 204
 
 
 # --------------------------------------------------------------------------
@@ -1332,7 +1405,7 @@ def test_the_log_filter_redacts_the_printed_text_and_drops_a_record_it_cannot_re
     assert record.getMessage() == record.msg
     record = logging.LogRecord(REQUEST_LOGGER, logging.DEBUG, __file__, 1, "%(a)s", ({"a": TEST_KEY},), None)
     assert log_filter.filter(record) and TEST_KEY not in record.getMessage()
-    monkeypatch.setattr(redactor, "redact", lambda text: 1 / 0)
+    monkeypatch.setattr(redactor, "snapshot", lambda: (lambda text: 1 / 0))
     record = logging.LogRecord(REQUEST_LOGGER, logging.DEBUG, __file__, 1, f"url {TEST_KEY}", (), None)
     assert log_filter.filter(record) is False
     release()

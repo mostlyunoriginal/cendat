@@ -48,6 +48,22 @@ What it is told and what it answers from:
   :class:`~cendat.engine.work.SendDefect`, which stands for a defect in the
   engine's own send path.
 
+A send whose cancellation is already set when it enters is never sent: its
+script is not consulted, it is not counted on the wire, and the reply is
+:func:`~cendat.contracts.transport.cancelled_reply`'s, as from every
+transport (the note said for it is used up). The transport never
+throttles: :meth:`ScenarioTransport.throttle` says "no limit, no pause".
+
+**The ceiling on reply bytes** (``SendContext.max_reply_bytes``) is
+enforced as the fake services' transport enforces it: a reply whose body,
+as a service would send it (the compact JSON of its table or document),
+is longer than the ceiling is the failed reply ``reply_too_large``, with
+the ceiling's bytes counted, before it is searched for a key: every data,
+lookup and boundary reply. Scripted failures and empty answers have no body
+to measure, and neither has a product's metadata here, which is a
+stand-in (an empty document) for the services' much longer one and is not
+measured.
+
 Every reply is searched for every credential the context holds, as a
 transport must. Reply bytes are counted as the reference engine always
 counted them (a table's compact JSON,
@@ -62,11 +78,11 @@ import threading
 from typing import Any, Optional
 
 from cendat.contracts import FailureInfo, Reply, ReplyTable
-from cendat.contracts.transport import MAX_RETRY_WAIT
+from cendat.contracts.transport import MAX_RETRY_WAIT, UNTHROTTLED, HostThrottle, cancelled_reply
 from cendat.engine.checks import lookup_columns
 from cendat.engine.credential import reply_echoes
 from cendat.engine.inflight import Wire, hold
-from cendat.engine.replies import body_kind, reply_bytes
+from cendat.engine.replies import body_kind, decode_reply, reply_bytes
 from cendat.engine.work import SendDefect
 
 from .scenario import (
@@ -136,6 +152,29 @@ def _table(header: Any, rows: Any) -> Optional[ReplyTable]:
     return parsed if kind == "table" and isinstance(parsed, ReplyTable) else None
 
 
+def _served_bytes(value: Any) -> int:
+    """The bytes of ``value`` as a service sends it: its compact JSON,
+    UTF-8 (a text the JSON cannot hold as UTF-8 is counted escaped)."""
+    try:
+        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        return 0
+    try:
+        return len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        return len(json.dumps(value, separators=(",", ":")).encode("ascii"))
+
+
+def _over_ceiling(size: int, context: Any) -> Optional[Reply]:
+    """The failed reply ``reply_too_large``, as the fake services'
+    transport makes it (reading stops at the ceiling), when ``size`` passes
+    the context's ceiling; else None."""
+    ceiling = getattr(context, "max_reply_bytes", None)
+    if ceiling is None or size <= ceiling:
+        return None
+    return decode_reply(status=None, headers=(), body=bytes(min(size, ceiling)), error="too_large")
+
+
 class _Note:
     __slots__ = ("case", "kind", "target", "path", "codes", "chunk")
 
@@ -162,6 +201,10 @@ class ScenarioTransport:
     def on_throttle(self, callback: Any) -> Any:
         return lambda: None
 
+    def throttle(self, host: str) -> HostThrottle:
+        """No limit and no pause: this transport never throttles."""
+        return UNTHROTTLED
+
     def close(self) -> None:
         pass
 
@@ -170,6 +213,8 @@ class ScenarioTransport:
         self._local.note = None
         if note is None:
             raise RuntimeError("a scenario transport is told what each send is for before it is sent")
+        if context.cancelled:
+            return cancelled_reply()  # cancelled before it entered: never sent
         wire = self.wire
         wire.enter()
         try:
@@ -200,6 +245,9 @@ class ScenarioTransport:
         if note.kind == "metadata":
             if isinstance(outcome, Empty):
                 return Reply(outcome="empty", status=204)
+            # Not held to the ceiling: this document is a stand-in for a
+            # product's metadata, not something a service sent, so its size
+            # says nothing of what a service would send.
             return Reply(outcome="document", status=200, document={"fips": []})
         if note.kind == "geometry":
             return self._geometry(note, request, outcome, context)
@@ -208,12 +256,16 @@ class ScenarioTransport:
         return self._data(note, request, outcome, context)
 
     def _rows_reply(self, header: Any, rows: Any, context: Any, nbytes: Optional[int] = None) -> Reply:
+        served = _served_bytes([list(header)] + [list(r) for r in rows])  # the table's compact JSON: reply_bytes() of it
+        too_large = _over_ceiling(served, context)
+        if too_large is not None:
+            return too_large
         table = _table(header, rows)
         if table is None:
             return _MALFORMED
         if _echoed(context, [list(table.header)] + [list(r) for r in table.rows]):
             return _ECHO
-        size = reply_bytes(table.header, table.rows) if nbytes is None else nbytes
+        size = served if nbytes is None else nbytes
         return Reply(outcome="table", status=200, table=table, bytes=size)
 
     def _lookup(self, note: _Note, request: Any, outcome: Any, context: Any) -> Reply:
@@ -296,8 +348,6 @@ class ScenarioTransport:
                     pairs.append((g, f.geojson))
                     if g in case.conflicting:  # the same identifier with another shape
                         pairs.append((g, OTHER_SHAPE))
-        if _echoed(context, [[g, x] for g, x in pairs]):
-            return _ECHO
         prefix = capability.id_prefix if capability is not None else ""
         id_field = capability.id_field if capability is not None else "GEOID"
         features = []
@@ -308,6 +358,11 @@ class ScenarioTransport:
             except ValueError:
                 geometry = text
             features.append({"type": "Feature", "properties": {id_field: own}, "geometry": geometry})
+        too_large = _over_ceiling(_served_bytes({"type": "FeatureCollection", "features": features}), context)
+        if too_large is not None:
+            return too_large
+        if _echoed(context, [[g, x] for g, x in pairs]):
+            return _ECHO
         size = sum(len(x.encode("utf-8")) + len(g.encode("utf-8")) for g, x in pairs if isinstance(g, str) and isinstance(x, str))
         return Reply(outcome="document", status=200, document={"type": "FeatureCollection", "features": features}, bytes=size)
 

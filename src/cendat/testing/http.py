@@ -74,6 +74,7 @@ from typing import Any, Callable, Optional
 import requests
 import urllib3
 
+from cendat.contracts.transport import cancelled_reply
 from cendat.engine.http import HttpTransport
 
 from .fake_api import FakeCensusAPI, HttpRequest, HttpResponse
@@ -372,10 +373,15 @@ class HttpFakeTransport(FakeTransport):
     def on_throttle(self, callback: Any) -> Any:
         return self.http.on_throttle(callback)
 
+    def throttle(self, host: str) -> Any:
+        return self.http.throttle(host)
+
     def close(self) -> None:
         self.http.close()
 
     def send(self, request: Any, context: Any) -> Any:
+        if context.cancelled:
+            return cancelled_reply()  # cancelled before it entered: never sent, never counted on the wire
         local = self._local
         local.context, local.index = context, None
         wire = self.wire

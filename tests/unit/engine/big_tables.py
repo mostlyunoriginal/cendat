@@ -21,6 +21,7 @@ import tracemalloc
 from typing import Any, Callable, Optional
 
 from cendat.contracts import Clause, Options, Query, Reply, Target, Variables
+from cendat.contracts.transport import UNTHROTTLED
 from cendat.engine import Credential
 from cendat.engine.replies import decode_reply
 from cendat.testing import ACS5_2023, COUNTY, TRACT, Case, ReferenceEngine, Scenario, TEST_KEY, TableUniverse, set_columns
@@ -52,6 +53,9 @@ class BodyTransport:
 
     def on_throttle(self, callback: Any) -> Any:
         return lambda: None
+
+    def throttle(self, host: str) -> Any:
+        return UNTHROTTLED
 
     def close(self) -> None:
         pass

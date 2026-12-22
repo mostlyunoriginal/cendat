@@ -333,6 +333,21 @@ class Redactor:
         secrets = self._secrets()
         return _redact_text(text, secrets) if secrets else text
 
+    def snapshot(self) -> Optional[Callable[[Any], Any]]:
+        """The redaction against the credentials held now, fixed: a function
+        that redacts a text as :meth:`redact` does, against exactly those
+        credentials, whatever is held or released after it was taken (None
+        when none is held). One snapshot serves one whole log record, so a
+        hold that ends while the record is formatted changes nothing."""
+        secrets = tuple(self._secrets())
+        if not secrets:
+            return None
+
+        def redact(text: Any) -> Any:
+            return _redact_text(text, secrets) if isinstance(text, str) else text
+
+        return redact
+
     def occurs_in(self, data: Any) -> bool:
         """Whether any credential held is in ``data``, by the recognition
         :meth:`Credential.occurs_in` makes."""

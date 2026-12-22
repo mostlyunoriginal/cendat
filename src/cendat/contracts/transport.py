@@ -5,8 +5,10 @@ exact URL a request stands for.
 with a :class:`SendContext` and returns one :class:`~.plan.Reply`. It never
 raises for a network or HTTP problem and never returns an object of the
 HTTP library: every problem is a failed reply. It owns throttling, because
-every run shares it, and reports each change of its limit per host to the
-callbacks registered with :meth:`Transport.on_throttle`.
+every run shares it: :meth:`Transport.throttle` is the one authority on a
+host's present limit and pause (:class:`HostThrottle`), and the callbacks
+registered with :meth:`Transport.on_throttle` are told of changes of the
+limit, as advice.
 
 **The URL.** :func:`request_url` is the exact URL, without the key, that a
 request stands for; :func:`encoded_length` its length in bytes once a key of
@@ -106,7 +108,7 @@ from typing import Any, Callable, Optional, Protocol
 from urllib.parse import quote
 
 from .ids import ALL
-from .plan import FailureInfo, Request
+from .plan import FailureInfo, Reply, Request
 from .settings import DEFAULT_REPLY_BYTES
 
 API_ORIGIN = "https://api.census.gov"
@@ -305,20 +307,44 @@ class SendContext:
       for observation.
     * ``timeout``: seconds without receiving a byte before the send is
       abandoned (``connection_error``).
-    * ``deadline``: the hard limit on one send, first byte to last, in
-      seconds; not shorter than ``timeout``.
+    * ``deadline``: the hard limit on one send, from the moment the
+      transport is given it to the last byte, in seconds. An engine gives
+      what is left of its attempt's deadline, not the attempt's original
+      duration, so it may be shorter than ``timeout``. Every socket-level wait (to
+      connect, for the headers, for each read of the body) is bounded by
+      the lesser of ``timeout`` and what is left of ``deadline`` when the
+      wait begins.
     * ``max_reply_bytes``: the ceiling on the reply body, after
       decompression, enforced while reading (``reply_too_large``); by
       default the run's default budget for one reply
       (:attr:`~.settings.Budgets.reply_bytes`).
-    * ``cancel``: a token with a ``cancelled`` flag. It is checked before the
-      send and while the transport waits for a slot or a throttle pause. A
-      transport may also stop reading a reply when the token is set, and
-      then returns the failed reply :func:`classify` gives for a send without
-      a complete reply; it need not: a send already on the wire may run to
-      its end. Either way the send keeps its slot until it returns or
-      reaches its deadline, and the engine gives a reply that comes after
-      the cancel no authority over the run.
+    * ``cancel``: a token with a ``cancelled`` flag. **A send whose token
+      is set when it enters is never sent**: every transport returns
+      :func:`cancelled_reply` for it, records nothing as sent and serves
+      nothing. A transport may also stop a send already on the wire when
+      the token is set, and then returns the failed reply :func:`classify`
+      gives for a send without a complete reply; it need not: a send
+      already on the wire may run to its end.
+
+    **What a transport can and cannot interrupt.** Between the steps of a
+    send, a cancel, the deadline and the transport's ``close`` are noticed
+    at once (the HTTP transport looks before it hands the request to the
+    network, after each read of the body and before each step of
+    decompression). *Inside* one blocking step it cannot be noticed: making
+    the connection (at most the lesser of the connect timeout, ``timeout``
+    and what is left of ``deadline``), waiting for the headers and one read
+    of the socket (each at most the lesser of ``timeout`` and what is left
+    of ``deadline``). One exception has no bound of the transport's: when
+    a body is sent in chunks, the standard library reads a chunk's framing
+    (its size line, up to 64 KiB, and the trailers after the last chunk)
+    inside one read of the body, and each socket read there waits up to
+    that same timeout, so a server that sends the framing a byte at a time,
+    each byte in time, holds that one read for as long as it keeps sending.
+    So a transport does not return control at once: the **engine** does.
+    It stops waiting for a send when its run is cancelled or its deadline
+    passes, and gives a reply that comes afterwards no authority over the
+    run; the send keeps its place among the sends in flight until it
+    physically returns, however long after its deadline that is.
     """
 
     credential: Any = None
@@ -336,7 +362,7 @@ class SendContext:
                  "SendContext.held is a tuple of credential objects (never keys as text), or a function returning one")
         _require(self.trace is None or isinstance(self.trace, SendTrace), "SendContext.trace is a SendTrace or None")
         _require(_positive(self.timeout), "SendContext.timeout is a positive number of seconds")
-        _require(_positive(self.deadline) and self.deadline >= self.timeout, "SendContext.deadline is a number of seconds, not below timeout")
+        _require(_positive(self.deadline), "SendContext.deadline is a positive number of seconds")
         _require(
             isinstance(self.max_reply_bytes, int) and not isinstance(self.max_reply_bytes, bool) and self.max_reply_bytes >= 1,
             "SendContext.max_reply_bytes is a positive whole number",
@@ -374,6 +400,32 @@ class SendContext:
 ThrottleCallback = Callable[[str, int, str], None]
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class HostThrottle:
+    """One consistent observation of a host's throttle, from
+    :meth:`Transport.throttle`: ``limit``, the most sends to the host at
+    once (None: no limit), and ``pause_until``, the instant on the
+    transport's monotonic clock before which nothing should be sent to it
+    (None: no pause pending). :data:`UNTHROTTLED` is "no limit, no pause"."""
+
+    limit: Optional[int] = None
+    pause_until: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        _require(self.limit is None or (isinstance(self.limit, int) and not isinstance(self.limit, bool) and self.limit >= 1),
+                 "HostThrottle.limit is a whole number of 1 or more, or None")
+        _require(self.pause_until is None or (isinstance(self.pause_until, (int, float)) and not isinstance(self.pause_until, bool)
+                                              and math.isfinite(self.pause_until)),
+                 "HostThrottle.pause_until is an instant on the transport's monotonic clock, or None")
+
+
+#: What a transport that never throttles reports for every host.
+UNTHROTTLED = HostThrottle()
+
+#: The reason of a send that was cancelled before it was sent.
+CANCELLED_REASON = "No reply: the send's run was cancelled."
+
+
 class Transport(Protocol):
     """Sends requests. Shared by every run of an engine and safe to use from
     any thread.
@@ -384,14 +436,28 @@ class Transport(Protocol):
       endpoints raises :class:`~.errors.TransportPolicyError`, a programming
       error. It never follows a redirect, never stores or sends a cookie,
       and attaches the key to data requests only.
-    * :meth:`on_throttle` registers a callback told of every change of the
+      A send whose cancellation is set when it enters is not sent
+      (:func:`cancelled_reply`).
+    * :meth:`throttle` is the authority on a host's throttle: one
+      consistent :class:`HostThrottle`, the limit on sends at once and the
+      instant before which nothing should be sent. It changes on every
+      throttled reply (HTTP 429 or 503), at the lowest limit too: a wait
+      the reply asks for (``Retry-After``) moves the pause whatever else
+      the reply is classified as. A transport that never throttles returns
+      :data:`UNTHROTTLED`.
+    * :meth:`on_throttle` registers a callback told of changes of the
       limit on requests in flight to one host (halved on a 429 or a 503,
       never below one; raised by one after twenty healthy replies); it
-      returns a function that unregisters it. The callback must not block.
+      returns a function that unregisters it. The callbacks are
+      **advisory**: called on the threads of the sends whose replies made
+      the changes, they may arrive out of order, and they are not told of
+      a pause; :meth:`throttle` is the truth. The callback must not block.
     * :meth:`close` closes the connections; a send in progress returns.
     """
 
     def send(self, request: Request, context: SendContext) -> Any: ...
+
+    def throttle(self, host: str) -> HostThrottle: ...
 
     def on_throttle(self, callback: ThrottleCallback) -> Callable[[], None]: ...
 
@@ -485,6 +551,15 @@ def _wait(value: Optional[float]) -> Optional[float]:
     return None if value is None else min(MAX_RETRY_WAIT, float(value))
 
 
+def cancelled_reply(*, seconds: float = 0.0) -> Reply:
+    """The reply of a send that was cancelled before it went out (or before
+    any reply arrived): a retryable ``connection_error`` with
+    :data:`CANCELLED_REASON`, by :func:`classify`. Every transport returns
+    it for a send whose cancellation is set when it enters."""
+    verdict = classify(SendFacts(error="connection"))
+    return Reply(outcome=verdict.outcome, failure=verdict.failure(CANCELLED_REASON), seconds=seconds, retry_after=verdict.retry_after)
+
+
 def classify(facts: SendFacts) -> Classification:
     """The outcome of one send, by the table in the module docstring."""
     if not isinstance(facts, SendFacts):
@@ -523,8 +598,10 @@ def classify(facts: SendFacts) -> Classification:
 
 __all__ = [
     "API_ORIGIN",
+    "CANCELLED_REASON",
     "Classification",
     "HOSTS",
+    "HostThrottle",
     "MAX_KEY_LENGTH",
     "MIN_KEY_LENGTH",
     "OVER_LONG_URL",
@@ -534,6 +611,8 @@ __all__ = [
     "TIGER_ORIGIN",
     "TRACE_KINDS",
     "Transport",
+    "UNTHROTTLED",
+    "cancelled_reply",
     "classify",
     "encoded_length",
     "is_key_length",

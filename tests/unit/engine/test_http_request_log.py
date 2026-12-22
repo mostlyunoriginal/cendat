@@ -297,3 +297,134 @@ def test_every_key_held_is_redacted(capture):
         first.close()
     no_key_in(capture.lines, KEY, OTHER)
 
+
+
+# --------------------------------------------------------------------------
+# Every field of a record, one snapshot of the keys per record
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fields():
+    """A handler on ``urllib3`` that prints the fields a formatter may ask
+    for: an ``extra=`` field and the thread's name, beside the message."""
+    handler = Capture()
+    handler.setFormatter(logging.Formatter("%(threadName)s %(message)s %(url)s"))
+    top = logging.getLogger("urllib3")
+    saved = top.level
+    top.setLevel(logging.DEBUG)
+    top.addHandler(handler)
+    yield handler
+    top.removeHandler(handler)
+    top.setLevel(saved)
+
+
+def test_a_key_in_an_extra_field_is_redacted(fields):
+    keyed_send(lambda request: logging.getLogger("urllib3").debug("sending", extra={"url": URL}))
+    no_key_in(fields.lines)
+    assert "[redacted]" in fields.lines[0]
+
+
+def test_a_key_in_the_threads_name_is_redacted(fields):
+    def write(request):
+        logger = logging.getLogger("urllib3")
+        record = logger.makeRecord(logger.name, logging.DEBUG, __file__, 1, "sending", (), None, extra={"url": "-"})
+        record.threadName = f"worker {URL}"
+        logger.handle(record)
+
+    keyed_send(write)
+    no_key_in(fields.lines)
+
+
+def test_a_key_in_a_nested_extra_field_or_in_bytes_is_redacted():
+    handler = Capture()
+    handler.setFormatter(logging.Formatter("%(message)s %(parts)s %(raw)s"))
+    top = logging.getLogger("urllib3")
+    saved = top.level
+    top.setLevel(logging.DEBUG)
+    top.addHandler(handler)
+    try:
+        keyed_send(lambda request: top.debug("x", extra={"parts": {"urls": [("a", URL)]}, "raw": URL.encode()}))
+    finally:
+        top.removeHandler(handler)
+        top.setLevel(saved)
+    no_key_in(handler.lines)
+
+
+def test_a_key_split_between_two_fields_is_the_documented_exception(fields):
+    """Each field alone holds no key, so neither is changed: a formatter
+    that writes them side by side prints the key. The module's documentation
+    names this case."""
+    half = len(TEST_KEY) // 2
+    keyed_send(lambda request: logging.getLogger("urllib3").debug("key=" + TEST_KEY[:half], extra={"url": TEST_KEY[half:]}))
+    line = fields.lines[0].replace(" ", "")
+    assert TEST_KEY in line
+    assert "pieces in different fields" in " ".join(http_module.__doc__.split())
+
+
+class Releasing:
+    """An argument whose text, while it is being formatted, ends the last
+    hold of the key."""
+
+    def __init__(self, release):
+        self.release = release
+
+    def __str__(self):
+        self.release()
+        return URL
+
+
+def test_a_hold_that_ends_while_a_record_is_formatted_changes_nothing(capture):
+    release = http_module._LOG_GUARD.hold(KEY)
+    logger = logging.getLogger("urllib3.connectionpool")
+    logger.debug("request %s", Releasing(release))
+    assert http_module._LOG_GUARD.redactor.count == 0
+    no_key_in(capture.lines)
+
+
+def test_a_message_that_is_not_text_is_redacted(capture):
+    class Message:
+        def __str__(self):
+            return f"request {URL}"
+
+    keyed_send(lambda request: logging.getLogger("urllib3.connectionpool").debug(Message()))
+    no_key_in(capture.lines)
+    assert "[redacted]" in capture.lines[0]
+
+
+def test_a_logger_made_while_the_loggers_are_looked_through_is_covered_on_the_next_send(capture, monkeypatch):
+    name = "urllib3.made.during.the.scan"
+    logging.Logger.manager.loggerDict.pop(name, None)
+    real = logging.getLogger
+    made = []
+
+    def making(*args):
+        if not made:
+            made.append(real(name))  # another thread makes a logger meanwhile
+        return real(*args)
+
+    monkeypatch.setattr(http_module._LOG_GUARD, "_looked", -1)
+    monkeypatch.setattr(logging, "getLogger", making)
+    keyed_send(lambda request: None)
+    monkeypatch.setattr(logging, "getLogger", real)
+    late = made[0]
+    late.setLevel(logging.DEBUG)
+    try:
+        keyed_send(lambda request: late.debug("request %s", URL))
+    finally:
+        late.setLevel(logging.NOTSET)
+    no_key_in(capture.lines)
+
+
+def test_a_key_given_only_through_held_is_redacted_too(capture):
+    held_text = "0123456789abcdef0123456789abcdef"
+    held = Credential(held_text)
+    transport, _ = http_transport(Held(lambda request: logging.getLogger("urllib3.connectionpool").debug("echo %s", held_text)))
+    try:
+        reply = transport.send(data(), SendContext(credential=KEY, held=(held,)))
+        metadata = transport.send(Request(endpoint="geography", product=ACS), SendContext(held=lambda: (held,)))
+    finally:
+        transport.close()
+    assert reply.outcome == "table" and metadata.outcome == "document"
+    no_key_in(capture.lines, held)
+    assert len(capture.lines) == 2

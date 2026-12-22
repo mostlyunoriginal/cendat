@@ -27,6 +27,13 @@ A transport that carries the request itself (over HTTP, through
 :meth:`FakeTransport.serve` (steps 2 and 3, the holds included) and
 :meth:`FakeTransport.record_reply`.
 
+A send whose cancellation is already set when it enters is never sent:
+nothing is recorded in the trace, nothing is asked of the services, it is
+not counted on the wire, and the reply is
+:func:`~cendat.contracts.transport.cancelled_reply`'s, as from every
+transport. The transport never throttles: :meth:`FakeTransport.throttle`
+says "no limit, no pause" for every host.
+
 Sends are counted on a :class:`~cendat.engine.inflight.Wire` while inside
 ``send``. A send held by ``stall`` or ``hold_reply`` waits at the fault's
 gate until the fault is lifted, or until the send's own deadline
@@ -45,7 +52,7 @@ import threading
 from typing import Any, Optional
 
 from cendat.contracts import ALL, Reply
-from cendat.contracts.transport import request_url
+from cendat.contracts.transport import UNTHROTTLED, HostThrottle, cancelled_reply, request_url
 from cendat.engine.replies import decode_reply
 from cendat.engine.inflight import Wire, hold
 
@@ -194,10 +201,16 @@ class FakeTransport:
     def on_throttle(self, callback: Any) -> Any:
         return lambda: None
 
+    def throttle(self, host: str) -> HostThrottle:
+        """No limit and no pause: this transport never throttles."""
+        return UNTHROTTLED
+
     def close(self) -> None:
         pass
 
     def send(self, request: Any, context: Any) -> Reply:
+        if context.cancelled:
+            return cancelled_reply()  # cancelled before it entered: never sent
         url = request_url(request)
         credential = getattr(context, "credential", None)
         key = credential.reveal() if request.keyed and credential is not None else None

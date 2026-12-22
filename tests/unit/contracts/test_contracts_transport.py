@@ -24,10 +24,13 @@ from cendat.contracts.plan import FAILED_OUTCOMES, REPLY_OUTCOMES
 from cendat.contracts.transport import (
     MAX_RETRY_WAIT,
     OVER_LONG_URL,
+    UNTHROTTLED,
     Classification,
+    HostThrottle,
     SendContext,
     SendFacts,
     Transport,
+    cancelled_reply,
     classify,
     encoded_length,
     request_params,
@@ -247,10 +250,12 @@ def test_the_context_of_one_send():
     assert (ctx.timeout, ctx.deadline, ctx.max_reply_bytes, ctx.cancelled) == (12.0, 60.0, settings.budgets.reply_bytes, False)
     token.cancelled = True
     assert ctx.cancelled and not SendContext().cancelled
-    for kwargs in ({"credential": "0123456789abcdef"}, {"timeout": 0}, {"timeout": 10, "deadline": 5}, {"max_reply_bytes": 0},
-                   {"cancel": object()}, {"timeout": float("nan")}):
+    for kwargs in ({"credential": "0123456789abcdef"}, {"timeout": 0}, {"deadline": 0}, {"deadline": float("inf")},
+                   {"max_reply_bytes": 0}, {"cancel": object()}, {"timeout": float("nan")}):
         with pytest.raises(ValueError):
             SendContext(**kwargs)
+    # What is left of an attempt's deadline may be shorter than the no-bytes timeout.
+    assert SendContext(timeout=10, deadline=5).deadline == 5
 
 
 def test_a_transport_conforms_by_signature():
@@ -260,6 +265,9 @@ def test_a_transport_conforms_by_signature():
 
         def on_throttle(self, callback):
             return lambda: None
+
+        def throttle(self, host):
+            return UNTHROTTLED
 
         def close(self):
             pass
@@ -274,6 +282,23 @@ def test_a_transport_conforms_by_signature():
     assert signature_problems(Good(), Transport) == []
     problems = signature_problems(Bad, Transport)
     assert any(p.startswith("send()") for p in problems) and "on_throttle(): missing" in problems
+    assert "throttle(): missing" in problems
+
+
+def test_the_throttle_of_a_host_is_a_small_frozen_record():
+    assert UNTHROTTLED == HostThrottle() == HostThrottle(limit=None, pause_until=None)
+    assert HostThrottle(limit=3, pause_until=12.5).limit == 3
+    with pytest.raises(Exception):
+        UNTHROTTLED.limit = 2
+    for kwargs in ({"limit": 0}, {"limit": True}, {"limit": 1.5}, {"pause_until": float("nan")}, {"pause_until": "soon"}):
+        with pytest.raises(ValueError):
+            HostThrottle(**kwargs)
+
+
+def test_a_send_cancelled_before_it_is_sent_has_one_reply():
+    reply = cancelled_reply()
+    assert (reply.outcome, reply.failure.kind, reply.failure.retryable, reply.status) == ("retryable", "connection_error", True, None)
+    assert "cancelled" in reply.failure.reason and cancelled_reply(seconds=2.5).seconds == 2.5
 
 
 # What a request refuses -----------------------------------------------------------

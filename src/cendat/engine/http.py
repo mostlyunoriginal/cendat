@@ -28,7 +28,9 @@
   prepares the next request, is never entered. A 3xx comes back as a reply
   like any other and is classified (``redirect``, or the invalid-key
   answer).
-* **No cookie is stored or sent** (see "Cookies" below).
+* **No cookie is sent, and none persists** (see "Cookies" below: one
+  that a reply sets is taken into the response by ``requests``' adapter
+  and removed before the reply is read).
 * **Certificate checks and proxies are those of ``requests``.** Each send
   takes the environment's settings exactly as ``requests`` merges them
   (``Session.merge_environment_settings``: the proxies, the ``no_proxy``
@@ -41,36 +43,70 @@
   reason says so and names the usual cause (a network that inspects
   encrypted traffic); other trouble setting up the secure connection is a
   retryable ``connection_error`` (see :func:`_verification_failed`).
-* **Limits.** A connect timeout (the smaller of ``connect_timeout`` and the
-  send's ``timeout``) and a no-bytes timeout (the send's ``timeout``); the
-  send's ``deadline``, first byte to last, on the transport's clock. The
-  body is read as it arrives: each read takes what has arrived, at most
+* **Time.** The send's ``deadline`` is what is left of its attempt's
+  deadline when the send is given (the engine passes the remainder), and
+  runs on the transport's clock from the moment ``send`` is entered. Every
+  socket-level wait is bounded by the lesser of the no-bytes timeout (the
+  send's ``timeout``) and what is left of the deadline when the wait
+  begins: connecting (also at most ``connect_timeout``), waiting for the
+  headers, and each read of the body (the timeout of the connection's
+  socket is set before each read, and given back afterwards; where no such
+  socket can be found, or it refuses the timeout, the read goes on bounded
+  only by the timeout set when the request was sent, and
+  :attr:`HttpTransport.unbounded_reads` counts it). The body is
+  read as it arrives: each read takes what has arrived, at most
   :data:`CHUNK` bytes, and does not wait for more (see "The two lines of
-  ``urllib3``" below), so the deadline, the cancel token and
-  :meth:`HttpTransport.close` are noticed within one no-bytes timeout of
-  happening, however slowly a server sends. They are read before the send,
-  once more immediately before the request is handed to the adapter, and
-  after each read and each step of decompression. The body is decompressed
-  here (``gzip`` and ``deflate``, the encodings the request accepts, at
-  most :data:`MAX_ENCODINGS` layers; a reply whose body is encoded any
-  other way, or in more layers, is a failed reply, whatever its bytes), in
-  steps of at most :data:`CHUNK` bytes, and what each layer makes is
-  bounded by the ceiling (``SendContext.max_reply_bytes``) as the final
-  body is: past it the read stops (``reply_too_large``). When the reply has a ``Content-Length``, the
-  bytes read must come to it, or the reply was cut short.
+  ``urllib3``" below). The deadline, the cancel token and
+  :meth:`HttpTransport.close` are looked at before the send, once more
+  immediately before the request is handed to the adapter, after each read
+  and before every step of decompression (a step that makes no output
+  included); a socket that times out once the deadline has passed is
+  reported as the deadline. **What cannot be interrupted** is one blocking
+  step: a connect, the wait for the headers, one read of the socket (each
+  bounded as above), and, for a body sent in chunks, the standard library
+  reading a chunk's framing (its size line, up to 64 KiB, and the trailers)
+  inside one read, each byte of which may take up to that bound, so a
+  server that sends the framing slowly holds that one read for as long as
+  it keeps sending. The transport does not return control at once; the
+  engine does, and keeps the send's place among the sends in flight until
+  it returns.
+* **Encodings.** The body is decompressed here: ``gzip`` (``x-gzip`` is
+  read as its alias) and ``deflate``, the encodings the request accepts, at
+  most :data:`MAX_ENCODINGS` layers (``identity`` is no layer). A reply
+  with a body encoded any other way, or in more layers, is a failed reply,
+  whatever its bytes; a reply without a body has nothing to decode and is
+  not refused for its ``Content-Encoding``. Decompression goes in steps of
+  at most :data:`CHUNK` bytes, and what each layer makes is bounded by the
+  ceiling (``SendContext.max_reply_bytes``) as the final body is: past it
+  the read stops (``reply_too_large``).
+* **The declared length is honoured or the reply refused.** When the reply
+  has a body that a ``Content-Length`` measures (not a 1xx, 204 or 304, nor
+  a body sent in chunks), the bytes read off the wire, counted before
+  decompression and by the transport itself on both lines of ``urllib3``,
+  must come to it, or the reply was cut short. The declaration is read as
+  text: space around a value is dropped, leading zeros too, and the digits
+  are compared as they are, however many there are; a value repeated (in
+  one header, ``42, 42``, or in two headers that agree) is that value.
+  Values that disagree, or text that is not a length, make the reply a
+  failed one (retryable, ``connection_error``) whose reason says the
+  declared length could not be checked; its body is not read. (A body sent
+  in chunks ends at its zero-length chunk: the standard library accepts a
+  zero chunk followed by the end of the connection without the last blank
+  line, and so does the transport.)
 * **What is held.** The bytes read are held once, in one buffer that grows,
   and handed to :func:`~cendat.engine.replies.decode_reply` as they are; a
   failed read holds none of them past its return. The ceiling bounds the
-  bytes read (at most the ceiling plus one step). Turning a table into rows
-  costs a multiple of them (measured at 7 to 8 times at the peak for
-  ordinary tables, more for tables of tiny cells): that is the engine's
-  budget to enforce, not this ceiling's.
+  bytes read (at most the ceiling plus one step). A table is then decoded
+  a row at a time, backed by that buffer: measured at 1.08 to 3.2 times the
+  body at the peak (the higher figures for small bodies). Holding a whole
+  reply is the engine's budget to enforce, not this ceiling's.
 * **A gzip body may hold several members.** Each is read to its end and
   must pass its check. Bytes after a complete member that begin another
   (the gzip magic, ``1f 8b``; a lone ``1f`` at the end counts) are that
   member, which must end and pass its check too, or the whole reply cannot
   be read; bytes that do not begin a member are ignored, as ``urllib3``
-  ignores them.
+  ignores them. A layer of more than :data:`MAX_GZIP_MEMBERS` members is a
+  failed reply.
 * **A throttled reply keeps what its headers said.** Once the status line
   and headers of an HTTP 429 or 503 have arrived, the reply is that status
   with its ``Retry-After``: its body is not read, so a body that then
@@ -87,11 +123,12 @@
 **Cookies.** Each session's cookie jar refuses every cookie, the session's
 cookie handling is never entered, and a prepared request that carries a
 ``Cookie`` header is refused, so no cookie is ever sent. ``requests``' own
-adapter (``HTTPAdapter.build_response``) copies a reply's cookies into the
+adapter (``HTTPAdapter.build_response``) extracts a reply's cookies into the
 response object's jar (the service's refusal of a key sets one holding the
 whole request URL, key included): the transport empties that jar as soon
 as the adapter returns the response, before anything else is read from it.
-Nothing copies a cookie anywhere else.
+Nothing copies a cookie anywhere else, and nothing of one persists past the
+send.
 
 **Connections.** A connection goes back to its pool only when its HTTP
 message was read to its end. One abandoned earlier (a throttled reply whose
@@ -108,11 +145,14 @@ to it and closed by :meth:`HttpTransport.close`. Its connection pool holds
 (:meth:`HttpTransport.from_settings` reads it from
 :class:`~cendat.contracts.EngineSettings`), else ``requests``' default.
 
-**Closing.** :meth:`HttpTransport.close` closes the sessions. A send in
-progress then returns a failed reply (``connection_error``) at its next
-read or step, or when its response arrives; a send after ``close`` is a
-failed reply of the same kind, not an exception: an engine may still have
-sends lingering when its transport is closed, and they must end quietly.
+**Closing and cancelling.** :meth:`HttpTransport.close` closes the
+sessions. A send in progress then returns a failed reply
+(``connection_error``) at its next read or step, or when its response
+arrives; a send after ``close`` is a failed reply of the same kind, not an
+exception: an engine may still have sends lingering when its transport is
+closed, and they must end quietly. A send whose cancel token is set when it
+enters, or before the request is handed to the adapter, is not sent: its
+reply is :func:`~cendat.contracts.transport.cancelled_reply`'s.
 
 **The logs of the HTTP libraries.** ``urllib3`` writes each request line,
 the query string included, to ``urllib3.connectionpool`` at DEBUG, and
@@ -121,37 +161,57 @@ a proxy sends headers it cannot parse (a WARNING is printed even when
 nobody configured logging). One filter serves the whole process, shared by
 every transport: it is put on the logger ``urllib3`` and every logger under
 it, and on ``requests`` and every logger under it, that exist when a key
-starts being held (they are looked for again each time, so a logger made
-later is covered from the next keyed send), and it is never removed. It
-knows every key held by a send in progress, in any transport (counted, so
-two sends holding the same key do not release each other), and does
-nothing while none is held. While one is, it redacts each record as it
-will be printed: its message formatted with its arguments, which then
-replace the message (the arguments are emptied), and its exception text
-and stack text, each by the engine's redaction
+starts being held (they are looked for again each time, the look repeated
+until no logger was made during it, so a logger made later is covered from
+the next send that holds a key), and it is never removed. It knows every
+key held for a send in progress, in any transport: the send's own key and
+every key its context names (``SendContext.credentials``, the keys the
+engine holds, ``held`` included), counted, so two sends holding the same
+key do not release each other; it does nothing while none is held. While
+one is, it takes one fixed snapshot of the keys held as it begins a record,
+used for the whole record (a hold that ends meanwhile changes nothing), and
+redacts the record as it will be printed: its message formatted with its
+arguments, which then replace the message (the arguments are emptied), its
+exception text and stack text, and **every other field of the record**
+(each value in the record's dictionary: text, bytes, and tuples, lists and
+mappings of them, to :data:`~cendat.engine.credential.REDACT_DEPTH`
+levels; so an ``extra=`` field, the thread's name and every standard field
+a formatter may print), each by the engine's redaction
 (:class:`~cendat.engine.credential.Redactor`: the key plain, in any letter
 case, or written character by character in the forms the redactor
 recognises). A record that cannot be formatted is dropped. **Not
-covered:** ``http.client``'s own debug output (``debuglevel``), which goes
-to standard output, not to logging; a record written to a logger outside
-those two families (by the caller's own code, say); a logger of the two
-families made after the last keyed send began, until the next one; a
-record whose text was formatted before it reached the logger (by a
-caller's filter or adapter); and tracing installed by the caller.
+covered:** a key that a caller's format string assembles from pieces in
+different fields (each field alone holds no key, so neither is changed,
+and a format that prints them side by side prints the key); a field whose
+value is an object of another kind, printed through its own text; a record
+written to a logger outside those two families (by the caller's own code,
+say); a logger of the two families made after the last look, until the
+next send that holds a key; ``http.client``'s own debug output
+(``debuglevel``), which goes to standard output, not to logging; a record
+whose text was formatted before it reached the logger (by a caller's filter
+or adapter); and tracing installed by the caller.
 
 **Throttling.** The transport keeps, per host, a limit on requests in
 flight: halved on HTTP 429 or 503 (never below one), raised by one after
-twenty healthy replies in a row (up to the starting limit), and reports
-every change to the callbacks registered with
-:meth:`HttpTransport.on_throttle`, as ``(host, limit, why)`` with ``why``
-``"throttled"`` or ``"recovered"``. A healthy reply is a table, a document
-or an empty answer (a 2xx, or a 204, that decoded); any other reply ends
-the run of healthy ones: a 404, an error, a failure without a reply (a
-send cancelled or closed by the caller before its reply arrived says
-nothing of the host and is not counted). It reports the limit; it does not
-hold sends back itself. A callback is called on the thread of the send
-whose reply changed the limit, after the transport's locks are released;
-what it raises is ignored; it must not block.
+twenty healthy replies in a row (up to the starting limit); and a pause:
+the instant, on the transport's clock, before which nothing should be sent,
+moved later by every 429 or 503 that asks for a wait (``Retry-After``, at
+most two minutes), whatever else the reply is classified as (one that
+repeats a key or refuses one included: such a reply itself carries no
+wait), at the lowest limit too. :meth:`HttpTransport.throttle` returns both
+as one consistent :class:`~cendat.contracts.transport.HostThrottle`: it is
+the authority. Every change of the limit is also told to the callbacks
+registered with :meth:`HttpTransport.on_throttle`, as ``(host, limit,
+why)`` with ``why`` ``"throttled"`` or ``"recovered"``. They are advice: a
+callback is called on the thread of the send whose reply changed the limit,
+after the transport's locks are released, so changes made at once may be
+told in either order; it is not told of a pause; what it raises is ignored;
+it must not block. A healthy reply is a table, a document or an empty
+answer (a 2xx, or a 204, that decoded); any other reply ends the run of
+healthy ones: a 404, an error, a failure without a reply (a send cancelled
+or closed by the caller before its reply arrived says nothing of the host
+and is not counted). It reports the limit and the pause; it does not hold
+sends back itself.
 
 **The two lines of ``urllib3``.** ``requests`` 2.27, the oldest supported,
 goes with ``urllib3`` 1.26. ``urllib3`` 2 has ``HTTPResponse.read1``, which
@@ -161,8 +221,8 @@ the transport then reads the ``http.client`` response under it
 the bound above holds on both lines; reading it directly bypasses
 ``urllib3``'s own bookkeeping, which the transport does not use (it counts
 the bytes itself and closes or gives back the connection itself). Only
-``urllib3`` 2 checks a ``Content-Length`` on its own by default; the
-transport checks it on both.
+``urllib3`` 2 checks a ``Content-Length`` on its own by default, and only
+in the forms it reads; the transport checks it on both, in every form.
 """
 
 from __future__ import annotations
@@ -185,9 +245,11 @@ from cendat.contracts import ALL, EngineSettings, Issue, Reply, Request, Transpo
 from cendat.contracts.errors import TRANSPORT_POLICY
 from cendat.contracts.transport import (
     API_ORIGIN,
+    CANCELLED_REASON,
     HOSTS,
     KEY_PARAMETER,
     TIGER_ORIGIN,
+    HostThrottle,
     SendContext,
     SendFacts,
     classify,
@@ -195,10 +257,11 @@ from cendat.contracts.transport import (
 )
 
 from .clock import Clock
-from .credential import Redactor
-from .replies import decode_reply, header_value
+from .credential import Credential, Redactor, redact_record
+from .replies import decode_reply, header_value, retry_after
 
-__all__ = ["CHUNK", "HEALTHY_TO_RAISE", "LIBRARY_LOGGERS", "MAX_ENCODINGS", "REQUEST_LOGGER", "USER_AGENT", "HttpTransport"]
+__all__ = ["CHUNK", "HEALTHY_TO_RAISE", "LIBRARY_LOGGERS", "MAX_ENCODINGS", "MAX_GZIP_MEMBERS", "REQUEST_LOGGER", "USER_AGENT",
+           "HttpTransport"]
 
 #: The most bytes read from the connection at once, and the most bytes one
 #: step of decompression yields.
@@ -214,6 +277,13 @@ LIBRARY_LOGGERS = ("urllib3", "requests")
 ACCEPT_ENCODING = "gzip, deflate"
 #: The most ``Content-Encoding`` layers a reply may name.
 MAX_ENCODINGS = 2
+#: The most gzip members one layer of a reply may hold. A server writes one
+#: member, or one per block it compresses on its own; no reply the services
+#: send comes near this many.
+MAX_GZIP_MEMBERS = 1024
+#: The shortest socket timeout set, in seconds (a timeout of zero would
+#: make the socket non-blocking).
+_SHORTEST_WAIT = 0.001
 _ACCEPTED = ("gzip", "x-gzip", "deflate")
 _GZIP_MAGIC = b"\x1f\x8b"
 #: The statuses of a throttled reply: the limit halves on them, and their
@@ -268,12 +338,14 @@ _TROUBLE = {
     "proxy": ("connection", "No reply: the proxy could not carry the request."),
     "read_timeout": ("timeout", "No complete reply: the service sent nothing for the time allowed."),
     "cut_short": ("connection", "No complete reply: the connection ended before the reply was complete."),
+    "length": ("connection", "No complete reply: the reply's declared length could not be checked (it is not one length)."),
     "undecodable": ("connection", "No complete reply: the reply's compressed body could not be read."),
+    "members": ("connection", "No complete reply: the reply's compressed body holds more gzip members than any reply would."),
     "encoding": ("connection", "No complete reply: the reply's body is encoded in a way the request does not accept."),
     "deadline": ("deadline", "No complete reply: the send passed its hard deadline."),
     "too_large": ("too_large", "The reply passed the ceiling on reply bytes; reading stopped there."),
     "closed": ("connection", "No reply: the transport was closed."),
-    "cancelled": ("connection", "No reply: the send's run was cancelled."),
+    "cancelled": ("connection", CANCELLED_REASON),
     "failed": ("connection", "No reply: the send failed."),
 }
 #: Troubles of the caller's making, which say nothing of the host.
@@ -353,6 +425,23 @@ class _TooLarge(Exception):
     """A layer of decompression made more than the ceiling."""
 
 
+class _TooManyMembers(Exception):
+    """A gzip layer holds more than :data:`MAX_GZIP_MEMBERS` members."""
+
+
+class _Interrupted(Exception):
+    """The send was cancelled, passed its deadline or its transport was
+    closed, noticed inside a step of reading or decompressing."""
+
+    def __init__(self, trouble: str) -> None:
+        super().__init__(trouble)
+        self.trouble = trouble
+
+
+def _never() -> None:
+    return None
+
+
 class _Inflate:
     """One ``gzip`` or ``deflate`` layer, decompressed in steps of at most
     :data:`CHUNK` bytes (a small body that expands enormously is never
@@ -361,11 +450,15 @@ class _Inflate:
     members: bytes after a complete member that begin with the gzip magic
     are another member, which must end and pass its check (a lone first
     byte of the magic at the end is a member cut short); bytes that do not
-    begin a member are ignored, as ``urllib3`` ignores them. A stream that
-    stops before its end, or that cannot be read, raises
-    :class:`_Undecodable`."""
+    begin a member are ignored, as ``urllib3`` ignores them; more than
+    :data:`MAX_GZIP_MEMBERS` members raise :class:`_TooManyMembers`. A
+    stream that stops before its end, or that cannot be read, raises
+    :class:`_Undecodable`. ``check`` is called before every step, whether
+    or not the step makes any output; it raises to stop."""
 
-    def __init__(self, encoding: str) -> None:
+    def __init__(self, encoding: str, check: Callable[[], None] = _never) -> None:
+        self._check = check
+        self._members = 1
         self._gzip = encoding in ("gzip", "x-gzip")
         self._object = zlib.decompressobj(16 + zlib.MAX_WBITS if self._gzip else zlib.MAX_WBITS)
         self._head = b""  # deflate: the first bytes, until it is known which kind
@@ -403,10 +496,14 @@ class _Inflate:
                 if data[:len(_GZIP_MAGIC)] != _GZIP_MAGIC:
                     self._ignoring = True
                     return
+                self._members += 1
+                if self._members > MAX_GZIP_MEMBERS:
+                    raise _TooManyMembers()
                 obj = self._object = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 self._fed = False
             if not data and not self._pending:
                 return
+            self._check()
             self._fed = self._fed or bool(data)
             try:
                 out = obj.decompress(data, CHUNK)
@@ -449,13 +546,14 @@ class _Decoder:
     no layer), raises :class:`_Unaccepted` at its first body byte (an empty
     body has nothing to decode). With a ``ceiling``, what any layer but the
     last makes for the next is bounded by it (:class:`_TooLarge`); the last
-    layer's output, the body, is bounded by the reader."""
+    layer's output, the body, is bounded by the reader. ``check`` is called
+    before every step of every layer (see :class:`_Inflate`)."""
 
-    def __init__(self, header: Optional[str], *, ceiling: Optional[int] = None) -> None:
+    def __init__(self, header: Optional[str], *, ceiling: Optional[int] = None, check: Callable[[], None] = _never) -> None:
         names = [n.strip().lower() for n in (header or "").split(",") if n.strip()]
         names = [n for n in names if n != "identity"]
         self._refused = len(names) > MAX_ENCODINGS or any(n not in _ACCEPTED for n in names)
-        self._layers = [] if self._refused else [_Inflate(n) for n in reversed(names)]
+        self._layers = [] if self._refused else [_Inflate(n, check) for n in reversed(names)]
         self._ceiling = ceiling
         self._made = [0] * len(self._layers)
 
@@ -494,7 +592,9 @@ class _Decoder:
 # Reading the response
 # --------------------------------------------------------------------------
 
-_DIGITS = re.compile(r"[0-9]{1,18}")
+#: What :func:`_content_length` returns for a declared length that cannot
+#: be checked.
+_UNCHECKABLE = "uncheckable"
 
 
 def _reader(raw: Any) -> Callable[[int], bytes]:
@@ -518,14 +618,68 @@ def _reader(raw: Any) -> Callable[[int], bytes]:
     return read1 if callable(read1) else (lambda n: raw.read(n))
 
 
-def _content_length(status: int, pairs: tuple) -> Optional[int]:
-    """The bytes a reply's ``Content-Length`` promises, when it is one whole
-    number and the reply has a body that it measures (not a 1xx, 204 or 304,
-    nor a body sent in chunks)."""
+def _content_length(status: int, pairs: tuple) -> Optional[str]:
+    """The bytes a reply's ``Content-Length`` declares, as decimal digits
+    without leading zeros (compared as text, never converted: a declaration
+    may hold more digits than the interpreter reads as a number); None when
+    the reply has no body it measures (a 1xx, 204 or 304, a body sent in
+    chunks) or declares none; :data:`_UNCHECKABLE` when what it declares is
+    not one length. Space around a value is dropped; a value repeated (in
+    one header, ``42, 42``, or in several) is that value; values that
+    disagree, or text that is not digits, cannot be checked."""
     if status < 200 or status in (204, 304) or header_value(pairs, "transfer-encoding") is not None:
         return None
-    value = (header_value(pairs, "content-length") or "").strip()
-    return int(value) if _DIGITS.fullmatch(value) else None
+    found: Optional[str] = None
+    for name, value in pairs:
+        if name.lower() != "content-length":
+            continue
+        for part in value.split(","):
+            digits = part.strip(" \t")
+            if not digits or not digits.isascii() or not digits.isdigit():
+                return _UNCHECKABLE
+            digits = digits.lstrip("0") or "0"
+            if found is not None and digits != found:
+                return _UNCHECKABLE
+            found = digits
+    return found
+
+
+class _Socket:
+    """The socket under a ``urllib3`` response (its connection's,
+    ``raw._connection.sock``) and its own timeout, read once: the socket
+    whose timeout each read of the body sets, and which is given its own
+    timeout back afterwards. :meth:`find` gives None when there is no such
+    socket, or it lacks ``gettimeout`` or ``settimeout``, or ``gettimeout``
+    fails: a timeout that could not be given back would stay on a
+    connection that may serve another request, so such a socket is not
+    touched at all."""
+
+    __slots__ = ("sock", "original")
+
+    def __init__(self, sock: Any, original: Any) -> None:
+        self.sock, self.original = sock, original
+
+    @classmethod
+    def find(cls, raw: Any) -> Optional["_Socket"]:
+        try:
+            sock = getattr(getattr(raw, "_connection", None), "sock", None)
+            if not (callable(getattr(sock, "settimeout", None)) and callable(getattr(sock, "gettimeout", None))):
+                return None
+            return cls(sock, sock.gettimeout())
+        except Exception:  # noqa: BLE001 - a socket that cannot say its timeout is not touched
+            return None
+
+    def bound(self, seconds: float) -> bool:
+        """Set the socket's timeout; whether it took it."""
+        try:
+            self.sock.settimeout(seconds)
+            return True
+        except Exception:  # noqa: BLE001 - the read goes on without the bound
+            return False
+
+    def restore(self) -> bool:
+        """Give the socket its own timeout back; whether it took it."""
+        return self.bound(self.original)
 
 
 def _forget_cookies(response: Any) -> None:
@@ -558,6 +712,11 @@ class _Read:
 # --------------------------------------------------------------------------
 
 
+#: The fields of a record the filter rewrites itself; every other field is
+#: redacted as it is.
+_FORMATTED = frozenset({"msg", "args", "exc_info", "exc_text", "stack_info"})
+
+
 class _KeyFilter(logging.Filter):
     """While the redactor holds a key, rewrites each record as it will be
     printed (see the module docstring); else passes it untouched."""
@@ -567,9 +726,9 @@ class _KeyFilter(logging.Filter):
         self._redactor = redactor
 
     def filter(self, record: logging.LogRecord) -> bool:
-        if not self._redactor.count:
+        redact = self._redactor.snapshot()  # one set of keys for the whole record
+        if redact is None:
             return True
-        redact = self._redactor.redact
         try:
             message = redact(record.getMessage())
             exc_text = record.exc_text
@@ -577,10 +736,18 @@ class _KeyFilter(logging.Filter):
                 exc_text = logging.Formatter().formatException(record.exc_info)
             exc_text = redact(exc_text) if exc_text else exc_text
             stack = redact(record.stack_info) if record.stack_info else record.stack_info
+            fields = {}
+            for name, value in list(vars(record).items()):
+                if name not in _FORMATTED:
+                    new = redact_record(value, redact)
+                    if new is not value:
+                        fields[name] = new
         except Exception:  # noqa: BLE001 - a record that cannot be read is dropped rather than passed on
             return False
         record.msg, record.args = message, ()
         record.exc_info, record.exc_text, record.stack_info = None, exc_text, stack
+        for name, value in fields.items():
+            setattr(record, name, value)
         return True
 
 
@@ -594,26 +761,49 @@ class _LogGuard:
         self.filter = _KeyFilter(self.redactor)
         self._looked = -1  # how many loggers there were when they were last looked through
 
-    def hold(self, credential: Any) -> Callable[[], None]:
-        """Hold ``credential`` while its send is in progress, the filter on
-        every logger of the libraries first; returns the release."""
-        if credential is None:
+    def hold(self, *credentials: Any) -> Callable[[], None]:
+        """Hold ``credentials`` (each a :class:`Credential`; anything else is
+        skipped) while their send is in progress, the filter on every
+        logger of the libraries first; returns the release of them all."""
+        held = []
+        for credential in credentials:
+            if isinstance(credential, Credential) and not any(c is credential for c in held):
+                held.append(credential)
+        if not held:
             return lambda: None
         self._install()
-        return self.redactor.hold(credential)
+        releases = [self.redactor.hold(c) for c in held]
+
+        def release() -> None:
+            for one in releases:
+                one()
+
+        return release
 
     def _install(self) -> None:
+        """Put the filter on every logger of the two families. The count of
+        loggers is taken before each look, and the look is repeated until
+        no logger was made during it, so a logger made meanwhile is never
+        missed; a logger made after the last look is covered when the next
+        send holds a key."""
         manager = logging.Logger.manager
+        prefixes = tuple(f"{name}." for name in LIBRARY_LOGGERS)
         with self._lock:
-            if len(manager.loggerDict) == self._looked:
+            size = len(manager.loggerDict)
+            if size == self._looked:
                 return
-            prefixes = tuple(f"{name}." for name in LIBRARY_LOGGERS)
-            names = {n for n in list(manager.loggerDict) if n in LIBRARY_LOGGERS or n.startswith(prefixes)}
-            for name in names | set(LIBRARY_LOGGERS) | {REQUEST_LOGGER, "urllib3.connection"}:
-                logger = logging.getLogger(name)
-                if self.filter not in logger.filters:
-                    logger.addFilter(self.filter)
-            self._looked = len(manager.loggerDict)
+            for _ in range(8):
+                names = {n for n in list(manager.loggerDict) if n in LIBRARY_LOGGERS or n.startswith(prefixes)}
+                for name in names | set(LIBRARY_LOGGERS) | {REQUEST_LOGGER, "urllib3.connection"}:
+                    logger = logging.getLogger(name)
+                    if self.filter not in logger.filters:
+                        logger.addFilter(self.filter)
+                after = len(manager.loggerDict)
+                if after == size:
+                    self._looked = size
+                    return
+                size = after
+            self._looked = -1  # loggers are still being made: look again on the next hold
 
 
 _LOG_GUARD = _LogGuard()
@@ -634,19 +824,29 @@ def _healthy(reply: Reply) -> bool:
 
 
 class _Throttle:
-    """The limit on requests in flight, per host (see the module
-    docstring). Thread-safe."""
+    """The limit on requests in flight and the pause, per host (see the
+    module docstring). Thread-safe."""
 
     def __init__(self, ceiling: int) -> None:
         self._ceiling = ceiling
         self._lock = threading.Lock()
-        self._hosts: dict = {}  # host -> [limit, healthy in a row]
+        self._hosts: dict = {}  # host -> [limit, healthy in a row, pause until (or None)]
         self._callbacks: dict = {}
         self._next = 0
 
+    def _state(self, host: str) -> list:
+        return self._hosts.get(host) or [self._ceiling, 0, None]
+
     def limit(self, host: str) -> int:
         with self._lock:
-            return self._hosts.get(host, [self._ceiling, 0])[0]
+            return self._state(host)[0]
+
+    def observe(self, host: str, now: float) -> HostThrottle:
+        """One consistent observation of ``host``: its limit and its pause
+        (None once ``now`` has reached it)."""
+        with self._lock:
+            limit, _, until = self._state(host)
+        return HostThrottle(limit=limit, pause_until=until if until is not None and until > now else None)
 
     def register(self, callback: Callable[[str, int, str], None]) -> Callable[[], None]:
         with self._lock:
@@ -660,13 +860,18 @@ class _Throttle:
 
         return unregister
 
-    def note(self, host: str, reply: Reply) -> None:
-        """Count one reply from ``host`` and report a change of its limit."""
+    def note(self, host: str, reply: Reply, *, wait: Optional[float] = None, now: float = 0.0) -> None:
+        """Count one reply from ``host`` and report a change of its limit.
+        ``wait`` is the wait a throttled reply asked for, whatever the reply
+        is classified as: the pause becomes ``now + wait`` unless it already
+        ends later."""
         change: tuple = ()
         with self._lock:
-            state = self._hosts.setdefault(host, [self._ceiling, 0])
+            state = self._hosts.setdefault(host, [self._ceiling, 0, None])
             if reply.status in _THROTTLED:
                 state[1] = 0
+                if wait is not None and math.isfinite(now + wait) and (state[2] is None or now + wait > state[2]):
+                    state[2] = now + wait
                 lowered = max(1, state[0] // 2)
                 if lowered != state[0]:
                     state[0] = lowered
@@ -733,6 +938,15 @@ class HttpTransport:
         self._lock = threading.Lock()
         self._sessions: dict = {}
         self._closed = False
+        #: Diagnostic: how many reads of a body went without the per-read
+        #: bound on the socket's timeout (see "Time" in the module
+        #: docstring), because the response had no socket the transport
+        #: could find under it (``raw._connection.sock`` with ``gettimeout``
+        #: and ``settimeout``), or the socket refused the timeout. Such a
+        #: read is still bounded by the timeout ``urllib3`` set when the
+        #: request was sent (the send's no-bytes timeout, or less), and the
+        #: deadline is still looked at after it. Only counted; never raises.
+        self.unbounded_reads = 0
         self._throttle = _Throttle(max_in_flight if max_in_flight is not None else EngineSettings().max_in_flight)
 
     @classmethod
@@ -752,6 +966,13 @@ class HttpTransport:
         if not callable(callback):
             raise TypeError("on_throttle() takes a function of (host, limit, why)")
         return self._throttle.register(callback)
+
+    def throttle(self, host: str) -> HostThrottle:
+        """The throttle of ``host`` now: its limit on requests in flight and
+        the instant, on this transport's clock, before which nothing should
+        be sent to it (None when no pause is pending). The authority the
+        callbacks only advise of."""
+        return self._throttle.observe(host, self._clock.monotonic())
 
     def throttle_limit(self, host: str) -> int:
         """The limit on requests in flight to ``host`` now."""
@@ -799,7 +1020,7 @@ class HttpTransport:
         if prepared is None:
             raise _policy("A request is sent exactly as its endpoint's template builds it.")
         self._check(prepared, origin, full)
-        release = self._hold(credential)
+        release = self._hold(credential, context)
         try:
             return self._exchange(session, prepared, request, context, full, started)
         finally:
@@ -849,10 +1070,16 @@ class HttpTransport:
             raise _policy("A request carries no cookie, no credentials in a header and no body.")
 
     @staticmethod
-    def _hold(credential: Any) -> Callable[[], None]:
-        """Hold ``credential`` for the request-log filter while its send is
-        in progress; returns the release."""
-        return _LOG_GUARD.hold(credential)
+    def _hold(credential: Any, context: SendContext) -> Callable[[], None]:
+        """Hold for the request-log filter, while the send is in progress,
+        its credential and every credential its context names
+        (``SendContext.credentials``: the keys the engine holds); returns
+        the release."""
+        try:
+            held = tuple(context.credentials)
+        except Exception:  # noqa: BLE001 - the engine's list could not be read: the send's own key is still held
+            held = ()
+        return _LOG_GUARD.hold(credential, *held)
 
     # -- one exchange ----------------------------------------------------------
 
@@ -865,14 +1092,17 @@ class HttpTransport:
             if verify is False or verify is None or verify == "":
                 verify = True  # verification is never off
             adapter = session.get_adapter(prepared.url)
-            connect = min(self._connect_timeout, context.timeout)
             trouble = self._interrupted(context, started)  # closed, cancelled or late since the send began: send nothing
             if trouble is not None:
                 return self._without_reply(trouble, started)
-            response = adapter.send(prepared, stream=True, timeout=(connect, context.timeout), verify=verify,
+            wait = self._socket_wait(context, started)
+            connect = max(_SHORTEST_WAIT, min(self._connect_timeout, wait))
+            response = adapter.send(prepared, stream=True, timeout=(connect, wait), verify=verify,
                                     cert=settings.get("cert"), proxies=settings.get("proxies") or {})
         except Exception as exc:  # noqa: BLE001 - every problem of sending is a failed reply
-            return self._noted(host, self._without_reply(_trouble_of_sending(exc), started))
+            trouble = self._interrupted(context, started) or _trouble_of_sending(exc)
+            reply = self._without_reply(trouble, started)
+            return reply if trouble in _OURS else self._noted(host, reply)
         _forget_cookies(response)
         read = None
         try:
@@ -881,17 +1111,33 @@ class HttpTransport:
             self._release(response, read is not None and read.whole)
         if read.trouble is not None:
             reply = self._without_reply(read.trouble, started, received=read.received)
-            return reply if read.trouble in _OURS else self._noted(host, reply)
+            return reply if read.trouble in _OURS else self._noted(host, reply, read)
         codes = request.for_[1] if request.for_ is not None else ALL
         batched = isinstance(codes, tuple) and len(set(codes)) > 1
         reply = decode_reply(status=read.status, headers=read.pairs, body=read.body,
                              expects="table" if request.endpoint == "data" else "document", credentials=context.credentials,
                              url_bytes=len(full.encode("ascii")), batched=batched, seconds=self._seconds(started), now=self._now())
-        return self._noted(host, reply)
+        return self._noted(host, reply, read)
 
-    def _noted(self, host: str, reply: Reply) -> Reply:
-        self._throttle.note(host, reply)
+    def _noted(self, host: str, reply: Reply, read: Optional[_Read] = None) -> Reply:
+        """Count the reply in ``host``'s throttle. A throttled reply's wait
+        is read from its headers here, so that it moves the pause whatever
+        else the reply is classified as (a reply that repeats a key, or
+        refuses one, carries no wait of its own)."""
+        wait = None
+        if read is not None and read.status in _THROTTLED:
+            try:
+                wait = retry_after(read.pairs, self._now())
+            except Exception:  # noqa: BLE001 - a wait that cannot be read is no wait
+                wait = None
+        self._throttle.note(host, reply, wait=wait, now=self._clock.monotonic())
         return reply
+
+    def _socket_wait(self, context: SendContext, started: float) -> float:
+        """The longest one blocking step may wait now: the lesser of the
+        no-bytes timeout and what is left of the deadline."""
+        left = context.deadline - (self._clock.monotonic() - started)
+        return max(_SHORTEST_WAIT, min(context.timeout, left))
 
     def _read(self, response: Any, context: SendContext, started: float) -> _Read:
         """The response read: its body read as it arrives and decompressed
@@ -904,42 +1150,65 @@ class HttpTransport:
             return _Read("cut_short")
         if status in _THROTTLED:
             return _Read(None, status, pairs, b"")
+        expected = _content_length(status, pairs)
+        if expected == _UNCHECKABLE:
+            return _Read("length")
         ceiling = context.max_reply_bytes
         body = bytearray()
-        decoder = _Decoder(header_value(pairs, "content-encoding"), ceiling=ceiling)
+
+        def check() -> None:
+            trouble = self._interrupted(context, started)
+            if trouble is not None:
+                raise _Interrupted(trouble)
+
+        decoder = _Decoder(header_value(pairs, "content-encoding"), ceiling=ceiling, check=check)
         read = _reader(response.raw)
-        expected = _content_length(status, pairs)
-        wire = 0
+        sock = _Socket.find(response.raw)
+        touched = False  # whether the socket's timeout was changed
+        restored = True
+        wire = 0  # bytes off the wire, before decompression
         try:
             while True:
-                trouble = self._interrupted(context, started)
-                if trouble is not None:
-                    return _Read(trouble, received=len(body))
+                check()
+                if sock is not None and sock.bound(self._socket_wait(context, started)):
+                    touched = True
+                else:
+                    self._count_unbounded()
                 data = read(CHUNK)
                 wire += len(data)
                 for piece in decoder.feed(data) if data else decoder.flush():
                     body += piece
                     if len(body) > ceiling:
                         return _Read("too_large", received=len(body))
-                    trouble = self._interrupted(context, started)
-                    if trouble is not None:
-                        return _Read(trouble, received=len(body))
+                    check()
                 if not data:
                     break
+        except _Interrupted as stop:
+            return _Read(stop.trouble, received=len(body))
         except _Undecodable:
             return _Read("undecodable", received=len(body))
+        except _TooManyMembers:
+            return _Read("members", received=len(body))
         except _Unaccepted:
             return _Read("encoding", received=len(body))
         except _TooLarge:
             return _Read("too_large", received=len(body))
         except Exception as exc:  # noqa: BLE001 - every problem of reading is a failed reply
-            return _Read(_trouble_of_reading(exc), received=len(body))
-        if expected is not None and wire != expected:
+            return _Read(self._interrupted(context, started) or _trouble_of_reading(exc), received=len(body))
+        finally:
+            if touched:
+                restored = sock.restore()  # the connection may serve another request: its own timeout again
+        if expected is not None and str(wire) != expected:
             return _Read("cut_short", received=len(body))
+        # A socket that did not take its own timeout back is closed, not reused.
         trouble = self._interrupted(context, started)
         if trouble is not None:
-            return _Read(trouble, received=len(body), whole=True)
-        return _Read(None, status, pairs, body, len(body), whole=True)
+            return _Read(trouble, received=len(body), whole=restored)
+        return _Read(None, status, pairs, body, len(body), whole=restored)
+
+    def _count_unbounded(self) -> None:
+        with self._lock:
+            self.unbounded_reads += 1
 
     def _interrupted(self, context: SendContext, started: float) -> Optional[str]:
         if self._closed:

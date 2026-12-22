@@ -19,6 +19,7 @@ from cendat.contracts import (
     Target,
     Variables,
 )
+from cendat.contracts.transport import UNTHROTTLED
 from cendat.engine import RunState
 from cendat.engine.core import CoreEngine
 from cendat.engine.metadata import QueryFacts, TargetFacts, unknown_query
@@ -75,6 +76,9 @@ class Transport:
 
     def on_throttle(self, callback):
         return lambda: None
+
+    def throttle(self, host):
+        return UNTHROTTLED
 
     def close(self):
         pass
