@@ -113,7 +113,10 @@
   times out, is cut short or passes the ceiling changes nothing.
 * **Nothing of ``requests`` crosses back.** A response becomes a reply only
   through :func:`cendat.engine.replies.decode_reply` (which also refuses a
-  reply that repeats a key held, and recognises the invalid-key answer); a
+  reply that repeats a key held, and recognises the invalid-key answer, and,
+  for a boundary page that may be divided
+  (:func:`~cendat.contracts.transport.divisible`), the boundary service's
+  refusal of a reply too large); a
   send without a complete response becomes one through
   :func:`~cendat.contracts.transport.classify`. The failure reasons are
   written here, one fixed text per kind of trouble: they name no exception
@@ -253,6 +256,7 @@ from cendat.contracts.transport import (
     SendContext,
     SendFacts,
     classify,
+    divisible,
     request_url,
 )
 
@@ -1116,7 +1120,8 @@ class HttpTransport:
         batched = isinstance(codes, tuple) and len(set(codes)) > 1
         reply = decode_reply(status=read.status, headers=read.pairs, body=read.body,
                              expects="table" if request.endpoint == "data" else "document", credentials=context.credentials,
-                             url_bytes=len(full.encode("ascii")), batched=batched, seconds=self._seconds(started), now=self._now())
+                             url_bytes=len(full.encode("ascii")), batched=batched, seconds=self._seconds(started), now=self._now(),
+                             divisible=divisible(request))
         return self._noted(host, reply, read)
 
     def _noted(self, host: str, reply: Reply, read: Optional[_Read] = None) -> Reply:

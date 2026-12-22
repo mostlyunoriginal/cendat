@@ -54,6 +54,14 @@ at least 0. Either way it is at most
 hold included. This is the one place a date becomes seconds: a transport
 gives :func:`decode_reply` its clock's time and nothing else.
 
+**The boundary service's size refusal** (:func:`is_size_refusal`): an HTML
+page titled "Request Rejected" with HTTP 200 (measured on 2026-12-22: 188
+bytes, sent in place of any reply above about 33.6 MB). It is recognised by
+its title, not its length, and only for a request that may be divided
+(``divisible``): such a reply is ``too_long`` with kind
+``reply_too_large``, so the request is divided and never sent again
+unchanged. To any other request it is an HTML page on HTTP 200, as before.
+
 Failure reasons are newly written here; nothing of the body or the URL is
 repeated in them. This module is internal to engines.
 """
@@ -76,7 +84,7 @@ from cendat.contracts.transport import MAX_RETRY_WAIT, SendFacts, classify
 from .credential import reply_echoes
 
 __all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "MAX_ROW_BYTES", "body_kind", "decode_reply", "header_value", "is_invalid_key",
-           "is_key_refusal", "reply_bytes", "retry_after", "table_batches"]
+           "is_key_refusal", "is_size_refusal", "reply_bytes", "retry_after", "table_batches"]
 
 #: The header the API sets, to ``1``, on its answer to a missing or invalid
 #: key.
@@ -86,6 +94,7 @@ _KEY_PAGES = ("missing_key.html", "invalid_key.html")
 _KEY_TITLE = re.compile(r"<title>\s*(missing|invalid)\s+key\s*</title>", re.IGNORECASE)
 #: How much of an HTML page is read to recognize the invalid-key page.
 _TITLE_WINDOW = 4096
+_REJECTED_TITLE = re.compile(r"<title>\s*request\s+rejected\s*</title>", re.IGNORECASE)
 
 
 def _header_text(value: Any) -> str:
@@ -476,6 +485,16 @@ def is_invalid_key(status: Optional[int], headers: Any, body: bytes) -> bool:
     return bool(text) and text.lstrip().startswith("<") and _KEY_TITLE.search(text) is not None
 
 
+def is_size_refusal(status: Optional[int], body: Any) -> bool:
+    """Whether a response is the boundary service's refusal of a reply too
+    large: HTTP 200 and an HTML page whose title is "Request Rejected" (any
+    letter case), read in the first bytes of the body. Never raises."""
+    if status != 200 or not isinstance(body, (bytes, bytearray)) or not body:
+        return False
+    text = bytes(body[:_TITLE_WINDOW]).decode("utf-8", "replace")
+    return text.lstrip().startswith("<") and _REJECTED_TITLE.search(text) is not None
+
+
 _SECONDS = re.compile(r"[0-9]+(?:\.[0-9]+)?")
 
 
@@ -543,6 +562,8 @@ _REASONS = {
     "unexpected_status": "The service answered with an unexpected status.",
     "http_error": "The request was too long for the service.",
 }
+_SIZE_REFUSED = ("HTTP 200: The service refused the reply as too large (its \"Request Rejected\" page); the request is "
+                 "divided, never sent again unchanged.")
 
 
 def _reason(kind: str, status: Optional[int]) -> str:
@@ -566,6 +587,7 @@ def decode_reply(
     seconds: float = 0.0,
     error: Optional[str] = None,
     now: Optional[datetime] = None,
+    divisible: bool = False,
 ) -> Reply:
     """The :class:`~cendat.contracts.Reply` one send comes to.
 
@@ -579,7 +601,10 @@ def decode_reply(
     request, for recognizing a URL that was too long. ``now`` is the time a
     ``Retry-After`` date is read against when the response has no ``Date``
     (:func:`retry_after`): a transport gives its clock's time; None is the
-    system's.
+    system's. ``divisible`` says the request is a boundary page that is
+    divided when the service refuses its reply as too large
+    (:func:`cendat.contracts.transport.divisible`): only then is the
+    service's refusal page (:func:`is_size_refusal`) ``too_long``.
 
     ``body`` may be a ``bytearray``: it is never copied. A table reply
     keeps it, as a read-only view, for its rows are read from it again (a
@@ -658,6 +683,7 @@ def decode_reply(
         url_bytes=url_bytes,
         batched=batched,
         retry_after=retry_after(pairs, now),
+        size_refused=bool(divisible) and kind == "html" and not refused and is_size_refusal(status, body),
     )
     verdict = classify(facts)
     common = {"bytes": len(body), "seconds": seconds}
@@ -667,7 +693,8 @@ def decode_reply(
         return Reply(outcome="document", status=status, document=parsed, **common)
     if verdict.outcome == "empty":
         return Reply(outcome="empty", status=204, **common)
-    return Reply(outcome=verdict.outcome, status=status, failure=FailureInfo(kind=verdict.kind, reason=_reason(verdict.kind, status),
+    reason = _SIZE_REFUSED if facts.size_refused else _reason(verdict.kind, status)
+    return Reply(outcome=verdict.outcome, status=status, failure=FailureInfo(kind=verdict.kind, reason=reason,
                                                                               retryable=verdict.retryable),
                  retry_after=verdict.retry_after if verdict.retryable else None, **common)
 

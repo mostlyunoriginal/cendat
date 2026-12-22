@@ -13,6 +13,15 @@ read-only view; no value holds a list, a dict or a set. ``Selection``,
 from __future__ import annotations
 
 from ._json import FrozenMap, canonical_json, digest_of, load_document
+from .boundaries import (
+    BoundaryBatch,
+    BoundaryFeature,
+    BoundaryLayer,
+    BoundaryMissing,
+    BoundaryRequest,
+    BoundarySet,
+    BoundarySource,
+)
 from .catalog import Catalog, pattern_problem
 from .conformance import signature_problems
 from .convert import ExportInfo, ResultExports, Tabulation, ViewExports, column_keys
@@ -123,6 +132,7 @@ from .plan import (
     Request,
     ReplyTable,
     TigerQuery,
+    TigerWhere,
     Work,
     intents_for,
 )
@@ -168,6 +178,14 @@ from .transport import SendContext, SendFacts, Transport, classify, encoded_leng
 
 __all__ = [
     "ALL",
+    "BoundaryBatch",
+    "BoundaryFeature",
+    "BoundaryLayer",
+    "BoundaryMissing",
+    "BoundaryRequest",
+    "BoundarySet",
+    "BoundarySource",
+    "TigerWhere",
     "applicable_clauses",
     "ArchiveInfo",
     "assert_conserved",

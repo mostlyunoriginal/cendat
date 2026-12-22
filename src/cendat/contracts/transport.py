@@ -41,6 +41,17 @@ is fixed:
   ``returnCountOnly``, ``outSR=4326``, ``f=geojson``, ``timeout=30``, then
   for a page ``resultOffset`` and ``resultRecordCount`` (when a page size
   is set) and ``orderByFields`` (when an ordering field is set).
+* The boundary service (a :class:`~.plan.TigerQuery` that names its
+  folder): the listing of the root's folders is
+  ``https://tigerweb.geo.census.gov/arcgis/rest/services`` (``tiger_root``),
+  a folder's services ``/{folder}`` (``tiger_folder``), a service's layers
+  ``/{folder}/{service}/MapServer``, all with ``f=json``; a count and a
+  page ``/{folder}/{service}/MapServer/{layer}/query`` with ``where`` (its
+  :class:`~.plan.TigerWhere`, or ``1=1``), ``outFields``,
+  ``returnGeometry``, ``returnCountOnly``, ``outSR=4326``, ``f=geojson``,
+  ``maxAllowableOffset`` (when a step is set), then for a page
+  ``orderByFields``, ``resultOffset`` and ``resultRecordCount``. No server
+  time limit is sent (a large reply was measured taking 38.6 seconds).
 
 **What a send comes to.** :func:`classify` turns what was observed of one
 send (:class:`SendFacts`) into one of the closed set of outcomes
@@ -64,6 +75,10 @@ order; the first row that matches decides:
       service: HTTP 414, or over :data:`OVER_LONG_URL`
       bytes and an HTTP 400 whose body is an HTML page,
       or an HTTP 520 (whatever its body)
+7a    a boundary query that may be divided                ``too_long``, ``reply_too_large``
+      (:func:`divisible`) answered with the boundary      (divide, do not resend)
+      service's size refusal (HTTP 200, an HTML page
+      titled "Request Rejected": ``size_refused``)
 8     HTTP 429, 500, 502, 503, 504, 520 to 524            ``retryable``, ``server_error``; the wait
                                                           the service asked for, capped
 9     HTTP 204 (no content, so no header)                 ``empty``
@@ -115,7 +130,8 @@ API_ORIGIN = "https://api.census.gov"
 TIGER_ORIGIN = "https://tigerweb.geo.census.gov"
 #: The two hosts a transport ever sends to.
 HOSTS = ("api.census.gov", "tigerweb.geo.census.gov")
-TIGER_SERVICES = f"{TIGER_ORIGIN}/arcgis/rest/services/TIGERweb"
+TIGER_ROOT = f"{TIGER_ORIGIN}/arcgis/rest/services"
+TIGER_SERVICES = f"{TIGER_ROOT}/TIGERweb"
 #: The server-side time limit every TIGERweb count and page asks for.
 TIGER_SERVER_TIMEOUT = 30
 #: Characters written as they are in a query value, beside ASCII letters,
@@ -175,10 +191,15 @@ def request_path(request: Request) -> str:
         return f"{base}/{endpoint}.json"
     if endpoint == "tiger_services":
         return TIGER_SERVICES
+    if endpoint == "tiger_root":
+        return TIGER_ROOT
     tiger = request.tiger
+    if endpoint == "tiger_folder":
+        return f"{TIGER_ROOT}/{tiger.folder}"
+    base = TIGER_SERVICES if tiger.folder is None else f"{TIGER_ROOT}/{tiger.folder}"
     if endpoint == "tiger_layers":
-        return f"{TIGER_SERVICES}/{tiger.service}/MapServer"
-    return f"{TIGER_SERVICES}/{tiger.service}/MapServer/{tiger.layer}/query"
+        return f"{base}/{tiger.service}/MapServer"
+    return f"{base}/{tiger.service}/MapServer/{tiger.layer}/query"
 
 
 def request_params(request: Request) -> tuple:
@@ -194,8 +215,12 @@ def request_params(request: Request) -> tuple:
         if request.in_:
             out.append(("in", " ".join(f"{n}:{_codes_text(c)}" for n, c in request.in_)))
         return tuple(out)
+    if endpoint in ("tiger_root", "tiger_folder"):
+        return (("f", "json"),)
     if endpoint in ("tiger_services", "tiger_layers"):
-        return (("f", "pjson"),)
+        return (("f", "pjson") if request.tiger is None or request.tiger.folder is None else ("f", "json"),)
+    if endpoint in ("tiger_count", "tiger_query") and request.tiger.folder is not None:
+        return _boundary_params(request.tiger, endpoint == "tiger_count")
     if endpoint in ("tiger_count", "tiger_query"):
         tiger = request.tiger
         where = " AND ".join(f"{field} IN ({','.join(repr_code(c) for c in codes)})" for field, codes in tiger.filters) or "1=1"
@@ -217,6 +242,36 @@ def request_params(request: Request) -> tuple:
                 out.append(("orderByFields", tiger.order_by))
         return tuple(out)
     return ()
+
+
+def _boundary_params(tiger: Any, count: bool) -> tuple:
+    """The parameters of a boundary query (one that names its folder)."""
+    out = [
+        ("where", "1=1" if tiger.where is None else tiger.where.text()),
+        ("outFields", ",".join(tiger.out_fields) or "*"),
+        ("returnGeometry", "true" if tiger.return_geometry and not count else "false"),
+        ("returnCountOnly", "true" if count else "false"),
+        ("outSR", "4326"),
+        ("f", "geojson"),
+    ]
+    if tiger.step is not None and not count:
+        out.append(("maxAllowableOffset", tiger.step))
+    if not count:
+        if tiger.order_by is not None:
+            out.append(("orderByFields", tiger.order_by))
+        out.append(("resultOffset", str(tiger.offset)))
+        if tiger.page_size is not None:
+            out.append(("resultRecordCount", str(tiger.page_size)))
+    return tuple(out)
+
+
+def divisible(request: Request) -> bool:
+    """Whether a request is a page of the boundary service that is divided,
+    never sent again unchanged, when the service refuses its reply as too
+    large: a ``tiger_query`` that names its folder. A request of any other
+    kind is classified as before (the service's refusal page, an HTML page
+    on HTTP 200, is then ``malformed_reply``)."""
+    return isinstance(request, Request) and request.endpoint == "tiger_query" and request.tiger.folder is not None
 
 
 def repr_code(code: str) -> str:
@@ -497,7 +552,9 @@ class SendFacts:
     ``retry_after`` is the wait the service asked for, in seconds
     (:func:`cendat.engine.replies.retry_after` reads it from the
     ``Retry-After`` header: digits with an optional decimal part, or an HTTP
-    date).
+    date). ``size_refused`` is set when the reply is the boundary service's
+    refusal of a reply too large (an HTML page titled "Request Rejected" on
+    HTTP 200) to a request that may be divided (:func:`divisible`).
     """
 
     error: Optional[str] = None
@@ -509,8 +566,12 @@ class SendFacts:
     url_bytes: int = 0
     batched: bool = False
     retry_after: Optional[float] = None
+    size_refused: bool = False
 
     def __post_init__(self) -> None:
+        _require(isinstance(self.size_refused, bool), "SendFacts.size_refused is a bool")
+        _require(not self.size_refused or (self.status == 200 and self.body == "html"),
+                 "SendFacts.size_refused is an HTML page on HTTP 200")
         _require(self.error is None or self.error in SEND_ERRORS, f"SendFacts.error is one of {SEND_ERRORS} or None")
         _require(self.status is None or (isinstance(self.status, int) and not isinstance(self.status, bool)), "SendFacts.status is an int or None")
         _require(self.error is not None or self.status is not None, "a send that did not fail has a status")
@@ -581,6 +642,8 @@ def classify(facts: SendFacts) -> Classification:
         status == 414 or (facts.url_bytes > OVER_LONG_URL and (status == 520 or (status == 400 and facts.body == "html")))
     ):
         return Classification(outcome="too_long", kind="server_error" if status == 520 else "http_error")
+    if facts.size_refused:
+        return Classification(outcome="too_long", kind="reply_too_large")
     if status in _RETRY_STATUSES:
         return Classification(outcome="retryable", kind="server_error", retry_after=_wait(facts.retry_after))
     if status == 204:
@@ -609,11 +672,13 @@ __all__ = [
     "SendFacts",
     "SendTrace",
     "TIGER_ORIGIN",
+    "TIGER_ROOT",
     "TRACE_KINDS",
     "Transport",
     "UNTHROTTLED",
     "cancelled_reply",
     "classify",
+    "divisible",
     "encoded_length",
     "is_key_length",
     "request_params",

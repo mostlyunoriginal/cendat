@@ -95,6 +95,8 @@ ENDPOINTS = (
     "tiger_layers",
     "tiger_count",
     "tiger_query",
+    "tiger_root",
+    "tiger_folder",
 )
 #: What one send came to, as an engine must branch on it, in the order the
 #: transport decides it (see :func:`cendat.contracts.transport.classify`):
@@ -404,6 +406,70 @@ def _predicate(value: Any, what: str) -> tuple:
     return (name, codes)
 
 
+#: The fields and operators a boundary filter (:class:`TigerWhere`) can be
+#: written with: the shapes the boundary service answered right every time
+#: it was measured. A list or a prefix of ``GEOID``; one ``STATE`` or a
+#: list of them. Nothing else can be written: a list of ``COUNTY`` codes,
+#: and any condition on ``TRACT`` (a list or a single code), were answered
+#: with a wrong subset of the features, with HTTP 200 and no sign.
+WHERE_SHAPES = (("GEOID", "in"), ("GEOID", "like"), ("STATE", "eq"), ("STATE", "in"))
+#: The steps the boundary service may be asked to simplify shapes by
+#: (``maxAllowableOffset``, in degrees, as text so that it is written as
+#: given).
+TIGER_STEPS = ("0.0001", "0.0005", "0.002")
+#: The most values one boundary filter holds (the URL's length bounds it
+#: long before this).
+MAX_WHERE_VALUES = 100_000
+_GEOID_TEXT_RE = re.compile(r"[0-9A-Za-z]{1,40}")
+_STATE_TEXT_RE = re.compile(r"[0-9]{2}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TigerWhere:
+    """The filter of a boundary query, in one of :data:`WHERE_SHAPES`:
+    ``GEOID IN ('a','b')``, ``GEOID LIKE 'prefix%'``, ``STATE='44'`` or
+    ``STATE IN ('08','44')``.
+
+    ``values`` are validated text: an identifier is ASCII letters and
+    digits only (so a prefix can hold no wildcard of ``LIKE``), and a state
+    is exactly two digits (an unpadded code matched nothing and said
+    nothing when measured). ``like`` and ``eq`` take exactly one value;
+    ``in`` one or more, each once. Nothing a caller gives is ever written
+    into the filter except these values, between quotes."""
+
+    field: str
+    op: str
+    values: tuple
+
+    def __post_init__(self) -> None:
+        if (self.field, self.op) not in WHERE_SHAPES:
+            raise _policy_error("A boundary filter is GEOID IN, GEOID LIKE a prefix, STATE = or STATE IN; no other field.")
+        values = self.values
+        if isinstance(values, str) or not isinstance(values, (tuple, list)) or not values:
+            raise _policy_error("A boundary filter holds one or more values.")
+        values = tuple(values)
+        pattern = _GEOID_TEXT_RE if self.field == "GEOID" else _STATE_TEXT_RE
+        if not all(isinstance(v, str) and pattern.fullmatch(v) is not None for v in values):
+            raise _policy_error("A boundary filter's values are identifiers of letters and digits, or two-digit states.")
+        if self.op in ("like", "eq") and len(values) != 1:
+            raise _policy_error("A boundary filter by prefix or by one state holds exactly one value.")
+        if len(values) > MAX_WHERE_VALUES or len(set(values)) != len(values):
+            raise _policy_error(f"A boundary filter holds each value once, at most {MAX_WHERE_VALUES:,} of them.")
+        object.__setattr__(self, "values", values)
+
+    def text(self) -> str:
+        """The ``where`` clause, as it is sent."""
+        if self.op == "like":
+            return f"{self.field} LIKE '{self.values[0]}%'"
+        if self.op == "eq":
+            return f"{self.field}='{self.values[0]}'"
+        quoted = ",".join("'" + v + "'" for v in self.values)
+        return f"{self.field} IN ({quoted})"
+
+    def to_json(self) -> dict:
+        return {"field": self.field, "op": self.op, "values": list(self.values)}
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TigerQuery:
     """The parts of a TIGERweb request: service, layer, filter terms, the
@@ -413,6 +479,21 @@ class TigerQuery:
     codes. Every name (service, filter field, returned field, ordering
     field) is a plain name and never ``key``. ``out_fields`` is written to
     JSON only when set.
+
+    **A query of the boundary service** names its ``folder`` (``TIGERweb``,
+    or a ``Generalized_…`` folder of cartographic shapes; a plain name). It
+    is the only form that may carry the parts below, and it cannot carry
+    ``filters``: its filter is ``where``, a :class:`TigerWhere`, so a list
+    of counties or a condition on tracts cannot be written for it.
+
+    * ``where``: the filter (None: every feature);
+    * ``step``: the service's simplification, one of :data:`TIGER_STEPS`
+      (``maxAllowableOffset`` in degrees), or None for full shapes;
+    * ``return_geometry``: False asks for attributes only.
+
+    A query without a folder is written exactly as before (the folder
+    ``TIGERweb``, ``filters`` as ``IN`` lists, the server time limit); the
+    new parts are written to JSON only when set, so its digest is the same.
     """
 
     service: Optional[str] = None
@@ -422,8 +503,24 @@ class TigerQuery:
     offset: int = 0
     page_size: Optional[int] = None
     out_fields: tuple = ()
+    folder: Optional[str] = None
+    where: Optional[TigerWhere] = None
+    step: Optional[str] = None
+    return_geometry: bool = True
 
     def __post_init__(self) -> None:
+        if self.folder is not None and not is_safe_name(self.folder):
+            raise _policy_error("A TIGERweb folder is named by letters, digits and underscores only, and is not 'key'.")
+        if self.folder is None and (self.where is not None or self.step is not None or self.return_geometry is not True):
+            raise _policy_error("A filter by GEOID or STATE, a step and attributes alone belong to a query that names its folder.")
+        if self.where is not None and not isinstance(self.where, TigerWhere):
+            raise _policy_error("A boundary query's filter is a TigerWhere.")
+        if self.folder is not None and self.filters:
+            raise _policy_error("A boundary query that names its folder filters by its TigerWhere only.")
+        if self.step is not None and self.step not in TIGER_STEPS:
+            raise _policy_error(f"A boundary step is one of {', '.join(TIGER_STEPS)} degrees.")
+        if not isinstance(self.return_geometry, bool):
+            raise _policy_error("A boundary query's return_geometry is True or False.")
         if self.service is not None and not is_safe_name(self.service):
             raise _policy_error("A TIGERweb service is named by letters, digits and underscores only, and is not 'key'.")
         if self.layer is not None and not (_is_int(self.layer) and 0 <= self.layer <= 9999):
@@ -466,6 +563,11 @@ class TigerQuery:
         }
         if self.out_fields:  # written only when set, so other digests are unchanged
             out["out_fields"] = list(self.out_fields)
+        if self.folder is not None:  # the boundary service's parts, likewise
+            out["folder"] = self.folder
+            out["where"] = None if self.where is None else self.where.to_json()
+            out["step"] = self.step
+            out["return_geometry"] = self.return_geometry
         return out
 
 
@@ -524,10 +626,13 @@ class Request:
             raise _policy_error(f"A {E.quoted(self.endpoint)} request takes no 'get', 'for' or 'in'.")
         if self.tiger is not None and not isinstance(self.tiger, TigerQuery):
             raise _policy_error("A request's TIGERweb part is a TigerQuery.")
-        if tiger_kind != (self.tiger is not None) and self.endpoint != "tiger_services":
+        if tiger_kind != (self.tiger is not None) and self.endpoint not in ("tiger_services", "tiger_root"):
             raise _policy_error(f"A {E.quoted(self.endpoint)} request {'needs' if tiger_kind else 'takes no'} TIGERweb part.")
-        if self.endpoint == "tiger_services" and self.tiger is not None:
-            raise _policy_error("A 'tiger_services' request takes no TIGERweb part.")
+        if self.endpoint in ("tiger_services", "tiger_root") and self.tiger is not None:
+            raise _policy_error(f"A {E.quoted(self.endpoint)} request takes no TIGERweb part.")
+        if self.endpoint == "tiger_folder" and (self.tiger.folder is None or self.tiger.service is not None
+                                                or self.tiger.layer is not None):
+            raise _policy_error("A 'tiger_folder' request names its folder and nothing else.")
         if self.endpoint in ("tiger_layers", "tiger_count", "tiger_query") and self.tiger.service is None:
             raise _policy_error(f"A {E.quoted(self.endpoint)} request names its service.")
         if self.endpoint in ("tiger_count", "tiger_query") and self.tiger.layer is None:
@@ -1215,10 +1320,35 @@ def _read_predicate(r: Reader, value: Any, path: tuple) -> Any:
     return BAD if BAD in (name, codes) else (name, codes)
 
 
-def _read_tiger(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("service", "layer", "filters", "order_by", "offset", "page_size"), ("out_fields",))
+def _read_where(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("field", "op", "values"))
     if o is BAD:
         return BAD
+    return r.build(
+        path,
+        TigerWhere,
+        field=r.text(o["field"], path + ("field",)),
+        op=r.text(o["op"], path + ("op",)),
+        values=r.array(o["values"], path + ("values",), r.text),
+    )
+
+
+def _read_tiger(r: Reader, value: Any, path: tuple) -> Any:
+    # The boundary service's parts are known fields only beside a folder:
+    # a query without one has exactly the fields it always had.
+    boundary = ("folder", "where", "step", "return_geometry") if isinstance(value, dict) and "folder" in value else ()
+    o = r.obj(value, path, ("service", "layer", "filters", "order_by", "offset", "page_size"), ("out_fields",) + boundary)
+    if o is BAD:
+        return BAD
+    where = o.get("where")
+    extra = {}
+    if "folder" in o:
+        extra = dict(
+            folder=r.text(o["folder"], path + ("folder",), nullable=True),
+            where=None if where is None else _read_where(r, where, path + ("where",)),
+            step=r.text(o.get("step"), path + ("step",), nullable=True),
+            return_geometry=r.boolean(o.get("return_geometry", True), path + ("return_geometry",)),
+        )
 
     def filt(v: Any, p: tuple) -> Any:
         if not isinstance(v, list) or len(v) != 2:
@@ -1237,6 +1367,7 @@ def _read_tiger(r: Reader, value: Any, path: tuple) -> Any:
         offset=r.integer(o["offset"], path + ("offset",)),
         page_size=r.integer(o["page_size"], path + ("page_size",), nullable=True),
         out_fields=r.array(o.get("out_fields", []), path + ("out_fields",), r.text),
+        **extra,
     )
 
 

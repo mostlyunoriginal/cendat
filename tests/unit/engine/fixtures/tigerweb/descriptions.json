@@ -1,0 +1,4630 @@
+{
+"root":[
+"Census2020",
+"Econ",
+"Generalized_ACS2012",
+"Generalized_ACS2015",
+"Generalized_ACS2016",
+"Generalized_ACS2017",
+"Generalized_ACS2018",
+"Generalized_ACS2019",
+"Generalized_ACS2021",
+"Generalized_ACS2022",
+"Generalized_ACS2023",
+"Generalized_ACS2024",
+"Generalized_ACS2025",
+"Generalized_TAB2020",
+"TIGERweb",
+"Utilities"
+],
+"folders":{
+"TIGERweb":[
+"AIANNHA",
+"CBSA",
+"Hydro",
+"Labels",
+"Legislative",
+"PUMA_TAD_TAZ_UGA_ZCTA",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"Special_Land_Use_Areas",
+"State_County",
+"Tracts_Blocks",
+"Transportation",
+"TribalTracts",
+"USLandmass",
+"US_InternationalBoundary_Line",
+"Urban",
+"tigerWMS_ACS2012",
+"tigerWMS_ACS2013",
+"tigerWMS_ACS2014",
+"tigerWMS_ACS2015",
+"tigerWMS_ACS2016",
+"tigerWMS_ACS2017",
+"tigerWMS_ACS2018",
+"tigerWMS_ACS2019",
+"tigerWMS_ACS2021",
+"tigerWMS_ACS2022",
+"tigerWMS_ACS2023",
+"tigerWMS_ACS2024",
+"tigerWMS_ACS2025",
+"tigerWMS_ACS2026",
+"tigerWMS_Census2010",
+"tigerWMS_Census2020",
+"tigerWMS_Current",
+"tigerWMS_CurrentBlocks",
+"tigerWMS_ECON2012",
+"tigerWMS_PhysicalFeatures"
+],
+"Generalized_ACS2012":[
+"Places_CouSub_ConCity_SubMCD"
+],
+"Generalized_ACS2015":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"PUMA_TAD_TAZ_UGA_ZCTA",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"Urban"
+],
+"Generalized_ACS2016":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"PUMA_TAD_TAZ_UGA_ZCTA",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"Urban"
+],
+"Generalized_ACS2017":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"PUMA_TAD_TAZ_UGA_ZCTA",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"Urban"
+],
+"Generalized_ACS2018":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"PUMA_TAD_TAZ_UGA_ZCTA",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"Urban"
+],
+"Generalized_ACS2019":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"PUMA_TAD_TAZ_UGA_ZCTA",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"Urban"
+],
+"Generalized_ACS2021":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"TribalTracts"
+],
+"Generalized_ACS2022":[
+"AIANNHA",
+"Legislative",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"TribalTracts"
+],
+"Generalized_ACS2023":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"TribalTracts"
+],
+"Generalized_ACS2024":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"TribalTracts"
+],
+"Generalized_ACS2025":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"TribalTracts"
+],
+"Generalized_TAB2020":[
+"AIANNHA",
+"CBSA",
+"Legislative",
+"PUMA_TAD_TAZ_UGA_ZCTA",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"State_County",
+"Tracts_Blocks",
+"TribalTracts",
+"Urban"
+],
+"Census2020":[
+"AIANNHA",
+"CBSA",
+"Hydro",
+"Labels",
+"Legislative",
+"PUMA_TAD_TAZ_UGA_ZCTA",
+"Places_CouSub_ConCity_SubMCD",
+"Region_Division",
+"School",
+"Special_Land_Use_Areas",
+"State_County",
+"Tracts_Blocks",
+"Transportation",
+"TribalTracts",
+"Urban",
+"tigerWMS_Census2000",
+"tigerWMS_Census2010",
+"tigerWMS_Census2020",
+"tigerWMS_PhysicalFeatures"
+],
+"Econ":[
+"AIANNHA",
+"CBSA",
+"EconPlaces",
+"Hydro",
+"Labels",
+"Planning_Regions",
+"Special_Land_Use_Areas",
+"State_County",
+"Transportation"
+],
+"Utilities":[
+"PrintingTools",
+"RasterUtilities",
+"Symbols"
+]
+},
+"services":{
+"Generalized_ACS2012/Places_CouSub_ConCity_SubMCD":[
+[
+0,
+"Labels",
+-1,
+[
+6
+]
+],
+[
+6,
+"2012 Economic Places 500K",
+0,
+null
+],
+[
+12,
+"2012 Economic Places 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2019/PUMA_TAD_TAZ_UGA_ZCTA":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2
+]
+],
+[
+1,
+"2010 Census Public Use Microdata Areas 500K",
+0,
+null
+],
+[
+2,
+"2010 Census ZIP Code Tabulation Areas 500K",
+0,
+null
+],
+[
+3,
+"2010 Census Public Use Microdata Areas 500K",
+-1,
+null
+],
+[
+4,
+"2010 Census ZIP Code Tabulation Areas 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2019/State_County":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+5
+]
+],
+[
+1,
+"States",
+0,
+[
+2,
+3,
+4
+]
+],
+[
+2,
+"States 500K",
+1,
+null
+],
+[
+3,
+"States 5M",
+1,
+null
+],
+[
+4,
+"States 20M",
+1,
+null
+],
+[
+5,
+"Counties 500K",
+0,
+null
+],
+[
+6,
+"States",
+-1,
+[
+7,
+8,
+9
+]
+],
+[
+7,
+"States 500K",
+6,
+null
+],
+[
+8,
+"States 5M",
+6,
+null
+],
+[
+9,
+"States 20M",
+6,
+null
+],
+[
+10,
+"Counties",
+-1,
+[
+11,
+12,
+13
+]
+],
+[
+11,
+"Counties 500K",
+10,
+null
+],
+[
+12,
+"Counties 5M",
+10,
+null
+],
+[
+13,
+"Counties 20M",
+10,
+null
+]
+],
+"Generalized_ACS2019/Tracts_Blocks":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2
+]
+],
+[
+1,
+"Census Tracts 500K",
+0,
+null
+],
+[
+2,
+"Census Block Groups 500K",
+0,
+null
+],
+[
+3,
+"Census Tracts 500K",
+-1,
+null
+],
+[
+4,
+"Census Block Groups 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2021/State_County":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+5
+]
+],
+[
+1,
+"States",
+0,
+[
+2,
+3,
+4
+]
+],
+[
+2,
+"States 500K",
+1,
+null
+],
+[
+3,
+"States 5M",
+1,
+null
+],
+[
+4,
+"States 20M",
+1,
+null
+],
+[
+5,
+"Counties 500K",
+0,
+null
+],
+[
+6,
+"States",
+-1,
+[
+7,
+8,
+9
+]
+],
+[
+7,
+"States 500K",
+6,
+null
+],
+[
+8,
+"States 5M",
+6,
+null
+],
+[
+9,
+"States 20M",
+6,
+null
+],
+[
+10,
+"Counties",
+-1,
+[
+11,
+12,
+13
+]
+],
+[
+11,
+"Counties 500K",
+10,
+null
+],
+[
+12,
+"Counties 5M",
+10,
+null
+],
+[
+13,
+"Counties 20M",
+10,
+null
+]
+],
+"Generalized_ACS2021/Tracts_Blocks":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2
+]
+],
+[
+1,
+"Census Tracts 500K",
+0,
+null
+],
+[
+2,
+"Census Block Groups 500K",
+0,
+null
+],
+[
+3,
+"Census Tracts 500K",
+-1,
+null
+],
+[
+4,
+"Census Block Groups 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2023/AIANNHA":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2,
+3,
+4,
+5,
+6,
+7,
+8,
+9,
+10,
+11
+]
+],
+[
+1,
+"Alaska Native Regional Corporations 500K",
+0,
+null
+],
+[
+2,
+"Tribal Subdivisions 500K",
+0,
+null
+],
+[
+3,
+"Federal American Indian Reservations 500K",
+0,
+null
+],
+[
+4,
+"Off-Reservation Trust Lands 500K",
+0,
+null
+],
+[
+5,
+"State American Indian Reservations 500K",
+0,
+null
+],
+[
+6,
+"Hawaiian Home Lands 500K",
+0,
+null
+],
+[
+7,
+"Alaska Native Village Statistical Areas 500K",
+0,
+null
+],
+[
+8,
+"Oklahoma Tribal Statistical Areas 500K",
+0,
+null
+],
+[
+9,
+"State Designated Tribal Statistical Areas 500K",
+0,
+null
+],
+[
+10,
+"Tribal Designated Statistical Areas 500K",
+0,
+null
+],
+[
+11,
+"American Indian Joint-Use Areas 500K",
+0,
+null
+],
+[
+12,
+"Alaska Native Regional Corporations 500K",
+-1,
+null
+],
+[
+13,
+"Tribal Subdivisions 500K",
+-1,
+null
+],
+[
+14,
+"Federal American Indian Reservations 500K",
+-1,
+null
+],
+[
+15,
+"Off-Reservation Trust Lands 500K",
+-1,
+null
+],
+[
+16,
+"State American Indian Reservations 500K",
+-1,
+null
+],
+[
+17,
+"Hawaiian Home Lands 500K",
+-1,
+null
+],
+[
+18,
+"Alaska Native Village Statistical Areas 500K",
+-1,
+null
+],
+[
+19,
+"Oklahoma Tribal Statistical Areas 500K",
+-1,
+null
+],
+[
+20,
+"State Designated Tribal Statistical Areas 500K",
+-1,
+null
+],
+[
+21,
+"Tribal Designated Statistical Areas 500K",
+-1,
+null
+],
+[
+22,
+"American Indian Joint-Use Areas 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2023/CBSA":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+4
+]
+],
+[
+1,
+"Combined Statistical Areas",
+0,
+[
+2,
+3
+]
+],
+[
+2,
+"Combined Statistical Areas 500K",
+1,
+null
+],
+[
+3,
+"Combined Statistical Areas 5M",
+1,
+null
+],
+[
+4,
+"Metropolitan and Micropolitan Statistical Areas",
+0,
+[
+5,
+6,
+7,
+8
+]
+],
+[
+5,
+"Metropolitan Divisions 500K",
+4,
+null
+],
+[
+6,
+"Metropolitan Divisions 5M",
+4,
+null
+],
+[
+7,
+"Metropolitan Statistical Areas 500K",
+4,
+null
+],
+[
+8,
+"Micropolitan Statistical Areas 500K",
+4,
+null
+],
+[
+9,
+"Combined Statistical Areas",
+-1,
+[
+10,
+11,
+12
+]
+],
+[
+10,
+"Combined Statistical Areas 500K",
+9,
+null
+],
+[
+11,
+"Combined Statistical Areas 5M",
+9,
+null
+],
+[
+12,
+"Combined Statistical Areas 20M",
+9,
+null
+],
+[
+13,
+"Metropolitan and Micropolitan Statistical Areas",
+-1,
+[
+14,
+18,
+22
+]
+],
+[
+14,
+"Metropolitan and Micropolitan Statistical Areas",
+13,
+[
+15,
+16,
+17
+]
+],
+[
+15,
+"Metropolitan Divisions 500K",
+14,
+null
+],
+[
+16,
+"Metropolitan Divisions 5M",
+14,
+null
+],
+[
+17,
+"Metropolitan Divisions 20M",
+14,
+null
+],
+[
+18,
+"Metropolitan Statistical Areas",
+13,
+[
+19,
+20,
+21
+]
+],
+[
+19,
+"Metropolitan Statistical Areas 500K",
+18,
+null
+],
+[
+20,
+"Metropolitan Statistical Areas 5M",
+18,
+null
+],
+[
+21,
+"Metropolitan Statistical Areas 20M",
+18,
+null
+],
+[
+22,
+"Micropolitan Statistical Areas",
+13,
+[
+23,
+24,
+25
+]
+],
+[
+23,
+"Micropolitan Statistical Areas 500K",
+22,
+null
+],
+[
+24,
+"Micropolitan Statistical Areas 5M",
+22,
+null
+],
+[
+25,
+"Micropolitan Statistical Areas 20M",
+22,
+null
+]
+],
+"Generalized_ACS2023/Legislative":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2,
+3
+]
+],
+[
+1,
+"118th Congressional Districts 500K",
+0,
+null
+],
+[
+2,
+"2022 State Legislative Districts - Upper 500K",
+0,
+null
+],
+[
+3,
+"2022 State Legislative Districts - Lower 500K",
+0,
+null
+],
+[
+4,
+"118th Congressional Districts",
+-1,
+[
+5,
+6,
+7
+]
+],
+[
+5,
+"118th Congressional Districts 500K",
+4,
+null
+],
+[
+6,
+"118th Congressional Districts 5M",
+4,
+null
+],
+[
+7,
+"118th Congressional Districts 20M",
+4,
+null
+],
+[
+8,
+"2022 State Legislative Districts - Upper 500K",
+-1,
+null
+],
+[
+9,
+"2022 State Legislative Districts - Lower 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2023/Places_CouSub_ConCity_SubMCD":[
+[
+0,
+"Labels",
+-1,
+[
+15,
+1,
+2,
+3,
+4,
+5
+]
+],
+[
+15,
+"Estates 500K",
+0,
+null
+],
+[
+1,
+"County Subdivisions 500K",
+0,
+null
+],
+[
+2,
+"Subbarrios 500K",
+0,
+null
+],
+[
+3,
+"Consolidated Cities 500K",
+0,
+null
+],
+[
+4,
+"Incorporated Places 500K",
+0,
+null
+],
+[
+5,
+"Census Designated Places 500K",
+0,
+null
+],
+[
+14,
+"Estates 500K",
+-1,
+null
+],
+[
+8,
+"Subbarrios 500K",
+-1,
+null
+],
+[
+7,
+"County Subdivisions 500K",
+-1,
+null
+],
+[
+9,
+"Consolidated Cities 500K",
+-1,
+null
+],
+[
+10,
+"Incorporated Places 500K",
+-1,
+null
+],
+[
+11,
+"Census Designated Places 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2023/Region_Division":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+4
+]
+],
+[
+1,
+"Census Divisions",
+0,
+[
+2,
+3
+]
+],
+[
+2,
+"Census Divisions 5M",
+1,
+null
+],
+[
+3,
+"Census Divisions 20M",
+1,
+null
+],
+[
+4,
+"Census Regions",
+0,
+[
+5,
+6
+]
+],
+[
+5,
+"Census Regions 5M",
+4,
+null
+],
+[
+6,
+"Census Regions 20M",
+4,
+null
+],
+[
+7,
+"Census Divisions",
+-1,
+[
+8,
+9,
+10
+]
+],
+[
+8,
+"Census Divisions 500K",
+7,
+null
+],
+[
+9,
+"Census Divisions 5M",
+7,
+null
+],
+[
+10,
+"Census Divisions 20M",
+7,
+null
+],
+[
+11,
+"Census Regions",
+-1,
+[
+12,
+13,
+14
+]
+],
+[
+12,
+"Census Regions 500K",
+11,
+null
+],
+[
+13,
+"Census Regions 5M",
+11,
+null
+],
+[
+14,
+"Census Regions 20M",
+11,
+null
+]
+],
+"Generalized_ACS2023/School":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2,
+3,
+4
+]
+],
+[
+1,
+"Unified School Districts 500K",
+0,
+null
+],
+[
+2,
+"Secondary School Districts 500K",
+0,
+null
+],
+[
+3,
+"Elementary School Districts 500K",
+0,
+null
+],
+[
+4,
+"School District Administrative Areas 500K",
+0,
+null
+],
+[
+5,
+"Unified School Districts 500K",
+-1,
+null
+],
+[
+6,
+"Secondary School Districts 500K",
+-1,
+null
+],
+[
+7,
+"Elementary School Districts 500K",
+-1,
+null
+],
+[
+8,
+"School District Administrative Areas 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2023/State_County":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+5
+]
+],
+[
+1,
+"States",
+0,
+[
+2,
+3,
+4
+]
+],
+[
+2,
+"States 500K",
+1,
+null
+],
+[
+3,
+"States 5M",
+1,
+null
+],
+[
+4,
+"States 20M",
+1,
+null
+],
+[
+5,
+"Counties 500K",
+0,
+null
+],
+[
+6,
+"States",
+-1,
+[
+7,
+8,
+9
+]
+],
+[
+7,
+"States 500K",
+6,
+null
+],
+[
+8,
+"States 5M",
+6,
+null
+],
+[
+9,
+"States 20M",
+6,
+null
+],
+[
+10,
+"Counties",
+-1,
+[
+11,
+12,
+13
+]
+],
+[
+11,
+"Counties 500K",
+10,
+null
+],
+[
+12,
+"Counties 5M",
+10,
+null
+],
+[
+13,
+"Counties 20M",
+10,
+null
+]
+],
+"Generalized_ACS2023/Tracts_Blocks":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2,
+3
+]
+],
+[
+1,
+"Census Tracts 500K",
+0,
+null
+],
+[
+2,
+"Census Tracts 5M",
+0,
+null
+],
+[
+3,
+"Census Block Groups 500K",
+0,
+null
+],
+[
+4,
+"Census Tracts 500K",
+-1,
+null
+],
+[
+5,
+"Census Tracts 5M",
+-1,
+null
+],
+[
+6,
+"Census Block Groups 500K",
+-1,
+null
+]
+],
+"Generalized_ACS2023/TribalTracts":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2
+]
+],
+[
+1,
+"Tribal Census Tracts 500K",
+0,
+null
+],
+[
+2,
+"Tribal Block Groups 500K",
+0,
+null
+],
+[
+3,
+"Tribal Census Tracts 500K",
+-1,
+null
+],
+[
+4,
+"Tribal Block Groups 500K",
+-1,
+null
+]
+],
+"Generalized_TAB2020/PUMA_TAD_TAZ_UGA_ZCTA":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2
+]
+],
+[
+1,
+"2020 Census ZIP Code Tabulation Areas 500K",
+0,
+null
+],
+[
+2,
+"2020 Census Public Use Microdata Areas",
+0,
+null
+],
+[
+3,
+"2020 Census ZIP Code Tabulation Areas 500K",
+-1,
+null
+],
+[
+4,
+"2020 Census Public Use Microdata Areas",
+-1,
+null
+]
+],
+"Generalized_TAB2020/State_County":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+5
+]
+],
+[
+1,
+"States",
+0,
+[
+2,
+3,
+4
+]
+],
+[
+2,
+"States 500K",
+1,
+null
+],
+[
+3,
+"States 5M",
+1,
+null
+],
+[
+4,
+"States 20M",
+1,
+null
+],
+[
+5,
+"Counties 500K",
+0,
+null
+],
+[
+6,
+"States",
+-1,
+[
+7,
+8,
+9
+]
+],
+[
+7,
+"States 500K",
+6,
+null
+],
+[
+8,
+"States 5M",
+6,
+null
+],
+[
+9,
+"States 20M",
+6,
+null
+],
+[
+10,
+"Counties",
+-1,
+[
+11,
+12,
+13
+]
+],
+[
+11,
+"Counties 500K",
+10,
+null
+],
+[
+12,
+"Counties 5M",
+10,
+null
+],
+[
+13,
+"Counties 20M",
+10,
+null
+]
+],
+"Generalized_TAB2020/Tracts_Blocks":[
+[
+0,
+"Labels",
+-1,
+[
+1,
+2
+]
+],
+[
+1,
+"Census Tracts 500K",
+0,
+null
+],
+[
+2,
+"Census Block Groups 500K",
+0,
+null
+],
+[
+3,
+"Census Tracts 500K",
+-1,
+null
+],
+[
+4,
+"Census Block Groups 500K",
+-1,
+null
+]
+],
+"TIGERweb/tigerWMS_ACS2019":[
+[
+0,
+"2010 Census Public Use Microdata Areas",
+-1,
+null
+],
+[
+1,
+"2010 Census Public Use Microdata Areas Labels",
+-1,
+null
+],
+[
+2,
+"2010 Census ZIP Code Tabulation Areas",
+-1,
+null
+],
+[
+3,
+"2010 Census ZIP Code Tabulation Areas Labels",
+-1,
+null
+],
+[
+4,
+"Tribal Census Tracts",
+-1,
+null
+],
+[
+5,
+"Tribal Census Tracts Labels",
+-1,
+null
+],
+[
+6,
+"Tribal Block Groups",
+-1,
+null
+],
+[
+7,
+"Tribal Block Groups Labels",
+-1,
+null
+],
+[
+8,
+"Census Tracts",
+-1,
+null
+],
+[
+9,
+"Census Tracts Labels",
+-1,
+null
+],
+[
+10,
+"Census Block Groups",
+-1,
+null
+],
+[
+11,
+"Census Block Groups Labels",
+-1,
+null
+],
+[
+12,
+"Unified School Districts",
+-1,
+null
+],
+[
+13,
+"Unified School Districts Labels",
+-1,
+null
+],
+[
+14,
+"Secondary School Districts",
+-1,
+null
+],
+[
+15,
+"Secondary School Districts Labels",
+-1,
+null
+],
+[
+16,
+"Elementary School Districts",
+-1,
+null
+],
+[
+17,
+"Elementary School Districts Labels",
+-1,
+null
+],
+[
+18,
+"Estates",
+-1,
+null
+],
+[
+19,
+"Estates Labels",
+-1,
+null
+],
+[
+20,
+"County Subdivisions",
+-1,
+null
+],
+[
+21,
+"County Subdivisions Labels",
+-1,
+null
+],
+[
+22,
+"Subbarrios",
+-1,
+null
+],
+[
+23,
+"Subbarrios Labels",
+-1,
+null
+],
+[
+24,
+"Consolidated Cities",
+-1,
+null
+],
+[
+25,
+"Consolidated Cities Labels",
+-1,
+null
+],
+[
+26,
+"Incorporated Places",
+-1,
+null
+],
+[
+27,
+"Incorporated Places Labels",
+-1,
+null
+],
+[
+28,
+"Census Designated Places",
+-1,
+null
+],
+[
+29,
+"Census Designated Places Labels",
+-1,
+null
+],
+[
+30,
+"Alaska Native Regional Corporations",
+-1,
+null
+],
+[
+31,
+"Alaska Native Regional Corporations Labels",
+-1,
+null
+],
+[
+32,
+"Tribal Subdivisions",
+-1,
+null
+],
+[
+33,
+"Tribal Subdivisions Labels",
+-1,
+null
+],
+[
+34,
+"Federal American Indian Reservations",
+-1,
+null
+],
+[
+35,
+"Federal American Indian Reservations Labels",
+-1,
+null
+],
+[
+36,
+"Off-Reservation Trust Lands",
+-1,
+null
+],
+[
+37,
+"Off-Reservation Trust Lands Labels",
+-1,
+null
+],
+[
+38,
+"State American Indian Reservations",
+-1,
+null
+],
+[
+39,
+"State American Indian Reservations Labels",
+-1,
+null
+],
+[
+40,
+"Hawaiian Home Lands",
+-1,
+null
+],
+[
+41,
+"Hawaiian Home Lands Labels",
+-1,
+null
+],
+[
+42,
+"Alaska Native Village Statistical Areas",
+-1,
+null
+],
+[
+43,
+"Alaska Native Village Statistical Areas Labels",
+-1,
+null
+],
+[
+44,
+"Oklahoma Tribal Statistical Areas",
+-1,
+null
+],
+[
+45,
+"Oklahoma Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+46,
+"State Designated Tribal Statistical Areas",
+-1,
+null
+],
+[
+47,
+"State Designated Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+48,
+"Tribal Designated Statistical Areas",
+-1,
+null
+],
+[
+49,
+"Tribal Designated Statistical Areas Labels",
+-1,
+null
+],
+[
+50,
+"American Indian Joint-Use Areas",
+-1,
+null
+],
+[
+51,
+"American Indian Joint-Use Areas Labels",
+-1,
+null
+],
+[
+52,
+"116th Congressional Districts",
+-1,
+null
+],
+[
+53,
+"116th Congressional Districts Labels",
+-1,
+null
+],
+[
+54,
+"2018 State Legislative Districts - Upper",
+-1,
+null
+],
+[
+55,
+"2018 State Legislative Districts - Upper Labels",
+-1,
+null
+],
+[
+56,
+"2018 State Legislative Districts - Lower",
+-1,
+null
+],
+[
+57,
+"2018 State Legislative Districts - Lower Labels",
+-1,
+null
+],
+[
+58,
+"Census Divisions",
+-1,
+null
+],
+[
+59,
+"Census Divisions Labels",
+-1,
+null
+],
+[
+60,
+"Census Regions",
+-1,
+null
+],
+[
+61,
+"Census Regions Labels",
+-1,
+null
+],
+[
+62,
+"2010 Census Urbanized Areas",
+-1,
+null
+],
+[
+63,
+"2010 Census Urbanized Areas Labels",
+-1,
+null
+],
+[
+64,
+"2010 Census Urban Clusters",
+-1,
+null
+],
+[
+65,
+"2010 Census Urban Clusters Labels",
+-1,
+null
+],
+[
+66,
+"Combined New England City and Town Areas",
+-1,
+null
+],
+[
+67,
+"Combined New England City and Town Areas Labels",
+-1,
+null
+],
+[
+68,
+"New England City and Town Area Divisions",
+-1,
+null
+],
+[
+69,
+"New England City and Town Area  Divisions Labels",
+-1,
+null
+],
+[
+70,
+"Metropolitan New England City and Town Areas",
+-1,
+null
+],
+[
+71,
+"Metropolitan New England City and Town Areas Labels",
+-1,
+null
+],
+[
+72,
+"Micropolitan New England City and Town Areas",
+-1,
+null
+],
+[
+73,
+"Micropolitan New England City and Town Areas Labels",
+-1,
+null
+],
+[
+74,
+"Combined Statistical Areas",
+-1,
+null
+],
+[
+75,
+"Combined Statistical Areas Labels",
+-1,
+null
+],
+[
+76,
+"Metropolitan Divisions",
+-1,
+null
+],
+[
+77,
+"Metropolitan Divisions Labels",
+-1,
+null
+],
+[
+78,
+"Metropolitan Statistical Areas",
+-1,
+null
+],
+[
+79,
+"Metropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+80,
+"Micropolitan Statistical Areas",
+-1,
+null
+],
+[
+81,
+"Micropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+82,
+"States",
+-1,
+null
+],
+[
+83,
+"States Labels",
+-1,
+null
+],
+[
+84,
+"Counties",
+-1,
+null
+],
+[
+85,
+"Counties Labels",
+-1,
+null
+]
+],
+"TIGERweb/tigerWMS_ACS2021":[
+[
+0,
+"2020 Census ZIP Code Tabulation Areas",
+-1,
+null
+],
+[
+1,
+"2020 Census ZIP Code Tabulation Areas Labels",
+-1,
+null
+],
+[
+2,
+"Tribal Census Tracts",
+-1,
+null
+],
+[
+3,
+"Tribal Census Tracts Labels",
+-1,
+null
+],
+[
+4,
+"Tribal Block Groups",
+-1,
+null
+],
+[
+5,
+"Tribal Block Groups Labels",
+-1,
+null
+],
+[
+6,
+"Census Tracts",
+-1,
+null
+],
+[
+7,
+"Census Tracts Labels",
+-1,
+null
+],
+[
+8,
+"Census Block Groups",
+-1,
+null
+],
+[
+9,
+"Census Block Groups Labels",
+-1,
+null
+],
+[
+10,
+"Unified School Districts",
+-1,
+null
+],
+[
+11,
+"Unified School Districts Labels",
+-1,
+null
+],
+[
+12,
+"Secondary School Districts",
+-1,
+null
+],
+[
+13,
+"Secondary School Districts Labels",
+-1,
+null
+],
+[
+14,
+"Elementary School Districts",
+-1,
+null
+],
+[
+15,
+"Elementary School Districts Labels",
+-1,
+null
+],
+[
+16,
+"Estates",
+-1,
+null
+],
+[
+17,
+"Estates Labels",
+-1,
+null
+],
+[
+18,
+"County Subdivisions",
+-1,
+null
+],
+[
+19,
+"County Subdivisions Labels",
+-1,
+null
+],
+[
+20,
+"Subbarrios",
+-1,
+null
+],
+[
+21,
+"Subbarrios Labels",
+-1,
+null
+],
+[
+22,
+"Consolidated Cities",
+-1,
+null
+],
+[
+23,
+"Consolidated Cities Labels",
+-1,
+null
+],
+[
+24,
+"Incorporated Places",
+-1,
+null
+],
+[
+25,
+"Incorporated Places Labels",
+-1,
+null
+],
+[
+26,
+"Census Designated Places",
+-1,
+null
+],
+[
+27,
+"Census Designated Places Labels",
+-1,
+null
+],
+[
+28,
+"Alaska Native Regional Corporations",
+-1,
+null
+],
+[
+29,
+"Alaska Native Regional Corporations Labels",
+-1,
+null
+],
+[
+30,
+"Tribal Subdivisions",
+-1,
+null
+],
+[
+31,
+"Tribal Subdivisions Labels",
+-1,
+null
+],
+[
+32,
+"Federal American Indian Reservations",
+-1,
+null
+],
+[
+33,
+"Federal American Indian Reservations Labels",
+-1,
+null
+],
+[
+34,
+"Off-Reservation Trust Lands",
+-1,
+null
+],
+[
+35,
+"Off-Reservation Trust Lands Labels",
+-1,
+null
+],
+[
+36,
+"State American Indian Reservations",
+-1,
+null
+],
+[
+37,
+"State American Indian Reservations Labels",
+-1,
+null
+],
+[
+38,
+"Hawaiian Home Lands",
+-1,
+null
+],
+[
+39,
+"Hawaiian Home Lands Labels",
+-1,
+null
+],
+[
+40,
+"Alaska Native Village Statistical Areas",
+-1,
+null
+],
+[
+41,
+"Alaska Native Village Statistical Areas Labels",
+-1,
+null
+],
+[
+42,
+"Oklahoma Tribal Statistical Areas",
+-1,
+null
+],
+[
+43,
+"Oklahoma Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+44,
+"State Designated Tribal Statistical Areas",
+-1,
+null
+],
+[
+45,
+"State Designated Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+46,
+"Tribal Designated Statistical Areas",
+-1,
+null
+],
+[
+47,
+"Tribal Designated Statistical Areas Labels",
+-1,
+null
+],
+[
+48,
+"American Indian Joint-Use Areas",
+-1,
+null
+],
+[
+49,
+"American Indian Joint-Use Areas Labels",
+-1,
+null
+],
+[
+50,
+"116th Congressional Districts",
+-1,
+null
+],
+[
+51,
+"116th Congressional Districts Labels",
+-1,
+null
+],
+[
+52,
+"2018 State Legislative Districts - Upper",
+-1,
+null
+],
+[
+53,
+"2018 State Legislative Districts - Upper Labels",
+-1,
+null
+],
+[
+54,
+"2018 State Legislative Districts - Lower",
+-1,
+null
+],
+[
+55,
+"2018 State Legislative Districts - Lower Labels",
+-1,
+null
+],
+[
+56,
+"Census Divisions",
+-1,
+null
+],
+[
+57,
+"Census Divisions Labels",
+-1,
+null
+],
+[
+58,
+"Census Regions",
+-1,
+null
+],
+[
+59,
+"Census Regions Labels",
+-1,
+null
+],
+[
+60,
+"Combined New England City and Town Areas",
+-1,
+null
+],
+[
+61,
+"Combined New England City and Town Areas Labels",
+-1,
+null
+],
+[
+62,
+"New England City and Town Area Divisions",
+-1,
+null
+],
+[
+63,
+"New England City and Town Area  Divisions Labels",
+-1,
+null
+],
+[
+64,
+"Metropolitan New England City and Town Areas",
+-1,
+null
+],
+[
+65,
+"Metropolitan New England City and Town Areas Labels",
+-1,
+null
+],
+[
+66,
+"Micropolitan New England City and Town Areas",
+-1,
+null
+],
+[
+67,
+"Micropolitan New England City and Town Areas Labels",
+-1,
+null
+],
+[
+68,
+"Combined Statistical Areas",
+-1,
+null
+],
+[
+69,
+"Combined Statistical Areas Labels",
+-1,
+null
+],
+[
+70,
+"Metropolitan Divisions",
+-1,
+null
+],
+[
+71,
+"Metropolitan Divisions Labels",
+-1,
+null
+],
+[
+72,
+"Metropolitan Statistical Areas",
+-1,
+null
+],
+[
+73,
+"Metropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+74,
+"Micropolitan Statistical Areas",
+-1,
+null
+],
+[
+75,
+"Micropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+76,
+"States",
+-1,
+null
+],
+[
+77,
+"States Labels",
+-1,
+null
+],
+[
+78,
+"Counties",
+-1,
+null
+],
+[
+79,
+"Counties Labels",
+-1,
+null
+]
+],
+"TIGERweb/tigerWMS_ACS2022":[
+[
+80,
+"2020 Census Public Use Microdata Areas",
+-1,
+null
+],
+[
+81,
+"2020 Census Public Use Microdata Areas Labels",
+-1,
+null
+],
+[
+0,
+"2020 Census ZIP Code Tabulation Areas",
+-1,
+null
+],
+[
+1,
+"2020 Census ZIP Code Tabulation Areas Labels",
+-1,
+null
+],
+[
+2,
+"Tribal Census Tracts",
+-1,
+null
+],
+[
+3,
+"Tribal Census Tracts Labels",
+-1,
+null
+],
+[
+4,
+"Tribal Block Groups",
+-1,
+null
+],
+[
+5,
+"Tribal Block Groups Labels",
+-1,
+null
+],
+[
+6,
+"Census Tracts",
+-1,
+null
+],
+[
+7,
+"Census Tracts Labels",
+-1,
+null
+],
+[
+8,
+"Census Block Groups",
+-1,
+null
+],
+[
+9,
+"Census Block Groups Labels",
+-1,
+null
+],
+[
+10,
+"Unified School Districts",
+-1,
+null
+],
+[
+11,
+"Unified School Districts Labels",
+-1,
+null
+],
+[
+12,
+"Secondary School Districts",
+-1,
+null
+],
+[
+13,
+"Secondary School Districts Labels",
+-1,
+null
+],
+[
+14,
+"Elementary School Districts",
+-1,
+null
+],
+[
+15,
+"Elementary School Districts Labels",
+-1,
+null
+],
+[
+82,
+"School District Administrative Areas",
+-1,
+null
+],
+[
+83,
+"School District Administrative Areas Labels",
+-1,
+null
+],
+[
+16,
+"Estates",
+-1,
+null
+],
+[
+17,
+"Estates Labels",
+-1,
+null
+],
+[
+18,
+"County Subdivisions",
+-1,
+null
+],
+[
+19,
+"County Subdivisions Labels",
+-1,
+null
+],
+[
+20,
+"Subbarrios",
+-1,
+null
+],
+[
+21,
+"Subbarrios Labels",
+-1,
+null
+],
+[
+22,
+"Consolidated Cities",
+-1,
+null
+],
+[
+23,
+"Consolidated Cities Labels",
+-1,
+null
+],
+[
+24,
+"Incorporated Places",
+-1,
+null
+],
+[
+25,
+"Incorporated Places Labels",
+-1,
+null
+],
+[
+26,
+"Census Designated Places",
+-1,
+null
+],
+[
+27,
+"Census Designated Places Labels",
+-1,
+null
+],
+[
+28,
+"Alaska Native Regional Corporations",
+-1,
+null
+],
+[
+29,
+"Alaska Native Regional Corporations Labels",
+-1,
+null
+],
+[
+30,
+"Tribal Subdivisions",
+-1,
+null
+],
+[
+31,
+"Tribal Subdivisions Labels",
+-1,
+null
+],
+[
+32,
+"Federal American Indian Reservations",
+-1,
+null
+],
+[
+33,
+"Federal American Indian Reservations Labels",
+-1,
+null
+],
+[
+34,
+"Off-Reservation Trust Lands",
+-1,
+null
+],
+[
+35,
+"Off-Reservation Trust Lands Labels",
+-1,
+null
+],
+[
+36,
+"State American Indian Reservations",
+-1,
+null
+],
+[
+37,
+"State American Indian Reservations Labels",
+-1,
+null
+],
+[
+38,
+"Hawaiian Home Lands",
+-1,
+null
+],
+[
+39,
+"Hawaiian Home Lands Labels",
+-1,
+null
+],
+[
+40,
+"Alaska Native Village Statistical Areas",
+-1,
+null
+],
+[
+41,
+"Alaska Native Village Statistical Areas Labels",
+-1,
+null
+],
+[
+42,
+"Oklahoma Tribal Statistical Areas",
+-1,
+null
+],
+[
+43,
+"Oklahoma Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+44,
+"State Designated Tribal Statistical Areas",
+-1,
+null
+],
+[
+45,
+"State Designated Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+46,
+"Tribal Designated Statistical Areas",
+-1,
+null
+],
+[
+47,
+"Tribal Designated Statistical Areas Labels",
+-1,
+null
+],
+[
+48,
+"American Indian Joint-Use Areas",
+-1,
+null
+],
+[
+49,
+"American Indian Joint-Use Areas Labels",
+-1,
+null
+],
+[
+50,
+"118th Congressional Districts",
+-1,
+null
+],
+[
+51,
+"118th Congressional Districts Labels",
+-1,
+null
+],
+[
+52,
+"2022 State Legislative Districts - Upper",
+-1,
+null
+],
+[
+53,
+"2022 State Legislative Districts - Upper Labels",
+-1,
+null
+],
+[
+54,
+"2022 State Legislative Districts - Lower",
+-1,
+null
+],
+[
+55,
+"2022 State Legislative Districts - Lower Labels",
+-1,
+null
+],
+[
+56,
+"Census Divisions",
+-1,
+null
+],
+[
+57,
+"Census Divisions Labels",
+-1,
+null
+],
+[
+58,
+"Census Regions",
+-1,
+null
+],
+[
+59,
+"Census Regions Labels",
+-1,
+null
+],
+[
+76,
+"States",
+-1,
+null
+],
+[
+77,
+"States Labels",
+-1,
+null
+],
+[
+78,
+"Counties",
+-1,
+null
+],
+[
+79,
+"Counties Labels",
+-1,
+null
+]
+],
+"TIGERweb/tigerWMS_ACS2023":[
+[
+0,
+"2020 Census Public Use Microdata Areas",
+-1,
+null
+],
+[
+1,
+"2020 Census Public Use Microdata Areas Labels",
+-1,
+null
+],
+[
+2,
+"2020 Census ZIP Code Tabulation Areas",
+-1,
+null
+],
+[
+3,
+"2020 Census ZIP Code Tabulation Areas Labels",
+-1,
+null
+],
+[
+4,
+"Tribal Census Tracts",
+-1,
+null
+],
+[
+5,
+"Tribal Census Tracts Labels",
+-1,
+null
+],
+[
+6,
+"Tribal Block Groups",
+-1,
+null
+],
+[
+7,
+"Tribal Block Groups Labels",
+-1,
+null
+],
+[
+8,
+"Census Tracts",
+-1,
+null
+],
+[
+9,
+"Census Tracts Labels",
+-1,
+null
+],
+[
+10,
+"Census Block Groups",
+-1,
+null
+],
+[
+11,
+"Census Block Groups Labels",
+-1,
+null
+],
+[
+14,
+"Unified School Districts",
+-1,
+null
+],
+[
+15,
+"Unified School Districts Labels",
+-1,
+null
+],
+[
+16,
+"Secondary School Districts",
+-1,
+null
+],
+[
+17,
+"Secondary School Districts Labels",
+-1,
+null
+],
+[
+18,
+"Elementary School Districts",
+-1,
+null
+],
+[
+19,
+"Elementary School Districts Labels",
+-1,
+null
+],
+[
+84,
+"School District Administrative Areas",
+-1,
+null
+],
+[
+85,
+"School District Administrative Areas Labels",
+-1,
+null
+],
+[
+20,
+"Estates",
+-1,
+null
+],
+[
+21,
+"Estates Labels",
+-1,
+null
+],
+[
+22,
+"County Subdivisions",
+-1,
+null
+],
+[
+23,
+"County Subdivisions Labels",
+-1,
+null
+],
+[
+24,
+"Subbarrios",
+-1,
+null
+],
+[
+25,
+"Subbarrios Labels",
+-1,
+null
+],
+[
+26,
+"Consolidated Cities",
+-1,
+null
+],
+[
+27,
+"Consolidated Cities Labels",
+-1,
+null
+],
+[
+28,
+"Incorporated Places",
+-1,
+null
+],
+[
+29,
+"Incorporated Places Labels",
+-1,
+null
+],
+[
+30,
+"Census Designated Places",
+-1,
+null
+],
+[
+31,
+"Census Designated Places Labels",
+-1,
+null
+],
+[
+32,
+"Alaska Native Regional Corporations",
+-1,
+null
+],
+[
+33,
+"Alaska Native Regional Corporations Labels",
+-1,
+null
+],
+[
+34,
+"Tribal Subdivisions",
+-1,
+null
+],
+[
+35,
+"Tribal Subdivisions Labels",
+-1,
+null
+],
+[
+36,
+"Federal American Indian Reservations",
+-1,
+null
+],
+[
+37,
+"Federal American Indian Reservations Labels",
+-1,
+null
+],
+[
+38,
+"Off-Reservation Trust Lands",
+-1,
+null
+],
+[
+39,
+"Off-Reservation Trust Lands Labels",
+-1,
+null
+],
+[
+40,
+"State American Indian Reservations",
+-1,
+null
+],
+[
+41,
+"State American Indian Reservations Labels",
+-1,
+null
+],
+[
+42,
+"Hawaiian Home Lands",
+-1,
+null
+],
+[
+43,
+"Hawaiian Home Lands Labels",
+-1,
+null
+],
+[
+44,
+"Alaska Native Village Statistical Areas",
+-1,
+null
+],
+[
+45,
+"Alaska Native Village Statistical Areas Labels",
+-1,
+null
+],
+[
+46,
+"Oklahoma Tribal Statistical Areas",
+-1,
+null
+],
+[
+47,
+"Oklahoma Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+48,
+"State Designated Tribal Statistical Areas",
+-1,
+null
+],
+[
+49,
+"State Designated Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+50,
+"Tribal Designated Statistical Areas",
+-1,
+null
+],
+[
+51,
+"Tribal Designated Statistical Areas Labels",
+-1,
+null
+],
+[
+52,
+"American Indian Joint-Use Areas",
+-1,
+null
+],
+[
+53,
+"American Indian Joint-Use Areas Labels",
+-1,
+null
+],
+[
+54,
+"118th Congressional Districts",
+-1,
+null
+],
+[
+55,
+"118th Congressional Districts Labels",
+-1,
+null
+],
+[
+56,
+"2022 State Legislative Districts - Upper",
+-1,
+null
+],
+[
+57,
+"2022 State Legislative Districts - Upper Labels",
+-1,
+null
+],
+[
+58,
+"2022 State Legislative Districts - Lower",
+-1,
+null
+],
+[
+59,
+"2022 State Legislative Districts - Lower Labels",
+-1,
+null
+],
+[
+60,
+"Census Divisions",
+-1,
+null
+],
+[
+61,
+"Census Divisions Labels",
+-1,
+null
+],
+[
+62,
+"Census Regions",
+-1,
+null
+],
+[
+63,
+"Census Regions Labels",
+-1,
+null
+],
+[
+80,
+"States",
+-1,
+null
+],
+[
+81,
+"States Labels",
+-1,
+null
+],
+[
+82,
+"Counties",
+-1,
+null
+],
+[
+83,
+"Counties Labels",
+-1,
+null
+],
+[
+88,
+"Urban Areas",
+-1,
+null
+],
+[
+87,
+"Urban Areas Labels",
+-1,
+null
+],
+[
+97,
+"Combined Statistical Areas",
+-1,
+null
+],
+[
+96,
+"Combined Statistical Areas Labels",
+-1,
+null
+],
+[
+95,
+"Metropolitan Divisions",
+-1,
+null
+],
+[
+94,
+"Metropolitan Divisions Labels",
+-1,
+null
+],
+[
+93,
+"Metropolitan Statistical Areas",
+-1,
+null
+],
+[
+92,
+"Metropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+91,
+"Micropolitan Statistical Areas",
+-1,
+null
+],
+[
+90,
+"Micropolitan Statistical Areas Labels",
+-1,
+null
+]
+],
+"TIGERweb/tigerWMS_Census2010":[
+[
+0,
+"Public Use Microdata Areas",
+-1,
+null
+],
+[
+1,
+"Public Use Microdata Areas Labels",
+-1,
+null
+],
+[
+2,
+"Traffic Analysis Districts",
+-1,
+null
+],
+[
+3,
+"Traffic Analysis Districts Labels",
+-1,
+null
+],
+[
+4,
+"Traffic Analysis Zones",
+-1,
+null
+],
+[
+5,
+"Traffic Analysis Zones Labels",
+-1,
+null
+],
+[
+6,
+"Urban Growth Areas",
+-1,
+null
+],
+[
+7,
+"Urban Growth Areas Labels",
+-1,
+null
+],
+[
+8,
+"ZIP Code Tabulation Areas",
+-1,
+null
+],
+[
+9,
+"ZIP Code Tabulation Areas Labels",
+-1,
+null
+],
+[
+10,
+"Tribal Census Tracts",
+-1,
+null
+],
+[
+11,
+"Tribal Census Tracts Labels",
+-1,
+null
+],
+[
+12,
+"Tribal Block Groups",
+-1,
+null
+],
+[
+13,
+"Tribal Block Groups Labels",
+-1,
+null
+],
+[
+14,
+"Census Tracts",
+-1,
+null
+],
+[
+15,
+"Census Tracts Labels",
+-1,
+null
+],
+[
+16,
+"Census Block Groups",
+-1,
+null
+],
+[
+17,
+"Census Block Groups Labels",
+-1,
+null
+],
+[
+18,
+"Census Blocks",
+-1,
+null
+],
+[
+19,
+"Census Blocks Labels",
+-1,
+null
+],
+[
+20,
+"Unified School Districts",
+-1,
+null
+],
+[
+21,
+"Unified School Districts Labels",
+-1,
+null
+],
+[
+22,
+"Secondary School Districts",
+-1,
+null
+],
+[
+23,
+"Secondary School Districts Labels",
+-1,
+null
+],
+[
+24,
+"Elementary School Districts",
+-1,
+null
+],
+[
+25,
+"Elementary School Districts Labels",
+-1,
+null
+],
+[
+26,
+"Estates",
+-1,
+null
+],
+[
+27,
+"Estates Labels",
+-1,
+null
+],
+[
+28,
+"County Subdivisions",
+-1,
+null
+],
+[
+29,
+"County Subdivisions Labels",
+-1,
+null
+],
+[
+30,
+"Subbarrios",
+-1,
+null
+],
+[
+31,
+"Subbarrios Labels",
+-1,
+null
+],
+[
+32,
+"Consolidated Cities",
+-1,
+null
+],
+[
+33,
+"Consolidated Cities Labels",
+-1,
+null
+],
+[
+34,
+"Incorporated Places",
+-1,
+null
+],
+[
+35,
+"Incorporated Places Labels",
+-1,
+null
+],
+[
+36,
+"Census Designated Places",
+-1,
+null
+],
+[
+37,
+"Census Designated Places Labels",
+-1,
+null
+],
+[
+38,
+"Alaska Native Regional Corporations",
+-1,
+null
+],
+[
+39,
+"Alaska Native Regional Corporations Labels",
+-1,
+null
+],
+[
+40,
+"Tribal Subdivisions",
+-1,
+null
+],
+[
+41,
+"Tribal Subdivisions Labels",
+-1,
+null
+],
+[
+42,
+"Federal American Indian Reservations",
+-1,
+null
+],
+[
+43,
+"Federal American Indian Reservations Labels",
+-1,
+null
+],
+[
+44,
+"Off-Reservation Trust Lands",
+-1,
+null
+],
+[
+45,
+"Off-Reservation Trust Lands Labels",
+-1,
+null
+],
+[
+46,
+"State American Indian Reservations",
+-1,
+null
+],
+[
+47,
+"State American Indian Reservations Labels",
+-1,
+null
+],
+[
+48,
+"Hawaiian Home Lands",
+-1,
+null
+],
+[
+49,
+"Hawaiian Home Lands Labels",
+-1,
+null
+],
+[
+50,
+"Alaska Native Village Statistical Areas",
+-1,
+null
+],
+[
+51,
+"Alaska Native Village Statistical Areas Labels",
+-1,
+null
+],
+[
+52,
+"Oklahoma Tribal Statistical Areas",
+-1,
+null
+],
+[
+53,
+"Oklahoma Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+54,
+"State Designated Tribal Statistical Areas",
+-1,
+null
+],
+[
+55,
+"State Designated Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+56,
+"Tribal Designated Statistical Areas",
+-1,
+null
+],
+[
+57,
+"Tribal Designated Statistical Areas Labels",
+-1,
+null
+],
+[
+58,
+"American Indian Joint-Use Areas",
+-1,
+null
+],
+[
+59,
+"American Indian Joint-Use Areas Labels",
+-1,
+null
+],
+[
+60,
+"113th Congressional Districts",
+-1,
+null
+],
+[
+61,
+"113th Congressional Districts Labels",
+-1,
+null
+],
+[
+62,
+"111th Congressional Districts",
+-1,
+null
+],
+[
+63,
+"111th Congressional Districts Labels",
+-1,
+null
+],
+[
+64,
+"2012 State Legislative Districts - Upper",
+-1,
+null
+],
+[
+65,
+"2013 State Legislative Districts - Upper Labels",
+-1,
+null
+],
+[
+66,
+"2012 State Legislative Districts - Lower",
+-1,
+null
+],
+[
+67,
+"2012 State Legislative Districts - Lower Labels",
+-1,
+null
+],
+[
+68,
+"2010 State Legislative Districts - Upper",
+-1,
+null
+],
+[
+69,
+"2010 State Legislative Districts - Upper Labels",
+-1,
+null
+],
+[
+70,
+"2010 State Legislative Districts - Lower",
+-1,
+null
+],
+[
+71,
+"2010 State Legislative Districts - Lower Labels",
+-1,
+null
+],
+[
+72,
+"Voting Districts",
+-1,
+null
+],
+[
+73,
+"Voting Districts Labels",
+-1,
+null
+],
+[
+74,
+"Census Divisions",
+-1,
+null
+],
+[
+75,
+"Census Divisions Labels",
+-1,
+null
+],
+[
+76,
+"Census Regions",
+-1,
+null
+],
+[
+77,
+"Census Regions Labels",
+-1,
+null
+],
+[
+78,
+"Urbanized Areas",
+-1,
+null
+],
+[
+79,
+"Urbanized Areas Labels",
+-1,
+null
+],
+[
+80,
+"Urban Clusters",
+-1,
+null
+],
+[
+81,
+"Urban Clusters Labels",
+-1,
+null
+],
+[
+82,
+"Combined New England City and Town Areas",
+-1,
+null
+],
+[
+83,
+"Combined New England City and Town Areas Labels",
+-1,
+null
+],
+[
+84,
+"New England City and Town Area Divisions",
+-1,
+null
+],
+[
+85,
+"New England City and Town Area  Divisions Labels",
+-1,
+null
+],
+[
+86,
+"Metropolitan New England City and Town Areas",
+-1,
+null
+],
+[
+87,
+"Metropolitan New England City and Town Areas Labels",
+-1,
+null
+],
+[
+88,
+"Micropolitan New England City and Town Areas",
+-1,
+null
+],
+[
+89,
+"Micropolitan New England City and Town Areas Labels",
+-1,
+null
+],
+[
+90,
+"Combined Statistical Areas",
+-1,
+null
+],
+[
+91,
+"Combined Statistical Areas Labels",
+-1,
+null
+],
+[
+92,
+"Metropolitan Divisions",
+-1,
+null
+],
+[
+93,
+"Metropolitan Divisions Labels",
+-1,
+null
+],
+[
+94,
+"Metropolitan Statistical Areas",
+-1,
+null
+],
+[
+95,
+"Metropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+96,
+"Micropolitan Statistical Areas",
+-1,
+null
+],
+[
+97,
+"Micropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+98,
+"States",
+-1,
+null
+],
+[
+99,
+"States Labels",
+-1,
+null
+],
+[
+100,
+"Counties",
+-1,
+null
+],
+[
+101,
+"Counties Labels",
+-1,
+null
+]
+],
+"TIGERweb/tigerWMS_Census2020":[
+[
+0,
+"Urban Growth Areas",
+-1,
+null
+],
+[
+1,
+"Urban Growth Areas Labels",
+-1,
+null
+],
+[
+2,
+"Tribal Census Tracts",
+-1,
+null
+],
+[
+3,
+"Tribal Census Tracts Labels",
+-1,
+null
+],
+[
+4,
+"Tribal Block Groups",
+-1,
+null
+],
+[
+5,
+"Tribal Block Groups Labels",
+-1,
+null
+],
+[
+6,
+"Census Tracts",
+-1,
+null
+],
+[
+7,
+"Census Tracts Labels",
+-1,
+null
+],
+[
+8,
+"Census Block Groups",
+-1,
+null
+],
+[
+9,
+"Census Block Groups Labels",
+-1,
+null
+],
+[
+10,
+"Census Blocks",
+-1,
+null
+],
+[
+11,
+"Census Blocks Labels",
+-1,
+null
+],
+[
+12,
+"Unified School Districts",
+-1,
+null
+],
+[
+13,
+"Unified School Districts Labels",
+-1,
+null
+],
+[
+14,
+"Secondary School Districts",
+-1,
+null
+],
+[
+15,
+"Secondary School Districts Labels",
+-1,
+null
+],
+[
+16,
+"Elementary School Districts",
+-1,
+null
+],
+[
+17,
+"Elementary School Districts Labels",
+-1,
+null
+],
+[
+18,
+"Estates",
+-1,
+null
+],
+[
+19,
+"Estates Labels",
+-1,
+null
+],
+[
+20,
+"County Subdivisions",
+-1,
+null
+],
+[
+21,
+"County Subdivisions Labels",
+-1,
+null
+],
+[
+22,
+"Subbarrios",
+-1,
+null
+],
+[
+23,
+"Subbarrios Labels",
+-1,
+null
+],
+[
+24,
+"Consolidated Cities",
+-1,
+null
+],
+[
+25,
+"Consolidated Cities Labels",
+-1,
+null
+],
+[
+26,
+"Incorporated Places",
+-1,
+null
+],
+[
+27,
+"Incorporated Places Labels",
+-1,
+null
+],
+[
+28,
+"Census Designated Places",
+-1,
+null
+],
+[
+29,
+"Census Designated Places Labels",
+-1,
+null
+],
+[
+30,
+"Alaska Native Regional Corporations",
+-1,
+null
+],
+[
+31,
+"Alaska Native Regional Corporations Labels",
+-1,
+null
+],
+[
+32,
+"Tribal Subdivisions",
+-1,
+null
+],
+[
+33,
+"Tribal Subdivisions Labels",
+-1,
+null
+],
+[
+34,
+"Federal American Indian Reservations",
+-1,
+null
+],
+[
+35,
+"Federal American Indian Reservations Labels",
+-1,
+null
+],
+[
+36,
+"Off-Reservation Trust Lands",
+-1,
+null
+],
+[
+37,
+"Off-Reservation Trust Lands Labels",
+-1,
+null
+],
+[
+38,
+"State American Indian Reservations",
+-1,
+null
+],
+[
+39,
+"State American Indian Reservations Labels",
+-1,
+null
+],
+[
+40,
+"Hawaiian Home Lands",
+-1,
+null
+],
+[
+41,
+"Hawaiian Home Lands Labels",
+-1,
+null
+],
+[
+42,
+"Alaska Native Village Statistical Areas",
+-1,
+null
+],
+[
+43,
+"Alaska Native Village Statistical Areas Labels",
+-1,
+null
+],
+[
+44,
+"Oklahoma Tribal Statistical Areas",
+-1,
+null
+],
+[
+45,
+"Oklahoma Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+46,
+"State Designated Tribal Statistical Areas",
+-1,
+null
+],
+[
+47,
+"State Designated Tribal Statistical Areas Labels",
+-1,
+null
+],
+[
+48,
+"Tribal Designated Statistical Areas",
+-1,
+null
+],
+[
+49,
+"Tribal Designated Statistical Areas Labels",
+-1,
+null
+],
+[
+50,
+"American Indian Joint-Use Areas",
+-1,
+null
+],
+[
+51,
+"American Indian Joint-Use Areas Labels",
+-1,
+null
+],
+[
+52,
+"116th Congressional Districts",
+-1,
+null
+],
+[
+53,
+"116th Congressional Districts Labels",
+-1,
+null
+],
+[
+54,
+"2018 State Legislative Districts - Upper",
+-1,
+null
+],
+[
+55,
+"2018 State Legislative Districts - Upper Labels",
+-1,
+null
+],
+[
+56,
+"2018 State Legislative Districts - Lower",
+-1,
+null
+],
+[
+57,
+"2018 State Legislative Districts - Lower Labels",
+-1,
+null
+],
+[
+58,
+"Voting Districts",
+-1,
+null
+],
+[
+59,
+"Voting Districts Labels",
+-1,
+null
+],
+[
+60,
+"Census Divisions",
+-1,
+null
+],
+[
+61,
+"Census Divisions Labels",
+-1,
+null
+],
+[
+62,
+"Census Regions",
+-1,
+null
+],
+[
+63,
+"Census Regions Labels",
+-1,
+null
+],
+[
+64,
+"Combined New England City and Town Areas",
+-1,
+null
+],
+[
+65,
+"Combined New England City and Town Areas Labels",
+-1,
+null
+],
+[
+66,
+"New England City and Town Area Divisions",
+-1,
+null
+],
+[
+67,
+"New England City and Town Area  Divisions Labels",
+-1,
+null
+],
+[
+68,
+"Metropolitan New England City and Town Areas",
+-1,
+null
+],
+[
+69,
+"Metropolitan New England City and Town Areas Labels",
+-1,
+null
+],
+[
+70,
+"Micropolitan New England City and Town Areas",
+-1,
+null
+],
+[
+71,
+"Micropolitan New England City and Town Areas Labels",
+-1,
+null
+],
+[
+72,
+"Combined Statistical Areas",
+-1,
+null
+],
+[
+73,
+"Combined Statistical Areas Labels",
+-1,
+null
+],
+[
+74,
+"Metropolitan Divisions",
+-1,
+null
+],
+[
+75,
+"Metropolitan Divisions Labels",
+-1,
+null
+],
+[
+76,
+"Metropolitan Statistical Areas",
+-1,
+null
+],
+[
+77,
+"Metropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+78,
+"Micropolitan Statistical Areas",
+-1,
+null
+],
+[
+79,
+"Micropolitan Statistical Areas Labels",
+-1,
+null
+],
+[
+80,
+"States",
+-1,
+null
+],
+[
+81,
+"States Labels",
+-1,
+null
+],
+[
+82,
+"Counties",
+-1,
+null
+],
+[
+83,
+"Counties Labels",
+-1,
+null
+],
+[
+84,
+"Zip Code Tabulation Areas",
+-1,
+null
+],
+[
+85,
+"Zip Code Tabulation Areas Labels",
+-1,
+null
+],
+[
+86,
+"Public Use Microdata Areas",
+-1,
+null
+],
+[
+87,
+"Public Use Microdata Areas Labels",
+-1,
+null
+],
+[
+88,
+"2020 Urban Areas - Corrected",
+-1,
+null
+],
+[
+89,
+"2020 Urban Areas Labels - Corrected",
+-1,
+null
+],
+[
+90,
+"2020 Urban Areas",
+-1,
+null
+],
+[
+91,
+"2020 Urban Areas Labels",
+-1,
+null
+]
+]
+}
+}
