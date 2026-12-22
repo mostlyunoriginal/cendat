@@ -7,6 +7,14 @@ with its reason. :func:`check_conservation` tests that invariant on a ledger
 of partitions; engine tests call it after every operation that touches the
 ledger.
 
+Where the places of a target are worked out by a walk of its geography,
+the listings still owed (:class:`~.scope_walk.Discovery` records whose
+outcome is pending, failed, unlistable or conflict) are part of the
+coverage too: an owed listing means the set of places under it is not known
+to be all there are, so the data is incomplete, the listing is among what
+is unresolved and among the failures, and a retry is about it. A coverage
+without discoveries is judged by its partitions alone.
+
 These values are built by the library, so a value that breaks its own rules
 is a programming error and raises ``ValueError``.
 """
@@ -40,6 +48,7 @@ from .ledger_rules import (
 from .plan import Intent, Partition, Work, _read_intent, _read_partition, _read_work
 from .query import Query
 from .result import FailureRecord, read_failure
+from .scope_walk import Discovery, read_discovery
 
 WORK_STATES = ("answered", "empty", "failed", "cancelled", "not_attempted", "limit_exceeded", "expanded")
 #: Work states that end unresolved and carry a failure record.
@@ -310,10 +319,12 @@ class TargetCoverage:
 class CoverageSummary:
     """The totals a report or a status bar shows.
 
-    ``outstanding`` counts the partitions still unresolved now, in data or
-    geometry: what a retry is about. ``work_unresolved`` is history: every
-    work item on record, in this run or an earlier one it continues, that
-    ended unresolved, including those a later attempt recovered.
+    ``outstanding`` counts what is still unresolved now: the partitions
+    unresolved in data or geometry, and the listings still owed
+    (``discoveries_owed``): what a retry is about. ``work_unresolved`` is
+    history: every work item on record, in this run or an earlier one it
+    continues, that ended unresolved, including those a later attempt
+    recovered.
     """
 
     partitions: int
@@ -330,6 +341,7 @@ class CoverageSummary:
     complete: bool
     data_complete: bool
     outstanding: int = 0
+    discoveries_owed: int = 0
 
 
 def _counts(partitions: Sequence[PartitionCoverage]) -> dict:
@@ -347,10 +359,13 @@ def _counts(partitions: Sequence[PartitionCoverage]) -> dict:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Coverage:
-    """A run's ledger with its outcomes, and every work record.
+    """A run's ledger with its outcomes, every work record, and the
+    listings of a walk of the geography (``discoveries``).
 
-    ``complete`` and ``data_complete`` are derived from the partitions, and
-    are false when there is no partition to be complete about.
+    ``complete`` and ``data_complete`` are derived from the partitions and
+    the discoveries: false when there is no partition to be complete about,
+    and false while any discovery is owed (:meth:`owed_discoveries`; a
+    ``conflict`` is always owed).
     Construction checks that the record is internally consistent and raises
     ``ValueError`` listing every inconsistency found: ids unique; every
     partition, work, child, parent and dependency named exists; splits
@@ -365,6 +380,7 @@ class Coverage:
     intents: tuple
     partitions: tuple
     work: tuple = ()
+    discoveries: tuple = ()
 
     def __post_init__(self) -> None:
         intents = _tuple(self.intents, "Coverage.intents")
@@ -375,34 +391,47 @@ class Coverage:
         _require(all(isinstance(w, WorkRecord) for w in work), "Coverage.work holds WorkRecord")
         problems = _coverage_inconsistencies(partitions, work)
         problems.extend(p for p in _structure_problems(intents, partitions, work) if p not in problems)
+        discoveries = _tuple(self.discoveries, "Coverage.discoveries")
+        _require(all(isinstance(d, Discovery) for d in discoveries), "Coverage.discoveries holds Discovery")
+        problems.extend(_discovery_problems(intents, discoveries))
         if problems:
             raise ValueError("Coverage is inconsistent:\n  " + "\n  ".join(bounded(problems, 100)))
         object.__setattr__(self, "intents", intents)
         object.__setattr__(self, "partitions", partitions)
         object.__setattr__(self, "work", work)
+        object.__setattr__(self, "discoveries", discoveries)
 
     @property
     def complete(self) -> bool:
-        return bool(self.partitions) and is_complete(self.partitions)
+        return bool(self.partitions) and is_complete(self.partitions) and not self.owed_discoveries()
 
     @property
     def data_complete(self) -> bool:
-        return bool(self.partitions) and is_data_complete(self.partitions)
+        return bool(self.partitions) and is_data_complete(self.partitions) and not self.owed_discoveries()
 
     def unresolved(self) -> tuple:
-        """The partitions unresolved in data or geometry."""
+        """The partitions unresolved in data or geometry. The listings
+        still owed are unresolved too: :meth:`owed_discoveries`."""
         return tuple(p for p in self.partitions if p.unresolved)
+
+    def owed_discoveries(self) -> tuple:
+        """The discoveries still owed (pending, failed, unlistable or
+        conflict), in the order recorded."""
+        return tuple(d for d in self.discoveries if d.owed)
 
     def for_target(self, i: int) -> TargetCoverage:
         own = tuple(p for p in self.partitions if p.partition.target == i)
         return TargetCoverage(target=i, partitions=own, **_counts(own))
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "intents": [i.to_json() for i in self.intents],
             "partitions": [p.to_json() for p in self.partitions],
             "work": [w.to_json() for w in self.work],
         }
+        if self.discoveries:  # written only when set, so other digests are unchanged
+            out["discoveries"] = [d.to_json() for d in self.discoveries]
+        return out
 
     @classmethod
     def from_json(cls, data: Any) -> "Coverage":
@@ -414,6 +443,7 @@ class Coverage:
         return r.finish(read_coverage(r, document, ()))
 
     def summary(self) -> CoverageSummary:
+        owed = len(self.owed_discoveries())
         return CoverageSummary(
             partitions=len(self.partitions),
             work=len(self.work),
@@ -421,9 +451,26 @@ class Coverage:
             work_unresolved=sum(w.state in UNRESOLVED_WORK_STATES for w in self.work),
             complete=self.complete,
             data_complete=self.data_complete,
-            outstanding=sum(p.is_leaf and p.unresolved for p in self.partitions),
+            outstanding=sum(p.is_leaf and p.unresolved for p in self.partitions) + owed,
+            discoveries_owed=owed,
             **_counts(self.partitions),
         )
+
+
+def _discovery_problems(intents: tuple, discoveries: tuple) -> list:
+    """Each discovery belongs to a target that has an intent, and no target
+    has two discoveries of one prefix."""
+    problems: list = []
+    targets = {i.target for i in intents}
+    seen: set = set()
+    for d in discoveries:
+        if d.target not in targets:
+            problems.append(f"a discovery belongs to target {d.target}, which has no intent")
+        key = (d.target, d.prefix)
+        if key in seen:
+            problems.append(f"target {d.target} has two discoveries of one prefix")
+        seen.add(key)
+    return problems
 
 
 def _coverage_inconsistencies(partitions: tuple, work: tuple) -> list:
@@ -663,7 +710,7 @@ def read_partition_coverage(r: Reader, value: Any, path: tuple) -> Any:
 def read_coverage(r: Reader, value: Any, path: tuple) -> Any:
     """Read a :class:`Coverage` from parsed, untrusted JSON with a
     :class:`~._json.Reader`."""
-    o = r.obj(value, path, ("intents", "partitions", "work"))
+    o = r.obj(value, path, ("intents", "partitions", "work"), ("discoveries",))
     if o is BAD:
         return BAD
     return r.build(
@@ -672,6 +719,7 @@ def read_coverage(r: Reader, value: Any, path: tuple) -> Any:
         intents=r.array(o["intents"], path + ("intents",), lambda v, p: _read_intent(r, v, p)),
         partitions=r.array(o["partitions"], path + ("partitions",), lambda v, p: read_partition_coverage(r, v, p)),
         work=r.array(o["work"], path + ("work",), lambda v, p: read_work_record(r, v, p)),
+        discoveries=r.array(o.get("discoveries", []), path + ("discoveries",), lambda v, p: read_discovery(r, v, p)),
     )
 
 
@@ -738,7 +786,8 @@ def failure_records(coverage: Coverage, query: Query, extra: Optional[Mapping] =
     unresolved, is the latest work of its kind for some partition it
     serves, and bears on a partition still unresolved; one per unresolved
     leaf partition no such record covers (``extra`` may give the record of
-    a leaf, by partition id); one geometry summary per target whose rows
+    a leaf, by partition id); one per discovery still owed (stage
+    ``discovery``, :data:`DISCOVERY_FAILURE_KINDS`); one geometry summary per target whose rows
     lack boundaries (kind ``geometry_unsupported`` when the capability map
     has none for every such row, else ``incomplete_geometry``). Each names
     its ``target_index`` and ``partition_ids``. Ordered
@@ -816,6 +865,9 @@ def failure_records(coverage: Coverage, query: Query, extra: Optional[Mapping] =
                             kind=kind, reason=f"Partition {p.id} is unresolved: {pc.reason}.",
                             product=target.product, level=target.level, target_index=p.target, partition_ids=(pc.id,))
         out.append((rec.sort_key(n + k), rec))
+    for k, d in enumerate(coverage.owed_discoveries()):
+        rec = discovery_failure(d, query)
+        out.append((rec.sort_key(2 * n + k), rec))
     for i, target in enumerate(query.targets):
         lacking = tuple(pc.id for pc in coverage.partitions if pc.is_leaf and pc.partition.target == i and pc.rows_without_geometry)
         if lacking:
@@ -831,6 +883,37 @@ def failure_records(coverage: Coverage, query: Query, extra: Optional[Mapping] =
     return tuple(rec for _, rec in out)
 
 
+#: The failure kind a discovery still owed is reported under, by outcome.
+DISCOVERY_FAILURE_KINDS = {
+    "pending": "not_attempted",
+    "failed": "lookup_failed",
+    "unlistable": "parent_not_listable",
+    "conflict": "listing_conflict",
+}
+
+
+def discovery_failure(discovery: Discovery, query: Query) -> FailureRecord:
+    """The failure record of a discovery still owed: stage ``discovery``,
+    the kind :data:`DISCOVERY_FAILURE_KINDS` gives for its outcome (a
+    listing the product cannot make is not retryable; the others are),
+    naming its target. It names no partition: a discovery is not one."""
+    if not discovery.owed:
+        raise ValueError("only a discovery still owed is a failure")
+    kind = DISCOVERY_FAILURE_KINDS[discovery.outcome]
+    where = "/".join(discovery.prefix) if discovery.prefix else "the top"
+    what = {
+        "pending": "were not listed",
+        "failed": "could not be listed",
+        "unlistable": "cannot be listed for this product",
+        "conflict": "were listed, but the data showed codes the listing left out",
+    }[discovery.outcome]
+    reason = f"The codes of {E.shown_text(discovery.listed)} under {E.shown_text(where)} {what}."
+    target = query.targets[discovery.target] if discovery.target < len(query.targets) else None
+    return FailureRecord(stage="discovery", kind=kind, reason=reason, retryable=discovery.outcome != "unlistable",
+                         product=None if target is None else target.product, level=None if target is None else target.level,
+                         target_index=discovery.target)
+
+
 # --------------------------------------------------------------------------
 # Conservation of the ledger: see ledger_rules
 # --------------------------------------------------------------------------
@@ -839,12 +922,14 @@ __all__ = [
     "Attempt",
     "Coverage",
     "CoverageSummary",
+    "DISCOVERY_FAILURE_KINDS",
     "PartitionCoverage",
     "ResolvedQuery",
     "TargetCoverage",
     "WorkRecord",
     "assert_conserved",
     "check_conservation",
+    "discovery_failure",
     "failure_records",
     "is_complete",
     "is_data_complete",

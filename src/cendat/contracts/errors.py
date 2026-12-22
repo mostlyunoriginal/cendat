@@ -134,6 +134,7 @@ FAILURE_KINDS = frozenset(
         "credential_echo",
         "level_mismatch",
         "limit_exceeded",
+        "listing_conflict",
         "lookup_failed",
         "not_attempted",
         "parent_not_listable",

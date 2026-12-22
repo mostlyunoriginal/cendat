@@ -18,6 +18,14 @@
   ``yes`` if any partition can be helped now, else ``after_new_key`` if any
   can be once the key is replaced, else ``no`` (also for a complete
   result, which has nothing outstanding).
+
+  A listing of a walk of the geography that is still owed (a
+  :class:`~.scope_walk.Discovery` whose outcome is pending, failed,
+  unlistable or conflict) counts like an unresolved partition: one that
+  the product cannot list is ``no``; under a refused key the others are
+  ``after_new_key``; else ``yes`` (a retry walks again with fresh
+  listings). They are answered in :attr:`RetryEligibility.discoveries`
+  and take part in the result's answer and in ``outstanding``.
 * :func:`query_columns` and :func:`retry_scope_problems` bound what a retry
   may request: every partition it would request must lie inside a clause of
   the result's own query that applies to its target, and every column must
@@ -39,6 +47,7 @@ from .plan import Partition, intents_for
 from .query import Group, Query
 
 __all__ = [
+    "DiscoveryRetry",
     "PartitionRetry",
     "RETRY_ANSWERS",
     "RetryEligibility",
@@ -73,17 +82,35 @@ class PartitionRetry:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class DiscoveryRetry:
+    """Whether retrying one listing still owed can help: ``answer`` is one
+    of :data:`RETRY_ANSWERS`; ``reason`` is the discovery's reason (its
+    outcome when it has none), or ``invalid_key`` when the key was
+    refused."""
+
+    discovery: Any
+    answer: str
+    reason: Optional[str]
+
+    def __post_init__(self) -> None:
+        if self.answer not in RETRY_ANSWERS:
+            raise ValueError(f"DiscoveryRetry.answer is one of {RETRY_ANSWERS}")
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RetryEligibility:
     """The answer for a whole result: ``yes`` when some partition can be
     helped by trying again now, else ``after_new_key`` when some partition
     can be helped once the key is replaced, else ``no``. ``outstanding`` is
     false for a complete result (a retry of it ends at once, sending
     nothing). ``partitions`` holds one entry per unresolved leaf, in ledger
+    order; ``discoveries`` one per listing still owed, in the coverage's
     order."""
 
     answer: str
     outstanding: bool
     partitions: tuple = ()
+    discoveries: tuple = ()
 
     def __post_init__(self) -> None:
         if self.answer not in RETRY_ANSWERS:
@@ -125,9 +152,20 @@ def retry_eligibility(coverage: Any) -> RetryEligibility:
             out.append(PartitionRetry(partition=pc.id, answer="after_new_key", reason=KEY_REFUSED, data=data))
         else:
             out.append(PartitionRetry(partition=pc.id, answer="yes", reason=pc.reason, data=data))
-    answers = {p.answer for p in out}
+    owed = []
+    for d in getattr(coverage, "discoveries", ()):
+        if not d.owed:
+            continue
+        reason = d.reason if d.reason is not None else d.outcome
+        if d.outcome == "unlistable":
+            owed.append(DiscoveryRetry(discovery=d, answer="no", reason=reason))
+        elif refused:
+            owed.append(DiscoveryRetry(discovery=d, answer="after_new_key", reason=KEY_REFUSED))
+        else:
+            owed.append(DiscoveryRetry(discovery=d, answer="yes", reason=reason))
+    answers = {p.answer for p in out} | {d.answer for d in owed}
     answer = next((a for a in RETRY_ANSWERS if a in answers), "no")
-    return RetryEligibility(answer=answer, outstanding=bool(out), partitions=tuple(out))
+    return RetryEligibility(answer=answer, outstanding=bool(out or owed), partitions=tuple(out), discoveries=tuple(owed))
 
 
 # --------------------------------------------------------------------------
