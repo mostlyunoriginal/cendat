@@ -65,13 +65,13 @@ jobs:
       - name: Install the app and its test group from gui/uv.lock
         run: uv sync --project gui --locked --no-default-groups --group test
 
-      # The engine (src/) is not a dependency of the app's lock; pytest's own
-      # pythonpath option puts gui/src and src first on every system, with no
-      # path separator to get right per shell.
+      # The engine (src/) is not a dependency of the app's lock; the pytest
+      # pythonpath setting in gui/pyproject.toml puts gui/src and src first on
+      # every system.
       - name: GUI unit tests (offscreen Qt)
         working-directory: gui
         env:
           QT_QPA_PLATFORM: offscreen
         run: >-
           uv run --project . --locked --no-sync python -m pytest -q -rs
-          -p no:cacheprovider -o "pythonpath=src ../src" tests
+          -p no:cacheprovider tests

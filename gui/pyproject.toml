@@ -38,4 +38,6 @@ packages = ["src/cendat_gui"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The engine in ../src is not a dependency of the app's lock yet; put it on the path.
+pythonpath = ["src", "../src"]
 addopts = "--strict-markers"
