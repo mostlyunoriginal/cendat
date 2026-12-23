@@ -23,17 +23,25 @@ concurrency:
 env:
   # Pinned so every job resolves and installs with the same uv; bump deliberately.
   UV_VERSION: "0.14.0"
-  # Measured 95.38% (lines plus branches, the whole package, per .coveragerc)
-  # on Python 3.11 and 3.14 on 2026-12-19, when the floor moved to Python 3.11.
+  # Measured 97.63% on Python 3.11 and 3.12 (the C tracer) and 97.67% on 3.14
+  # (its own core) on 2026-12-23, lines plus branches over the whole package
+  # per .coveragerc. The total moves by a few hundredths between runs: a
+  # handful of lines depend on thread timing.
   # Raise it as coverage grows; never lower it to make a change pass.
-  COVERAGE_FLOOR: "95"
+  COVERAGE_FLOOR: "97"
   PIP_AUDIT_VERSION: "2.10.1"
 
 jobs:
   unit:
     name: unit (${{ matrix.os }}, Python ${{ matrix.python }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 50
+    # Coverage and its floor on the lowest and the newest Python on Linux only.
+    # Before 3.14 the one core that measures branches adds 70 to 140% to the
+    # run, so the other jobs run every test without it. The test step's limit
+    # fires before the job's and names the step that timed out.
+    env:
+      MEASURE_COVERAGE: ${{ matrix.os == 'ubuntu-latest' && (matrix.python == '3.11' || matrix.python == '3.14') }}
     strategy:
       fail-fast: false
       matrix:
@@ -58,15 +66,22 @@ jobs:
         run: uv sync --locked --no-default-groups --group test
 
       - name: Unit tests with coverage
+        if: env.MEASURE_COVERAGE == 'true'
+        timeout-minutes: 45
         run: >-
-          uv run --locked --no-sync python -m pytest -q
+          uv run --locked --no-sync python -m pytest -q --durations=15
           --cov=cendat --cov-report=term
           --cov-fail-under=${{ env.COVERAGE_FLOOR }}
+
+      - name: Unit tests
+        if: env.MEASURE_COVERAGE != 'true'
+        timeout-minutes: 45
+        run: uv run --locked --no-sync python -m pytest -q --durations=15
 
   lowest:
     name: lowest direct dependencies (Python 3.11)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,7 +99,8 @@ jobs:
           VIRTUAL_ENV="$RUNNER_TEMP/lowest" uv pip list
 
       - name: Unit tests
-        run: '"$RUNNER_TEMP/lowest/bin/python" -m pytest -q'
+        timeout-minutes: 27
+        run: '"$RUNNER_TEMP/lowest/bin/python" -m pytest -q --durations=15'
 
   no-extras:
     name: no optional dependencies
@@ -192,7 +208,7 @@ jobs:
   sdist-tests:
     name: unit tests from the unpacked sdist
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -223,6 +239,7 @@ jobs:
             -r "$RUNNER_TEMP/test-requirements.txt"
 
       - name: Run the unpacked tree's unit tests against its own source
+        timeout-minutes: 17
         working-directory: ${{ runner.temp }}/unpacked
         env:
           PYTHONPATH: ${{ runner.temp }}/unpacked/src
@@ -230,4 +247,4 @@ jobs:
           set -euo pipefail
           py="$RUNNER_TEMP/sdist-venv/bin/python"
           "$py" -c 'import cendat, pathlib, sys; f = pathlib.Path(cendat.__file__).resolve(); print("cendat from", f); sys.exit(0 if f.is_relative_to(pathlib.Path("src").resolve()) else "cendat was not imported from the unpacked src/")'
-          "$py" -m pytest -q -p no:cacheprovider -rs
+          "$py" -m pytest -q -p no:cacheprovider -rs --durations=15
