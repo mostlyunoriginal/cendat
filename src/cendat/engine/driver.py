@@ -30,7 +30,7 @@ from cendat.contracts import (
     partition_id,
 )
 from cendat.contracts.errors import clipped, shown_text
-from cendat.contracts.obligations import RESOLVER_VERSION, Resolution
+from cendat.contracts.obligations import RESOLVER_VERSION, Resolution, obligations
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES
 from cendat.contracts import is_name
 
@@ -51,17 +51,6 @@ from .work import _Cancelled, _CancelledBeforePlan, _failure, _internal_error, _
 
 if TYPE_CHECKING:
     from .core import CoreEngine
-
-
-class _LeasedSet:
-    """A parent set's columns and pieces, read through the retry's lease."""
-
-    __slots__ = ("columns", "segments", "fragments")
-
-    def __init__(self, columns: Any, segments: list, fragments: list) -> None:
-        self.columns = columns
-        self.segments = segments
-        self.fragments = fragments
 
 
 def admission_problems(facts: QueryFacts, parent: Any, lease: ResultLease, metadata: Any, policy: Any) -> list:
@@ -164,6 +153,9 @@ class _Driver:
             if self.parent is not None and self.needs is not None:
                 self._run_retry()
             else:
+                if self.parent is not None and self.which != RetrySelector():
+                    raise RunStateError(_issue("retry.incompatible",
+                                               "Resolution was interrupted. Please retry everything without a selector."))
                 if self.plan is None:
                     # Reading the metadata is resolving: a front end sees the
                     # phase while a catalog fetches its documents.
@@ -281,8 +273,9 @@ class _Driver:
 
     def _run_fresh(self, facts: QueryFacts) -> None:
         control = self.control
+        previous = self._early_lookups()
         if self.plan is None:
-            resolution = self.ctx.resolve()
+            resolution = self.ctx.resolve(first_work=1 + max((int(r.work.id[1:]) for r in previous), default=0))
             control.phase("planning")
             plan = self.ctx.initial_plan(resolution)
             # start(run.plan()) runs it again, as start(engine.plan(...)) would.
@@ -297,7 +290,7 @@ class _Driver:
             intents=resolution.intents,
             columns=resolution.columns,
             partitions=list(plan.partitions),
-            prior=[ws.record() for ws in resolution.lookups],
+            prior=previous + [ws.record() for ws in resolution.lookups],
             segments={},
             fragments={},
             features={},
@@ -306,6 +299,12 @@ class _Driver:
             discoveries=resolution.discoveries,
         )
         self._execute(execution)
+
+    def _early_lookups(self) -> list:
+        """Keep successful listings even when the original plan was interrupted."""
+        if self.parent is None or self.parent.resolution.finished:
+            return []
+        return [r for r in self.parent.coverage.work if r.work.kind == "lookup" and r.state == "answered"]
 
     # -- retries -------------------------------------------------------------
 
@@ -325,11 +324,25 @@ class _Driver:
         problems = L.ledger_problems(parent)
         intents = self._retry_intents(parent)
         n = len(query.targets)
-        # Reading the metadata is resolving: the phase is seen while the
-        # catalog fetches.
+        # Admission includes the entire parent. A cancellation during the
+        # very first send may have to publish it intact. Its walk already
+        # contains every mandatory listing and named place, including for
+        # targets the selector leaves alone.
+        coverage = parent.coverage
+        earlier = tuple(pc.partition for pc in coverage.partitions)
+        pieces = {pc.id: list(lease.segments_of(pc.id)) for pc in coverage.partitions if pc.is_leaf}
+        chunks: dict = {}
+        for chunk in lease.fragments():
+            chunks.setdefault(chunk.partition, []).append(chunk)
+        features = {i: lease.features(i) for i in range(n) if intents[i].geometry and lease.features(i) is not None}
+        cost = len(coverage.discoveries) + sum(1 + len(p.expect) for p in earlier if p.split_from is None)
+        refused = self.ctx.account.fits({"partitions": max(len(earlier), cost)})
+        if refused is not None:
+            raise B.plan_refusal(refused, what="The retry")
+        self._check_carried(pieces, chunks, features, check=True)
         self._enter_resolving()
         try:
-            facts: Optional[QueryFacts] = self._read_facts()
+            facts: Optional[QueryFacts] = None if self.needs.empty else self._read_facts()
         except _CancelledBeforePlan:
             # Cancelled while the metadata was read: the parent's ledger,
             # rows and columns are kept as they are (below), nothing more
@@ -354,7 +367,7 @@ class _Driver:
         # out again (what it leaves, and columns read as text) are not.
         notices = []
         for x in parent.notices:
-            if x.code not in ("retry.not_retryable", "type.fallback_text") and not _names_a_limit(x) and x not in notices:
+            if x.code not in ("retry.not_retryable", "retry.rows_omitted", "type.fallback_text") and not _names_a_limit(x) and x not in notices:
                 notices.append(x)
         for pid, reason in needs.left:
             if reason == "invalid_key":
@@ -366,13 +379,6 @@ class _Driver:
             where = "/".join(d.prefix) or "the top"
             notices.append(_issue("retry.not_retryable", f"The listing of {shown_text(d.listed)} under {shown_text(where)} is left "
                                                          f"as it is: trying again cannot change '{shown_text(reason)}'."))
-
-        # A successful segment or fragment can belong to an unresolved
-        # leaf. Keep it until this retry actually replaces the leaf.
-        pieces = {pc.id: list(lease.segments_of(pc.id)) for pc in parent.coverage.partitions if pc.is_leaf}
-        chunks: dict = {}
-        for chunk in lease.fragments():
-            chunks.setdefault(chunk.partition, []).append(chunk)
 
         def stopped(lookups: Sequence = ()) -> _CancelledBeforePlan:
             # Nothing is lost: the parent's ledger, listings, history, rows
@@ -389,6 +395,20 @@ class _Driver:
                                 tuple(parent.coverage.discoveries))
             return stop
 
+        if self.needs.empty:
+            self._charge_carried(pieces, chunks, features)
+            self.ctx.check_metadata(columns)
+            control.phase("planning")
+            plan = P.make_plan(query=query, intents=intents, columns=tuple(tuple(c.name for c in cols) for cols in columns),
+                               partitions=tuple(earlier), policy=self.settings.plan, capability_version=parent.capability_version,
+                               catalog_generation=parent.catalog_generation, first_work=carried.next_work, data=())
+            control.planned(plan)
+            self._admit(plan, coverage.discoveries)
+            self._execute(_Execution(self, plan=plan, intents=intents, columns=columns, partitions=list(earlier),
+                                     prior=list(carried.work), segments=pieces, fragments=chunks, features=features,
+                                     notices=notices, holders=lease.holders, resolution=parent.resolution,
+                                     discoveries=coverage.discoveries))
+            return
         if facts is None:
             raise stopped()
         # Everything that reads the catalog or the result's columns in bulk
@@ -411,6 +431,13 @@ class _Driver:
             except _CancelledBeforePlan as stop:
                 raise stopped(stop.lookups) from None
         walked = set(needs.walk)
+        discoveries = tuple(d for w in walks for d in w.discoveries) + tuple(
+            d for d in coverage.discoveries if d.target not in walked)
+        # Replay with the previous answers under failed listings solely to
+        # justify retention. Only the actual fresh walk authorizes sends.
+        live_roots = {(p.target, p.path, p.codes, p.expect) for p in leaf_partitions(walks)}
+        discoveries = L.retain_listings(discoveries, coverage.discoveries)
+        replay = obligations(query, parent.resolution, discoveries)
         live = {i: None if columns[i] is None else tuple(c.name for c in columns[i]) for i in range(n)}
         held_names = {}
         for i in range(n):
@@ -432,20 +459,26 @@ class _Driver:
         number = 1 + max((int(p.id.split(".")[0][1:]) for p in earlier), default=0)
         kept: list = []
         data: set = set()
-        for fresh in leaf_partitions(walks):
+        allowed = set()
+        for fresh in replay.roots:
+            if fresh.target not in walked:
+                continue
+            live_root = (fresh.target, fresh.path, fresh.codes, fresh.expect) in live_roots
             old = index.get(L.root_identity(fresh, live[fresh.target]))
             if old is not None:
                 # The same leaf: its tree is carried, settled leaves with their
                 # rows and work, and its unsettled leaves planned again.
                 tree = [replace(p, clauses=fresh.clauses) for p in L.tree_of(earlier, old.id)]
                 kept.extend(tree)
-                if selected is None or old.id in selected:
+                if live_root:
+                    allowed.update(p.id for p in tree)
+                if live_root and (selected is None or old.id in selected):
                     data.update(p.id for p in L.leaves(tree) if p.id in owed_data)
                 continue
             new = replace(fresh, id=partition_id(number))
             number += 1
             kept.append(new)
-            if selected is None and self.which.what != "geometry":
+            if live_root and selected is None and self.which.what != "geometry":
                 data.add(new.id)
             # With partitions named, a newly listed place is recorded, not
             # attempted: visible, and a further retry fetches it.
@@ -457,21 +490,19 @@ class _Driver:
         by_kept = {p.id: p for p in partitions}
         prior = [r for r in carried.work if r.work.kind == "lookup" or (r.work.partitions and set(r.work.partitions) <= set(by_kept))]
         prior += [ws.record() for ws in lookups]
-        discoveries = tuple(d for w in walks for d in w.discoveries) + tuple(
-            d for d in parent.coverage.discoveries if d.target not in walked)
-        # A carried listing may have been contradicted only by another
-        # target's rows, now being replaced. Preserve that proof too.
-        if walked and discoveries:
-            rows = [[] for _ in range(n)]
-            fragments_by_set = [[] for _ in range(n)]
-            for p in earlier:
-                rows[p.target].extend(pieces.get(p.id, ()))
-                fragments_by_set[p.target].extend(chunks.get(p.id, ()))
-            held = [_LeasedSet(lease.columns(i), rows[i], fragments_by_set[i]) for i in range(n)]
-            discoveries = L.inherit_evidence(parent, held, discoveries, walked)
+        for pc in coverage.partitions:
+            if not pc.is_leaf or pc.id in by_kept or not (pc.rows or chunks.get(pc.id)):
+                continue
+            p = pc.partition
+            path = ", ".join(f"{shown_text(n)}={shown_text(c)}" for n, c in p.path if c is not ALL)
+            notices.append(_issue("retry.rows_omitted",
+                                  f"The new listing omitted or changed a branch of set {p.target:d} at {shown_text(path or 'the top')}. "
+                                  f"This result omits partition {p.id}. Parent result {parent.run_id} still holds "
+                                  f"its {pc.rows:,} row(s) and {len(chunks.get(p.id, ())):,} fragment(s). "
+                                  "Retry all data to check this branch again."))
         segments = {pid: group for pid, group in pieces.items() if pid in by_kept and pid not in data}
         fragments = {pid: group for pid, group in chunks.items() if pid in by_kept and pid not in data}
-        features = self._carried_features(intents, lease, segments)
+        features = self._carried_features(intents, lease, segments, by_kept)
         # Rows and boundaries are charged for what is carried, after
         # matching.
         self._charge_carried(segments, fragments, features)
@@ -480,13 +511,13 @@ class _Driver:
             raise B.plan_refusal(refused, what="The retry")
         control.phase("planning")
         owed = {i.target for i in intents if i.geometry}
-        wanted = {pid for pid in needs.geometry if pid in by_kept} | {pid for pid in data if by_kept[pid].target in owed}
+        wanted = {pid for pid in needs.geometry if pid in allowed} | {pid for pid in data if by_kept[pid].target in owed}
         geometry = [p.id for p in L.leaves(partitions) if p.id in wanted]
         # Boundaries still owed to rows already held are asked for, for an
         # explicit leaf, only for those of its own codes whose rows lack one.
         narrowed = {}
         for pid in needs.geometry:
-            if pid in by_kept:
+            if pid in allowed:
                 codes = self._missing_boundaries(facts, by_kept[pid], lease, features)
                 if codes is not None:
                     narrowed[pid] = codes
@@ -526,7 +557,7 @@ class _Driver:
         self._execute(execution)
 
     @staticmethod
-    def _carried_features(intents: tuple, lease: ResultLease, segments: dict) -> dict:
+    def _carried_features(intents: tuple, lease: ResultLease, segments: dict, by_id: dict) -> dict:
         """The parent's boundaries a retry carries: for each target that
         owes them, those of the rows it carries."""
         out: dict = {}
@@ -540,7 +571,9 @@ class _Driver:
             gcol = next((c.index for c in cols if c.role == "geoid"), None)
             ids: set = set()
             if gcol is not None:
-                for pieces in segments.values():
+                for pid, pieces in segments.items():
+                    if by_id[pid].target != i:
+                        continue
                     for piece in pieces:
                         ids.update(g for g in piece.cells(gcol) if g is not None)
             out[i] = {g: f for g, f in held.items() if g in ids}
@@ -557,15 +590,18 @@ class _Driver:
                                        "It can still be read; run its query again instead."))
 
     def _charge_carried(self, segments: dict, fragments: dict, features: dict) -> None:
+        self._check_carried(segments, fragments, features, check=False)
+
+    def _check_carried(self, segments: dict, fragments: dict, features: dict, *, check: bool) -> None:
         """Charge the rows, boundaries and retained bytes a retry carries,
         together, or tell the caller every limit to raise and the smallest
         value that fits."""
-        carried = held_bytes(segments, fragments, features)
+        carried = held_bytes(segments, fragments, features) + sum(w.nbytes for w in self.parent.coverage.witnesses)
         rows = sum(piece.n_rows for pieces in segments.values() for piece in pieces)
         counts = {("features", i): len(held) for i, held in features.items() if held}
         account = self.ctx.account
         amounts = {"rows": rows, **counts, "retained_bytes": carried}
-        if account.charge(amounts) is None:
+        if (account.fits(amounts) if check else account.charge(amounts)) is None:
             return
         # The account starts empty. One feature limit applies separately
         # to each set, so the largest count is the minimum that fits all.
@@ -574,7 +610,7 @@ class _Driver:
         for name, needed, unit in (
             ("rows", rows, "rows across all sets"),
             ("features", largest, "boundary features in one set"),
-            ("retained_bytes", carried, "bytes of rows and boundaries"),
+            ("retained_bytes", carried, "bytes of rows, boundaries and retained place evidence"),
         ):
             limit = account.limit(name)
             if limit is not None and needed > limit:
@@ -646,7 +682,13 @@ class _Driver:
             control.phase("finishing")
         except BaseException as exc:  # noqa: BLE001 - keep what arrived
             execution.interrupt(exc)
-        result, state = self._assemble(execution)
+        try:
+            result, state = self._assemble(execution)
+        except PlanLimitError as exc:
+            # Never substitute a placeholder for proof we could not store.
+            _nothing_published(execution)
+            control.abort(exc)
+            return
         self._publish(state, result, execution)
 
     def _assemble(self, execution: "_Execution") -> tuple:
@@ -656,25 +698,31 @@ class _Driver:
         now = self.engine.clock.now
         try:
             return execution.assemble(self.started_at, now())
+        except PlanLimitError:
+            raise
         except BaseException as exc:  # noqa: BLE001
             self.engine._log_internal(f"cendat: run {self.control.run_id} could not assemble its result; "
                                       "assembling it again with every measure as text", exc)
         try:
             return execution.assemble(self.started_at, now(), safe=True)
+        except PlanLimitError:
+            raise
         except BaseException as exc:  # noqa: BLE001
             self.engine._log_internal(f"cendat: run {self.control.run_id} could not assemble its result as text", exc)
         if execution.previous is not None:
             try:
                 execution.previous.restore(execution)
                 return execution.assemble(self.started_at, now(), safe=True)
+            except PlanLimitError:
+                raise
             except BaseException as exc:  # noqa: BLE001
                 self.engine._log_internal(f"cendat: run {self.control.run_id} could not restore earlier work", exc)
         return execution.placeholder(self.started_at, now()), RunState.INCOMPLETE
 
     def _finish_cancelled_before_plan(self, stop: _CancelledBeforePlan) -> None:
-        """A result for a run cancelled before its plan was fixed: a set per
-        target (columns unknown until metadata was read), no rows, and every
-        intent unresolved with ``cancelled``."""
+        """Before planning finishes a retry keeps the parent's pieces and
+        the listings received so far. A fresh run has no rows and every
+        intent is unresolved with ``cancelled``."""
         control = self.control
         facts = self.ctx.facts if self.ctx is not None else None
         query = self.query
@@ -696,7 +744,7 @@ class _Driver:
                 Partition(id=partition_id(i + 1), target=i, clauses=intent.clauses, path=(), codes=ALL, state="unresolved",
                           reason=_issue(failure_code("cancelled"), "The run was cancelled before its plan was fixed."))
             )
-        prior = []
+        prior = self._early_lookups()
         for ws in stop.lookups:
             if ws.state is None:
                 ws.state = "cancelled"

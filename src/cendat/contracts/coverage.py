@@ -22,6 +22,7 @@ is a programming error and raises ``ValueError``.
 
 from __future__ import annotations
 
+import json
 import math
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -216,6 +217,35 @@ class WorkRecord:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class Witness:
+    """A block of data addresses no surviving piece proves. The original
+    work record travels with it even when its root has disappeared."""
+
+    target: int
+    source: WorkRecord
+    addresses: tuple
+
+    def __post_init__(self) -> None:
+        _require(_is_int(self.target) and self.target >= 0, "a witness names a target")
+        _require(isinstance(self.source, WorkRecord) and self.source.run is not None
+                 and self.source.state in ("answered", "expanded") and self.source.work.kind in DATA_WORK_KINDS
+                 and self.source.rows, "a data witness names a successful producer")
+        addresses = tuple(tuple(a) for a in _tuple(self.addresses, "Witness.addresses"))
+        _require(0 < len(addresses) <= min(1024, self.source.rows)
+                 and all(a and all(is_code(c) for c in a) for a in addresses), "a witness holds a block of addresses")
+        object.__setattr__(self, "addresses", addresses)
+
+    def to_json(self) -> dict:
+        return {"target": self.target, "source": self.source.to_json(), "addresses": [list(a) for a in self.addresses]}
+
+    @property
+    def nbytes(self) -> int:
+        """Charge the producer and each retained tuple and code."""
+        return 256 + len(json.dumps(self.source.to_json())) + sum(
+            64 + sum(64 + 4 * len(c) for c in a) for a in self.addresses)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PartitionCoverage:
     """The outcome of one partition, for data and for geometry.
 
@@ -385,8 +415,12 @@ class Coverage:
     partitions: tuple
     work: tuple = ()
     discoveries: tuple = ()
+    witnesses: tuple = ()
 
     def __post_init__(self) -> None:
+        witnesses = _tuple(self.witnesses, "Coverage.witnesses")
+        _require(all(isinstance(w, Witness) for w in witnesses), "Coverage.witnesses holds Witness")
+        object.__setattr__(self, "witnesses", witnesses)
         intents = _tuple(self.intents, "Coverage.intents")
         _require(all(isinstance(i, Intent) for i in intents), "Coverage.intents holds Intent")
         partitions = _tuple(self.partitions, "Coverage.partitions")
@@ -429,12 +463,14 @@ class Coverage:
 
     def to_json(self) -> dict:
         out = {
-            "schema": 1,
+            "schema": 2,
             "intents": [i.to_json() for i in self.intents],
             "partitions": [p.to_json() for p in self.partitions],
             "work": [w.to_json() for w in self.work],
         }
-        if self.discoveries:  # written only when set, so other digests are unchanged
+        if self.witnesses:
+            out["witnesses"] = [w.to_json() for w in self.witnesses]
+        if self.discoveries:
             out["discoveries"] = [d.to_json() for d in self.discoveries]
         return out
 
@@ -444,11 +480,11 @@ class Coverage:
         Structural problems raise :class:`~.errors.QueryFileError`; a record
         that is well-formed but inconsistent is reported the same way."""
         document = load_document(data, limit_bytes=MAX_COVERAGE_JSON_BYTES, what="coverage")
-        if "schema" not in document:
+        if "schema" not in document or document.get("schema") == 1:
             raise E.QueryFileError(E.Issue(code=E.FILE_MALFORMED, field="file", path=("schema",),
-                                          message="This unversioned coverage was written by a development version of "
+                                          message="This earlier coverage was written by a development version of "
                                                   "cendat. This version cannot read it. Run the query again."))
-        check_schema(document, current=1, migrations={}, what="coverage")
+        check_schema(document, current=2, migrations={}, what="coverage")
         r = Reader()
         return r.finish(read_coverage(r, {k: v for k, v in document.items() if k != "schema"}, ()))
 
@@ -610,7 +646,7 @@ def _outcome_problems(intents: Mapping, partitions: tuple, work: tuple) -> list:
         if pc.data == "empty" and d is not None and d.data == "empty" and d.work is None:
             out.append(f"partition {p.id} is empty, but no work on record found it empty")
             continue
-        if d is not None and pc.data != d.data and not (pc.data == "unresolved" and pc.reason == "exception"):
+        if d is not None and pc.data != d.data and not (pc.data == "unresolved" and pc.reason in ("exception", "code_unconfirmed")):
             if pc.data in ("answered", "empty"):
                 what = "answered it" if pc.data == "answered" else "found it empty"
                 out.append(f"partition {p.id} is {pc.data}, but no work on record {what} (the work on record decides it {d.data})")
@@ -719,10 +755,19 @@ def read_partition_coverage(r: Reader, value: Any, path: tuple) -> Any:
     )
 
 
+def read_witness(r: Reader, value: Any, path: tuple) -> Any:
+    o = r.obj(value, path, ("target", "source", "addresses"))
+    if o is BAD:
+        return BAD
+    return r.build(path, Witness, target=r.integer(o["target"], path + ("target",)),
+                   source=read_work_record(r, o["source"], path + ("source",)),
+                   addresses=r.array(o["addresses"], path + ("addresses",), lambda v, p: r.array(v, p, r.text)))
+
+
 def read_coverage(r: Reader, value: Any, path: tuple) -> Any:
     """Read a :class:`Coverage` from parsed, untrusted JSON with a
     :class:`~._json.Reader`."""
-    o = r.obj(value, path, ("intents", "partitions", "work"), ("discoveries",))
+    o = r.obj(value, path, ("intents", "partitions", "work"), ("discoveries", "witnesses"))
     if o is BAD:
         return BAD
     return r.build(
@@ -731,6 +776,7 @@ def read_coverage(r: Reader, value: Any, path: tuple) -> Any:
         intents=r.array(o["intents"], path + ("intents",), lambda v, p: _read_intent(r, v, p)),
         partitions=r.array(o["partitions"], path + ("partitions",), lambda v, p: read_partition_coverage(r, v, p)),
         work=r.array(o["work"], path + ("work",), lambda v, p: read_work_record(r, v, p)),
+        witnesses=r.array(o.get("witnesses", []), path + ("witnesses",), lambda v, p: read_witness(r, v, p)),
         discoveries=r.array(o.get("discoveries", []), path + ("discoveries",), lambda v, p: read_discovery(r, v, p)),
     )
 
@@ -879,6 +925,12 @@ def failure_records(coverage: Coverage, query: Query, extra: Optional[Mapping] =
         kind = pc.reason if pc.reason in _E.FAILURE_KINDS else (
             "parent_not_listable" if pc.reason == _E.SCOPE_PARENT_NOT_LISTABLE else "not_attempted")
         target = query.targets[p.target]
+        if kind == "code_unconfirmed":
+            rec = FailureRecord(stage="data", kind=kind, retryable=True,
+                                reason=f"Partition {p.id} lacks a row at a place where another reply showed data.",
+                                product=target.product, level=target.level, target_index=p.target, partition_ids=(pc.id,))
+            out.append((rec.sort_key(n + k), rec))
+            continue
         rec = FailureRecord(stage="discovery" if kind in ("parent_not_listable", "lookup_failed") else "planning",
                             kind=kind, reason=f"Partition {p.id} is unresolved: {pc.reason}.",
                             product=target.product, level=target.level, target_index=p.target, partition_ids=(pc.id,))

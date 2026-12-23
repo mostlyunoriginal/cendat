@@ -143,7 +143,7 @@ def test_evidence_survives_a_skipped_prefix(answer, tmp_path):
         case.failing = set()
         case.faults = D.Faults(listings={("state", ()): answer})
         second = engine.retry(first).result(timeout=WAIT)
-        assert places(second) == ({"211"} if answer != "fail" else set()) and not second.complete
+        assert places(second) == ({"211"} if answer != "fail" else {"111", "121"}) and not second.complete
         second.save(tmp_path / "absent")
         case.faults = D.Faults(listings={("county", ("1",)): ("2",)})
         with load_result(tmp_path / "absent") as loaded:
@@ -436,9 +436,21 @@ def test_a_carried_conflict_survives_replacing_only_the_other_targets_rows(tmp_p
         leaf = next(p.id for p in first.coverage.partitions if p.partition.target == 1 and p.data == "unresolved")
         case.arm(1, D.Faults(listings=short, drop={tuple("121"), tuple("122")}))
         second = engine.retry(first, which=RetrySelector(partitions=(leaf,)), settings=ONCE).result(timeout=WAIT)
-        assert [s.n_rows for s in second.sets] == [1, 1]
+        assert [s.n_rows for s in second.sets] == [1, 2]
         assert all(d.outcome == "conflict" and d.evidence for d in second.coverage.discoveries)
         second.save(tmp_path / "second")
         with load_result(tmp_path / "second") as loaded:
             case.disarm()
             assert engine.retry(loaded).result(timeout=WAIT).complete
+
+
+@pytest.mark.parametrize("reuse", ["plan", "retry"])
+def test_one_leaf_and_its_one_listing_need_two_places_in_the_budget(reuse):
+    case = D.TreeCase(tree("111"), [{"state": "1"}])
+    with _engine(case) as engine:
+        plan = engine.plan(case.query)
+        first = engine.start(plan).result(timeout=WAIT)
+        assert first.complete and len(first.coverage.partitions) == len(first.coverage.discoveries) == 1
+        settings = RunSettings(budgets=Budgets(partitions=1))
+        with pytest.raises(PlanLimitError):
+            (engine.start(plan, settings=settings) if reuse == "plan" else engine.retry(first, settings=settings)).result(timeout=WAIT)

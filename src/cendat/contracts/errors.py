@@ -132,6 +132,7 @@ CONVERT_NOT_AVAILABLE = "convert.not_available"
 TYPE_FALLBACK_TEXT = "type.fallback_text"
 RETRY_INCOMPATIBLE = "retry.incompatible"
 RETRY_NOT_RETRYABLE = "retry.not_retryable"
+RETRY_ROWS_OMITTED = "retry.rows_omitted"
 RUN_BAD_STATE = "run.bad_state"
 OPERATION_CANCELLED = "operation.cancelled"
 TRANSPORT_POLICY = "transport.policy"
@@ -233,6 +234,7 @@ NOTICE_CODES = frozenset(
         GEOMETRY_CONFLICTING_FEATURE,
         TYPE_FALLBACK_TEXT,
         RETRY_NOT_RETRYABLE,
+        RETRY_ROWS_OMITTED,
         PLAN_TOO_LARGE,
         PLAN_REQUEST_TOO_LONG,
         CONVERT_SET_LEFT_OUT,

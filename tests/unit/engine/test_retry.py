@@ -224,11 +224,11 @@ def test_a_failed_geometry_retry_keeps_the_features_held_and_every_count_agrees(
 def test_a_previewed_plan_started_later_keeps_its_provenance(make):
     case = county_case({"10": ["001", "003"]})
     e = make(case)
-    policy = PlanPolicy(version=2, max_columns=40)
+    policy = PlanPolicy(max_columns=40)
     plan = e.plan(case.query, settings=RunSettings(plan=policy))
     e.catalog.refresh()
     r = e.start(plan).result(timeout=10)
-    assert r.plan_digest == plan.digest() and r.policy == policy and r.policy_version == 2
+    assert r.plan_digest == plan.digest() and r.policy == policy and r.policy_version == policy.version
     assert r.catalog_generation == plan.catalog_generation == 1 and e.catalog.generation == 2
     assert r.capability_version == plan.capability_version
 

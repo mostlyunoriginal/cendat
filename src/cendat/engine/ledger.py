@@ -11,7 +11,7 @@ alone.
 * :func:`number_partitions`: order draft partitions and give them ids.
 * :func:`split_explicit`: the one kind of split (of explicit codes);
   :func:`split_for_batches` makes one leaf per request batch.
-* :func:`shown_codes`, :func:`mark_conflicts`: a listing that rows held
+* :func:`place_evidence`, :func:`mark_conflicts`: a listing that rows held
   contradict is ``conflict``, derived from the rows and the listing's
   answer.
 * :func:`decide_leaves`, :func:`derive_partitions`, :func:`build_coverage`:
@@ -30,7 +30,7 @@ alone.
 Outcomes are derived, never stored by hand. A leaf's data outcome comes from
 its own current work, the latest run's (see :func:`decide_leaves`).
 
-The checks that read stored rows (:func:`shown_codes`,
+The checks that read stored rows (:func:`place_evidence`,
 :func:`geometry_facts`, :func:`rows_problems`) step the pacer of a save or
 a load running in their context (:func:`cendat.engine.store.current_pacer`)
 every :data:`~cendat.engine.store.PACE_ROWS` rows they read, so that a
@@ -41,6 +41,9 @@ they always did.
 from __future__ import annotations
 
 import dataclasses
+import sqlite3
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
@@ -65,8 +68,8 @@ from cendat.contracts import (
     obligations,
     partition_id,
 )
-from cendat.contracts.coverage import MISSING_GEOIDS_CAP
-from cendat.contracts.ids import code_sort_key
+from cendat.contracts.coverage import MISSING_GEOIDS_CAP, Witness
+from cendat.contracts.ids import code_sort_key, is_code
 from cendat.contracts.ledger_rules import (
     MAX_PROBLEMS,
     LeafDecision,
@@ -77,13 +80,15 @@ from cendat.contracts.ledger_rules import (
     ledger_order,
     pad,
     parents_of,
+    predicates,
 )
 from cendat.contracts.scope_walk import Discovery
 from cendat.contracts.retry import NOT_RETRYABLE as _NOT_RETRYABLE
 from cendat.contracts.retry import retry_eligibility
 from cendat.contracts.patterns import PatternIndex
 
-from .store import PACE_ROWS, current_pacer
+from . import budget as B
+from .store import PACE_ROWS, Piece, Segment, current_pacer
 
 DATA_KINDS = ("data", "confirm", "join")
 GEOMETRY_KINDS = ("geometry_count", "geometry_page", "geometry_join")
@@ -250,13 +255,11 @@ def derive_partitions(
             continue
         decision = decisions[p.id]
         data, reason, columns = decision.data, decision.reason, decision.columns
-        if p.id in broken:
+        if p.id in broken and (data != "unresolved" or broken[p.id] == "exception"):
             data, reason, columns = "unresolved", broken[p.id], ()
         n = int(rows.get(p.id, 0)) if data != "empty" else 0
         if not owed.get(p.target, False) or data == "empty":
             geo, without, missing = "not_owed", 0, ()
-        elif data == "unresolved":
-            geo, without, missing = "unresolved", n, ()
         else:
             facts = geometry.get(p.id)
             if facts is None:
@@ -265,7 +268,10 @@ def derive_partitions(
                 without = n if facts.kind is not None else 0
             else:
                 without = min(n, facts.rows_without)
-            if without == 0:
+            if data == "unresolved":
+                geo = "unresolved"
+                missing = tuple(facts.missing_geoids)[: min(MISSING_GEOIDS_CAP, without)]
+            elif without == 0:
                 geo, missing = "answered", ()
             else:
                 missing = tuple(facts.missing_geoids)[: min(MISSING_GEOIDS_CAP, without)]
@@ -357,34 +363,25 @@ def _rows_of(segments: Sequence, columns: Sequence) -> Iterator[tuple]:
     read of each column of each row."""
     pacer = current_pacer()
     for seg in segments:
-        cells = [seg.cells(j) for j in columns]
-        if pacer is None or not cells:
+        if not isinstance(seg, (Piece, Segment)) or seg.n_rows <= PACE_ROWS:
+            cells = [seg.cells(j) for j in columns]
+            if pacer and cells:
+                pacer.rows(len(cells[0]) * len(columns))
             yield from zip(*cells)
             continue
-        pacer.step()
-        n = len(cells[0])
-        width = len(cells)
-        for a in range(0, n, PACE_ROWS):
-            b = min(n, a + PACE_ROWS)
-            pacer.rows((b - a) * width)
-            yield from zip(*[c[a:b] for c in cells])
+        source = seg.segment if isinstance(seg, Piece) else seg
+        first = seg.first if isinstance(seg, Piece) else 0
+        for a in range(first, first + seg.n_rows, PACE_ROWS):
+            b = min(first + seg.n_rows, a + PACE_ROWS)
+            if pacer:
+                pacer.rows((b - a) * len(columns))
+            yield from zip(*(source.columns[j].cells(a, b) for j in columns))
 
 
 def _cells_of(segments: Sequence, j: int) -> Iterator[Any]:
-    """Every cell of column ``j`` of ``segments``, in order, paced as
-    :func:`_rows_of` paces."""
-    pacer = current_pacer()
-    for seg in segments:
-        cells = seg.cells(j)
-        if pacer is None:
-            yield from cells
-            continue
-        pacer.step()
-        n = len(cells)
-        for a in range(0, n, PACE_ROWS):
-            b = min(n, a + PACE_ROWS)
-            pacer.rows(b - a)
-            yield from cells[a:b]
+    """Every cell of column j, paced as for rows."""
+    for (cell,) in _rows_of(segments, (j,)):
+        yield cell
 
 
 # --------------------------------------------------------------------------
@@ -392,158 +389,364 @@ def _cells_of(segments: Sequence, j: int) -> Iterator[Any]:
 # --------------------------------------------------------------------------
 
 
-def shown_codes(sets: Sequence, query: Any, discoveries: Sequence[Discovery], *, listings: bool = True) -> dict:
-    """Index positive evidence by product, hierarchy through the listed
-    level and exact parent codes. Two targets may have different measures
-    or different depths. Only matching geographic prefixes can corroborate
-    one another. Read the pieces and each fragment with its own columns."""
+def _address_rows(columns: Sequence, pieces: Sequence, level: Any, checkpoint: Any = None) -> Iterator[tuple]:
+    """Geography cells only, from the layout that actually produced them."""
+    index = {c.name: c.index for c in columns or () if c.role == "geography"}
+    if not all(n in index for n in level.hierarchy):
+        return
+    geo = [index[n] for n in level.hierarchy]
+    for piece in pieces:
+        for k, address in enumerate(_rows_of([piece], geo)):
+            if checkpoint and k % PACE_ROWS == 0:
+                checkpoint()
+            if all(is_code(x) for x in address):
+                yield address
+
+
+class _Places:
+    """Exact membership in arbitrary row order, with a bounded cache.
+
+    Small comparisons stay in memory. Larger ones use a private temporary
+    database, closed even on a failed comparison. No hash or sort order
+    of the service's rows is assumed. Codes cannot contain a slash.
+    """
+
+    def __init__(self, account: Any, count: int, width: int) -> None:
+        self.db = None
+        self.held = None
+        self.small: dict = {}
+        if not count:
+            return
+        spill = count > 1024
+        amount = (512 * 1024 if spill else count * (256 + 96 * width)) + min(count, PACE_ROWS) * width * 96
+        if account:
+            self.held = account.reserve({"bytes_in_flight": amount})
+            if not self.held:
+                raise B.plan_refusal(self.held, what="Comparing place evidence")
+        if spill:
+            try:
+                self.db = sqlite3.connect("")
+                self.db.execute("pragma cache_size=-256")
+                self.db.execute("pragma journal_mode=off")
+                self.db.execute("create table places(t integer, a text, flags integer, primary key(t,a)) without rowid")
+            except BaseException:
+                self.close()
+                raise
+
+    def __enter__(self) -> "_Places":
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self.db:
+            self.db.close()
+        if self.held:
+            self.held.close()
+
+    def add(self, target: int, address: tuple, flags: int) -> None:
+        if self.db:
+            self.db.execute("insert into places values(?,?,?) on conflict(t,a) do update set flags=flags|excluded.flags",
+                            (target, "/".join(address), flags))
+        else:
+            key = (target, address)
+            self.small[key] = self.small.get(key, 0) | flags
+
+    def has(self, target: int, address: tuple) -> bool:
+        if self.db:
+            return self.db.execute("select 1 from places where t=? and a=?", (target, "/".join(address))).fetchone() is not None
+        return (target, address) in self.small
+
+    def missing(self) -> Iterator[tuple]:
+        if self.db:
+            for t, a in self.db.execute("select t,a from places where flags=1"):
+                yield t, tuple(a.split("/"))
+        else:
+            yield from (key for key, flags in self.small.items() if flags == 1)
+
+
+class ReplacementRows(_Places):
+    """Share a single geography read between replacement and evidence.
+
+    New pieces of a leaf all come from this run. Index them as one
+    population for comparison, then project their union once. Older
+    pieces and fragments can have different producers, so keep each
+    separate until the surviving sources are known.
+    """
+
+    def __init__(self, account: Any, count: int, width: int) -> None:
+        super().__init__(account, count, width)
+        self.groups: dict = {}
+
+    def covers_previous(self, target: Any, columns: tuple, new: Sequence, previous: Sequence, fragments: Sequence,
+                        checkpoint: Any) -> bool:
+        if not new:
+            return not any(p.n_rows for p in previous) and not any(f.n_rows for f in fragments)
+        group = len(self.groups) + 1
+        for k, piece in enumerate(new):
+            self.groups[id(piece)] = group if k == 0 else None
+        for a in _address_rows(columns, new, target.level, checkpoint):
+            self.add(group, a, 2)
+        covers = True
+        for cols, pieces in [(columns, previous)] + [(f.columns, [f.segment]) for f in fragments]:
+            for piece in pieces:
+                earlier = len(self.groups) + 1
+                self.groups[id(piece)] = earlier
+                for a in _address_rows(cols, [piece], target.level, checkpoint):
+                    self.add(earlier, a, 1)
+                    if covers and not self.has(group, a):
+                        covers = False
+        return covers
+
+    def addresses(self, piece: Any) -> Iterator[tuple]:
+        group = self.groups[id(piece)]
+        if group is None:
+            return
+        if self.db:
+            for (a,) in self.db.execute("select a from places where t=?", (group,)):
+                yield tuple(a.split("/"))
+        else:
+            yield from (a for t, a in self.small if t == group)
+
+
+def _reaches(source: Any, receiver: Any) -> bool:
+    a, b = source.level, receiver.level
+    if source.product != receiver.product or a.hierarchy[:len(b.hierarchy)] != b.hierarchy:
+        return False
+    return len(a.hierarchy) > len(b.hierarchy) or not a.sumlev or not b.sumlev or a.sumlev == b.sumlev
+
+
+def _witness_valid(w: Witness, query: Any, intents: Sequence, records: dict) -> bool:
+    """Check a retired producer against its own request and applicable scope."""
+    if w.target >= len(query.targets):
+        return False
+    t = query.targets[w.target]
+    r = w.source
+    item = r.work
+    exp = item.expects
+    req = item.request
+    if item.id in records and r != records[item.id]:
+        return False
+    if exp.level != t.level or tuple(n for n, _ in exp.path) != t.level.requires:
+        return False
+    if item.kind != "join":
+        if (req is None or req.product != t.product or req.for_ != (t.level.name, exp.codes)
+                or req.in_ != predicates(exp.path) or not r.attempts or r.attempts[-1].outcome != "ok"
+                or r.attempts[-1].rows != r.rows):
+            return False
+    elif not item.depends_on:
+        return False
+    clauses = [query.scope[k].where_map for i in intents if i.target == w.target for k in i.clauses]
+    for a in w.addresses:
+        if (len(a) != len(t.level.hierarchy) or (exp.codes is not ALL and a[-1] not in exp.codes)
+                or any(c is not ALL and c != v for (_, c), v in zip(exp.path, a))):
+            return False
+        if not any(all(where.get(n, ALL) is ALL or c in where[n] for n, c in zip(t.level.hierarchy, a))
+                   for where in clauses):
+            return False
+    return True
+
+
+def place_evidence(query: Any, intents: Sequence, discoveries: Sequence, partitions: Sequence,
+                   work: Sequence, sets: Sequence, *, witnesses: tuple = (), retired: Sequence = (),
+                   account: Any = None, checkpoint: Any = None, retained: int = 0,
+                   compared: Optional[ReplacementRows] = None) -> tuple:
+    """Derive listing disagreements, data gaps and irreducible proof.
+
+    A successful lookup speaks only for geography. A row also speaks
+    for every receiving population on its exact ancestor path. Matching
+    against the actual leaves intersects that implication with each
+    target's own clauses. No source of evidence supplies a request.
+    """
+    targets = query.targets
+    records = {r.work.id: r for r in work}
     wanted: dict = {}
+    shown: dict = {}
     for d in discoveries:
-        if d.target < len(query.targets):
-            product = query.targets[d.target].product
-            wanted.setdefault((product, d.parents[:len(d.prefix) + 1]), {}).setdefault(d.prefix, set())
+        if d.outcome in ("found", "empty", "conflict") and d.target < len(targets):
+            key = (targets[d.target].product, d.parents[:len(d.prefix) + 1], d.prefix)
+            missing = shown[d.target, d.prefix] = {}
+            wanted.setdefault(key, []).append((set(d.found), missing))
 
-    def collect(product: Any, names: tuple, address: tuple) -> None:
+    def geography(product: Any, names: tuple, address: tuple, run: str, kind: str) -> None:
         for k, code in enumerate(address):
-            known = wanted.get((product, names[:k + 1]), {}).get(address[:k])
-            if known is not None and code is not None:
-                known.add(code)
+            for found, missing in wanted.get((product, names[:k+1], address[:k]), ()):
+                if code not in found and run:
+                    if code not in missing or (kind == "rows" and missing[code][-1] == "listing"):
+                        missing[code] = (code, run, kind)
 
-    for d in discoveries if listings else ():
-        if not d.found or d.target >= len(query.targets):
+    pacer = current_pacer()
+
+    def step() -> None:
+        if checkpoint:
+            checkpoint()
+        if pacer:
+            pacer.step()
+
+    for r in work:
+        if r.work.kind != "lookup" or r.state != "answered":
             continue
-        product = query.targets[d.target].product
-        collect(product, d.parents, d.prefix)
-        wanted[product, d.parents[:len(d.prefix) + 1]][d.prefix].update(d.found)
+        if not r.found or not r.attempts or r.attempts[-1].outcome != "ok" or r.attempts[-1].rows != r.rows:
+            raise ValueError("an answered lookup lacks its validated positive codes")
+        req = r.work.request
+        path = r.work.expects.path
+        names = tuple(n for n, _ in path) + (req.for_[0],)
+        prefix = tuple(c for _, c in path)
+        if (req.in_ != predicates(path) or req.for_[1] is not ALL or not all(is_code(c) for c in prefix)
+                or not any(t.product == req.product and t.level.requires[:len(names)] == names for t in targets)
+                or r.rows != len(r.found) or not r.run):
+            raise ValueError("a lookup's positive codes do not agree with its request or hierarchy")
+        for k, c in enumerate(r.found):
+            if k % PACE_ROWS == 0:
+                step()
+            geography(req.product, names, prefix + (c,), r.run, "listing")
 
-    for s, target in zip(sets, query.targets):
-        hierarchy = target.level.hierarchy
-        depths = [(k, wanted[target.product, hierarchy[:k + 1]]) for k in range(len(hierarchy))
-                  if (target.product, hierarchy[:k + 1]) in wanted]
-        if not depths:
-            continue
-        parts = [(s.columns, s.segments)] + [(f.columns, (f.segment,)) for f in getattr(s, "fragments", ())]
-        for columns, pieces in parts:
-            indices = {c.name: c.index for c in columns or () if c.role == "geography"}
-            names = hierarchy[:depths[-1][0] + 1]
-            if any(name not in indices for name in names):
-                continue
-            for address in _rows_of(pieces, [indices[name] for name in names]):
-                for k, prefixes in depths:
-                    codes = prefixes.get(address[:k])
-                    if codes is not None and address[k] is not None:
-                        codes.add(address[k])
-    return {(d.target, d.prefix): wanted[query.targets[d.target].product, d.parents[:len(d.prefix) + 1]][d.prefix]
-            for d in discoveries if d.target < len(query.targets)}
+    listed = {(product, names) for product, names, _ in wanted}
+    recipients = [[j for j, b in enumerate(targets) if _reaches(a, b)] for a in targets]
+    # A single target with no retired pieces proves its own rows directly.
+    indexed = {j for i, group in enumerate(recipients) for j in group if i != j}
+    indexed.update(w.target for w in witnesses)
+    indexed.update(i for i, *_ in retired)
+    addresses = [PatternIndex() for t in targets]
+    for p in leaves(partitions):
+        if p.target in indexed:
+            for code in ((ALL,) if p.codes is ALL else p.codes):
+                addresses[p.target].add(tuple(c for _, c in p.path) + (code,), p.id)
+    count = sum((sum(p.n_rows for p in s.segments) + sum(f.n_rows for f in s.fragments))
+                * len(indexed.intersection(recipients[i])) for i, s in enumerate(sets))
+    count += sum(len(w.addresses) for w in witnesses) * len(targets)
+    count += sum(p.n_rows for _, _, p, _ in retired) * len(targets)
+    width = max((len(t.level.hierarchy) for t in targets), default=1)
+    gaps = {}
+    residual = []
+    with _Places(account, count, width) as index:
+        def project(i: int, a: tuple, run: str, row: bool) -> None:
+            t = targets[i]
+            if wanted:
+                geography(t.product, t.level.hierarchy, a, run, "rows")
+            for j in recipients[i]:
+                if j in indexed:
+                    index.add(j, a[:len(targets[j].level.hierarchy)], 2 if row and i == j else 1)
 
-
-def inherit_evidence(parent: Any, sets: Sequence, discoveries: Sequence[Discovery], walked: set) -> tuple:
-    """Reconcile earlier proof with the *finished* fresh walk. A path
-    absent from this walk cannot supply a root, but its children remain
-    evidence. Attach them to the closest listing still reachable until the
-    walk can visit that prefix again. Keep one witness per child."""
-    previous = parent.coverage.discoveries
-    wanted = tuple(discoveries) + tuple(previous)
-    rows = shown_codes(sets, parent.query, wanted, listings=False)
-    listed = shown_codes((), parent.query, previous)
-    # Index previous discoveries by geographic identity, including those
-    # made for another target of this product.
-    proof: dict = {}
-    targets = parent.query.targets
-    for d in wanted:
-        product = targets[d.target].product
-        names = d.parents[:len(d.prefix) + 1]
-        known = proof.setdefault((product, names, d.prefix), {})
-        for code in rows[d.target, d.prefix]:
-            known[code] = (parent.run_id, "rows")
-    for d in previous:
-        product = targets[d.target].product
-        names = d.parents[:len(d.prefix) + 1]
-        for code in listed[d.target, d.prefix]:
-            proof[product, names, d.prefix].setdefault(code, (parent.run_id, "listing"))
-        for entry in d.evidence + d.history:
-            prefix = d.prefix + entry[:-3]
-            names = d.parents[:len(prefix) + 1]
-            proof.setdefault((product, names, prefix), {})[entry[-3]] = (entry[-2], "carried")
-
-    by_level: dict = {}
-    by_product: dict = {}
-    for d in discoveries:
-        by_product.setdefault(targets[d.target].product, set()).add(d.target)
-        for depth in range(len(d.prefix) + 1, len(d.parents) + 1):
-            by_level.setdefault((targets[d.target].product, d.parents[:depth]), {})[d.target, d.prefix] = d
-    history: dict = {}
-    conflicts: dict = {}
-    for (product, names, prefix), known in proof.items():
-        if not known:
-            continue
-        # Indexing destinations by prefix avoids comparing every pair of
-        # counties when the same state contains thousands of listings.
-        destinations = by_level.get((product, names), {})
-        for target in by_product.get(product, ()):
-            for k in range(len(prefix), -1, -1):
-                key = target, prefix[:k]
-                if key in destinations:
-                    break
+        def read(piece: Any, cols: Sequence, level: Any, depth: int) -> Iterator[tuple]:
+            if compared is not None and id(piece) in compared.groups:
+                for k, a in enumerate(compared.addresses(piece)):
+                    if k % PACE_ROWS == 0:
+                        step()
+                    yield a[:depth]
+            elif depth == len(level.hierarchy):
+                yield from _address_rows(cols, [piece], level, checkpoint)
             else:
+                indexes = {c.name: c.index for c in cols or () if c.role == "geography"}
+                if any(n not in indexes for n in level.hierarchy[:depth]):
+                    return
+                geo = [indexes[n] for n in level.hierarchy[:depth]]
+                for k, a in enumerate(_rows_of([piece], geo)):
+                    if checkpoint and k % PACE_ROWS == 0:
+                        checkpoint()
+                    yield a
+
+        for i, s in enumerate(sets):
+            level = targets[i].level
+            if not indexed.intersection(recipients[i]):
+                # For an unchanged population with no cross-target claims,
+                # read only the prefixes a listing actually asserted.
+                depths = [k for k in range(1, len(level.hierarchy) + 1)
+                          if (targets[i].product, level.hierarchy[:k]) in listed]
+                if not depths:
+                    continue
+                depth = max(depths)
+                for cols, piece, wid in ([(s.columns, p, p.work) for p in s.segments]
+                                         + [(f.columns, f.segment, f.work_id) for f in s.fragments]):
+                    if wid not in records:
+                        continue
+                    previous = None
+                    for a in read(piece, cols, level, depth):
+                        if a != previous and all(is_code(c) for c in a):
+                            geography(targets[i].product, level.hierarchy, a, records[wid].run, "rows")
+                        previous = a
                 continue
-            current = destinations[key]
-            if current.target not in walked and (k != len(prefix) or current.outcome != "conflict"):
-                continue
-            if k != len(prefix) or current.outcome not in ("found", "empty", "conflict"):
-                history.setdefault(key, []).extend(prefix[k:] + (c, run, kind) for c, (run, kind) in known.items())
-            else:
-                found = set(current.found)
-                conflicts[key] = tuple((c, run, kind) for c, (run, kind) in known.items() if c not in found)
-    result = []
-    for d in discoveries:
-        key = d.target, d.prefix
-        evidence = conflicts.get(key, ())
-        if evidence:
-            if d.target not in walked:
-                recorded = {e[0] for e in d.evidence}
-                evidence = d.evidence + tuple(e for e in evidence if e[0] not in recorded)
-            d = dataclasses.replace(d, outcome="conflict", reason="listing_conflict", evidence=evidence)
-        if key in history:
-            d = dataclasses.replace(d, history=tuple(history[key]))
-        result.append(d)
-    return tuple(result)
+            for p in s.segments:
+                if p.work in records:
+                    for a in read(p, s.columns, level, len(level.hierarchy)):
+                        project(i, a, records[p.work].run, True)
+            for f in s.fragments:
+                if f.work_id in records:
+                    for a in read(f.segment, f.columns, level, len(level.hierarchy)):
+                        project(i, a, records[f.work_id].run, False)
+
+        def keep(i: int, source: WorkRecord, block: list) -> None:
+            nonlocal retained
+            w = Witness(target=i, source=source, addresses=tuple(block))
+            if account:
+                retained += w.nbytes
+                extra = retained - account.used("retained_bytes")
+                if extra > 0:
+                    refused = account.charge({"retained_bytes": extra})
+                    if refused is not None:
+                        raise B.plan_refusal(refused, what="Keeping the retry's place evidence")
+            residual.append(w)
+
+        def retain(i: int, source: WorkRecord, rows: Iterable) -> None:
+            block = []
+            for address in rows:
+                if index.has(i, address):
+                    continue
+                project(i, address, source.run, False)
+                block.append(address)
+                if len(block) == 1024:
+                    keep(i, source, block)
+                    block.clear()
+            if block:
+                keep(i, source, block)
+
+        producers: dict = {}
+        totals: dict = {}
+        for w in witnesses:
+            step()
+            wid = w.source.work.id
+            totals[wid] = totals.get(wid, 0) + len(w.addresses)
+            if (not _witness_valid(w, query, intents, records) or totals[wid] > w.source.rows
+                    or producers.setdefault(wid, (w.target, w.source)) != (w.target, w.source)):
+                raise ValueError("a retained positive is outside its producer's request or scope")
+            retain(w.target, w.source, w.addresses)
+        for i, columns, piece, source in retired:
+            retain(i, source, _address_rows(columns, [piece], targets[i].level, checkpoint))
+        for k, (i, address) in enumerate(index.missing()):
+            if k % PACE_ROWS == 0:
+                step()
+            for _, pid in addresses[i].supersets(address):
+                gaps[pid] = "code_unconfirmed"
+    return mark_conflicts(discoveries, shown), gaps, tuple(residual)
 
 
-def contradicted(d: Discovery, shown: Mapping) -> tuple:
-    """The codes the rows show under a listing that its answer left out."""
-    if d.outcome not in ("found", "empty", "conflict"):
-        return ()
-    found = set(d.found)
-    return tuple(sorted(c for c in shown.get((d.target, tuple(d.prefix)), ()) if c not in found))
+def retain_listings(current: Sequence, earlier: Sequence) -> tuple:
+    """Splice in only branches behind an unanswered listing for replay.
+    A successful new listing always replaces its predecessor."""
+    prior = {(d.target, d.prefix): d for d in earlier}
+    out = {(d.target, d.prefix): d for d in current}
+    for key, d in list(out.items()):
+        old = prior.get(key)
+        if d.outcome != "failed" or d.backing or old is None or not old.found:
+            continue
+        out[key] = dataclasses.replace(d, found=old.found, backing=old.backing or old.work)
+        for child, previous in prior.items():
+            if child[0] == d.target and child[1][:len(d.prefix)] == d.prefix:
+                out.setdefault(child, previous)
+    return tuple(sorted(out.values(), key=Discovery.sort_key))
 
 
 def mark_conflicts(discoveries: Sequence[Discovery], shown: Mapping) -> tuple:
-    """The listings with every one the rows contradict (:func:`contradicted`)
-    marked ``conflict``, its answer kept; a listing already marked keeps its
-    mark and its evidence."""
+    """Recompute every exhaustive claim from independent positives."""
     out = []
     for d in discoveries:
-        if d.outcome in ("found", "empty") and contradicted(d, shown):
-            d = dataclasses.replace(d, outcome="conflict", reason="listing_conflict")
+        if d.outcome in ("found", "empty", "conflict"):
+            evidence = tuple(shown.get((d.target, d.prefix), {}).values())
+            d = dataclasses.replace(d, outcome="conflict" if evidence else "found" if d.found else "empty",
+                                    evidence=evidence, reason="listing_conflict" if evidence else None)
         out.append(d)
     return tuple(out)
-
-
-def conflict_problems(discoveries: Sequence[Discovery], shown: Mapping) -> list:
-    """Why the listings' marks disagree with the rows held: a listing the
-    rows contradict that is not marked ``conflict``, and one marked
-    ``conflict`` that neither the rows nor its recorded evidence show."""
-    out = []
-    for d in discoveries:
-        codes = contradicted(d, shown)
-        where = "/".join(d.prefix) or "the top"
-        if codes and d.outcome != "conflict":
-            out.append(f"the listing of {d.listed} under {where} left out {', '.join(codes[:5])}, which rows held show, "
-                       "but it is not marked as contradicted")
-        elif d.outcome == "conflict" and not codes and not d.evidence:
-            out.append(f"the listing of {d.listed} under {where} is marked as contradicted, but nothing shows a code it left out")
-    return out
 
 
 # --------------------------------------------------------------------------
@@ -573,6 +776,7 @@ def carry_settled(coverage: Coverage) -> CarriedLedger:
     settled = tuple(pc.id for pc in coverage.partitions if pc.is_leaf and pc.data in ("answered", "empty"))
     unresolved = tuple(pc.id for pc in coverage.partitions if pc.is_leaf and pc.data == "unresolved")
     numbers = [int(w.work.id[1:]) for w in coverage.work]
+    numbers.extend(int(w.source.work.id[1:]) for w in coverage.witnesses)
     return CarriedLedger(
         partitions=partitions,
         work=tuple(coverage.work),
@@ -614,8 +818,7 @@ class RetryNeeds:
     """What a retry must do, by leaf partition id, in ledger order.
 
     * ``walk``: the targets whose geography is listed and walked afresh
-      (each with data owed the selector covers: an unresolved leaf, or a
-      listing still owed);
+      for selected data, listings or boundaries still owed;
     * ``data``: leaves whose data is owed and requested again (on a fresh
       root identical to theirs; a fresh root with no identical root is
       fetched whole);
@@ -907,6 +1110,20 @@ def result_problems(result: Any) -> tuple:
     return tuple((None, m) for m in ledger_problems(result)) + rows_problems(result)
 
 
+# Only the check of the very result just assembled can use these facts.
+# A load or a later check always repeats the comparison from the pieces.
+_publication: ContextVar = ContextVar("publication", default=None)
+
+
+@contextmanager
+def publication(result: Any, gaps: dict, account: Any) -> Iterator[None]:
+    token = _publication.set((result, gaps, account))
+    try:
+        yield
+    finally:
+        _publication.reset(token)
+
+
 def rows_problems(result: Any) -> tuple:
     """Whether a result's stored rows, fragments and boundaries agree with
     its coverage: ``(partition id or None, problem)`` for each disagreement,
@@ -928,7 +1145,7 @@ def rows_problems(result: Any) -> tuple:
       of its reply or was checked; where the target's rows are one per
       place, no place is held twice in one leaf;
     * no listing is contradicted by the rows held without being marked so,
-      and none is marked so without evidence (:func:`conflict_problems`);
+      and none is marked so without evidence (:func:`place_evidence`);
     * every piece of the index lies inside its segment and no two pieces
       share a row, so every row held belongs to exactly one leaf;
     * a set's rows are its leaves' rows, in ledger order; its columns are
@@ -1061,9 +1278,18 @@ def _rows_problems(result: Any) -> tuple:
             out.extend(_fragment_problems(f, i, target, by_id, records, decisions, names_of, unique(i)))
     out.extend(_piece_problems(result))
     discoveries = tuple(getattr(coverage, "discoveries", ()))
-    if discoveries:
-        shown = shown_codes(result.sets, result.query, discoveries)
-        out.extend((None, m) for m in conflict_problems(discoveries, shown))
+    live = _publication.get()
+    if live is not None and live[0] is result:
+        gaps = live[1]
+    else:
+        gaps = {}
+        try:
+            claims, gaps, residual = place_evidence(result.query, coverage.intents, discoveries, partitions, work,
+                                                    result.sets, witnesses=coverage.witnesses)
+            if claims != discoveries or residual != coverage.witnesses:
+                out.append((None, "the listing conflicts or retained positives disagree with the result's own evidence"))
+        except (ValueError, IndexError, AttributeError, TypeError) as exc:
+            out.append((None, f"the recorded place evidence is invalid: {exc}"))
     for pc in coverage.partitions:
         if pc.partition.target >= len(result.sets):
             out.append((pc.id, f"partition {pc.id} belongs to target {pc.partition.target}, which has no set"))
@@ -1073,6 +1299,7 @@ def _rows_problems(result: Any) -> tuple:
     broken = {pc.id: "exception" for pc in coverage.partitions
               if pc.is_leaf and pc.data == "unresolved" and pc.reason == "exception" and decisions.get(pc.id) is not None
               and decisions[pc.id].data != "unresolved"}
+    broken = {**gaps, **broken}
     try:
         if owed is not None:
             derived = derive_coverage(owed, partitions, work, rows=rows, geometry=facts, broken=broken).partitions
@@ -1175,6 +1402,10 @@ def _fragment_problems(f: Any, i: int, target: Any, by_id: Mapping, records: Map
         return [(f.partition, f"fragment {f.id} lacks the geography columns to place its rows")]
     width = len(names_of.get(i, ())) + 1
     problem = _rows_in_extent(pc.partition, [f.segment], geo, width, unique=unique, complete=False)
+    if not problem and (chunk.work.expects.path != pc.partition.path or chunk.work.expects.codes != pc.partition.codes):
+        asked = set(check_addresses(chunk))
+        if any(a not in asked for a in _addresses([f.segment], geo)):
+            problem = f"the chunk holds rows outside the request of {f.work_id}"
     return [] if problem is None else [(f.partition, f"fragment {f.id}: {problem}")]
 
 
@@ -1186,24 +1417,37 @@ def _addresses(segments: Sequence, geo: Sequence) -> Any:
 
 
 def _rows_in_extent(p: Partition, segments: Sequence, geo: Sequence, width: int, *, unique: bool = False,
-                    complete: bool = True) -> Optional[str]:
+                    complete: bool = True, shown: Optional[set] = None) -> Optional[str]:
     """Why the rows of ``segments`` do not fit partition ``p``'s own
     pattern: a row outside it, a place held twice where rows are
     ``unique``, and (when ``complete`` and ``p`` names codes) a code it asks
     for that no row holds."""
     bases = PatternIndex((pad(b, width), None) for b in p.bases())
     codes_seen: set = set()
+    expected = set(p.expect) if shown is not None else set()
     places: set = set()
-    for point in _addresses(segments, geo):
-        if point is None:
-            return f"partition {p.id} holds a row without a complete geography"
-        if not bases.any_superset(point):
-            return f"partition {p.id} holds a row outside its extent ({' '.join(point)})"
-        if unique:
-            if point in places:
-                return f"partition {p.id} holds the place {' '.join(point)} twice, where rows are one per place"
-            places.add(point)
-        codes_seen.add(point[-1])
+    count = sum(s.n_rows for s in segments) if unique else 0
+    live = _publication.get()
+    account = live[2] if live is not None else None
+    # Small leaves can check uniqueness directly. Bound a large leaf's
+    # working set even when the service orders its rows arbitrarily.
+    with _Places(account, count, width) if count > 4096 else nullcontext() as index:
+        for point in _addresses(segments, geo):
+            if point is None:
+                return f"partition {p.id} holds a row without a complete geography"
+            if not bases.any_superset(point):
+                return f"partition {p.id} holds a row outside its extent ({' '.join(point)})"
+            if unique:
+                if (index.has(0, point) if index else point in places):
+                    return f"partition {p.id} holds the place {' '.join(point)} twice, where rows are one per place"
+                if index:
+                    index.add(0, point, 2)
+                else:
+                    places.add(point)
+            if point in expected:
+                shown.add(point)
+            if complete and p.codes is not ALL:
+                codes_seen.add(point[-1])
     if complete and p.codes is not ALL and codes_seen != set(p.codes):
         lacking = sorted(set(p.codes) - codes_seen)
         return f"partition {p.id} asks for codes {', '.join(lacking[:5])} but holds no row for them"
@@ -1214,22 +1458,23 @@ def _leaf_rows_problem(p: Partition, decision: Optional[LeafDecision], by_work: 
                        width: int, *, unique: bool, complete: bool) -> Optional[str]:
     """Why a leaf's rows do not agree with the work that produced them, or
     None. Each producer's rows are checked against what it asked for: the
-    primary's lie in the leaf's pattern (and, when the leaf is answered and
-    names codes, hold each); a check's lie among the places it asked for,
-    none of which the primary showed. Where rows are one per place no place
-    is held twice, whatever produced it. On a wildcard leaf every expected
-    place no check covers is a row of the primary, and every place a check
-    that answered settled is a row of that check."""
+    primary rows lie in the leaf's pattern. A check's rows lie among the
+    places it asked for, none of which the primary showed. Where rows are
+    one per place no place is held twice, whatever produced it. In an
+    answered leaf the primary must show every expected place that has
+    no check, and each answered check must show the places it settled."""
     primary = decision.work if decision is not None else None
     if primary not in records:
         # A leaf settled by its parent's reply: the rows of that reply.
         rows = [seg for segs in by_work.values() for seg in segs]
         return _rows_in_extent(p, rows, geo, width, unique=unique, complete=complete)
     mine = by_work.get(primary, ())
-    problem = _rows_in_extent(p, mine, geo, width, unique=unique, complete=complete)
+    shown: set = set()
+    # A partial named batch can settle its other codes with checks of
+    # this same leaf. Verify each of those addresses below.
+    problem = _rows_in_extent(p, mine, geo, width, unique=unique, complete=complete and not decision.checks, shown=shown)
     if problem is not None:
         return problem
-    shown = set(a for a in _addresses(mine, geo) if a is not None)
     owner: dict = {}
     for wid, segs in by_work.items():
         if wid == primary:
@@ -1248,7 +1493,7 @@ def _leaf_rows_problem(p: Partition, decision: Optional[LeafDecision], by_work: 
                 if owner[point] != wid:
                     return f"partition {p.id} holds the place {' '.join(point)} from two different checks"
             owner[point] = wid
-    if decision is None or p.codes is not ALL or not p.expect:
+    if not p.expect or (p.codes is not ALL and not decision.checks):
         return None
     if decision.data == "unresolved" and not decision.checks:
         return None  # the primary did not settle: nothing is claimed of its places

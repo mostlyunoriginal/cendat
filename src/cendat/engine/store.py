@@ -1554,8 +1554,8 @@ def held_bytes(*items: Any) -> int:
 
 
 def retained_of(pieces: Any) -> int:
-    """Storage charged to ``retained_bytes``, excluding the ledger and any
-    lazy indexes built by readers or retries."""
+    """Storage charged to ``retained_bytes``, including residual addresses.
+    Other ledger fields and lazy indexes are accounted for separately."""
     return _count_bytes((pieces,), full=False)
 
 
@@ -1598,6 +1598,8 @@ def _count_bytes(items: Sequence, *, full: bool) -> int:
                 if full:
                     total += geometry._index_bytes()
         elif isinstance(item, StoredResult):
+            if not full and not item._released:
+                total += sum(w.nbytes for w in item.coverage.witnesses)
             if full:
                 total += _ledger_bytes(item) + max(0, getattr(item, "_scratch", 0))
                 index = item._segment_index

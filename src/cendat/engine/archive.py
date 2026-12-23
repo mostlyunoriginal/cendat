@@ -27,6 +27,7 @@ An archive is a folder::
                          JSON objects, one per line, each with one field
                          naming its kind: ``intent``, ``partition`` (a
                          partition's coverage), ``work`` (a work record),
+                         ``discovery``, ``witness`` (retired data addresses),
                          ``failure``, ``notice``, in that order; and
                          ``columns``, a list of column names, numbered from
                          0 in the order they appear, written before the
@@ -63,7 +64,7 @@ Nothing else belongs in an archive folder.
 
 **Versions.** The manifest's ``schema`` is the version of this whole format
 (manifest fields, file layout, buffer encodings); this module writes
-:data:`ARCHIVE_SCHEMA` (4: evidence across retries and the ledger in its own file, with the listings of
+:data:`ARCHIVE_SCHEMA` (5: data witnesses across retries and the ledger in its own file, with the listings of
 the walk of each target's geography as records of their own; each set's
 layout at the end of its data file; and the ``app`` folder). A reader given
 an archive whose schema is
@@ -72,7 +73,7 @@ an archive whose schema is
 * **older** migrates the manifest one version at a time with the functions
   registered in :data:`ARCHIVE_MIGRATIONS` (``{version: function(manifest)
   -> manifest of version + 1}``), then reads it; an older schema with no
-  registered migration is refused with ``file.malformed``. Schemas 1 through 3
+  registered migration is refused with ``file.malformed``. Schemas 1 through 4
   were written only by development versions (:data:`DEVELOPMENT_SCHEMAS`),
   never released: they are refused with a message that says so, and no
   migration is registered;
@@ -190,6 +191,7 @@ from cendat.contracts.obligations import Resolution, read_resolution
 from cendat.contracts.plan import read_policy
 from cendat.contracts.query import MAX_TARGETS, read_issue, read_part, read_query_part
 from cendat.contracts.result import MAX_GEOJSON_CHARS, read_column, read_failure
+from cendat.contracts.coverage import read_witness
 from cendat.contracts.scope_walk import read_discovery
 
 from . import planner as P
@@ -219,13 +221,13 @@ from .store import (
     unwrapped,
 )
 
-ARCHIVE_SCHEMA = 4
+ARCHIVE_SCHEMA = 5
 #: Migrations of older manifests: ``{version: function(manifest) ->
 #: manifest of version + 1}``.
 ARCHIVE_MIGRATIONS: dict = {}
 #: Schemas written only by development versions, never released: refused
 #: with a message that says so.
-DEVELOPMENT_SCHEMAS = frozenset({1, 2, 3})
+DEVELOPMENT_SCHEMAS = frozenset({1, 2, 3, 4})
 ARCHIVE_KIND = "cendat-result"
 MANIFEST = "manifest.json"
 LEDGER = "ledger.jsonl"
@@ -300,11 +302,11 @@ _TOP = (
 _TOP_OPTIONAL = ("policy",)
 #: The kinds of ledger record, in the order they are written (a list of
 #: columns, ``columns``, may come anywhere before the record that uses it).
-_LEDGER_KINDS = ("intent", "partition", "work", "discovery", "failure", "notice")
+_LEDGER_KINDS = ("intent", "partition", "work", "discovery", "witness", "failure", "notice")
 #: What the manifest counts of the ledger.
-_LEDGER_COUNTS = ("column_lists", "intents", "partitions", "work", "discoveries", "failures", "notices")
+_LEDGER_COUNTS = ("column_lists", "intents", "partitions", "work", "discoveries", "witnesses", "failures", "notices")
 _COUNT_OF = {"columns": "column_lists", "intent": "intents", "partition": "partitions", "work": "work", "discovery": "discoveries",
-             "failure": "failures", "notice": "notices"}
+             "witness": "witnesses", "failure": "failures", "notice": "notices"}
 #: Where a work record names a list of columns.
 _LISTS = (("request", "get"), ("expects", "columns"))
 _SET_FIELDS = ("target", "columns", "state", "n_rows", "file", "segments", "ranges", "fragments", "fragment_rows", "geometry")
@@ -599,6 +601,8 @@ def _ledger_records(result: StoredResult, emit: Any) -> dict:
         line("work", document)
     for discovery in coverage.discoveries:
         line("discovery", discovery.to_json())
+    for witness in coverage.witnesses:
+        line("witness", witness.to_json())
     for failure in result.failures:
         line("failure", failure.to_json())
     for notice in result.notices:
@@ -2091,6 +2095,7 @@ _LEDGER_READERS = {
     "partition": (read_partition_coverage, ("coverage", "partitions")),
     "work": (read_work_record, ("coverage", "work")),
     "discovery": (read_discovery, ("coverage", "discoveries")),
+    "witness": (read_witness, ("coverage", "witnesses")),
     "failure": (read_failure, ("failures",)),
     "notice": (read_issue, ("notices",)),
 }
@@ -2137,7 +2142,7 @@ def _ledger_parts(data: Any, size: int) -> tuple:
             raise _malformed(f"Record {k} of the ledger is of an unknown kind.", where, kind)
         order = _LEDGER_KINDS.index(kind)
         if order < rank:
-            raise _malformed(f"Record {k} of the ledger is out of order: intents, partitions, work, discoveries, failures, then "
+            raise _malformed(f"Record {k} of the ledger is out of order: intents, partitions, work, discoveries, witnesses, failures, then "
                              "notices.", where, kind)
         rank = order
         read, path = _LEDGER_READERS[kind]
@@ -2170,7 +2175,7 @@ def _read_ledger(folder: "_Folder", m: _Manifest) -> None:
         raise _damaged(f"The ledger holds {found[differ]:d} record(s) of {differ}, not the {m.ledger[differ]:d} the manifest says.", differ)
     try:
         m.coverage = Coverage(intents=tuple(parts["intent"]), partitions=tuple(parts["partition"]), work=tuple(parts["work"]),
-                              discoveries=tuple(parts["discovery"]))
+                              discoveries=tuple(parts["discovery"]), witnesses=tuple(parts["witness"]))
     except ValueError as exc:
         # Well formed, but not what its own work gives: a ledger that does
         # not agree with the shared derivation is a damaged archive.

@@ -199,7 +199,8 @@ def test_a_listing_a_reply_contradicts_is_conflict_at_once_and_a_saved_mark_cann
         run = e.start(case.query, settings=RunSettings(retries=0))
         r = run.result(timeout=WAIT)
         (d,) = r.coverage.discoveries
-        assert (d.serves, d.outcome, d.found, d.reason, d.evidence) == (serves, "conflict", ("001", "003"), "listing_conflict", ())
+        assert (d.serves, d.outcome, d.found, d.reason, d.evidence) == (serves, "conflict", ("001", "003"), "listing_conflict",
+                                                                      (("005", run.id, "rows"),))
         assert run.state == RunState.INCOMPLETE and not r.complete and not r.data_complete
         assert [(f.stage, f.kind) for f in r.failures] == [("discovery", "listing_conflict")]
         # Nothing is listed again within the run.
@@ -212,6 +213,7 @@ def test_a_listing_a_reply_contradicts_is_conflict_at_once_and_a_saved_mark_cann
         # An archive edited to clear the mark while the row remains.
         with Edit(tmp_path / "a") as edit:
             (x,) = edit.ledger["discoveries"]
+            x.pop("evidence")
             x.update(outcome="found", reason=None)
             edit.ledger["failures"] = [f for f in edit.ledger["failures"] if f["kind"] != "listing_conflict"]
             edit.manifest["complete"] = True
@@ -227,10 +229,11 @@ def test_a_mark_with_neither_a_row_nor_evidence_is_refused():
         (d,) = r.coverage.discoveries
         assert d.outcome == "found"
         marked = dataclasses.replace(d, outcome="conflict", reason="listing_conflict")
-        shown = L.shown_codes(r.sets, r.query, (marked,))
-        assert any("nothing shows a code it left out" in m for m in L.conflict_problems((marked,), shown))
         with_evidence = dataclasses.replace(marked, evidence=(("007", r.run_id, "rows"),))
-        assert L.conflict_problems((with_evidence,), shown) == []
+        for claim in (marked, with_evidence):
+            derived, _, _ = L.place_evidence(r.query, r.coverage.intents, (claim,),
+                                             [p.partition for p in r.coverage.partitions], r.coverage.work, r.sets)
+            assert derived == (d,)
 
 
 # --------------------------------------------------------------------------
@@ -502,7 +505,7 @@ def test_a_forged_archive_with_a_listing_and_rows_for_a_place_that_does_not_exis
         again = e.retry(after)
         last = again.result(timeout=WAIT)
         assert [s.kind for s in _sends(e, again.id)] == ["lookup"] and not last.complete
-        assert last.coverage.discoveries[0].evidence == (("999", forged_run, "carried"),)
+        assert last.coverage.discoveries[0].evidence == (("999", forged_run, "rows"),)
         assert D.result_places(last, L3) == [("44", "001", "000100")]
 
 
@@ -600,7 +603,7 @@ def test_a_coverage_of_intents_and_listings_reads_back(tmp_path):
         r = e.start(case.query).result(timeout=WAIT)
         r.save(tmp_path / "a")
     manifest = json.loads((tmp_path / "a" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["schema"] == 4 and manifest["ledger"]["discoveries"] == len(r.coverage.discoveries) > 0
+    assert manifest["schema"] == 5 and manifest["ledger"]["discoveries"] == len(r.coverage.discoveries) > 0
     lines = (tmp_path / "a" / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
     assert sum(1 for x in lines if x.startswith('{"discovery":')) == len(r.coverage.discoveries)
     with load_result(tmp_path / "a") as loaded:

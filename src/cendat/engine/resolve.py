@@ -361,7 +361,7 @@ class _Context:
                     # Decided from the metadata: no level of that name has
                     # these parents. Nothing is sent.
                     return _not_listable()
-                key = (query.targets[target_index].product, level, path)
+                key = (query.targets[target_index].product, level, path, facts.targets[target_index].listing_column(level))
                 if key not in shared:
                     shared[key] = self.lookup_at(n, target_index, path, level)
                     n += 1

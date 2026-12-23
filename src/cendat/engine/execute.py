@@ -82,7 +82,7 @@ from cendat.contracts import (
     partition_id,
     work_id,
 )
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 
 from cendat.contracts.errors import quoted, shown_text
 from cendat.contracts.ids import code_sort_key
@@ -468,6 +468,7 @@ class _Execution:
         self.ctx = driver.ctx
         self.control = driver.control
         self.lease = driver.lease
+        self.prior_chunks = {f.partition for f in self.lease.fragments()} if self.lease is not None else set()
         self.current: Optional[_WorkState] = None  # the work in hand
         self.previous: Optional[_Step] = None
         self.interrupted = False
@@ -493,8 +494,7 @@ class _Execution:
         self.states: dict = {}
         self.order: list = []
         #: Where each leaf's rows are: its pieces, in the order they arrived
-        #: (a retry starts with the pieces of the leaves its parent settled,
-        #: which share the parent's segments).
+        #: including pieces of unresolved leaves retained across retries.
         self.segments = {k: list(v) for k, v in segments.items()}
         #: Where this run appends rows, one per target.
         self.builders: dict = {}
@@ -1041,7 +1041,10 @@ class _Execution:
         if replies:
             self._drop_fragments(p.id, replies)
         target = self.query.targets[p.target]
-        if p.codes is ALL or not _asks_whole(w, p):
+        # An earlier partial batch still owns its pieces. Keep checks on
+        # that same leaf so a short replacement can be rejected as a unit.
+        replacing = self.lease is not None and (self.lease.segments_of(p.id) or p.id in self.prior_chunks)
+        if p.codes is ALL or not _asks_whole(w, p) or replacing:
             self._settle_checked(ws, p, intake, replies)
             return
         missing = len(p.codes) - len(intake.returned)
@@ -1049,9 +1052,8 @@ class _Execution:
         if missing:
             reservation = self._reserve_expansion(ws, "confirm", missing)
             if not reservation:
-                if replies:
-                    self._keep_fragments(p, replies)
-                self._limited(ws, reservation)
+                follow = [a for a in p.expect if a[-1] not in intake.returned]
+                self._checks_refused(ws, p, intake, replies, follow, reservation)
                 return
         n = intake.kept
         with reservation if reservation is not None else nullcontext():
@@ -1080,7 +1082,7 @@ class _Execution:
     # -- checks of a wildcard leaf -------------------------------------------
 
     def _settle_checked(self, ws: _WorkState, p: Partition, intake: _Intake, replies: Optional[list]) -> None:
-        """Commit the rows of a wildcard leaf's primary reply, or of one of
+        """Commit the rows of a wildcard or replacement reply, or of one of
         its checks, as the leaf's rows from that work; then check, each by a
         request of its own for the same leaf, the expected places the
         primary reply did not show, or ask again alone for the places a
@@ -1088,14 +1090,17 @@ class _Execution:
         the primary rows when they fit and record the refusal on the leaf."""
         w = ws.work
         if _asks_whole(w, p):
-            follow = [a for a in p.expect if a not in intake.hit]
+            if p.codes is ALL:
+                follow = [a for a in p.expect if a not in intake.hit]
+            else:
+                follow = [a for a in p.expect if a[-1] not in intake.returned]
         else:
             asked = check_addresses(ws)
             follow = [a for a in asked if a[-1] not in intake.returned] if len(asked) > 1 else []
         reservation: Any = None
         items: list = []
         if follow:
-            batches, reservation = self._reserve_checks(ws, p, follow, single=not _asks_whole(w, p))
+            batches, reservation = self._reserve_checks(ws, p, follow, single=p.codes is not ALL or not _asks_whole(w, p))
             if not reservation:
                 self._checks_refused(ws, p, intake, replies, follow, reservation)
                 return
@@ -1608,7 +1613,8 @@ class _Execution:
             # A geography cell that is not a code (a blank one, say) is set
             # aside with its leaf, like rows that disagree with the ledger:
             # what is published can always be saved and loaded again.
-            problems = L.rows_problems(result) + tuple(geography_problems(result.sets))
+            with L.publication(result, self.gaps, self.account):
+                problems = L.rows_problems(result) + tuple(geography_problems(result.sets))
             if problems:
                 leaves = [pc for pc in result.coverage.partitions if pc.is_leaf]
                 broken: dict = {}
@@ -1676,6 +1682,79 @@ class _Execution:
         result, _ = empty.assemble(started_at, finished_at, digest=None, safe=True)
         return result
 
+    def _checkpoint_evidence(self) -> None:
+        # Once cancellation is seen the remaining checks are required for
+        # publication. Never return the partial comparison as a result.
+        if self.control.cancel_token.cancelled:
+            self.cancelled = True
+
+    def _reconcile(self, records: list, segments: dict, fragments: dict, stack: ExitStack) -> tuple:
+        """Return the prior positives that would otherwise disappear.
+
+        A fresh listing can retire a root. A matching root keeps its
+        earlier pieces until a validated reply covers their addresses.
+        Read them through the lease, including after the caller closed
+        the parent. Only the final choice is charged to the result.
+        """
+        parent = self.driver.parent
+        if parent is None or not parent.resolution.finished or not self.resolution.finished:
+            return (), (), None
+        past = parent.coverage
+        sources = {r.work.id: r for r in past.work}
+        old_chunks: dict = {}
+        for f in self.lease.fragments():
+            old_chunks.setdefault(f.partition, []).append(f)
+        retired = []
+        matching = []
+        count = 0
+        decisions = L.decide_leaves(self.partitions, records)
+        positions = {r.work.id: k for k, r in enumerate(records)}
+        for pc in past.partitions:
+            if not pc.is_leaf:
+                continue
+            pid = pc.id
+            i = pc.partition.target
+            prior = self.lease.segments_of(pid)
+            chunks = old_chunks.get(pid, ())
+            if not prior and not chunks:
+                continue
+            decision = decisions.get(pid)
+            if decision is None:
+                # An omitted root cannot authorize any request. Retain
+                # only positives no surviving source can reconstruct.
+                retired.extend((i, self.lease.columns(i), p, sources[p.work]) for p in prior)
+                retired.extend((i, f.columns, f.segment, sources[f.work_id]) for f in chunks)
+                continue
+            new = segments.get(pid, ())
+            replacing = decision.work in self.states and self.states[decision.work].state in ("answered", "empty", "expanded")
+            if replacing and new:
+                count += sum(p.n_rows for p in new) + sum(p.n_rows for p in prior) + sum(f.n_rows for f in chunks)
+            matching.append((pid, i, decision, prior, chunks, new, replacing))
+        width = max(len(t.level.hierarchy) for t in self.query.targets)
+        compared = stack.enter_context(L.ReplacementRows(self.account, count, width))
+        for pid, i, decision, prior, chunks, new, replacing in matching:
+            if decision.work not in self.states:
+                # The old producer still stands (also after a failed send).
+                if prior:
+                    segments[pid] = list(prior)
+            elif replacing and not compared.covers_previous(
+                    self.query.targets[i], self.columns[i], new, prior, chunks, self._checkpoint_evidence):
+                k = positions[decision.work]
+                ws = self.states[decision.work]
+                reason = "The replacement omitted a place with previously validated data. Its earlier pieces were kept."
+                failure = _failure(ws, "code_unconfirmed", reason, retryable=True, redact=self.ctx.redact)
+                records[k] = replace(records[k], state="failed", failure=failure, rows=None, children=())
+                segments[pid] = list(prior)
+            elif decision.data in ("answered", "empty"):
+                continue
+            elif prior and not new:
+                segments[pid] = list(prior)
+            if chunks:
+                held = {f.id: f for f in chunks}
+                held.update((f.id, f) for f in fragments.get(pid, ()))
+                fragments[pid] = list(held.values())
+        return past.witnesses, retired, compared
+
     def _build(self, started_at: Any, finished_at: Any, digest: Any, broken: dict, safe: bool = False) -> Any:
         # What is stored is redacted where it is stored, every text field of
         # it: each work item's failure and each partition's reason, as well
@@ -1692,23 +1771,36 @@ class _Execution:
             builder.seal()
             self._held_changed(builder.nbytes - before)
         segments = {pid: segs for pid, segs in self.segments.items() if pid not in broken}
-        rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
-        facts = self._geometry_facts(records, rows, segments)
-        # The one way a publishable coverage is built: from what the query
-        # owes, the ledger, the work and the facts of the data held.
-        # A listing the rows held contradict is ``conflict``: derived from the
-        # rows and the listing's answer, as every check of a saved result
-        # derives it again.
-        discoveries = self.discoveries
-        if discoveries:
+        fragments = dict(self.fragments)
+        with ExitStack() as stack:
+            previous, retired, compared = self._reconcile(records, segments, fragments, stack)
+            rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
+            facts = self._geometry_facts(records, rows, segments)
+            # The one way a publishable coverage is built: from what the query
+            # owes, the ledger, the work and the facts of the data held.
+            # A listing the rows held contradict is ``conflict``: derived from the
+            # rows and the listing's answer, as every check of a saved result
+            # derives it again.
             held_sets = [_Held(cols, [], []) for cols in self.columns]
             for p in self.partitions:
                 held_sets[p.target].segments.extend(segments.get(p.id, ()))
-                held_sets[p.target].fragments.extend(self.fragments.get(p.id, ()))
-            discoveries = L.mark_conflicts(discoveries, L.shown_codes(held_sets, self.query, discoveries))
+                held_sets[p.target].fragments.extend(fragments.get(p.id, ()))
+            discoveries, gaps, witnesses = L.place_evidence(
+                self.query, self.intents, self.discoveries, self.partitions, records, held_sets,
+                witnesses=previous, retired=retired, compared=compared, account=self.account, checkpoint=self._checkpoint_evidence,
+                retained=held_bytes(segments, fragments, self.features) if previous or retired else 0)
+        self.gaps = gaps.copy()
+        gaps.update((pid, "exception") for pid in broken)
         coverage = L.derive_coverage(obligations(self.query, self.resolution, self.discoveries), self.partitions, records,
-                                     rows=rows, geometry=facts, broken={pid: "exception" for pid in broken},
-                                     discoveries=discoveries)
+                                     rows=rows, geometry=facts, broken=gaps, discoveries=discoveries)
+        if witnesses:
+            coverage = replace(coverage, witnesses=witnesses)
+        if self.driver.parent is not None:
+            held = held_bytes(segments, fragments, self.features) + sum(w.nbytes for w in witnesses)
+            amounts = {"rows": sum(rows.values()), "retained_bytes": held}
+            refused = self.account.charge({q: n - self.account.used(q) for q, n in amounts.items() if n > self.account.used(q)})
+            if refused is not None:
+                raise B.plan_refusal(refused, what="Keeping the retry's rows and evidence")
         leaves = [pc for pc in coverage.partitions if pc.is_leaf]
         notices = list(self.notices)
         sets = []
@@ -1726,7 +1818,7 @@ class _Execution:
                     notices.append(_issue("type.fallback_text", f"Column {shown_text(name)} is read as text: {bad:d} cell(s) are not numbers.", value=name))
             # Closing a provisional result clears its fragments. Keep the
             # execution's own hold on their rows for any later assembly.
-            frags = tuple(f._share() for pc in own for f in self.fragments.get(pc.id, ()))
+            frags = tuple(f._share() for pc in own for f in fragments.get(pc.id, ()))
             owed = self.intents[i].geometry if i < len(self.intents) else False
             # The set's state is computed from the coverage by the result.
             sets.append(StoredSet(target=target, columns=columns, segments=segs, fragments=frags,
@@ -1762,7 +1854,7 @@ class _Execution:
 
 class _Held:
     """A target's columns and the pieces of rows held for it, as
-    :func:`cendat.engine.ledger.shown_codes` reads a set."""
+    :func:`cendat.engine.ledger.place_evidence` reads a set."""
 
     __slots__ = ("columns", "segments", "fragments")
 

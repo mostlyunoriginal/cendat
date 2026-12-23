@@ -155,3 +155,103 @@ def test_smallest_short_named_listings_losing_a_row_seed_20261220_case_18():
     spec = _spec(L3, [("01", "03", "03")], [{}, {"county": ("03",), "tract": ("01",)}],
                  listings={("county", ("01",)): ("03",)})
     _assert_holds("short_named_listings", spec, "first run: complete, but missing [('01', '03', '03')]")
+
+
+@pytest.mark.parametrize("prop", ["retry_chains"])
+def test_lineage_sweep(prop, tmp_path):
+    """Independent positive evidence, including replies preceding cancellation."""
+    started = time.monotonic()
+    failures = []
+    count = 32 * FACTOR
+    for n in range(count):
+        try:
+            _chain(n, tmp_path)
+        except Exception as exc:
+            failures.append((n, str(exc)[:400]))
+    print(f"{prop}: seed {SEED}, {count} cases, {count - len(failures)} right, "
+          f"{time.monotonic() - started:.1f}s, failing {[n for n, _ in failures]}")
+    assert not failures, failures[:3]
+
+
+def _chain(n, tmp_path):
+    from cendat.contracts import ALL, RetrySelector
+    from cendat.engine import load_result
+    from cendat.testing import Gate
+
+    from .test_place_evidence import Held, cancelled
+    from .test_scope_walk_engine import WAIT, _engine
+    from .test_shared_discovery import GEOMETRY, ONCE, same_product, tree
+
+    rng = random.Random(SEED + n)
+    # Each generated county has a tract. The first truthful listing of
+    # states or counties gives the client enough information to recover.
+    cancel = n % 4 == 0
+    case = Held(tree("111", "211"), [{}]) if cancel else same_product([{"state": "1"}])
+    parts = [case] if cancel else case.parts
+    geography, data = {}, {}
+    result = None
+    steps = rng.randint(2, 4)
+    with _engine(case) as engine:
+        for step in range(steps + 1):
+            healthy = step == steps
+            # The first measure drops a row that the second supplies.
+            # The other family stops after a successful state listing.
+            for i, part in enumerate(parts):
+                part.trace.clear()
+                part.armed = not healthy
+                skip = rng.choice([None, "fail", "empty", ("2",)]) if step else None
+                path = ("state", ()) if cancel else ("county", ("1",))
+                drop = {tuple("121")} if not cancel and i == 0 and (not step or rng.choice([True, False])) else set()
+                part.faults = D.Faults(listings={path: skip}, drop=drop)
+            if step == 0:
+                if cancel:
+                    case.gate, case.hold = Gate(), ("lookup", "1")
+                run = engine.start(case.query, settings=ONCE)
+            else:
+                if rng.choice([True, False]):
+                    folder = tmp_path / f"{n}-{step}"
+                    result.save(folder)
+                    result.close()
+                    result = load_result(folder)
+                which = RetrySelector()
+                if not healthy and result.resolution.finished and rng.choice([True, False]):
+                    owed = result.coverage.unresolved()
+                    which = RetrySelector(partitions=(rng.choice(owed).id,)) if owed else GEOMETRY
+                run = engine.retry(result, settings=ONCE, which=which)
+                result.close()
+            result = cancelled(case, run) if step == 0 and cancel else run.result(timeout=WAIT)
+            # These fakes deliver validated rows with no rejected chunks.
+            # Their traces record responses before coverage is constructed.
+            current = {("1",)} if not cancel else set()
+            for part in parts:
+                for send in part.trace:
+                    prefix = tuple(c[0] for _, c in send.within if c is not ALL)
+                    assert not prefix or prefix in current, (step, send, current)
+                    assert send.codes is ALL
+                    if send.failed:
+                        continue
+                    if send.kind == "lookup":
+                        answers = {prefix + (c,) for c in send.answered}
+                        current.update(answers)
+                    else:
+                        answers = send.answered
+                        for address in answers:
+                            data.setdefault(address, set()).add(run.id)
+                    for a in answers:
+                        for k in range(1, len(a) + 1):
+                            geography.setdefault(a[:k], set()).add(run.id)
+            for w in getattr(result.coverage, "witnesses", ()):
+                assert all(w.source.run in data[address] for address in w.addresses)
+            for d in result.coverage.discoveries:
+                for code, source, _ in d.evidence:
+                    assert source in geography[d.prefix + (code,)], (step, d, geography)
+                if d.outcome in ("found", "empty"):
+                    assert not any(len(p) == len(d.prefix) + 1 and p[:-1] == d.prefix and p[-1] not in d.found
+                                   for p in geography), (step, d, geography)
+            for s in result.sets:
+                held = {tuple(row[-3:]) for row in s.page(0, s.n_rows).rows} if s.n_rows else set()
+                if result.complete:
+                    assert data.keys() <= held, (step, data, held)
+                if healthy:
+                    assert result.complete and held == parts[0].tree.places, (step, held, result.failures)
+        result.close()

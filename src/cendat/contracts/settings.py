@@ -84,7 +84,8 @@ class Budgets:
     * ``work``: logical work created for this execution: the planned items
       (joins included) and whatever expansion adds at run time (a batch
       split for codes it left out, with a confirmation for each; a request
-      divided because it was too long). Not lookups, and not sends;
+      divided because it was too long). Lookups, sends and a record of
+      work refused for a limit do not count against this limit.
     * ``attempts`` counts each send accepted by the transport once, including
       metadata, lookups, data, confirmations, boundary pages and resends.
       Cancellation or expiry at the claim costs no send. A transport
@@ -102,10 +103,10 @@ class Budgets:
     * ``bytes_in_flight``: the bodies of table replies that have arrived
       and are not yet settled (a reply's until its rows are committed or
       let go, a chunk's until its join is settled), and the workspace of
-      sealing stored rows and of joining chunks, each reserved before it is
+      comparing evidence, sealing stored rows and joining chunks, each reserved before it is
       used;
     * ``retained_bytes`` counts stored rows and their piece index, rows
-      awaiting commitment, fragments kept for inspection, boundary features
+      awaiting commitment, fragments kept for inspection, data witnesses, boundary features
       and what a retry carries from its parent in full. Rows are reserved
       before writing. The work and attempts limits bound the ledger
       separately. The ledger, notices and the boundary and partition indexes
@@ -194,7 +195,8 @@ class RunSettings:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RetrySelector:
     """What a retry asks for again: ``"all"``, ``"data"`` or ``"geometry"``,
-    and which partitions (``None``: every unresolved one)."""
+    and which partitions (``None``: every unresolved one). When resolution
+    was interrupted only the unrestricted default can be used."""
 
     what: str = "all"
     partitions: Optional[tuple] = None

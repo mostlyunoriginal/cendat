@@ -106,7 +106,9 @@ def test_random_limits_and_refusals_never_give_a_false_complete_or_pass_a_limit(
             if result.complete:
                 assert result.failures == () and result.data_complete
             mine = [r for r in result.coverage.work if r.run == run.id and r.work.kind != "lookup"]
-            for limit, used in (("partitions", len(result.coverage.partitions)), ("work", len(mine)),
+            refusals = [r for r in mine if r.work.kind == "confirm" and r.work.parent and not r.attempts
+                        and r.state == "limit_exceeded" and r.failure.limit == "work"]
+            for limit, used in (("partitions", len(result.coverage.partitions)), ("work", len(mine) - len(refusals)),
                                 ("rows", sum(s.n_rows for s in result.sets))):
                 if limit in limits:
                     assert used <= limits[limit], (seed, limit, used)

@@ -743,6 +743,8 @@ class CoreEngine(Engine):
         self._check_open()
         check_what(what)
         check_settings(settings)
+        if settings.plan.version != PlanPolicy().version or (isinstance(what, Plan) and what.policy.version != PlanPolicy().version):
+            raise RunStateError(_issue("retry.incompatible", "This planner policy version is unsupported. Use the current policy."))
         resolution = None
         plan = None
         if isinstance(what, Plan):

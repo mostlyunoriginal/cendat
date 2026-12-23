@@ -240,7 +240,7 @@ def root_key(p: Partition) -> tuple:
 
 
 def _answer(d: Optional[Discovery]) -> Any:
-    if d.outcome == "found" or d.outcome == "conflict":
+    if d.outcome in ("found", "conflict") or d.backing:
         return d.found
     if d.outcome == "empty":
         return ()
@@ -258,6 +258,8 @@ def agrees(recorded: Discovery, replayed: Discovery) -> bool:
         replayed.prefix, replayed.listed, replayed.clauses, replayed.serves, replayed.target, replayed.found)
     if not same or recorded.level != replayed.level or recorded.parents != replayed.parents:
         return False
+    if recorded.backing:
+        return recorded.outcome == "failed" and replayed.outcome == "found"
     if recorded.outcome == "conflict":
         return replayed.outcome in ("found", "empty")
     if recorded.outcome == "pending":
@@ -482,6 +484,11 @@ def _discovery_work_problems(owed: Obligations, work: tuple) -> list:
             out.append(f"the listing of {d.listed} names {d.work}, which is not a lookup on record")
             continue
         request = r.work.request
+        if d.backing:
+            previous = records.get(d.backing)
+            if (previous is None or previous.work.kind != "lookup" or previous.work.request != request
+                    or previous.state != "answered" or previous.found != d.found or previous.run == r.run):
+                out.append(f"the retained listing of {d.listed} has no matching earlier lookup")
         if (request is None or request.product != target.product or request.for_ != (d.listed, ALL)
                 or tuple(request.in_) != predicates(d.path)):
             out.append(f"the listing of {d.listed} names {d.work}, which asked for something else")

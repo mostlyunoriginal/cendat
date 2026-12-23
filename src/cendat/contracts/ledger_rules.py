@@ -241,13 +241,14 @@ def check_addresses(record: Any) -> tuple:
 
 def check_problem(record: Any, partition: Partition) -> Optional[str]:
     """Why a record that does not ask for its partition's pattern is not a
-    check of it, or None: a check serves a wildcard leaf, asks for an
-    explicit path and explicit codes, and every place it asks for is one the
-    leaf expects."""
+    check of it, or None. Checks ask for explicit places the leaf expects.
+    On a named leaf a replacement checks one code at a time. A refusal
+    records the missing codes together in one unsent check."""
     w = record.work
-    if partition.codes is not ALL:
-        return f"work {w.id} asks for a path or codes other than those of partition {partition.id}"
     addresses = check_addresses(record)
+    refused = w.kind == "confirm" and record.state == "limit_exceeded" and not record.attempts
+    if partition.codes is not ALL and not (w.parent and (len(addresses) == 1 or refused)):
+        return f"work {w.id} asks for a path or codes other than those of partition {partition.id}"
     expected = set(partition.expect)
     if not addresses or any(a not in expected for a in addresses):
         return f"work {w.id} asks for places partition {partition.id} does not expect"
@@ -502,6 +503,17 @@ def decide_leaves(partitions: Iterable[Partition], work: Iterable) -> dict:
         lw = leaf_work(own, order, p)[0] if own else None
         if lw is not None:
             d, reason, columns = _decide(lw.primary, records)
+            # Failed replacements can leave a previously validated reply
+            # in storage. The latest failure still decides retry eligibility.
+            failure = None
+            if d == "unresolved" and len(own) > 1:
+                older = [r for r in _units(own) if r.run != lw.primary.run and r.state in ("answered", "empty", "expanded")
+                         and is_primary(r, p)]
+                if older:
+                    selected = max(older, key=lambda r: order[r.run])
+                    failure = (d, reason, columns)
+                    lw = leaf_work([r for r in own if r.run == selected.run], order, p)[0]
+                    d, reason, columns = _decide(lw.primary, records)
             producers = [lw.primary.work.id] if d == "answered" else []
             settled: dict = {}
             if d != "unresolved" and lw.checks:
@@ -513,6 +525,8 @@ def decide_leaves(partitions: Iterable[Partition], work: Iterable) -> dict:
                     d, reason, columns = "unresolved", why, ()
                 elif d == "empty" and answered:
                     d = "answered"
+            if failure:
+                d, reason, columns = failure
             out[p.id] = LeafDecision(d, reason, columns, tuple(producers), lw.primary.work.id,
                                      tuple(sorted(settled.items(), key=lambda kv: tuple(code_sort_key(c) for c in kv[0]))))
             continue

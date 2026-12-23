@@ -103,10 +103,10 @@ def test_a_split_needs_every_first_send_but_none_for_a_join(h, accounts, shape, 
         sent = [s for s in h.sends() if s.run == run.id]
         assert account.used("attempts") == account.used("planned_sends") == len(sent)
         assert account.outstanding() == {}
-        if short and shape == "wildcard":
+        if short and shape in ("wildcard", "confirm", "chunked-confirm"):
             # The reply's rows are kept (paid for and checked); its check,
             # which the limit refused, is recorded, never sent.
-            assert not result.complete and result[0].n_rows == rows - 1
+            assert not result.complete and result[0].n_rows == (rows if shape == "chunked-confirm" else rows - 1)
             assert len(result.coverage.partitions) == len(plan.partitions)
             planned = [w.id for w in plan.work]
             assert [r.work.id for r in result.coverage.work][:len(planned)] == planned
@@ -195,7 +195,9 @@ def test_a_thousand_codes_with_no_room_for_work_build_no_replacements(h, account
     with closing(run.result(timeout=WAIT)) as result:
         (limited,) = [r for r in result.coverage.work if r.state == "limit_exceeded"]
         assert limited.failure.limit == "work"
-        assert built == {"partitions": 0, "work": 0}
+        assert built == {"partitions": 0, "work": 0 if divide else 1}
+        if not divide:
+            assert limited.work.kind == "confirm" and not limited.attempts
         assert all(a.outstanding() == {} for a in accounts)
 
 
@@ -228,8 +230,10 @@ def test_codes_left_out_of_joined_chunks_are_kept_for_inspection_when_their_spli
     result = h.engine.start(plan, settings=RunSettings(budgets=Budgets(work=len(plan.work)))).result(timeout=WAIT)
     try:
         (join,) = [r for r in result.coverage.work if r.work.kind == "join"]
-        assert join.state == "limit_exceeded" and "budgets.work" in join.failure.reason
-        assert result[0].n_rows == 0 and len(result.sets[0].fragments) == 2  # the chunks, never rows of the result
+        assert join.state == "answered" and join.rows == 2
+        (limited,) = [r for r in result.coverage.work if r.state == "limit_exceeded"]
+        assert limited.work.parent == join.work.id and "budgets.work" in limited.failure.reason
+        assert result[0].n_rows == 2 and not result.sets[0].fragments
         assert len(result.coverage.partitions) == len(plan.partitions)
     finally:
         result.close()

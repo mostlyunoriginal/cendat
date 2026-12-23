@@ -394,9 +394,9 @@ def test_work_at_the_number_of_planned_items_adds_nothing_and_attempts_every_pla
     run = h.engine.start(plan, settings=RunSettings(budgets=Budgets(work=len(plan.work))))
     result = run.result(timeout=WAIT)
     mine = [r for r in result.coverage.work if r.run == run.id]
-    assert sorted(r.work.id for r in mine) == sorted(w.id for w in plan.work)  # nothing added
-    assert all(r.attempts for r in mine)  # every planned item attempted
+    assert sorted(r.work.id for r in mine if r.attempts) == sorted(w.id for w in plan.work)
     (limited,) = [r for r in mine if r.state == "limit_exceeded"]
+    assert not limited.attempts and limited.work.kind == "confirm" and len(mine) == len(plan.work) + 1
     assert "budgets.work" in limited.failure.reason
     assert [n.path for n in limit_notices(result)] == [("budgets", "work")]
     assert len(result.coverage.partitions) == len(plan.partitions) and not result.complete
