@@ -101,8 +101,6 @@ def test_generated_cases_over_http(tmp_path):
     h = HttpHarness(encoding="gzip")
     try:
         for case in range(CASES):
-            if (SEED, case) in generated.KNOWN_ENGINE_DEFECTS:
-                continue  # run on its own by the generated cases' test, as an expected failure
             rng = random.Random(SEED * 1_000_003 + case)
             try:
                 generated.one_case(h, rng, f"generated-{SEED}-{case}", tmp_path / f"c{case}")

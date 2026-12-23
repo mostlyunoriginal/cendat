@@ -1,27 +1,28 @@
 """What a query owes, computed from the query and the resolver's evidence.
 
 One function, :func:`obligations`, says what a result owes: the intents
-(:func:`~.plan.intents_for`), each target's root partitions (the shared
-scope merge, :func:`~.scope_merge.merge_scope`, replayed with a lookup that
-answers from the listings the resolver recorded), the patterns the clauses
-name that must be confirmed, and whether boundaries are owed. Nothing else
-defines what is owed: not a stored ledger, and not a saved result's own
-account of itself.
+(:func:`~.plan.intents_for`), each target's walk of its geography
+(:func:`~.scope_walk.walk`, replayed with a lookup that answers from the
+listings recorded as :class:`~.scope_walk.Discovery` records, which must
+reproduce every recorded listing and use each), its root partitions (one
+per leaf of the walk, :func:`leaf_partitions`), and whether boundaries are
+owed. Nothing else defines what is owed: not a stored ledger, and not a
+saved result's own account of itself.
 
-:class:`Resolution` is that evidence: what the resolver saw of each target
-(the parents its level lets stay a wildcard; whether its product's rows are
-one per place; whether boundaries are available) and every listing it made
-while resolving, with what came of it. A result keeps it, and an archive
-saves it, so the computation can be repeated offline.
+:class:`Resolution` is the rest of that evidence: what the resolver saw of
+each target (the parents its level lets stay a wildcard; whether its
+product's rows are one per place; whether boundaries are available; the
+members, attributes and identifiers resolved) and the version of the
+resolver that made it. A result keeps it, and an archive saves it, so the
+computation can be repeated offline.
 
 :func:`obligation_problems` compares a ledger with the computation: the
-roots are exactly the computed roots; every pattern the clauses name is
-held by a root; every split follows its rule on evidence matched to the
-exact request that produced it; the leaves cover the roots exactly once;
-every request was made for its target's product and level; and the
-resolver's listings agree with the lookup records. :func:`column_problems`
-says whether a set's columns are the ones its query asks for, in order,
-with the roles their names imply.
+roots are exactly the computed roots (ids aside); every split follows its
+rule; the leaves cover the roots exactly once; every request was made for
+its target's product and level; and every recorded listing names the
+lookup on record that made it, with the same outcome.
+:func:`column_problems` says whether a set's columns are the ones its query
+asks for, in order, with the roles their names imply.
 
 Pure functions over contract values.
 """
@@ -33,47 +34,44 @@ from typing import Any, Iterable, Optional, Sequence
 
 from . import errors as E
 from ._json import BAD, Reader
-from .ids import ALL, is_code, is_level_name, partition_id
+from .ids import ALL, is_level_name, partition_id
 from .ledger_rules import (
     MAX_PROBLEMS,
-    _View,
     bounded,
     check_conservation,
-    hold_problems,
-    pad,
     predicates,
-    show_pattern,
 )
 from .plan import Partition, intents_for
 from .query import Group, Query, planned_columns
 from .records import LevelRecord
-from .scope_merge import merge_scope
+from .scope_walk import Discovery, ScopeWalk, walk
 
 __all__ = [
-    "LISTING_OUTCOMES",
-    "ResolutionListing",
+    "RESOLVER_VERSION",
     "ObligationError",
     "Obligations",
     "Resolution",
     "column_problems",
+    "leaf_partitions",
     "obligation_problems",
     "obligations",
     "read_resolution",
 ]
 
-#: What came of a listing: codes found, nothing found, a failure, or a
-#: branch that cannot be listed.
-LISTING_OUTCOMES = ("found", "empty", "failed", "unlistable")
-#: The bound on what replaying the scope merge may build. A result's ledger
-#: was built within its run's budget; a replay that would need more cannot
-#: be what made it.
+#: The version of the rule that resolves a scope (the walk of the
+#: geography, :mod:`.scope_walk`). Recorded on every result; a retry of a
+#: result made under another version is refused.
+RESOLVER_VERSION = 1
+#: The bound on what replaying the walk may build. A result's ledger was
+#: built within its run's budget; a replay that would need more cannot be
+#: what made it.
 REPLAY_BUDGET = 1_000_000
 
 
 class ObligationError(ValueError):
     """The evidence cannot give what the query owes: a listing the replay
-    needs is not on record, a recorded listing was not needed, or the
-    evidence does not fit the query."""
+    needs is not on record, a recorded listing was not needed or does not
+    agree with the replay, or the evidence does not fit the query."""
 
 
 def _require(condition: bool, message: str) -> None:
@@ -81,82 +79,34 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
-def _path(value: Any) -> tuple:
-    value = tuple(tuple(p) for p in value)
-    _require(all(len(p) == 2 and is_level_name(p[0]) and is_code(p[1]) for p in value),
-             "ResolutionListing.path holds (level name, code) pairs")
-    return value
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ResolutionListing:
-    """One listing the resolver made: of ``level`` under ``path`` (explicit
-    ``(name, code)`` pairs) for target ``target``; ``outcome`` is one of
-    :data:`LISTING_OUTCOMES`; ``found`` the codes found; ``work`` the lookup
-    work that made it (None for a branch that cannot be listed);
-    ``reason`` the issue code of a branch that cannot be listed."""
-
-    target: int
-    level: str
-    path: tuple = ()
-    outcome: str = "found"
-    found: tuple = ()
-    work: Optional[str] = None
-    reason: Optional[str] = None
-
-    def __post_init__(self) -> None:
-        _require(isinstance(self.target, int) and not isinstance(self.target, bool) and self.target >= 0,
-                 "ResolutionListing.target is a non-negative int")
-        _require(is_level_name(self.level), "ResolutionListing.level is a level name")
-        object.__setattr__(self, "path", _path(self.path))
-        _require(self.outcome in LISTING_OUTCOMES, f"ResolutionListing.outcome is one of {LISTING_OUTCOMES}")
-        found = tuple(self.found)
-        _require(all(is_code(c) for c in found) and len(set(found)) == len(found), "ResolutionListing.found holds codes, each once")
-        _require(bool(found) == (self.outcome == "found"), "a listing has codes exactly when it found some")
-        _require((self.work is None) == (self.outcome == "unlistable"), "a listing names its lookup unless it could not be made")
-        _require((self.reason is None) == (self.outcome != "unlistable"), "only an unlistable branch has a reason")
-        _require(self.reason is None or self.reason in E.ISSUE_CODES, "ResolutionListing.reason is an issue code")
-        object.__setattr__(self, "found", tuple(sorted(found)))
-
-    @property
-    def key(self) -> tuple:
-        return (self.target, self.level, self.path)
-
-    def to_json(self) -> dict:
-        out = {"target": self.target, "level": self.level, "path": [[n, c] for n, c in self.path],
-               "outcome": self.outcome, "found": list(self.found), "work": self.work}
-        if self.reason is not None:
-            out["reason"] = self.reason
-        return out
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Resolution:
     """What the resolver resolved, kept so what is owed can be computed
-    again: not a catalog snapshot, only what this query used.
+    again: not a catalog snapshot, only what this query used. The listings
+    it made are the coverage's discoveries.
 
     ``wildcards`` holds, per target, the parents its level lets stay a
     wildcard (the level record's ``wildcard``), or is None when the
     resolution never finished (cancelled, or stopped by an error, before
     the plan was fixed): such a result settles no geography, and a retry of
-    it resolves afresh; ``listings`` then holds what was listed so far. ``unique_rows``: per target, whether its
-    product's rows are one per place (aggregate data; microdata repeats
-    rows). ``geometry``: per target, whether boundaries are available for
-    it. ``listings``: every listing made while resolving, in order.
+    it resolves afresh. ``unique_rows``: per target, whether its product's
+    rows are one per place (aggregate data; microdata repeats rows).
+    ``geometry``: per target, whether boundaries are available for it.
     ``members``: per target, the ordered members of the group it names (None
     for a target of variables); ``attributes``: per target, the attribute
     columns the expansion of its variables gave, in order;
     ``identifiers``: per target, the identifier columns (``NAME``,
     ``GEO_ID``) its product offered. Each per-target tuple is empty or has
-    one entry per target."""
+    one entry per target. ``resolver``: the :data:`RESOLVER_VERSION` that
+    made it."""
 
     wildcards: Optional[tuple] = None
     unique_rows: tuple = ()
     geometry: tuple = ()
-    listings: tuple = ()
     members: tuple = ()
     attributes: tuple = ()
     identifiers: tuple = ()
+    resolver: int = RESOLVER_VERSION
 
     def __post_init__(self) -> None:
         if self.wildcards is not None:
@@ -175,10 +125,8 @@ class Resolution:
             _require(all(isinstance(n, str) and n for v in value for n in v), f"Resolution.{name} holds names")
             object.__setattr__(self, name, value)
         _require(all(n in ("NAME", "GEO_ID") for v in self.identifiers for n in v), "Resolution.identifiers names NAME or GEO_ID")
-        listings = tuple(self.listings)
-        _require(all(isinstance(x, ResolutionListing) for x in listings), "Resolution.listings holds ResolutionListing")
-        _require(len({x.key for x in listings}) == len(listings), "each listing is made once")
-        object.__setattr__(self, "listings", listings)
+        _require(isinstance(self.resolver, int) and not isinstance(self.resolver, bool) and self.resolver >= 1,
+                 "Resolution.resolver is a positive int")
 
     @property
     def finished(self) -> bool:
@@ -195,39 +143,16 @@ class Resolution:
             "wildcards": None if self.wildcards is None else [list(w) for w in self.wildcards],
             "unique_rows": list(self.unique_rows),
             "geometry": list(self.geometry),
-            "listings": [x.to_json() for x in self.listings],
             "members": [None if m is None else list(m) for m in self.members],
             "attributes": [list(a) for a in self.attributes],
             "identifiers": [list(i) for i in self.identifiers],
+            "resolver": self.resolver,
         }
-
-
-def _read_listing(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("target", "level", "path", "outcome", "found", "work"), ("reason",))
-    if o is BAD:
-        return BAD
-
-    def pair(v: Any, p: tuple) -> Any:
-        if not isinstance(v, list) or len(v) != 2:
-            return r.fail(p, "A path entry is [level name, code].")
-        return (r.text(v[0], p + (0,)), r.text(v[1], p + (1,)))
-
-    return r.build(
-        path,
-        ResolutionListing,
-        target=r.integer(o["target"], path + ("target",)),
-        level=r.text(o["level"], path + ("level",)),
-        path=r.array(o["path"], path + ("path",), pair),
-        outcome=r.text(o["outcome"], path + ("outcome",)),
-        found=r.array(o["found"], path + ("found",), r.text),
-        work=r.text(o["work"], path + ("work",), nullable=True),
-        reason=r.text(o.get("reason"), path + ("reason",), nullable=True),
-    )
 
 
 def read_resolution(r: Reader, value: Any, path: tuple) -> Any:
     """Read a :class:`Resolution` from parsed, untrusted JSON."""
-    o = r.obj(value, path, ("wildcards", "unique_rows", "geometry", "listings", "members", "attributes", "identifiers"))
+    o = r.obj(value, path, ("wildcards", "unique_rows", "geometry", "members", "attributes", "identifiers", "resolver"))
     if o is BAD:
         return BAD
     wildcards = o["wildcards"]
@@ -239,10 +164,10 @@ def read_resolution(r: Reader, value: Any, path: tuple) -> Any:
                                                          lambda v, p: r.array(v, p, r.text)),
         unique_rows=r.array(o["unique_rows"], path + ("unique_rows",), r.boolean),
         geometry=r.array(o["geometry"], path + ("geometry",), r.boolean),
-        listings=r.array(o["listings"], path + ("listings",), lambda v, p: _read_listing(r, v, p)),
         members=r.array(o["members"], path + ("members",), lambda v, p: None if v is None else names(v, p)),
         attributes=r.array(o["attributes"], path + ("attributes",), names),
         identifiers=r.array(o["identifiers"], path + ("identifiers",), names),
+        resolver=r.integer(o["resolver"], path + ("resolver",)),
     )
 
 
@@ -253,25 +178,26 @@ def read_resolution(r: Reader, value: Any, path: tuple) -> Any:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Obligations:
-    """What a query owes (see the module docstring). ``roots`` are every
-    target's root partitions, in ledger order; ``named`` holds, per target,
-    the patterns its clauses name (each padded to the target's full
-    width), which a root must hold; ``geometry`` whether each target owes
-    boundaries; ``columns`` per target its columns in order, as
-    ``(name, added_for)`` pairs (:func:`~.query.planned_columns` from the
-    query and the members and attributes the resolver resolved), or None
-    where the evidence does not say; ``finished`` whether the resolution
-    finished (else nothing is computed beyond the intents, and nothing may
-    be settled)."""
+    """What a query owes (see the module docstring). ``walks`` holds each
+    target's :class:`~.scope_walk.ScopeWalk` (replayed); ``roots`` every
+    target's root partitions, one per leaf, in ledger order
+    (:func:`leaf_partitions`); ``discoveries`` the recorded listings the
+    replay used; ``geometry`` whether each target owes boundaries;
+    ``columns`` per target its columns in order, as ``(name, added_for)``
+    pairs (:func:`~.query.planned_columns` from the query and the members
+    and attributes the resolver resolved), or None where the evidence does
+    not say; ``finished`` whether the resolution finished (else nothing is
+    computed beyond the intents, and nothing may be settled)."""
 
     query: Query
     resolution: Resolution
     intents: tuple
     roots: tuple
-    named: tuple
     geometry: tuple
     finished: bool
     columns: tuple = ()
+    walks: tuple = ()
+    discoveries: tuple = ()
 
     def roots_of(self, target: int) -> tuple:
         return tuple(p for p in self.roots if p.target == target)
@@ -287,71 +213,126 @@ def level_record(query: Query, resolution: Resolution, target: int) -> LevelReco
         raise ObligationError(f"target {target}: the resolver's wildcard parents do not fit its level ({exc})") from None
 
 
-def obligations(query: Query, resolution: Resolution, *, budget: int = REPLAY_BUDGET) -> Obligations:
-    """What ``query`` owes, given the resolver's ``resolution``.
+def leaf_path(leaf: Any) -> tuple:
+    """A leaf's prefix as a partition's path: its explicit codes, then a
+    wildcard for every remaining parent."""
+    rest = len(leaf.parents) - len(leaf.prefix)
+    return tuple(zip(leaf.parents, tuple(leaf.prefix) + (ALL,) * rest))
+
+
+def leaf_partition(leaf: Any, pid: str) -> Partition:
+    """The root partition of one leaf of a walk, with id ``pid``."""
+    return Partition(id=pid, target=leaf.target, clauses=leaf.clauses, path=leaf_path(leaf), codes=leaf.codes,
+                     expect=leaf.expect)
+
+
+def leaf_partitions(walks: Sequence[ScopeWalk], first: int = 1) -> tuple:
+    """The root partitions of the leaves of ``walks``, one each, in walk
+    order (target, then prefix), numbered from ``first``."""
+    leaves = [x for w in walks for x in w.leaves]
+    return tuple(leaf_partition(x, partition_id(first + k)) for k, x in enumerate(leaves))
+
+
+def root_key(p: Partition) -> tuple:
+    """What identifies a root partition apart from its id."""
+    reason = None if p.reason is None else p.reason.code
+    return (p.target, tuple(p.clauses), tuple(p.path), p.codes, tuple(p.expect), p.state, reason, p.split_from)
+
+
+def _answer(d: Optional[Discovery]) -> Any:
+    if d.outcome == "found" or d.outcome == "conflict":
+        return d.found
+    if d.outcome == "empty":
+        return ()
+    if d.outcome == "unlistable":
+        return E.Issue(code=d.reason, message="This branch cannot be listed; supply its codes in the scope.", field="within")
+    return None
+
+
+def agrees(recorded: Discovery, replayed: Discovery) -> bool:
+    """Whether a recorded listing is the one the replay made: the same
+    prefix, level listed, clauses, purpose and codes, and the same outcome
+    (a ``conflict`` stands for the outcome its codes give; ``pending`` for a
+    failure)."""
+    same = (recorded.prefix, recorded.listed, recorded.clauses, recorded.serves, recorded.target, recorded.found) == (
+        replayed.prefix, replayed.listed, replayed.clauses, replayed.serves, replayed.target, replayed.found)
+    if not same:
+        return False
+    if recorded.outcome == "conflict":
+        return replayed.outcome in ("found", "empty")
+    if recorded.outcome == "pending":
+        return replayed.outcome == "failed"
+    return recorded.outcome == replayed.outcome and recorded.reason == replayed.reason
+
+
+def obligations(query: Query, resolution: Resolution, discoveries: Sequence[Discovery] = (), *,
+                budget: int = REPLAY_BUDGET) -> Obligations:
+    """What ``query`` owes, given the resolver's ``resolution`` and the
+    listings recorded (``discoveries``).
 
     Raises :class:`ObligationError` when the evidence cannot give it: a
     target count that does not match, a listing the replay needs that is not
-    on record (or one on record that it did not need), or more than
-    ``budget`` partitions and assertions to build; and
-    :class:`~.errors.ScopeError` when the query's scope does not fit its
-    targets."""
+    on record, one on record that it did not need or that does not agree
+    with the replay (:func:`agrees`), or more than ``budget`` records to
+    build; and :class:`~.errors.ScopeError` when the query's scope does not
+    fit its targets."""
     if not isinstance(query, Query) or not isinstance(resolution, Resolution):
         raise TypeError("obligations() takes a Query and a Resolution")
+    discoveries = tuple(discoveries)
+    if not all(isinstance(d, Discovery) for d in discoveries):
+        raise TypeError("discoveries are Discovery records")
     intents = intents_for(query)
     n = len(query.targets)
-    for name in ("unique_rows", "geometry"):
+    for name in ("unique_rows", "geometry", "members", "attributes", "identifiers"):
         if len(getattr(resolution, name)) not in (0, n):
             raise ObligationError(f"the resolution's {name} has {len(getattr(resolution, name))} entries for {n} targets")
     owed_geometry = tuple(i.geometry for i in intents)
-    for name in ("members", "attributes", "identifiers"):
-        if len(getattr(resolution, name)) not in (0, n):
-            raise ObligationError(f"the resolution's {name} has {len(getattr(resolution, name))} entries for {n} targets")
     columns = tuple(_owed_columns(query, resolution, t) for t in range(n))
     if not resolution.finished:
-        # Unfinished: nothing computed beyond the intents; nothing may be settled.
-        return Obligations(query=query, resolution=resolution, intents=intents, roots=(), named=((),) * n,
-                           geometry=owed_geometry, finished=False, columns=columns)
+        if discoveries:
+            raise ObligationError("a resolution that did not finish records no listing")
+        return Obligations(query=query, resolution=resolution, intents=intents, roots=(), geometry=owed_geometry,
+                           finished=False, columns=columns)
     if len(resolution.wildcards) != n:
         raise ObligationError(f"the resolution describes {len(resolution.wildcards)} targets; the query has {n}")
-    by_key = {x.key: x for x in resolution.listings}
+    by_key: dict = {}
+    for d in discoveries:
+        key = (d.target, d.prefix)
+        if key in by_key:
+            raise ObligationError(f"target {d.target}: two listings of one prefix are recorded")
+        by_key[key] = d
     used: set = set()
-    roots: list = []
-    named: list = []
+    walks: list = []
     for intent in intents:
         t = intent.target
         record = level_record(query, resolution, t)
-        width = len(record.level.requires) + 1
+        names = tuple(record.level.requires)
 
-        def answer(level: str, path: tuple, t: int = t) -> Any:
-            key = (t, level, tuple(path))
-            listing = by_key.get(key)
-            if listing is None:
+        def answer(level: str, path: tuple, t: int = t, names: tuple = names) -> Any:
+            prefix = tuple(c for _, c in path)
+            d = by_key.get((t, prefix))
+            if d is None or d.listed != level:
                 where = " ".join(f"{a}={b}" for a, b in path) or "the whole nation"
                 raise ObligationError(f"target {t}: the resolution has no record of listing {level} under {where}")
-            used.add(key)
-            if listing.outcome == "found":
-                return listing.found
-            if listing.outcome == "empty":
-                return ()
-            if listing.outcome == "unlistable":
-                return E.Issue(code=listing.reason, message="This branch cannot be listed; supply its codes in the scope.",
-                               field="within")
-            return None
+            used.add((t, prefix))
+            return _answer(d)
 
         try:
-            merged = merge_scope(record, [(ci, query.scope[ci]) for ci in intent.clauses], answer, budget=budget,
-                                 target=t, first_id=len(roots) + 1)
+            w = walk(record, [(ci, query.scope[ci]) for ci in intent.clauses], answer, budget=budget, target=t)
         except E.PlanLimitError:
-            raise ObligationError(f"target {t}: replaying the resolution would build more than {budget:,} partitions") from None
-        roots.extend(merged.partitions)
-        named.append(tuple(pad(x, width) for x in merged.named))
-    unused = [x for x in resolution.listings if x.key not in used]
+            raise ObligationError(f"target {t}: replaying the resolution would build more than {budget:,} records") from None
+        for replayed in w.discoveries:
+            recorded = by_key[(t, replayed.prefix)]
+            if not agrees(recorded, replayed):
+                raise ObligationError(f"target {t}: the recorded listing of {recorded.listed} under "
+                                      f"{'/'.join(recorded.prefix) or 'the top'} is not the one resolving the query makes")
+        walks.append(w)
+    unused = [d for d in discoveries if (d.target, d.prefix) not in used]
     if unused:
-        x = unused[0]
-        raise ObligationError(f"target {x.target}: the resolution records a listing of {x.level} that resolving the query does not make")
-    return Obligations(query=query, resolution=resolution, intents=intents, roots=tuple(roots), named=tuple(named),
-                       geometry=owed_geometry, finished=True, columns=columns)
+        d = unused[0]
+        raise ObligationError(f"target {d.target}: the resolution records a listing of {d.listed} that resolving the query does not make")
+    return Obligations(query=query, resolution=resolution, intents=intents, roots=leaf_partitions(walks),
+                       geometry=owed_geometry, finished=True, columns=columns, walks=tuple(walks), discoveries=discoveries)
 
 
 def _owed_columns(query: Query, resolution: Resolution, target: int) -> Optional[tuple]:
@@ -377,12 +358,6 @@ def _owed_columns(query: Query, resolution: Resolution, target: int) -> Optional
 # --------------------------------------------------------------------------
 
 
-def _root_key(p: Partition, finished: bool) -> tuple:
-    reason = None if p.reason is None else p.reason.code
-    return (p.id, p.target, tuple(p.clauses), tuple(p.path), p.codes, tuple(p.asserted), tuple(p.excluding), p.state, reason,
-            p.split_from, p.found_by)
-
-
 def _describe(p: Partition) -> str:
     codes = "*" if p.codes is ALL else ",".join(p.codes)
     path = " ".join(f"{n}={'*' if c is ALL else c}" for n, c in p.path) or "(no path)"
@@ -396,19 +371,18 @@ def obligation_problems(owed: Obligations, ledger: Iterable, work: Iterable = ()
     :data:`~.ledger_rules.MAX_PROBLEMS` messages.
 
     * the roots (partitions not split from another) are exactly the
-      computed roots, field for field (ids, clauses, path, codes,
-      assertions, exclusions, state and reason);
-    * every pattern the clauses name is held by a root, as its own pattern
-      or an assertion;
+      computed roots, field for field but their ids (clauses, path, codes,
+      expected places, state and reason), each once;
     * the leaves cover the roots exactly once, every split follows its rule
-      on evidence matched to the exact request that produced it, and every
-      partition has one outcome (:func:`~.ledger_rules.check_conservation`
-      with the roots as what was intended);
+      and every partition has one outcome
+      (:func:`~.ledger_rules.check_conservation` with the roots as what was
+      intended);
     * every request was made for the product of the target whose
-      partitions it serves, and a data, confirmation or listing request for
-      that target's level or one of its parents;
-    * every listing the resolver recorded is the lookup on record that it
-      names, made for exactly that level and path, with the same outcome.
+      partitions it serves, and a data or confirmation request for that
+      target's level; a lookup serves no partition;
+    * every listing recorded names the lookup on record that made it, for
+      exactly that level and path of its target's product, with the same
+      outcome.
     """
     query = owed.query
     items = list(ledger)
@@ -417,32 +391,26 @@ def obligation_problems(owed: Obligations, ledger: Iterable, work: Iterable = ()
     out: list = []
     roots = [p for p in partitions if p.split_from is None]
     if not owed.finished:
-        return tuple(bounded(_unfinished_problems(query, partitions, work) + _listing_problems(owed, work), MAX_PROBLEMS))
-    want = {p.id: p for p in owed.roots}
-    have = {p.id: p for p in roots}
-    for pid in sorted(set(want) - set(have))[:20]:
-        out.append(f"the query owes root {_describe(want[pid])}, which the ledger does not hold")
-    for pid in sorted(set(have) - set(want))[:20]:
-        out.append(f"the ledger holds root {_describe(have[pid])}, which the query does not owe")
-    for pid in sorted(set(have) & set(want)):
-        if _root_key(have[pid], owed.finished) != _root_key(want[pid], owed.finished):
-            out.append(f"root {pid} is {_describe(have[pid])} with assertions {list(have[pid].asserted)} and exclusions "
-                       f"{list(have[pid].excluding)}; the query owes {_describe(want[pid])} with assertions "
-                       f"{list(want[pid].asserted)} and exclusions {list(want[pid].excluding)}")
-            if len(out) > 40:
-                break
-    # The patterns the clauses name, held by the ledger's roots.
-    for t, named in enumerate(owed.named):
-        if not named:
-            continue
-        names = tuple(query.targets[t].level.requires)
-        views = [_View(p, len(names) + 1) for p in roots if p.target == t]
-        out.extend(f"target {t}: {m}" for m in hold_problems(named, views, lambda x, names=names: show_pattern(names, x)))
-    # Splits, evidence, gaps and overlaps against the owed roots.
-    intended = {t: [p for p in owed.roots if p.target == t] for t in range(len(query.targets))}
-    out.extend(check_conservation(intended, items, work=work))
+        return tuple(bounded(_unfinished_problems(query, partitions, work), MAX_PROBLEMS))
+    want: dict = {}
+    for p in owed.roots:
+        want.setdefault(root_key(p), []).append(p)
+    have: dict = {}
+    for p in roots:
+        have.setdefault(root_key(p), []).append(p)
+    for key in [k for k in want if len(have.get(k, ())) < len(want[k])][:20]:
+        out.append(f"the query owes root {_describe(want[key][0])} with expected places {[list(a) for a in want[key][0].expect][:3]}, "
+                   "which the ledger does not hold")
+    for key in [k for k in have if len(want.get(k, ())) < len(have[k])][:20]:
+        out.append(f"the ledger holds root {_describe(have[key][-1])} with expected places "
+                   f"{[list(a) for a in have[key][-1].expect][:3]}, which the query does not owe")
+    intended: dict = {}
+    for p in roots:
+        if root_key(p) in want:
+            intended.setdefault(p.target, []).append(p)
+    out.extend(check_conservation(intended, items))
     out.extend(_request_problems(query, partitions, work))
-    out.extend(_listing_problems(owed, work))
+    out.extend(_discovery_work_problems(owed, work))
     return tuple(bounded(out, MAX_PROBLEMS))
 
 
@@ -468,6 +436,8 @@ def _request_problems(query: Query, partitions: Sequence[Partition], work: tuple
     out = []
     for r in work:
         w = r.work
+        if w.kind == "lookup":
+            continue  # checked against the listing that names it
         targets = {target_of.get(pid) for pid in w.partitions}
         if None in targets or len(targets) != 1:
             if None not in targets:
@@ -484,35 +454,39 @@ def _request_problems(query: Query, partitions: Sequence[Partition], work: tuple
         if request.product != target.product:
             out.append(f"work {w.id} asks {request.product} for target {t}, whose product is {target.product}")
         level = request.for_[0] if request.for_ is not None else None
-        if w.kind == "lookup":
-            if level not in target.level.requires:
-                out.append(f"work {w.id} lists {level}, which is not a parent of {target.level.name}")
-        elif level != target.level.name:
+        if level != target.level.name:
             out.append(f"work {w.id} asks for {level}, not {target.level.name}")
     return out
 
 
-_LISTING_STATES = {"found": ("answered",), "empty": ("empty",), "failed": ("failed", "cancelled", "not_attempted", "limit_exceeded")}
+_LISTING_STATES = {"found": ("answered",), "empty": ("empty",), "failed": ("failed", "cancelled", "not_attempted", "limit_exceeded"),
+                   "conflict": ("answered", "empty")}
 
 
-def _listing_problems(owed: Obligations, work: tuple) -> list:
+def _discovery_work_problems(owed: Obligations, work: tuple) -> list:
+    """Each recorded listing against the lookup it names: one on record,
+    for exactly its level and path, of its target's product, ending as its
+    outcome says (a conflict's lookup answered or found nothing)."""
     query = owed.query
     records = {r.work.id: r for r in work}
     out = []
-    for x in owed.resolution.listings:
-        if x.work is None:
+    for d in owed.discoveries:
+        if d.outcome in ("unlistable", "pending"):
             continue
-        r = records.get(x.work)
-        target = query.targets[x.target] if x.target < len(query.targets) else None
+        if d.work is None:
+            out.append(f"the listing of {d.listed} under {'/'.join(d.prefix) or 'the top'} names no lookup")
+            continue
+        r = records.get(d.work)
+        target = query.targets[d.target] if d.target < len(query.targets) else None
         if r is None or r.work.kind != "lookup" or target is None:
-            out.append(f"the resolver's listing of {x.level} names {x.work}, which is not a lookup on record")
+            out.append(f"the listing of {d.listed} names {d.work}, which is not a lookup on record")
             continue
         request = r.work.request
-        if (request is None or request.product != target.product or request.for_ != (x.level, ALL)
-                or tuple(request.in_) != predicates(x.path)):
-            out.append(f"the resolver's listing of {x.level} names {x.work}, which asked for something else")
-        elif r.state not in _LISTING_STATES[x.outcome] or (x.outcome == "found" and tuple(r.found) != x.found):
-            out.append(f"the resolver's listing of {x.level} by {x.work} came to {x.outcome}, but {x.work} ended {r.state}")
+        if (request is None or request.product != target.product or request.for_ != (d.listed, ALL)
+                or tuple(request.in_) != predicates(d.path)):
+            out.append(f"the listing of {d.listed} names {d.work}, which asked for something else")
+        elif r.state not in _LISTING_STATES[d.outcome] or (d.outcome in ("found", "conflict") and tuple(r.found) != d.found):
+            out.append(f"the listing of {d.listed} by {d.work} came to {d.outcome}, but {d.work} ended {r.state}")
     return out
 
 

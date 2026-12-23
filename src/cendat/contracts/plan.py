@@ -59,7 +59,7 @@ from .ids import (
     is_level_name,
     is_name,
 )
-from .patterns import extent_is_empty, is_prefix_pattern
+from .patterns import is_prefix_pattern
 from .query import (
     Query,
     applicable_clauses,
@@ -176,42 +176,19 @@ def _codes(value: Any, what: str, nullable: bool = False) -> Any:
     return tuple(sorted(set(value)))
 
 
-def _asserted(value: Any, path: tuple, codes: Any, what: str) -> tuple:
+def _expect(value: Any, path: tuple, codes: Any, what: str) -> tuple:
+    """Named places owed a check of their own: full addresses (one code per
+    path position, then the target's), each inside the path and, where the
+    codes are explicit, among them. Sorted, each once."""
     value = tuple(tuple(a) for a in _tuple(value, what))
     width = len(path) + 1
     for entry in value:
-        _require(len(entry) == width, f"{what}: each entry is the full path and code")
-        _require(all(c is ALL or is_code(c) for c in entry), f"{what} holds codes or ALL")
+        _require(len(entry) == width, f"{what}: each entry is a full address, one code per path position and the target's")
+        _require(all(is_code(c) for c in entry), f"{what} holds codes")
         for (_, own), named in zip(path, entry):
-            _require(own is ALL or own == named, f"{what}: an asserted path lies inside the partition's path")
-        _require(codes is ALL or entry[-1] in codes, f"{what}: an asserted code lies inside the partition's codes")
+            _require(own is ALL or own == named, f"{what}: an expected place lies inside the path")
+        _require(codes is ALL or entry[-1] in codes, f"{what}: an expected place lies among the codes asked for")
     return tuple(sorted(set(value), key=lambda entry: tuple(code_sort_key(c) for c in entry)))
-
-
-def _excluding(value: Any, path: tuple, codes: Any, what: str) -> tuple:
-    """Patterns carved out of a partition: each one value per path position
-    and one for the target, inside the partition's own pattern; together
-    they leave some place of every code it names."""
-    value = tuple(tuple(a) for a in _tuple(value, what))
-    width = len(path) + 1
-    for entry in value:
-        _require(len(entry) == width, f"{what}: each entry is one value per path position and one for the target")
-        _require(all(c is ALL or is_code(c) for c in entry), f"{what} holds codes or ALL")
-        for (_, own), named in zip(path, entry):
-            _require(own is ALL or own == named, f"{what}: an excluded pattern lies inside the partition's path")
-        _require(
-            codes is ALL or (entry[-1] is not ALL and entry[-1] in codes),
-            f"{what}: an excluded pattern lies inside the partition's codes",
-        )
-    value = tuple(sorted(set(value), key=lambda entry: tuple(code_sort_key(c) for c in entry)))
-    if value:
-        values = tuple(c for _, c in path)
-        bases = [values + (ALL,)] if codes is ALL else [values + (c,) for c in codes]
-        _require(
-            not any(extent_is_empty([b], value) for b in bases),
-            f"{what}: the exclusions leave nothing of the partition, or nothing of one of its codes",
-        )
-    return value
 
 
 def path_to_json(path: tuple) -> list:
@@ -263,22 +240,22 @@ class Partition:
     ``ALL`` or explicit codes at the target level, stored sorted without
     duplicates. A partition that can be requested as it is (``resolved``)
     has its wildcards innermost, and explicit codes only under an explicit
-    path; a branch still waiting for a lookup (``unresolved``, or ``empty``
-    once a lookup found nothing) may keep explicit codes below a wildcard,
-    so that what the query asked of it is not lost.
+    path.
 
-    ``asserted`` lists the full paths and codes that a clause named and that
-    this broader partition absorbed, also sorted. ``excluding`` lists the
-    patterns carved out of it (one value per path position and one for the
-    target): its **extent** is its own pattern less those. Both are sorted.
+    A root partition is one leaf of the walk of its target's geography
+    (:class:`~.scope_walk.Leaf`): an explicit prefix, then wildcards, and its
+    codes. ``expect`` lists the named places the leaf must confirm, as full
+    addresses (one code per path position, then the target's), exactly as
+    the leaf gives them: on an explicit partition they are among its codes;
+    on a wildcard partition each is confirmed by a check of its own when the
+    reply for the whole does not show it. Nothing is ever excluded from a
+    partition: no two leaves ask for the same place.
 
     ``split_from`` is set on partitions made at run time by splitting. The
-    children of a split partition together cover exactly its extent, by one
-    of three rules (see :func:`cendat.contracts.split_problems`): an explicit
-    split divides its codes; a carve-out makes children for patterns inside
-    it and a remainder that excludes them; a refinement lists, on a recorded
-    lookup's authority, one child per code found at its first wildcard
-    position (``found_by`` names that lookup).
+    only split is explicit: the children divide the parent's codes under its
+    path (a batch split by the URL budget or into the codes a reply missed,
+    and the division of an over-long request); each child keeps the
+    expected places among its codes.
     """
 
     id: str
@@ -286,13 +263,10 @@ class Partition:
     clauses: tuple
     path: tuple
     codes: Any
-    asserted: tuple = ()
+    expect: tuple = ()
     split_from: Optional[str] = None
     state: str = "resolved"
     reason: Optional[E.Issue] = None
-    #: On a child of a refinement: the lookup work whose reply listed it.
-    found_by: Optional[str] = None
-    excluding: tuple = ()
 
     def __post_init__(self) -> None:
         _require(isinstance(self.id, str) and PARTITION_ID_RE.fullmatch(self.id) is not None, "Partition.id is a partition id")
@@ -306,17 +280,11 @@ class Partition:
             codes is ALL or not requestable or all(c is not ALL for _, c in path),
             "Partition: explicit target codes need an explicit parent path",
         )
-        asserted = _asserted(self.asserted, path, codes, "Partition.asserted")
-        excluding = _excluding(self.excluding, path, codes, "Partition.excluding")
+        expect = _expect(self.expect, path, codes, "Partition.expect")
         _require(
             self.split_from is None or (isinstance(self.split_from, str) and PARTITION_ID_RE.fullmatch(self.split_from) is not None),
             "Partition.split_from is a partition id or None",
         )
-        _require(
-            self.found_by is None or (isinstance(self.found_by, str) and WORK_ID_RE.fullmatch(self.found_by) is not None),
-            "Partition.found_by is a work id or None",
-        )
-        _require(self.found_by is None or self.split_from is not None, "only a split child is found by a lookup")
         _require(self.state in PARTITION_STATES, f"Partition.state is one of {PARTITION_STATES}")
         _require(self.reason is None or isinstance(self.reason, E.Issue), "Partition.reason is an Issue or None")
         _require(self.state != "unresolved" or self.reason is not None, "an unresolved partition has a reason")
@@ -324,8 +292,7 @@ class Partition:
         object.__setattr__(self, "clauses", clauses)
         object.__setattr__(self, "path", path)
         object.__setattr__(self, "codes", codes)
-        object.__setattr__(self, "asserted", asserted)
-        object.__setattr__(self, "excluding", excluding)
+        object.__setattr__(self, "expect", expect)
 
     def sort_key(self) -> tuple:
         """Target, then path (codes in text order, wildcard last)."""
@@ -357,15 +324,11 @@ class Partition:
             "clauses": list(self.clauses),
             "path": path_to_json(self.path),
             "codes": codes_to_json(self.codes),
-            "asserted": [[code_to_json(c) for c in a] for a in self.asserted],
+            "expect": [list(a) for a in self.expect],
             "split_from": self.split_from,
             "state": self.state,
             "reason": None if self.reason is None else self.reason.to_json(),
         }
-        if self.found_by is not None:  # written only when set, so other digests are unchanged
-            out["found_by"] = self.found_by
-        if self.excluding:  # written only when set, so other digests are unchanged
-            out["excluding"] = [[code_to_json(c) for c in e] for e in self.excluding]
         return out
 
 
@@ -908,13 +871,14 @@ class Expansion:
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Expectation:
     """What a reply to a work item must hold: its columns, its level, the
-    parent path and codes asked, and the codes asserted under a wildcard."""
+    parent path and codes asked, and the named places its partition must
+    confirm (``expect``, full addresses, as :attr:`Partition.expect`)."""
 
     columns: tuple = ()
     level: Optional[LevelRef] = None
     path: tuple = ()
     codes: Any = None
-    asserted: tuple = ()
+    expect: tuple = ()
 
     def __post_init__(self) -> None:
         columns = _tuple(self.columns, "Expectation.columns")
@@ -922,11 +886,11 @@ class Expectation:
         _require(self.level is None or isinstance(self.level, LevelRef), "Expectation.level is a LevelRef or None")
         path = _path(self.path, "Expectation.path")
         codes = _codes(self.codes, "Expectation.codes", nullable=True)
-        asserted = _asserted(self.asserted, path, ALL if codes is None else codes, "Expectation.asserted")
+        expect = _expect(self.expect, path, ALL if codes is None else codes, "Expectation.expect")
         object.__setattr__(self, "columns", columns)
         object.__setattr__(self, "path", path)
         object.__setattr__(self, "codes", codes)
-        object.__setattr__(self, "asserted", asserted)
+        object.__setattr__(self, "expect", expect)
 
     def to_json(self) -> dict:
         return {
@@ -934,7 +898,7 @@ class Expectation:
             "level": None if self.level is None else self.level.to_json(),
             "path": path_to_json(self.path),
             "codes": None if self.codes is None else codes_to_json(self.codes),
-            "asserted": [[code_to_json(c) for c in a] for a in self.asserted],
+            "expect": [list(a) for a in self.expect],
         }
 
 
@@ -943,7 +907,11 @@ class Work:
     """Something to do for one or more partitions.
 
     ``join`` and ``geometry_join`` combine other work and send nothing; every
-    other kind carries its :class:`Request`.
+    other kind carries its :class:`Request`. A ``lookup`` lists one level
+    under one explicit parent path: it serves the listing a walk of the
+    geography records (:class:`~.scope_walk.Discovery`, which names it), not
+    a partition, so its ``partitions`` is empty; every other kind serves at
+    least one partition.
     """
 
     id: str
@@ -967,7 +935,10 @@ class Work:
         object.__setattr__(self, "fragments", fragments)
         _require(self.kind in WORK_KINDS, f"Work.kind is one of {WORK_KINDS}")
         partitions = _ids(self.partitions, PARTITION_ID_RE, "Work.partitions")
-        _require(len(partitions) > 0, "Work serves at least one partition")
+        if self.kind == "lookup":
+            _require(len(partitions) == 0, "a lookup serves a listing, not a partition")
+        else:
+            _require(len(partitions) > 0, "Work serves at least one partition")
         _require(self.parent is None or (isinstance(self.parent, str) and WORK_ID_RE.fullmatch(self.parent) is not None), "Work.parent is a work id or None")
         depends_on = _ids(self.depends_on, WORK_ID_RE, "Work.depends_on")
         _require(self.id not in depends_on and self.id != self.parent, "Work cannot depend on or expand from itself")
@@ -1272,8 +1243,8 @@ def _read_path(r: Reader, value: Any, path: tuple) -> Any:
     return r.array(value, path, pair)
 
 
-def _read_asserted(r: Reader, value: Any, path: tuple) -> Any:
-    return r.array(value, path, lambda v, p: r.array(v, p, r.code_or_all))
+def _read_expect(r: Reader, value: Any, path: tuple) -> Any:
+    return r.array(value, path, lambda v, p: r.array(v, p, r.text))
 
 
 def _read_intent(r: Reader, value: Any, path: tuple) -> Any:
@@ -1291,7 +1262,7 @@ def _read_intent(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_partition(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("id", "target", "clauses", "path", "codes", "asserted", "split_from", "state", "reason"), ("found_by", "excluding"))
+    o = r.obj(value, path, ("id", "target", "clauses", "path", "codes", "expect", "split_from", "state", "reason"))
     if o is BAD:
         return BAD
     reason = o["reason"]
@@ -1303,12 +1274,10 @@ def _read_partition(r: Reader, value: Any, path: tuple) -> Any:
         clauses=r.array(o["clauses"], path + ("clauses",), r.integer),
         path=_read_path(r, o["path"], path + ("path",)),
         codes=r.codes_or_all(o["codes"], path + ("codes",)),
-        asserted=_read_asserted(r, o["asserted"], path + ("asserted",)),
+        expect=_read_expect(r, o["expect"], path + ("expect",)),
         split_from=r.text(o["split_from"], path + ("split_from",), nullable=True),
         state=r.text(o["state"], path + ("state",)),
         reason=None if reason is None else read_issue(r, reason, path + ("reason",)),
-        found_by=r.text(o.get("found_by"), path + ("found_by",), nullable=True),
-        excluding=_read_asserted(r, o.get("excluding", []), path + ("excluding",)),
     )
 
 
@@ -1392,7 +1361,7 @@ def _read_request(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def _read_expectation(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("columns", "level", "path", "codes", "asserted"))
+    o = r.obj(value, path, ("columns", "level", "path", "codes", "expect"))
     if o is BAD:
         return BAD
     level = o["level"]
@@ -1404,7 +1373,7 @@ def _read_expectation(r: Reader, value: Any, path: tuple) -> Any:
         level=None if level is None else read_level(r, level, path + ("level",)),
         path=_read_path(r, o["path"], path + ("path",)),
         codes=None if codes is None else r.codes_or_all(codes, path + ("codes",)),
-        asserted=_read_asserted(r, o["asserted"], path + ("asserted",)),
+        expect=_read_expect(r, o["expect"], path + ("expect",)),
     )
 
 

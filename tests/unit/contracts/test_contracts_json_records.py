@@ -178,7 +178,7 @@ def test_a_large_coverage_is_checked_in_linear_time():
 
 
 # --------------------------------------------------------------------------
-# Refinement after a lookup, kept fragments, and the result interface
+# Splits, kept fragments, and the result interface
 # --------------------------------------------------------------------------
 
 from cendat.contracts import (  # noqa: E402
@@ -192,117 +192,63 @@ from cendat.contracts import (  # noqa: E402
 )
 
 
-def _p(pid, path, codes=ALL, split_from=None, found_by=None, state="resolved"):
+def _p(pid, path, codes=ALL, split_from=None, state="resolved"):
     reason = Issue(code="failure.lookup_failed", message="x") if state == "unresolved" else None
-    return Partition(id=pid, target=0, clauses=(0,), path=path, codes=codes, split_from=split_from, found_by=found_by,
-                     state=state, reason=reason)
+    return Partition(id=pid, target=0, clauses=(0,), path=path, codes=codes, split_from=split_from, state=state, reason=reason)
 
 
-PARENT = _p("p000001", (("state", "44"), ("county", ALL)), state="unresolved")
-INTENT = {0: [((("state", "44"),), ALL)]}
-
-
-def _lookup(wid="w000007", found=("001", "003", "005"), pid="p000001", path=(("state", "44"),), level="county", state="answered"):
-    work = Work(id=wid, kind="lookup", partitions=(pid,),
-                request=Request(endpoint="data", product=ACS5, get=("NAME",), for_=(level, ALL), in_=tuple((n, (c,)) for n, c in path)),
-                expects=Expectation(path=path))
-    failure = FailureRecord(stage="discovery", kind="lookup_failed", reason="r", work_id=wid) if state == "failed" else None
-    outcome = {"answered": "ok", "empty": "empty"}.get(state, "fatal")
-    attempts = (Attempt(n=1, at=0.0, seconds=0.0, outcome=outcome, kind=None if outcome in ("ok", "empty") else "server_error"),)
-    return WorkRecord(work=work, state=state, attempts=attempts, found=found if state == "answered" else (), failure=failure)
-
-
-LOOKUP = [_lookup()]
-
-
-def _kids(*codes, found_by="w000007", path_extra=(), parent="p000001"):
-    return [
-        _p(f"{parent}.{k}", (("state", "44"), ("county", c)) + path_extra, split_from=parent,
-           found_by=found_by if not isinstance(found_by, list) else found_by[k - 1])
-        for k, c in enumerate(codes, start=1)
-    ]
-
-
-def test_a_refinement_by_a_recorded_lookup_is_conserved():
-    assert_conserved(INTENT, [PARENT, *_kids("001", "003", "005")], work=LOOKUP)
-    # Children may go on being split by the usual rules.
-    kids = _kids("001", "003", "005")
-    grand = [_p("p000001.1.1", (("state", "44"), ("county", "001")), codes=("000100",), split_from="p000001.1"),
-             _p("p000001.1.2", (("state", "44"), ("county", "001")), split_from="p000001.1")]
-    problems = check_conservation(INTENT, [PARENT, *kids, *grand], work=LOOKUP)
-    # A remainder beside a carved code must exclude it.
-    assert any("does not exclude" in m for m in problems)
-    rest = Partition(id="p000001.1.2", target=0, clauses=(0,), path=(("state", "44"), ("county", "001")), codes=ALL,
-                     split_from="p000001.1", excluding=(("44", "001", "000100"),))
-    assert_conserved(INTENT, [PARENT, *kids, grand[0], rest], work=LOOKUP)
-
-
-def test_a_refinement_without_its_lookup_on_record_is_not_accepted():
-    problems = check_conservation(INTENT, [PARENT, *_kids("001", "003", "005")])
-    assert any("not among the work records given" in m for m in problems)
-    for bad in (_lookup(state="failed"), _lookup(pid="p000009"), _lookup(path=(("state", "45"),)), _lookup(level="tract")):
-        assert check_conservation(INTENT, [PARENT, *_kids("001", "003", "005", found_by=bad.work.id)], work=[bad])
+PARENT = _p("p000001", (("state", "44"), ("county", ALL)))
+INTENT = {0: [((("state", "44"), ("county", ALL)), ALL)]}
 
 
 @pytest.mark.parametrize(
     "children",
     [
-        _kids("001", "003", "005", found_by=None),
-        _kids("001", "003", "005", found_by=["w000007", "w000008", "w000007"]),
-        _kids("001", "003", "005") + [_p("p000001.4", (("state", "44"), ("county", ALL)), split_from="p000001", found_by="w000007")],
-        _kids("001", "003", "005", path_extra=(("tract", "000100"),)),
-        [_p("p000001.1", (("state", "45"), ("county", "001")), split_from="p000001", found_by="w000007")],
-        _kids("001", "003"),
-        _kids("001", "003", "005", "007"),
+        [_p("p000001.1", (("state", "44"), ("county", c)), split_from="p000001") for c in ("001", "003", "005")],
+        [_p("p000001.1", (("state", "44"), ("county", ALL)), split_from="p000001")],
+        [_p("p000001.1", (("state", "44"), ("county", ALL)), codes=("000100",), split_from="p000001", state="unresolved")],
     ],
-    ids=["no_lookup", "two_lookups", "with_remainder", "two_positions", "outside_path", "a_code_dropped", "a_code_added"],
+    ids=["refined_by_a_listing", "a_remainder", "a_carved_code"],
 )
-def test_anything_short_of_a_refinement_is_still_reported(children):
-    assert check_conservation(INTENT, [PARENT, *children], work=LOOKUP)
+def test_a_partition_asking_for_every_code_is_never_split(children):
+    """Children found by a listing, a remainder, a carved code: no split of a
+    wildcard partition is accepted, whatever a lookup found."""
+    problems = check_conservation(INTENT, [PARENT, *children])
+    assert any("only explicit codes are split" in m for m in problems)
+    with pytest.raises(AssertionError):
+        assert_conserved(INTENT, [PARENT, *children])
 
 
-def test_a_refinement_with_a_code_twice_overlaps():
-    kids = _kids("001", "003", "005")
-    kids.append(_p("p000001.4", (("state", "44"), ("county", "003")), split_from="p000001", found_by="w000007"))
-    assert any("overlap" in m for m in check_conservation(INTENT, [PARENT, *kids], work=LOOKUP))
+def test_an_explicit_split_and_its_own_split_are_conserved():
+    parent = _p("p000001", (("state", "44"), ("county", "001")), codes=("000100", "000200", "000300"))
+    kids = [_p("p000001.1", parent.path, codes=("000100", "000200"), split_from="p000001"),
+            _p("p000001.2", parent.path, codes=("000300",), split_from="p000001")]
+    grand = [_p("p000001.1.1", parent.path, codes=("000100",), split_from="p000001.1"),
+             _p("p000001.1.2", parent.path, codes=("000200",), split_from="p000001.1")]
+    intent = {0: [(parent.path, parent.codes)]}
+    assert_conserved(intent, [parent, *kids, *grand])
+    twice = _p("p000001.3", parent.path, codes=("000300",), split_from="p000001")
+    assert any("overlap" in m for m in check_conservation(intent, [parent, *kids, *grand, twice]))
 
 
-def test_a_parent_with_explicit_codes_cannot_be_refined():
-    parent = _p("p000001", (("state", "44"), ("county", "001")), codes=("000100",))
-    kid = _p("p000001.1", (("state", "44"), ("county", "001"), ("block", "1")), codes=("000100",), split_from="p000001", found_by="w000007")
-    assert check_conservation({0: [((("state", "44"), ("county", "001")), ("000100",))]}, [parent, kid], work=LOOKUP)
-    with pytest.raises(ValueError):
-        _p("p000001", (("state", "44"),), found_by="w000007")  # only a split child
-    with pytest.raises(ValueError):
-        _p("p000001.1", (("state", "44"),), split_from="p000001", found_by="lookup")
-
-
-def test_found_by_and_fragments_are_written_only_when_set():
-    assert "found_by" not in PARENT.to_json()
-    kid = _kids("001")[0]
-    assert kid.to_json()["found_by"] == "w000007"
+def test_fragments_are_written_only_when_set():
     plain = Work(id="w000003", kind="join", partitions=("p000001",), depends_on=("w000001",))
     assert "fragments" not in plain.to_json()
     join = Work(id="w000003", kind="join", partitions=("p000001",), depends_on=("w000001",), fragments=("f000002",))
     assert join.to_json()["fragments"] == ["f000002"]
-    from cendat.contracts.coverage import read_work_record  # noqa: F401  (readers round-trip through Coverage)
-
-    kids = _kids("001", "003", "005")
-    expects = Expectation(path=kids[0].path, codes=ALL)
-    join = Work(id="w000003", kind="join", partitions=(kid.id,), depends_on=("w000001",), fragments=("f000002",), expects=expects)
+    leaf = _p("p000001", (("state", "44"), ("county", "001")))
+    expects = Expectation(path=leaf.path, codes=ALL)
+    join = Work(id="w000003", kind="join", partitions=(leaf.id,), depends_on=("w000001",), fragments=("f000002",), expects=expects)
     cov = Coverage(intents=(Intent(id="i0001", target=0, clauses=(0,)),),
-                   partitions=(PartitionCoverage(partition=PARENT, data="split", geometry="split"),
-                               *(PartitionCoverage(partition=k, data="unresolved", reason="not_attempted") for k in kids)),
-                   work=(LOOKUP[0],
-                         WorkRecord(work=join, state="not_attempted",
+                   partitions=(PartitionCoverage(partition=leaf, data="unresolved", reason="not_attempted"),),
+                   work=(WorkRecord(work=join, state="not_attempted",
                                     failure=FailureRecord(stage="data", kind="not_attempted", reason="r", work_id="w000003")),
-                         WorkRecord(work=Work(id="w000001", kind="data", partitions=("p000001.1",),
+                         WorkRecord(work=Work(id="w000001", kind="data", partitions=(leaf.id,),
                                               request=Request(endpoint="data", product=ACS5, get=("A",), for_=("tract", ALL),
                                                               in_=(("state", ("44",)), ("county", ("001",)))),
                                               expects=expects),
                                     state="not_attempted",
                                     failure=FailureRecord(stage="data", kind="not_attempted", reason="r", work_id="w000001"))))
-    assert cov.work[0].to_json()["found"] == ["001", "003", "005"]
     assert Coverage.from_json(cov.to_json()) == cov
 
 

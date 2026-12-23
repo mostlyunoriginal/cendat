@@ -277,30 +277,50 @@ def _without_self_checks(mp):
                ledger_module.build_coverage(owed.intents, partitions, work, **kw))
 
 
-def drops_an_asserted_code_when_a_listing_fails(mp):
-    """The merge as it was: a branch whose listing failed, inside a broader
-    resolved partition, is absorbed by it and its code is no longer owed."""
-    merge = resolve_module.merge_scope
+def settles_an_expectation_from_an_empty_wildcard_reply(mp):
+    """An empty reply to a wildcard leaf is taken as the answer for every
+    named place it covers: nothing is checked."""
+    settled = execute_module._Execution._settled_empty
 
-    def wrong(level, clauses, lookup, **kw):
-        out = merge(level, clauses, lookup, **kw)
-        parts = {p.id: p for p in out.partitions}
-        moved = {}
-        for p in out.partitions:
-            if p.state != "unresolved":
-                continue
-            bases = set(p.bases())
-            for r in out.partitions:
-                if r.state == "resolved" and bases & set(parts[r.id].excluding):
-                    parts[r.id] = dataclasses.replace(parts[r.id], excluding=tuple(e for e in parts[r.id].excluding if e not in bases))
-                    moved[p.id] = r.id
-                    break
-        kept = tuple(parts[p.id] for p in out.partitions if p.id not in moved)
-        lookups = tuple(dataclasses.replace(c, partitions=tuple(dict.fromkeys(moved.get(x, x) for x in c.partitions)))
-                        for c in out.lookups)
-        return dataclasses.replace(out, partitions=kept, lookups=lookups)
+    def wrong(self, ws, p):
+        if p.codes is ALL and p.expect:
+            self._end(ws, "empty", rows=0)
+            return
+        settled(self, ws, p)
 
-    mp.setattr(resolve_module, "merge_scope", wrong)
+    mp.setattr(execute_module._Execution, "_settled_empty", wrong)
+    _without_self_checks(mp)
+
+
+def accepts_a_checks_row_for_a_place_its_reply_had(mp):
+    """Every place a wildcard leaf expects is checked, whether its reply
+    showed it or not, and the check's rows are kept beside the reply's."""
+    stage = execute_module._Intake.stage
+
+    def wrong(self, rows):
+        stage(self, rows)
+        self.hit.clear()
+
+    mp.setattr(execute_module._Intake, "stage", wrong)
+    _without_self_checks(mp)
+
+
+def carries_a_root_the_fresh_walk_does_not_produce(mp):
+    """A retry matches an earlier root to a fresh one by its prefix and codes
+    alone: a root whose expected places changed is carried as it was."""
+    identity = ledger_module.root_identity
+
+    def wrong(p, columns):
+        return identity(dataclasses.replace(p, expect=()), columns)
+
+    mp.setattr(ledger_module, "root_identity", wrong)
+    _without_self_checks(mp)
+
+
+def calls_a_contradicted_listing_complete(mp):
+    """A listing that a reply contradicts keeps its answer as if it were
+    all there is."""
+    mp.setattr(ledger_module, "mark_conflicts", lambda discoveries, shown: tuple(discoveries))
     _without_self_checks(mp)
 
 
@@ -422,22 +442,6 @@ def plans_every_product_by_the_first_targets_levels(mp):
         return case
 
     mp.setattr(cases, "world_case", wrong)
-
-
-def drops_one_more_row_than_a_carve_out_explains(mp):
-    """For a partition with carve-outs, one row that belongs to it is
-    dropped as well as the carved rows."""
-    def change(self, p, header, rows):
-        if p.excluding and rows:
-            names = [n for n, _ in p.path] + [self.query.targets[p.target].level.name]
-            at = [list(header).index(n) for n in names]
-            carved = execute_module.PatternIndex((e, None) for e in p.excluding)
-            keep = [r for r in rows if carved.any_superset(tuple(r[q] for q in at))]
-            own = [r for r in rows if not carved.any_superset(tuple(r[q] for q in at))]
-            rows = keep + own[1:]
-        return rows
-
-    _changes_the_rows_that_settle(mp, change)
 
 
 # -- Wrong engines at the transport: what leaves the engine, and what it
@@ -620,8 +624,6 @@ WRONG_ENGINES = [
     (discards_every_microdata_reply, A.exercise_complete_cases, "trace"),
     (discards_every_microdata_reply, A.exercise_complete_cases, "rows", TRACE_CHECKS),
     (plans_every_product_by_the_first_targets_levels, A.exercise_products_with_different_levels, "complete"),
-    (drops_one_more_row_than_a_carve_out_explains, A.exercise_listing_fails_under_a_broader_clause, "trace"),
-    (drops_one_more_row_than_a_carve_out_explains, A.exercise_listing_fails_under_a_broader_clause, "rows", TRACE_CHECKS),
     # The trace catches these first; without it, the checks of the result
     # still do.
     (drops_a_returned_row, A.exercise_complete_cases, "trace"),
@@ -648,10 +650,18 @@ WRONG_ENGINES = [
     (reverses_the_rows_of_each_reply, A.exercise_complete_cases, "row-order"),
     (interleaves_the_rows_of_two_replies, A.exercise_complete_cases, "row-order"),
     (asks_again_for_every_boundary_of_a_partition, A.exercise_geometry_retry_asks_only_for_missing, "retry-sends"),
-    (settles_a_header_only_table_unchecked, A.exercise_header_only_replies, "rows"),
+    (settles_a_header_only_table_unchecked, A.exercise_header_only_replies, "coverage"),
     (checks_only_the_runs_own_key, A.exercise_key_echoed_from_another_live_run, "key"),
     (publishes_a_query_holding_a_key_set_meanwhile, A.exercise_key_set_during_a_run, "key"),
-    (drops_an_asserted_code_when_a_listing_fails, A.exercise_listing_fails_under_a_broader_clause, "rows"),
+    # The rules of the walk: a named place is checked whatever a wildcard
+    # reply says, a check's rows are only those its reply did not show, a
+    # retry carries only roots the fresh walk makes, and a contradicted
+    # listing is never complete.
+    (settles_an_expectation_from_an_empty_wildcard_reply, A.exercise_expected_place_checked_after_an_empty_wildcard_reply,
+     "confirmation"),
+    (accepts_a_checks_row_for_a_place_its_reply_had, A.exercise_complete_cases, "rows"),
+    (carries_a_root_the_fresh_walk_does_not_produce, A.exercise_contradicted_listing, "rows"),
+    (calls_a_contradicted_listing_complete, A.exercise_contradicted_listing, "rows"),
     (reads_a_sets_state_from_the_manifest, A.exercise_saved_state_is_not_authority, "export"),
     # What left the engine, matched to the plan's work and to what the
     # query permits; attempts, the join and lookups by identifier.

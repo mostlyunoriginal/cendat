@@ -74,9 +74,13 @@ class Budgets:
 
     The counted limits:
 
-    * ``partitions``: every partition of the run's ledger, parents that were
-      split and their children alike (a retry's ledger includes what it
-      carries from its parent);
+    * ``partitions``: what the walk of the query's geography counts, every
+      target together: each leaf (and each code of an explicit leaf), each
+      listing and each named place a wildcard leaf expects, counted before
+      it is built (past it the query is refused while it is resolved,
+      naming this setting); and every partition of the run's ledger,
+      parents that were split and their children alike (a retry's ledger
+      includes what it carries from its parent);
     * ``work``: logical work created for this execution: the planned items
       (joins included) and whatever expansion adds at run time (a batch
       split for codes it left out, with a confirmation for each; a request

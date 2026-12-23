@@ -200,8 +200,20 @@ def check_world(tree: O.Tree, clauses: Sequence[dict], wildcards: Sequence[str] 
         problems.append("a named place is an expectation of two leaves")
     have = set(expectations)
     obligations = O.named_obligations(tree, list(clauses))
-    if not have <= obligations:
-        problems.append(f"expectations oracle B does not have: {sorted(have - obligations)}")
+    # An expectation oracle B does not owe lies under a child some clause
+    # names whose listing, at its level, did not find it: the walk owes a
+    # check under a named child whatever its siblings' listing said, and
+    # the service settles it.
+    for e in sorted(have - obligations):
+        named_unlisted = False
+        for j, level in enumerate(tree.levels[:-1]):
+            named = any(e[j] in O.normalize_clause(tree.levels, raw).get(level, ()) for raw in clauses)
+            record = next((d for d in w.discoveries if (d.listed, d.prefix) == (level, e[:j])), None)
+            if named and record is not None and e[j] not in record.found:
+                named_unlisted = True
+                break
+        if not named_unlisted:
+            problems.append(f"expectation {e}, which oracle B does not owe, lies under no named child its listing did not find")
     for o in sorted(obligations - have):
         # Every clause that owes it must have lost it to a listing that did
         # not show a parent the clause left open: a failed one, which stays
@@ -234,9 +246,9 @@ def check_world(tree: O.Tree, clauses: Sequence[dict], wildcards: Sequence[str] 
                     problems.append(f"named place {o}, hidden by the listing {key}, is under an owed listing")
             else:
                 problems.append(f"named place {o} is lost though nothing failed at {key}")
-    # Truthful listings: the expectations are exactly oracle B.
-    if not faults and have != obligations:
-        problems.append(f"with truthful listings the expectations differ from oracle B: {sorted(have ^ obligations)}")
+    # Truthful listings: every obligation of oracle B is an expectation.
+    if not faults and not obligations <= have:
+        problems.append(f"with truthful listings oracle B owes what no leaf expects: {sorted(obligations - have)}")
     # The places a leaf holds are each held by the one leaf leaf_for gives.
     for p in held:
         if not w.leaf_for(p) or not w.leaf_for(p).holds(p):

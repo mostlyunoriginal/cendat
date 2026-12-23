@@ -29,9 +29,8 @@ confirmed. The resolver that reads the real catalog replaces this.
 
 Resolution reads the metadata (a ``geography.json`` request through the
 transport stands for that read: a service that cannot answer it stops the
-run), then merges each target's clauses with the shared scope merge
-(:func:`cendat.contracts.merge_scope`), its lookups sent through the
-transport; the evidence of what was resolved is kept on the result. The
+run), then walks each target's geography (:func:`cendat.contracts.scope_walk.walk`),
+its listings sent through the transport; the evidence of what was resolved is kept on the result. The
 coverage it publishes is built only by
 :func:`cendat.engine.ledger.derive_coverage`, from what the query owes
 (:func:`cendat.contracts.obligations`); before a result is published its
@@ -42,8 +41,9 @@ cannot be made (:attr:`~cendat.engine.metadata.TargetFacts.unlistable`) is
 answered so from the metadata, nothing sent.
 
 What it covers: missing codes in a batch (the partition is split; each
-missing code is confirmed on its own), an asserted code or pattern missing
-from a wildcard reply (carved out), subdividing an over-long batch, codes
+missing code is confirmed on its own), a named place a wildcard leaf
+expects that its reply did not show (checked by a request of its own for
+the same leaf), subdividing an over-long batch, codes
 batched one leaf per request under the URL budget, column chunks and their
 join (including a join that fails), boundaries with some rows unmatched,
 budgets (``limit_exceeded``), an invalid key, an internal error mid-run,

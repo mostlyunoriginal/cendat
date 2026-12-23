@@ -60,13 +60,13 @@ def make(key):
 
 def conserved(result, roots=None):
     """The result's ledger is what its query owes, computed from the query
-    and the resolver's evidence (``roots``, the result it continues, must
-    owe the same), and its rows agree with it."""
+    and its own evidence (a retry walks again, so its listings are its
+    own; ``roots``, the result it continues, has the same query)."""
     from cendat.contracts import obligation_problems, obligations
 
-    for r in (result, roots if roots is not None else result):
-        owed = obligations(r.query, r.resolution)
-        assert obligation_problems(owed, result.coverage.partitions, result.coverage.work) == ()
+    owed = obligations(result.query, result.resolution, result.coverage.discoveries)
+    assert obligation_problems(owed, result.coverage.partitions, result.coverage.work) == ()
+    assert roots is None or roots.query == result.query
     return result
 
 
@@ -680,9 +680,11 @@ def test_a_manifest_that_moves_a_failed_partition_and_renames_a_column_sends_not
             for pc in e.ledger["partitions"]:
                 if pc["partition"]["id"] == failed:
                     pc["partition"]["codes"] = ["005"]
+                    pc["partition"]["expect"] = []
             for w in e.ledger["work"]:
                 if failed in w["work"]["partitions"]:
                     w["work"]["expects"]["codes"] = ["005"]
+                    w["work"]["expects"]["expect"] = []
                     w["work"]["request"]["for"] = ["county", ["005"]]
         if column:
             for c in e.manifest["sets"][0]["columns"]:

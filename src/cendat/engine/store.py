@@ -2035,11 +2035,14 @@ class StoredGeometry:
 
 
 def set_state(coverage: Any, target: int, n_rows: int) -> str:
-    """A result set's state, from its target's leaves in ``coverage`` and the
-    rows it holds: ``partial`` (rows held, some data unresolved),
-    ``unresolved`` (no rows, some data unresolved), ``data`` or ``empty``.
-    Exports decide whether anything is missing from it."""
+    """A result set's state, from its target's leaves and listings in
+    ``coverage`` and the rows it holds: ``partial`` (rows held, some data
+    unresolved), ``unresolved`` (no rows, some data unresolved), ``data`` or
+    ``empty``. A listing still owed leaves the data unresolved: the places
+    under it are not known to be all there are. Exports decide whether
+    anything is missing from it."""
     unresolved = any(pc.is_leaf and pc.data == "unresolved" for pc in coverage.partitions if pc.partition.target == target)
+    unresolved = unresolved or any(d.owed and d.target == target for d in getattr(coverage, "discoveries", ()))
     if unresolved:
         return "partial" if n_rows else "unresolved"
     return "data" if n_rows else "empty"

@@ -702,5 +702,5 @@ def decode_reply(
 def reply_bytes(header: Any, rows: Any) -> int:
     """The bytes of a table reply's body: its JSON (a header row, then the
     rows), UTF-8. What the engine counts for rows it makes itself (a join of
-    column chunks, a reply less its carved-out rows)."""
+    column chunks)."""
     return len(json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":"), ensure_ascii=False).encode("utf-8"))

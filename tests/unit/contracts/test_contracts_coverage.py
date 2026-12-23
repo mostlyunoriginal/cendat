@@ -23,19 +23,22 @@ from cendat.contracts import (
     is_complete,
     is_data_complete,
 )
+from cendat.contracts.scope_walk import Discovery
 
 REASON = Issue(code="failure.lookup_failed", message="The lookup failed.")
+#: The listing of the states of a county target.
+LISTED = Discovery(level="county", parents=("state",), prefix=(), listed="state", clauses=(0,), outcome="found", found=("10",))
 INTENT = Intent(id="i0001", target=0, clauses=(0,))
 
 
-def P(pid, path, codes, split_from=None, asserted=(), state="resolved", target=0):
+def P(pid, path, codes, split_from=None, expect=(), state="resolved", target=0):
     return Partition(
         id=pid,
         target=target,
         clauses=(0,),
         path=tuple((n, ALL if c == "*" else c) for n, c in path),
         codes=ALL if codes == "*" else tuple(codes),
-        asserted=asserted,
+        expect=expect,
         split_from=split_from,
         state=state,
         reason=REASON if state == "unresolved" else None,
@@ -217,7 +220,7 @@ def test_coverage_rules(build):
 
 def test_resolved_query():
     q = query()
-    lookup = Work(id="w000001", kind="lookup", partitions=("p000001",), request=data_request())
+    lookup = Work(id="w000001", kind="lookup", partitions=(), request=data_request())
     rq = ResolvedQuery(
         query=q,
         catalog_generation=1,
@@ -227,8 +230,9 @@ def test_resolved_query():
         partitions=[P("p000001", [("state", "10")], "*")],
         lookups=[WorkRecord(work=lookup, state="answered")],
         notices=[Issue(code="scope.code_returned_nothing", message="m")],
+        discoveries=[LISTED],
     )
-    assert rq.columns == (("B01001_001E",),)
+    assert rq.columns == (("B01001_001E",),) and rq.discoveries == (LISTED,)
     bad = [
         dict(query="q"),
         dict(catalog_generation=-1),
@@ -241,6 +245,7 @@ def test_resolved_query():
         dict(partitions=(P("p000001", [("state", "10")], "*", target=3),)),
         dict(lookups=(WorkRecord(work=work(), state="answered"),)),
         dict(notices=("n",)),
+        dict(discoveries=("d",)),
     ]
     base = dict(query=q, catalog_generation=1, capability_version=1, intents=(INTENT,), columns=(("X",),), partitions=())
     for kw in bad:
@@ -306,11 +311,12 @@ def test_coverage_beyond_the_intent():
     )
 
 
-def test_asserted_codes_absorbed_by_a_wildcard_still_count_as_covered():
-    # [{"state": "10"}, {"state": "10", "county": "003"}] -> one wildcard partition asserting 003
-    intended = {0: [(S10, "*"), (S10, ["003"])]}
-    ledger = [P("p000001", S10, "*", asserted=(("10", "003"),))]
-    assert check_conservation(intended, ledger) == ()
+def test_an_expected_place_is_held_by_the_root_that_expects_it():
+    # [{"state": "10"}, {"state": "10", "county": "003"}] -> one wildcard leaf expecting 003
+    region = P("p000001", S10, "*", expect=(("10", "003"),))
+    assert check_conservation({0: [region]}, [region]) == ()
+    problems = check_conservation({0: [region]}, [P("p000001", S10, "*")])
+    assert any("state=10 <target>=003 is expected" in m and "no root partition expects it" in m for m in problems)
 
 
 def test_batch_split_into_answered_and_unconfirmed_children():
@@ -337,48 +343,46 @@ def test_subdivided_children_must_cover_their_parent_exactly():
     assert any("<target>=007, which was not intended" in m for m in problems)
 
 
-def P2(pid, path, codes, split_from=None, asserted=(), excluding=(), state="resolved", found_by=None):
-    return Partition(
-        id=pid, target=0, clauses=(0,),
-        path=tuple((n, ALL if c == "*" else c) for n, c in path),
-        codes=ALL if codes == "*" else tuple(codes),
-        asserted=tuple(tuple(ALL if c == "*" else c for c in a) for a in asserted),
-        excluding=tuple(tuple(ALL if c == "*" else c for c in e) for e in excluding),
-        split_from=split_from, state=state, reason=REASON if state == "unresolved" else None, found_by=found_by,
-    )
+def test_a_check_of_a_wildcard_leaf_is_more_evidence_for_the_same_leaf():
+    leaf = P("p000001", S10, "*", expect=(("10", "003"), ("10", "005")))
+    primary = WorkRecord(work=work("w000001", partition=leaf), state="answered", attempts=(Attempt(n=1, at=0, seconds=0, outcome="ok"),),
+                         rows=2)
+
+    def check(wid, codes, state, **kw):
+        w = Work(id=wid, kind="confirm", partitions=("p000001",), parent="w000001",
+                 request=data_request(codes=codes, parents=(("state", ("10",)),)), expects=Expectation(path=S10, codes=codes))
+        outcome = {"answered": "ok", "empty": "empty"}.get(state, "fatal")
+        attempts = () if state == "not_attempted" else (Attempt(n=1, at=0, seconds=0, outcome=outcome, kind=None if outcome in ("ok", "empty") else "server_error"),)
+        fail = failure(wid=wid) if state in ("failed", "not_attempted") else None
+        return WorkRecord(work=w, state=state, attempts=attempts, failure=fail, **kw)
+
+    # The reply showed 005; 003 was checked alone and the service has none.
+    settled = (primary, check("w000002", ("003",), "empty"))
+    cov = Coverage(intents=(INTENT,), partitions=(C(leaf, rows=2),), work=settled)
+    assert cov.complete and check_conservation({0: [leaf]}, [leaf]) == ()
+    # A check that failed leaves the leaf unresolved, with the check's failure.
+    failed = (primary, check("w000002", ("003",), "failed"))
+    cov = Coverage(intents=(INTENT,), partitions=(C(leaf, data="unresolved", reason="server_error", rows=2),), work=failed)
+    assert not cov.complete
+    with pytest.raises(ValueError, match="no work on record answered it"):
+        Coverage(intents=(INTENT,), partitions=(C(leaf, rows=2),), work=failed)
+    # A check asks only for places the leaf expects, under an explicit path.
+    stray = (primary, check("w000002", ("007",), "empty"))
+    with pytest.raises(ValueError, match="does not expect"):
+        Coverage(intents=(INTENT,), partitions=(C(leaf, rows=2),), work=stray)
+    # Checks without the leaf's own request are not evidence of it.
+    with pytest.raises(ValueError, match="but no request for it"):
+        Coverage(intents=(INTENT,), partitions=(C(leaf, data="empty"),), work=(check("w000002", ("003", "005"), "empty"),))
 
 
-def test_wildcard_gains_a_child_for_a_missing_asserted_code():
-    intended = {0: [(S10, "*"), (S10, ["003"])]}
-    parent = P("p000001", S10, "*", asserted=(("10", "003"),))
-    rest = P2("p000001.1", S10, "*", split_from="p000001", excluding=(("10", "003"),))
-    carved = P("p000001.2", S10, ["003"], split_from="p000001")
-    ledger = [
-        C(parent, data="split", geometry="split"),
-        C(rest, rows=2),
-        C(carved, data="unresolved", reason="code_unconfirmed"),
-    ]
-    assert check_conservation(intended, ledger) == ()
-    # A carved pattern may be a wildcard itself (one state, every county),
-    # and a carved child may be carved again; nothing overlaps.
-    nation = [("state", "*")]
-    top = P2("p000001", nation, "*", asserted=(("44", "*"), ("44", "003")))
-    rest = P2("p000001.1", nation, "*", split_from="p000001", excluding=(("44", "*"),))
-    state = P2("p000001.2", [("state", "44")], "*", split_from="p000001", asserted=(("44", "003"),))
-    inner_rest = P2("p000001.2.1", [("state", "44")], "*", split_from="p000001.2", excluding=(("44", "003"),))
-    inner = P2("p000001.2.2", [("state", "44")], ["003"], split_from="p000001.2")
-    ledger2 = [C(top, data="split", geometry="split"), C(rest, rows=5), C(state, data="split", geometry="split"),
-               C(inner_rest, rows=1), C(inner, data="empty")]
-    assert check_conservation({0: [(nation, "*")]}, ledger2) == ()
-
-
-def test_carve_out_without_a_remainder_is_a_gap():
+def test_a_wildcard_partition_is_never_split():
     intended = {0: [(S10, "*")]}
-    parent = P("p000001", S10, "*", asserted=(("10", "003"),))
+    parent = P("p000001", S10, "*", expect=(("10", "003"),))
     carved = P("p000001.1", S10, ["003"], split_from="p000001")
-    problems = check_conservation(intended, [C(parent, data="split", geometry="split"), C(carved)])
-    assert any("none of its children (p000001.1) covers state=10 <target>=*" in m for m in problems)
-    assert any("gap: state=10 <target>=*" in m for m in problems)
+    rest = P("p000001.2", S10, "*", split_from="p000001")
+    problems = check_conservation(intended, [C(parent, data="split", geometry="split"), C(carved), C(rest)])
+    assert any("only explicit codes are split" in m for m in problems)
+    assert any("overlap" in m for m in problems)
 
 
 def test_partition_without_exactly_one_outcome():
@@ -470,42 +474,50 @@ def test_conservation_scales_to_many_partitions():
     assert ACS5 and COUNTY
 
 
-def test_wildcard_split_for_confirmed_codes_that_were_not_asserted():
-    # A wildcard reply showed code 005 missing; execution carves out a child
-    # for it although no clause asserted it.
-    intended = {0: [(S10, "*")]}
-    parent = P("p000001", S10, "*")
-    ledger = [
-        C(parent, data="split", geometry="split"),
-        C(P2("p000001.1", S10, "*", split_from="p000001", excluding=(("10", "005"), ("10", "007"))), rows=2),
-        C(P("p000001.2", S10, ["005"], split_from="p000001"), data="empty"),
-        C(P("p000001.3", S10, ["007"], split_from="p000001"), data="unresolved", reason="code_unconfirmed"),
-    ]
-    assert check_conservation(intended, ledger) == ()
-
-
 def test_explicit_children_outside_the_parent_path_are_still_refused():
-    intended = {0: [(S10, "*")]}
+    intended = {0: [(S10, ["001", "005"])]}
     ledger = [
-        C(P("p000001", S10, "*"), data="split", geometry="split"),
-        C(P("p000001.1", S10, "*", split_from="p000001")),
+        C(P("p000001", S10, ["001", "005"]), data="split", geometry="split"),
+        C(P("p000001.1", S10, ["001"], split_from="p000001")),
         C(P("p000001.2", [("state", "44")], ["005"], split_from="p000001")),
     ]
     problems = check_conservation(intended, ledger)
-    assert any("p000001.2 (split from p000001) covers state=44 <target>=005" in m for m in problems)
+    assert any("p000001.2 (split from p000001) is not part of an explicit split" in m for m in problems)
 
 
 def test_two_explicit_children_for_the_same_code_overlap():
-    intended = {0: [(S10, "*")]}
+    intended = {0: [(S10, ["001", "005"])]}
     ledger = [
-        C(P("p000001", S10, "*"), data="split", geometry="split"),
-        C(P2("p000001.1", S10, "*", split_from="p000001", excluding=(("10", "005"),))),
+        C(P("p000001", S10, ["001", "005"]), data="split", geometry="split"),
+        C(P("p000001.1", S10, ["001"], split_from="p000001")),
         C(P("p000001.2", S10, ["005"], split_from="p000001")),
         C(P("p000001.3", S10, ["005"], split_from="p000001")),
     ]
-    assert set(check_conservation(intended, ledger)) == {
-        "target 0: partitions p000001.2 and p000001.3 overlap: both cover state=10 <target>=005",
-    }
+    problems = set(check_conservation(intended, ledger))
+    assert "target 0: partitions p000001.2 and p000001.3 overlap: both cover state=10 <target>=005" in problems
+
+
+def test_a_target_is_accounted_for_by_its_leaves_or_its_listings():
+    # A walk whose listings all found nothing: no leaf, complete, no rows.
+    none_there = dataclasses.replace(LISTED, outcome="empty", found=())
+    cov = Coverage(intents=(INTENT,), partitions=(), discoveries=(none_there,))
+    assert cov.complete and cov.data_complete and cov.summary().outstanding == 0
+    # A listing still owed: incomplete, outstanding, and a failure of its own.
+    failed = dataclasses.replace(LISTED, outcome="failed", found=(), reason="lookup_failed")
+    cov = Coverage(intents=(INTENT,), partitions=(), discoveries=(failed,))
+    assert not cov.complete and not cov.data_complete and cov.summary().discoveries_owed == 1
+    # A target with no evidence at all is refused.
+    with pytest.raises(ValueError, match="nothing accounts for it"):
+        Coverage(intents=(INTENT,), partitions=())
+    # A listing names a lookup on record.
+    with pytest.raises(ValueError, match="not a lookup on record"):
+        Coverage(intents=(INTENT,), partitions=(), discoveries=(dataclasses.replace(LISTED, work="w000009"),))
+    lookup = WorkRecord(work=Work(id="w000009", kind="lookup", partitions=(), request=data_request()), state="answered",
+                        found=("10",), attempts=(Attempt(n=1, at=0, seconds=0, outcome="ok"),))
+    leaf = P("p000001", S10, "*")
+    cov = Coverage(intents=(INTENT,), partitions=(C(leaf),), work=(lookup, WorkRecord(work=work(partition=leaf), state="answered")),
+                   discoveries=(dataclasses.replace(LISTED, work="w000009"),))
+    assert cov.complete and Coverage.from_json(cov.to_json()) == cov
 
 
 # Internal consistency of Coverage -------------------------------------------

@@ -1,4 +1,4 @@
-"""Patterns and extents, the split rules, and the scope merge."""
+"""Patterns and extents, the partition record and the explicit split rule."""
 
 import dataclasses
 import itertools
@@ -9,15 +9,12 @@ import pytest
 
 from cendat.contracts import (
     ALL,
-    Clause,
     Coverage,
     Intent,
     Issue,
-    LevelRecord,
     Partition,
     PartitionCoverage,
     PatternIndex,
-    PlanLimitError,
     check_conservation,
     extent_contains,
     extent_is_empty,
@@ -26,18 +23,16 @@ from cendat.contracts import (
     extents_divide,
     is_pattern,
     is_prefix_pattern,
-    merge_scope,
     pattern_contains,
     pattern_intersection,
     patterns_disjoint,
-    scope_count,
     split_kind,
     split_problems,
 )
 from cendat.contracts.ledger_rules import MAX_OVERLAP_CANDIDATES
 from cendat.contracts.patterns import show_pattern, uncovered
 
-from .contracts_helpers import ACS5, COUNTY, GROWTH_LIMIT, TRACT, growth, supporting_work
+from .contracts_helpers import GROWTH_LIMIT, growth, supporting_work
 
 A = ALL
 
@@ -167,12 +162,11 @@ def P(pid, path, codes=A, **kw):
     return Partition(id=pid, target=0, clauses=(0,), path=path, codes=codes, **kw)
 
 
-def test_exclusions_are_kept_sorted_and_written_only_when_set():
-    p = P("p000001", (("state", "10"),), excluding=[("10", "003"), ("10", "001")])
-    assert p.excluding == (("10", "001"), ("10", "003"))
-    assert p.to_json()["excluding"] == [["10", "001"], ["10", "003"]]
-    assert "excluding" not in P("p000002", (("state", "10"),)).to_json()
-    from cendat.contracts.coverage import read_partition_coverage  # noqa: F401
+def test_expected_places_are_kept_sorted_and_read_back():
+    p = P("p000001", (("state", "10"), ("county", A)), expect=[("10", "003", "x1"), ("10", "001", "x1")])
+    assert p.expect == (("10", "001", "x1"), ("10", "003", "x1"))
+    assert p.to_json()["expect"] == [["10", "001", "x1"], ["10", "003", "x1"]]
+    assert "excluding" not in p.to_json() and "asserted" not in p.to_json() and "found_by" not in p.to_json()
     from cendat.contracts._json import Reader
     from cendat.contracts.plan import _read_partition
 
@@ -183,17 +177,22 @@ def test_exclusions_are_kept_sorted_and_written_only_when_set():
 @pytest.mark.parametrize(
     "kw",
     [
-        {"excluding": (("10",),)},  # width
-        {"excluding": (("44", "001"),)},  # outside the path
-        {"excluding": (("10", A),)},  # all of it
-        {"codes": ("001",), "excluding": (("10", "003"),)},  # outside the codes
-        {"codes": ("001",), "excluding": (("10", "001"),)},  # all of it
-        {"excluding": (("10", 5),)},
+        {"expect": (("10",),)},  # width
+        {"expect": (("44", "001"),)},  # outside the path
+        {"expect": (("10", A),)},  # a wildcard is not a place
+        {"codes": ("001",), "expect": (("10", "003"),)},  # outside the codes
+        {"expect": (("10", 5),)},
     ],
 )
-def test_exclusion_rules(kw):
+def test_expected_place_rules(kw):
     with pytest.raises(ValueError):
         P("p000001", (("state", "10"),), **kw)
+
+
+def test_the_fields_of_the_retired_carve_outs_are_gone():
+    for name in ("excluding", "asserted", "found_by"):
+        with pytest.raises(TypeError):
+            P("p000001", (("state", "10"),), **{name: ()})
 
 
 def test_a_branch_waiting_for_a_lookup_may_keep_codes_below_a_wildcard():
@@ -217,194 +216,32 @@ def test_the_kind_of_a_split():
     kids = [P("p000001.1", (("state", "10"),), codes=("001",), split_from="p000001"),
             P("p000001.2", (("state", "10"),), codes=("003",), split_from="p000001")]
     assert split_kind(p, kids) == "explicit" and split_problems(p, kids, names=NAMES) == []
-    w = P("p000002", (("state", "10"),))
-    assert split_kind(w, [P("p000002.1", (("state", "10"),), split_from="p000002", found_by="w000001")]) == "refinement"
-    assert split_kind(w, [P("p000002.1", (("state", "10"),), split_from="p000002")]) == "carve-out"
 
 
 def test_split_rule_messages():
-    p = P("p000001", (("state", "10"),), codes=("001", "003"), asserted=(("10", "001"),))
-    kid = P("p000001.1", (("state", "10"),), codes=("001",), split_from="p000001")
+    p = P("p000001", (("state", "10"),), codes=("001", "003"), expect=(("10", "001"),))
+    kid = P("p000001.1", (("state", "10"),), codes=("001",), split_from="p000001", expect=(("10", "001"),))
     other = P("p000001.2", (("state", "44"),), codes=("003",), split_from="p000001")
     wrong_clause = Partition(id="p000001.3", target=0, clauses=(1,), path=(("state", "10"),), codes=("003",), split_from="p000001")
-    found = split_problems(p, [kid, other, wrong_clause], names=NAMES)
-    text = "\n".join(found)
-    # An assertion that is one of a child's own codes is that code itself.
-    assert "drops the assertion" not in text
+    text = "\n".join(split_problems(p, [kid, other, wrong_clause], names=NAMES))
     assert "not part of an explicit split" in text
     assert "names clauses [1]" in text
-    excl = P("p000004", (("state", "10"),), excluding=(("10", "009"),))
-    rest = [P("p000004.1", (("state", "10"),), split_from="p000004", excluding=(("10", "001"),)),
-            P("p000004.2", (("state", "10"),), codes=("001",), split_from="p000004")]
-    assert any("does not exclude state=10 <target>=009" in m for m in split_problems(excl, rest, names=NAMES))
-    w = P("p000002", (("state", "10"),), asserted=(("10", "001"),))
-    two_rest = [P("p000002.1", (("state", "10"),), split_from="p000002"), P("p000002.2", (("state", "10"),), split_from="p000002")]
-    assert any("2 remainders" in m for m in split_problems(w, two_rest, names=NAMES))
-    multi = [P("p000002.1", (("state", "10"),), split_from="p000002", excluding=(("10", "001"),), asserted=(("10", "001"),)),
-             P("p000002.2", (("state", "10"),), codes=("001", "003"), split_from="p000002")]
-    text = "\n".join(split_problems(w, multi, names=NAMES))
-    assert "carved out with 2 codes" in text
-    whole = [P("p000002.1", (("state", "10"),), split_from="p000002", asserted=(("10", "001"),), excluding=(("10", "005"),)),
-             P("p000002.2", (("state", "10"),), codes=("005",), split_from="p000002", asserted=(("10", "005"),))]
-    text = "\n".join(split_problems(w, whole, names=NAMES))
-    assert "asserts state=10 <target>=005" in text
-
-
-def test_refinement_evidence_is_checked_field_by_field():
-    from cendat.contracts import Attempt, Expectation, Request, Work, WorkRecord
-
-    reason = Issue(code="failure.lookup_failed", message="x")
-    p = P("p000001", (("state", A),), state="unresolved", reason=reason)
-    kids = [P("p000001.1", (("state", "10"),), split_from="p000001", found_by="w000002")]
-
-    def record(kind="lookup", state="answered", found=("10",), partitions=("p000001",), level="state", path=()):
-        work = Work(id="w000002", kind=kind, partitions=partitions,
-                    request=Request(endpoint="data", product=ACS5, get=("NAME",), for_=(level, A), in_=tuple((n, (c,)) for n, c in path)),
-                    expects=Expectation(path=path))
-        attempts = (Attempt(n=1, at=0, seconds=0, outcome="ok"),)
-        failure = None
-        if state == "failed":
-            from cendat.contracts import FailureRecord
-
-            failure = FailureRecord(stage="discovery", kind="lookup_failed", reason="r", work_id="w000002")
-        return WorkRecord(work=work, state=state, attempts=attempts, found=found if state == "answered" and kind == "lookup" else (),
-                          failure=failure)
-
-    assert split_problems(p, kids, names=NAMES, lookups={"w000002": record()}) == []
-    for bad, words in [
-        (record(kind="data"), "not a lookup"),
-        (record(state="failed"), "not an answered lookup"),
-        (record(partitions=("p000009",)), "not made for it"),
-        (record(level="county"), "did not list state under the whole nation"),
-        (record(found=("44",)), "which lookup w000002 did not find"),
-    ]:
-        assert any(words in m for m in split_problems(p, kids, names=NAMES, lookups={"w000002": bad})), words
-    explicit = P("p000003", (("state", "10"),), codes=("001",))
-    assert any("no wildcard parent position" in m for m in split_problems(
-        explicit, [P("p000003.1", (("state", "10"),), codes=("001",), split_from="p000003", found_by="w000002")],
-        names=NAMES, lookups={"w000002": record(partitions=("p000003",))}))
-
-
-# --------------------------------------------------------------------------
-# The scope merge
-# --------------------------------------------------------------------------
-
-COUNTIES = LevelRecord(product=ACS5, level=COUNTY, wildcard=("state",))
-TRACTS = LevelRecord(product=ACS5, level=TRACT, wildcard=("county",))
-LISTED = LevelRecord(product=ACS5, level=TRACT, wildcard=())
-GEO = {"10": ["001", "003"], "44": ["001", "005", "007"]}
-
-
-def answers(fail=(), empty=(), unlistable=()):
-    calls = []
-
-    def lookup(level, path):
-        calls.append((level, path))
-        key = tuple(c for _, c in path)
-        if key in fail:
-            return None
-        if key in unlistable:
-            return Issue(code="scope.parent_not_listable", message="no")
-        if key in empty:
-            return ()
-        if level == "state":
-            return sorted(GEO)
-        return GEO.get(key[0], [])
-
-    return lookup, calls
-
-
-def test_lists_spread_into_paths_and_the_same_path_unites_its_codes():
-    lookup, calls = answers()
-    m = merge_scope(COUNTIES, [(0, Clause(where={"state": ["10", "44"], "county": ["001"]})),
-                               (1, Clause(where={"state": "10", "county": ["003"]}))], lookup, budget=100)
-    assert [(p.path, p.codes, p.clauses) for p in m.partitions] == [
-        ((("state", "10"),), ("001", "003"), (0, 1)),
-        ((("state", "44"),), ("001",), (0,)),
-    ]
-    assert calls == [] and m.lookups == ()
-
-
-def test_a_broader_partition_absorbs_a_narrower_one_as_an_assertion():
-    lookup, _ = answers()
-    m = merge_scope(COUNTIES, [(0, Clause(where=())), (1, Clause(where={"state": "44"})), (2, Clause(where={"state": "10", "county": "003"}))],
-                    lookup, budget=100)
-    (p,) = m.partitions
-    assert p.path == (("state", A),) and p.codes is A and p.clauses == (0, 1, 2)
-    assert p.asserted == (("10", "003"), ("44", A))
-
-
-def test_a_parent_that_cannot_be_a_wildcard_is_listed_once():
-    lookup, calls = answers()
-    m = merge_scope(TRACTS, [(0, Clause(where={"county": "001"})), (1, Clause(where={"county": "001", "tract": "000100"}))],
-                    lookup, budget=100)
-    assert calls == [("state", ())]
-    assert [(p.path, p.codes, p.asserted) for p in m.partitions] == [
-        ((("state", "10"), ("county", "001")), A, (("10", "001", "000100"),)),
-        ((("state", "44"), ("county", "001")), A, (("44", "001", "000100"),)),
-    ]
-    assert m.lookups[0].outcome == "found" and m.lookups[0].partitions == ("p000001", "p000002")
-
-
-def test_explicit_target_codes_need_every_parent_listed():
-    lookup, calls = answers()
-    m = merge_scope(TRACTS, [(0, Clause(where={"state": "44", "tract": ["000100"]}))], lookup, budget=100)
-    assert calls == [("county", (("state", "44"),))]
-    assert [p.path[1][1] for p in m.partitions] == ["001", "005", "007"] and all(p.codes == ("000100",) for p in m.partitions)
-
-
-def test_a_failed_lookup_keeps_what_was_asked_below_it_and_excludes_what_others_hold():
-    lookup, _ = answers(fail={()})
-    m = merge_scope(TRACTS, [(0, Clause(where={"county": ["001", "003"], "tract": "000100"})),
-                             (1, Clause(where={"state": "44", "county": "001"}))], lookup, budget=100)
-    by = {(p.state, p.path): p for p in m.partitions}
-    resolved = by[("resolved", (("state", "44"), ("county", "001")))]
-    assert resolved.codes is A and resolved.asserted == (("44", "001", "000100"),) and resolved.clauses == (0, 1)
-    pending = by[("unresolved", (("state", A), ("county", "001")))]
-    assert pending.codes == ("000100",) and pending.excluding == (("44", "001", "000100"),)
-    other = by[("unresolved", (("state", A), ("county", "003")))]
-    assert other.codes == ("000100",) and other.excluding == () and other.reason.code == "failure.lookup_failed"
-    assert m.lookups[0].outcome == "failed"
-
-
-def test_empty_and_unlistable_branches():
-    lookup, _ = answers(empty={("99",)}, unlistable={("98",)})
-    m = merge_scope(LISTED, [(0, Clause(where={"state": ["98", "99"]}))], lookup, budget=100)
-    by = {p.path[0][1]: p for p in m.partitions}
-    assert by["99"].state == "empty" and by["98"].state == "unresolved" and by["98"].reason.code == "scope.parent_not_listable"
-    assert [c.outcome for c in m.lookups] == ["unlistable", "empty"]
-
-
-def test_a_narrower_empty_branch_is_excluded_from_a_broader_failed_one():
-    lookup, _ = answers(fail={()}, empty={("44",)})
-    m = merge_scope(LISTED, [(0, Clause(where=())), (1, Clause(where={"state": "44"}))], lookup, budget=100)
-    by = {p.state: p for p in m.partitions}
-    assert by["empty"].path == (("state", "44"), ("county", A))
-    assert by["unresolved"].excluding == (("44", A, A),)
-    intended = {0: [((("state", A), ("county", A)), A), ((("state", "44"), ("county", A)), A)]}
-    assert check_conservation(intended, m.partitions) == ()
-
-
-def test_budgets_before_and_after_lookups():
-    lookup, calls = answers()
-    level = LevelRecord(product=ACS5, level=COUNTY, wildcard=("state",))
-    clause = Clause(where={"state": ["10", "44"], "county": ["001", "003", "005"]})
-    assert scope_count(level, [(0, clause)]) == 6
-    with pytest.raises(PlanLimitError):
-        merge_scope(level, [(0, clause)], lookup, budget=5)
-    assert calls == []
-    with pytest.raises(PlanLimitError):
-        merge_scope(LISTED, [(0, Clause(where={"state": ["10", "44"]}))], lookup, budget=3)
-    with pytest.raises(TypeError):
-        merge_scope(COUNTY, [], lookup, budget=3)
-    with pytest.raises(TypeError):
-        merge_scope(TRACTS, [(0, "state=10")], lookup, budget=3)
-
-
-def test_partitions_are_numbered_from_the_first_id_given():
-    lookup, _ = answers()
-    m = merge_scope(COUNTIES, [(0, Clause(where={"state": ["10", "44"]}))], lookup, budget=100, target=2, first_id=7)
-    assert [p.id for p in m.partitions] == ["p000007", "p000008"] and {p.target for p in m.partitions} == {2}
+    # A child keeps exactly the expected places among its codes.
+    lost = P("p000001.1", (("state", "10"),), codes=("001",), split_from="p000001")
+    rest = P("p000001.2", (("state", "10"),), codes=("003",), split_from="p000001")
+    assert any("not the places of its parent among its codes" in m for m in split_problems(p, [lost, rest], names=NAMES))
+    one = [P("p000001.1", (("state", "10"),), codes=("001", "003"), split_from="p000001", expect=(("10", "001"),))]
+    assert any("into 1 child" in m for m in split_problems(p, one, names=NAMES))
+    twice = [kid, P("p000001.2", (("state", "10"),), codes=("001", "003"), split_from="p000001", expect=(("10", "001"),))]
+    assert any("overlap" in m for m in split_problems(p, twice, names=NAMES))
+    gap = [kid]
+    assert any("none of its children" in m for m in split_problems(p, gap, names=NAMES))
+    beyond = [kid, P("p000001.2", (("state", "10"),), codes=("003", "009"), split_from="p000001")]
+    assert any("which its parent does not cover" in m for m in split_problems(p, beyond, names=NAMES))
+    # A wildcard partition is never split.
+    w = P("p000002", (("state", "10"),))
+    assert any("only explicit codes are split" in m for m in split_problems(
+        w, [P("p000002.1", (("state", "10"),), codes=("001",), split_from="p000002")], names=NAMES))
 
 
 # --------------------------------------------------------------------------
@@ -413,16 +250,15 @@ def test_partitions_are_numbered_from_the_first_id_given():
 
 
 def _scale(n):
-    """A ledger of ``n`` partitions: half carved out of one wildcard (its
-    remainder excludes them all), half roots of their own; and the checker
-    and the coverage constructor run over it."""
+    """A ledger of ``n`` partitions: half the explicit split of one root
+    into a child per code, half roots of their own; and the checker and the
+    coverage constructor run over it."""
     codes = [f"{i:06d}" for i in range(n)]
-    root = P("p000001", (("state", "10"),))
-    rest = P("p000001.1", (("state", "10"),), split_from="p000001", excluding=tuple(("10", c) for c in codes[: n // 2]))
-    carved = [P(f"p000001.{k + 2}", (("state", "10"),), codes=(c,), split_from="p000001") for k, c in enumerate(codes[: n // 2])]
+    root = P("p000001", (("state", "10"),), codes=tuple(codes[: n // 2]))
+    carved = [P(f"p000001.{k + 1}", (("state", "10"),), codes=(c,), split_from="p000001") for k, c in enumerate(codes[: n // 2])]
     others = [P(f"p{k + 2:06d}", (("state", f"{k % 89 + 11:02d}"),), codes=(c,)) for k, c in enumerate(codes[n // 2:])]
-    ledger = [root, rest, *carved, *others]
-    intended = {0: [(root.path, A)] + [(p.path, p.codes) for p in others]}
+    ledger = [root, *carved, *others]
+    intended = {0: [(root.path, root.codes)] + [(p.path, p.codes) for p in others]}
     parts = [PartitionCoverage(partition=root, data="split", geometry="split")] + [
         PartitionCoverage(partition=p, data="answered") for p in ledger[1:]
     ]
@@ -440,14 +276,6 @@ def test_coverage_and_the_checker_grow_near_linearly_with_the_number_of_partitio
     # Four times the partitions takes well under sixteen times as long.
     ratio, small, large = growth(_scale, sizes=(8_000, 32_000))
     assert ratio < GROWTH_LIMIT, f"x{ratio:.1f} ({small:.2f} s at 8,000, {large:.2f} s at 32,000)"
-
-
-def test_an_explicit_code_cannot_be_excluded_entirely():
-    with pytest.raises(ValueError, match="nothing of one of its codes"):
-        P("p000001", (("state", "10"),), codes=("001", "003"), excluding=(("10", "003"),))
-    reason = Issue(code="failure.lookup_failed", message="x")
-    kept = P("p000001", (("state", A),), codes=("001", "003"), excluding=(("10", "003"),), state="unresolved", reason=reason)
-    assert kept.excluding == (("10", "003"),)
 
 
 def _crossing(n):
@@ -472,15 +300,6 @@ def _hostile_check(n):
     return lambda: check_conservation({0: [((("state", A),), A)]}, across + down)
 
 
-def _hostile_carve(n):
-    across, down = _crossing(n)
-    parent = P("p000000", (("state", A),))
-    kids = [dataclasses.replace(p, id=f"p000000.{k + 2}", split_from="p000000", state="resolved", reason=None) for k, p in enumerate(down)]
-    kids += [dataclasses.replace(p, id=f"p000000.{len(kids) + k + 2}", split_from="p000000") for k, p in enumerate(across)]
-    rest = P("p000000.1", (("state", A),), split_from="p000000")
-    return lambda: split_problems(parent, [rest, *kids], names=NAMES)
-
-
 def test_the_overlap_pass_stops_after_a_fixed_amount_of_work_on_a_hostile_ledger():
     n = 50_000  # every one of 625 million pairs across the halves shares a place
     problems = _hostile_check(n)()
@@ -488,14 +307,6 @@ def test_the_overlap_pass_stops_after_a_fixed_amount_of_work_on_a_hostile_ledger
     assert MAX_OVERLAP_CANDIDATES < _examined(problems) <= MAX_OVERLAP_CANDIDATES + n
     assert sum("overlap:" in m for m in problems) >= 1
     ratio, small, large = growth(_hostile_check, repeat=2)
-    assert ratio < GROWTH_LIMIT, f"x{ratio:.1f} ({small:.2f} s, {large:.2f} s)"
-
-
-def test_a_hostile_carve_out_stops_after_a_fixed_amount_of_work():
-    n = 50_000
-    problems = _hostile_carve(n)()
-    assert MAX_OVERLAP_CANDIDATES < _examined(problems) <= MAX_OVERLAP_CANDIDATES + n
-    ratio, small, large = growth(_hostile_carve, repeat=2)
     assert ratio < GROWTH_LIMIT, f"x{ratio:.1f} ({small:.2f} s, {large:.2f} s)"
 
 

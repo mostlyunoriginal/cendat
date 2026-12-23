@@ -69,16 +69,17 @@ def test_an_assertion_on_a_root_that_excludes_its_place():
     """Everything, one county, one tract anywhere; the state listing fails.
     State 44, which a clause names, is walked: all three counties are
     listed and asked for whole; "which other states" stays owed. Tract
-    000100 is named by a clause that left the state open: under a state no
-    listing showed it is not yet owed a check (it lies under the owed
-    listing)."""
+    000100 is named by a clause that left the state open: under state 44,
+    which a clause names, it is owed a check in every county, whatever the
+    failed listing of states; under any other state it lies under the owed
+    listing."""
     tree = O.Tree(L3, tracts("44", {"001": 3, "003": 4, "005": 2}))
     w, lookup = S.run_walk(tree, [{}, {"state": "44", "county": "001"}, {"tract": "000100"}],
                            faults={("state", ()): "fail"})
     assert leaves(w) == [
-        (("44", "001"), ALL, (), (0, 1, 2), ("state", "county")),
-        (("44", "003"), ALL, (), (0, 2), ("state", "county")),
-        (("44", "005"), ALL, (), (0, 2), ("state", "county")),
+        (("44", "001"), ALL, (("44", "001", "000100"),), (0, 1, 2), ("state", "county")),
+        (("44", "003"), ALL, (("44", "003", "000100"),), (0, 2), ("state", "county")),
+        (("44", "005"), ALL, (("44", "005", "000100"),), (0, 2), ("state", "county")),
     ]
     assert listings(w) == [
         ("state", (), (0, 2), "failed", ()),
@@ -96,12 +97,14 @@ def test_three_clauses_over_four_levels_leave_no_hole():
     44/001; the listings of states and of tracts fail and the counties of
     44 answer "none". The named county 001 and the named tract 000100 are
     still walked with every clause, so block groups 1 and 2 of
-    44/001/000100 are asked for whole; the other tracts stay owed."""
+    44/001/000100 are asked for whole, and block group 1 there (named under
+    state 44 by a clause that left the county and tract open) is owed a
+    check; the other tracts stay owed."""
     tree = O.Tree(L4, [("44", "001", t, b) for t in ("000100", "000200") for b in ("1", "2")])
     clauses = [{"tract": "000100"}, {"state": "44", "block group": "1"}, {"state": "44", "county": "001"}]
     w, _ = S.run_walk(tree, clauses, faults={("state", ()): "fail", ("county", ("44",)): "empty",
                                              ("tract", ("44", "001")): "fail"})
-    assert leaves(w) == [(("44", "001", "000100"), ALL, (), (0, 1, 2), ("state", "county", "tract"))]
+    assert leaves(w) == [(("44", "001", "000100"), ALL, (("44", "001", "000100", "1"),), (0, 1, 2), ("state", "county", "tract"))]
     assert listings(w) == [
         ("state", (), (0,), "failed", ()),
         ("county", ("44",), (0, 1), "empty", ()),
@@ -112,14 +115,15 @@ def test_three_clauses_over_four_levels_leave_no_hole():
 def test_a_named_county_is_an_expectation_of_the_wildcard_leaf_that_covers_it():
     """Everything, county 10/003, county 001 anywhere; the state may be a
     wildcard and a clause covers everything, so one leaf asks for every
-    county of every state. County 10/003 is confirmed on its own; county
-    001 under any state needs the states listed, for expectations only,
-    and that listing fails: it stays owed (the data is incomplete), and the
-    leaf still asks for everything."""
+    county of every state. County 10/003 is confirmed on its own, and so is
+    county 001 of state 10, which a clause names; county 001 under any
+    other state needs the states listed, for expectations only, and that
+    listing fails: it stays owed (the data is incomplete), and the leaf
+    still asks for everything."""
     tree = O.Tree(("state", "county"), [("10", "001"), ("10", "003")])
     w, _ = S.run_walk(tree, [{}, {"state": "10", "county": "003"}, {"county": "001"}], ("state",),
                       faults={("state", ()): "fail"})
-    assert leaves(w) == [((), ALL, (("10", "003"),), (0, 1, 2), ())]
+    assert leaves(w) == [((), ALL, (("10", "001"), ("10", "003")), (0, 1, 2), ())]
     assert listings(w) == [("state", (), (2,), "failed", ())] and serves(w) == ["expectations"]
     assert [d.listed for d in w.owed()] == ["state"]
     assert {p for p in tree.places if w.leaf_for(p)} == set(tree.places)
@@ -128,13 +132,14 @@ def test_a_named_county_is_an_expectation_of_the_wildcard_leaf_that_covers_it():
 def test_overlapping_clauses_after_empty_listings_and_a_failed_county_listing():
     """Tract 000100 block group 1 anywhere, county 44/001, state 44; states
     answer "none", the counties of 44 fail, the tracts of 44/001 answer
-    "none". One leaf, for every block group of 44/001/000100; nothing
+    "none". One leaf, for every block group of 44/001/000100, owing block
+    group 1 there a check (each parent named by a clause); nothing
     overlaps."""
     tree = O.Tree(L4, [("44", "001", t, b) for t in ("000100", "000200") for b in ("1", "2")])
     clauses = [{"tract": "000100", "block group": "1"}, {"state": "44", "county": "001"}, {"state": "44"}]
     w, _ = S.run_walk(tree, clauses, faults={("state", ()): "empty", ("county", ("44",)): "fail",
                                              ("tract", ("44", "001")): "empty"})
-    assert leaves(w) == [(("44", "001", "000100"), ALL, (), (0, 1, 2), ("state", "county", "tract"))]
+    assert leaves(w) == [(("44", "001", "000100"), ALL, (("44", "001", "000100", "1"),), (0, 1, 2), ("state", "county", "tract"))]
     assert listings(w) == [
         ("state", (), (0,), "empty", ()),
         ("county", ("44",), (0, 2), "failed", ()),
@@ -159,14 +164,15 @@ def test_disjoint_clauses_and_a_short_county_listing():
     """{state 10, tract 000100} and {state 10, county 003, tract 000200};
     the county listing leaves 003 out. County 003, which the second clause
     names, is walked with the first clause too: all four tracts are asked
-    for. Tract 000100 of 10/003 is asked for, though no listing showed the
-    county to the first clause."""
+    for, and tract 000100 of 10/003 is owed a check like the second
+    clause's 000200 there: county 003 is named, whatever the listing
+    said."""
     tree = O.Tree(L3, [("10", c, t) for c in ("001", "003", "005") for t in ("000100", "000200")])
     clauses = [{"state": "10", "tract": "000100"}, {"state": "10", "county": "003", "tract": "000200"}]
     w, _ = S.run_walk(tree, clauses, faults={("county", ("10",)): ("003",)})
     assert leaves(w) == [
         (("10", "001"), ("000100",), (("10", "001", "000100"),), (0,), ("county",)),
-        (("10", "003"), ("000100", "000200"), (("10", "003", "000200"),), (0, 1), ("county",)),
+        (("10", "003"), ("000100", "000200"), (("10", "003", "000100"), ("10", "003", "000200")), (0, 1), ("county",)),
         (("10", "005"), ("000100",), (("10", "005", "000100"),), (0,), ("county",)),
     ]
     assert listings(w) == [("county", ("10",), (0,), "found", ("001", "005"))]
@@ -178,10 +184,11 @@ def test_disjoint_clauses_and_a_short_county_listing():
 def test_a_short_listing_that_leaves_out_a_county_a_clause_names():
     """{state 10, tract 000100} and {county 003}; the county listing of
     state 10 leaves out 003, its only county. 003 is walked because a clause
-    names it, with both clauses: the one tract is asked for."""
+    names it, with both clauses: the one tract is asked for and owed a
+    check."""
     tree = O.Tree(L3, [("10", "003", "000100")])
     w, _ = S.run_walk(tree, [{"state": "10", "tract": "000100"}, {"county": "003"}], faults={("county", ("10",)): ("003",)})
-    assert leaves(w) == [(("10", "003"), ALL, (), (0, 1), ("state", "county"))]
+    assert leaves(w) == [(("10", "003"), ALL, (("10", "003", "000100"),), (0, 1), ("state", "county"))]
     assert listings(w) == [("state", (), (1,), "found", ("10",)), ("county", ("10",), (0,), "empty", ())]
     assert w.leaf_for(("10", "003", "000100")) is not None
 
@@ -618,3 +625,11 @@ def test_a_listing_is_asked_once_for_a_prefix():
         spec, faults = S.make(5, "mixed", n)
         _, lookup = S.run_walk(spec.tree, spec.clauses, spec.wildcards, faults)
         assert len(lookup.calls) == len(set(lookup.calls))
+
+
+def test_a_contradicted_listing_reads_back_with_its_evidence():
+    d = Discovery(level="county", parents=("state",), prefix=(), listed="state", clauses=(0,), outcome="conflict",
+                  found=("10",), reason="listing_conflict", work="w000001", evidence=(("44", "r-0000000000000001"),))
+    w = ScopeWalk(level="county", parents=("state",), discoveries=(d,))
+    assert w.to_json()["discoveries"][0]["evidence"] == [["44", "r-0000000000000001"]]
+    assert ScopeWalk.from_json(w.to_json()) == w

@@ -45,17 +45,6 @@ RUN_TIMEOUT = 20.0
 #: anything is sent counts as a correct outcome. For now it does not.
 ACCEPT_REFUSALS = False
 
-#: Whether an empty reply to a wildcard request (target codes ``*``, or a
-#: parent left ``*``) counts as the service answering that it has none of a
-#: named place the request covers. The rule may be set either way. With
-#: False (a named expectation is checked even when the wildcard reply was
-#: empty), oracle B demands an answer for exactly that place, and a run that settles a named place on an
-#: empty wildcard reply fails even when every reply was truthful. With True,
-#: such a reply is evidence for every named place it covers: only oracle B's
-#: verdicts change (``Verdict.unmet``, ``TreeCase.answered_none``); the rows
-#: oracle (A) does not, so a named place that exists and is missing from a
-#: complete result fails either way.
-EMPTY_WILDCARD_SETTLES_NAMED = False
 
 
 # --------------------------------------------------------------------------
@@ -208,16 +197,15 @@ class TreeCase(Case):
         of, in the given phases: a data or confirmation request with every
         parent explicit and one code each, the place's code among its target
         codes, and an answer without that place, when it asked for that code
-        alone or the whole explicit batch came back empty. With
-        :data:`EMPTY_WILDCARD_SETTLES_NAMED`, also each of ``candidates`` (the
-        named places) that an empty reply to a wildcard request covers."""
+        alone or the whole explicit batch came back empty. An empty reply to
+        a wildcard request is never an answer for a named place: each is
+        checked by a request of its own. ``candidates`` is accepted for the
+        callers' sake and not read."""
         levels = self.tree.levels
         out = set()
         for s in self.trace:
             if s.phase not in phases or s.kind not in ("data", "confirm") or s.failed:
                 continue
-            if EMPTY_WILDCARD_SETTLES_NAMED and not s.answered and self.is_wildcard(s):
-                out |= {c for c in candidates if self.covers(s, c)}
             if s.codes is ALL:
                 continue
             given = dict(s.within)
@@ -272,28 +260,26 @@ def result_places(result: Any, levels: Sequence[str]) -> list:
 
 
 def _covers(partition: Any, levels: Sequence[str], address: tuple) -> bool:
-    """Whether ``address`` lies in the partition's extent: its path and
-    codes (a level its path does not name is open), less its exclusions."""
+    """Whether ``address`` lies in the partition's pattern: its path and
+    codes (a level its path does not name is open)."""
     for name, code in partition.path:
         if code is not ALL and address[levels.index(name)] != code:
             return False
     if partition.codes is not ALL and address[-1] not in partition.codes:
         return False
-    for entry in partition.excluding:
-        inside = all(v is ALL or address[levels.index(name)] == v for (name, _), v in zip(partition.path, entry[:-1]))
-        if inside and (entry[-1] is ALL or address[-1] == entry[-1]):
-            return False
     return True
 
 
 def owed_by(result: Any, levels: Sequence[str]) -> Any:
     """A predicate: whether the result reports ``address`` among what is
-    unresolved (it lies in the extent of an unresolved leaf partition).
-    This is the one place that reads the engine's account of what is owed:
-    when the rebuild records owed discovery apart from partitions, it is
-    read here."""
+    unresolved: it lies in the pattern of an unresolved leaf partition, or
+    under the prefix of a listing still owed at a code that listing did not
+    find. This is the one place that reads the engine's account of what is
+    owed."""
     owed = [pc.partition for pc in result.coverage.partitions if pc.is_leaf and pc.data == "unresolved"]
-    return lambda address: any(_covers(p, levels, address) for p in owed)
+    listings = [d for d in result.coverage.owed_discoveries()]
+    return lambda address: (any(_covers(p, levels, address) for p in owed)
+                            or any(d.under(address) for d in listings))
 
 
 # --------------------------------------------------------------------------
@@ -508,5 +494,5 @@ def describe(outcome: Outcome, faults: Faults) -> str:
                       f"wildcards={sorted(outcome.case.levels[0])} faults: {faults.describe()}")
 
 
-__all__ = ["ACCEPT_REFUSALS", "EMPTY_WILDCARD_SETTLES_NAMED", "Faults", "LEVEL_NAMES", "Outcome", "PlanPolicy", "TreeCase", "Verdict", "compare",
+__all__ = ["ACCEPT_REFUSALS", "Faults", "LEVEL_NAMES", "Outcome", "PlanPolicy", "TreeCase", "Verdict", "compare",
            "convergence", "owed_by", "phases_of", "result_places", "run_case"]

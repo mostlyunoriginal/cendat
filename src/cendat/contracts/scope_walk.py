@@ -34,15 +34,18 @@ inside it, so its data cannot be lost to a listing that leaves a child out.
 
 **Expectations.** An expectation is a named place owed a check of its own:
 a full address (one code per parent, then the target's) that some clause
-names at the target level, under a parent path the clause *admits*. A
-clause admits a parent code it names, and, at a level it leaves open, only
-a code that the listing there found; a code another clause named, which no
-listing showed, is walked but not admitted (the place does not exist, or
-the listing that would show it is still owed). Each expectation belongs to
-exactly the one leaf that asks for it (:attr:`Leaf.expect`): on an explicit
-leaf it is among the codes (which may hold codes no clause owes there); on
-a wildcard leaf it is listed so that a reply for more than that place
-cannot settle it. Below a wildcard stop the levels an owing clause leaves
+names at the target level, under a parent path the walk descends into. A
+clause that leaves a level open applies in full, descending and owing
+alike, to every child the walk descends into there: the children the
+listing found and the children any active clause names. A named child has
+an explicit address, and what is owed under it is a function of the query
+and that address: whether the place exists is for the service to say
+through the answers under it, not for a sibling's listing to decide. (A
+child neither listed nor named is never visited, so nothing is owed under
+it.) Each expectation belongs to exactly the one leaf that asks for it
+(:attr:`Leaf.expect`): on an explicit leaf every code a clause names is
+one; on a wildcard leaf it is listed so that a reply for more than that
+place cannot settle it. Below a wildcard stop the levels an owing clause leaves
 open are listed for expectations only: ``44/*/000100`` beside a clause
 covering 44 lists the counties of 44, and each county found gives
 ``44/<county>/000100`` to the one leaf ``44/*/*``; no leaf is made under
@@ -78,8 +81,8 @@ before it is asked, and a named place below a wildcard before it is added.
 **The lookup.** ``lookup(level name, path)``, the path being the explicit
 ``(name, code)`` pairs above that level, returns the codes found (possibly
 none), ``None`` (the listing failed) or an :class:`~.errors.Issue` (the
-product cannot list that level; the issue is the reason), as for
-:func:`~.scope_merge.merge_scope`. It is called at most once for a prefix,
+product cannot list that level; the issue is the reason). It is called
+at most once for a prefix,
 and never once the budget has refused. The walk holds no state between
 calls: a retry walks again with fresh listings.
 """
@@ -91,7 +94,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from . import errors as E
 from ._json import BAD, Reader, load_document
-from .ids import ALL, code_sort_key, is_code, is_level_name
+from .ids import ALL, RUN_ID_RE, WORK_ID_RE, code_sort_key, is_code, is_level_name
 from .query import Clause
 from .records import LevelRecord
 
@@ -107,8 +110,8 @@ __all__ = [
 
 #: What came of a listing: not yet asked; answered with codes; answered
 #: with none; failed; the product cannot list that level; contradicted by
-#: data (a reply showed a child the listing left out, and listing again did
-#: not agree).
+#: data (a reply showed a child the listing left out: the listing is owed
+#: again, and nothing is listed again within the run).
 DISCOVERY_OUTCOMES = ("pending", "found", "empty", "failed", "unlistable", "conflict")
 #: The outcomes that leave a discovery owed: the set of places under its
 #: prefix is not known to be exhaustive.
@@ -175,12 +178,9 @@ class Leaf:
     them when ``codes`` is explicit). ``codes`` is a sorted tuple of codes,
     or ``ALL``: every code of the target under ``prefix`` with the
     remaining parents left wildcards. ``expect`` lists the places a clause
-    names that lie in it under parents the clause admits (full addresses:
-    one code per parent, then the target's), each to be confirmed whatever
-    a reply for more than that place says. On an explicit leaf they are
-    among its codes; a code a clause names under a parent that clause does
-    not admit (a parent another clause named, which no listing showed) is
-    asked for, but is not an expectation. ``clauses`` are the indexes of the clauses whose places
+    names that lie in it (full addresses: one code per parent, then the
+    target's), each to be confirmed whatever a reply for more than that
+    place says. On an explicit leaf they are its codes. ``clauses`` are the indexes of the clauses whose places
     it holds, ``listings`` the levels listed under its prefix on the way to
     it, and ``target`` the query's target index.
     """
@@ -269,10 +269,18 @@ class Discovery:
     wildcard leaf and only the named places to confirm on that leaf come
     from it (no leaf is made under what it finds). ``outcome`` is one of
     :data:`DISCOVERY_OUTCOMES`; ``found`` holds the codes a ``found``
-    listing answered (sorted); ``reason`` is the failure kind or issue code
-    of an owed outcome other than ``pending``. A discovery whose outcome is
-    one of :data:`OWED_OUTCOMES` is owed: the places under its prefix are
-    not known to be all there are.
+    listing answered (sorted), and a ``conflict`` keeps the codes its
+    listing answered (none included); ``reason`` is the failure kind or
+    issue code of an owed outcome other than ``pending``. A discovery whose
+    outcome is one of :data:`OWED_OUTCOMES` is owed: the places under its
+    prefix are not known to be all there are. ``work`` is the id of the
+    lookup that decided it, or None when nothing was sent (``unlistable``,
+    ``pending``) or the walk was made without an engine. ``evidence``, on a
+    ``conflict`` only, records what showed the contradiction when the rows
+    that showed it are not held with the discovery (they belong to an
+    earlier result): ``(code, run id)`` pairs, the code left out and the run
+    whose rows showed it. It is diagnostic only: never a value of a request,
+    a lookup path or an input of a walk.
     """
 
     level: str
@@ -285,6 +293,8 @@ class Discovery:
     reason: Optional[str] = None
     serves: str = "children"
     target: int = 0
+    work: Optional[str] = None
+    evidence: tuple = ()
 
     def __post_init__(self) -> None:
         _require(is_level_name(self.level), "Discovery.level is a level name")
@@ -298,7 +308,9 @@ class Discovery:
         found = _tuple(self.found, "Discovery.found")
         _require(all(is_code(c) for c in found), "Discovery.found holds codes")
         found = tuple(sorted(set(found)))
-        _require((self.outcome == "found") == bool(found), "a found discovery holds codes, and only a found one")
+        if self.outcome != "conflict":
+            # A contradicted listing keeps what it answered, none included.
+            _require((self.outcome == "found") == bool(found), "a found discovery holds codes, and only a found one")
         reason = self.reason
         if self.outcome in ("failed", "unlistable", "conflict"):
             _require(isinstance(reason, str) and (reason in E.FAILURE_KINDS or reason in E.ISSUE_CODES),
@@ -306,6 +318,16 @@ class Discovery:
         else:
             _require(reason is None, "only a failed, unlistable or contradicted discovery has a reason")
         _require(_is_int(self.target) and self.target >= 0, "Discovery.target is a non-negative int")
+        _require(self.work is None or (isinstance(self.work, str) and WORK_ID_RE.fullmatch(self.work) is not None),
+                 "Discovery.work is a work id or None")
+        _require(self.work is None or self.outcome not in ("pending", "unlistable"),
+                 "a listing that was not sent names no lookup")
+        evidence = tuple(tuple(e) for e in _tuple(self.evidence, "Discovery.evidence"))
+        _require(all(len(e) == 2 and is_code(e[0]) and isinstance(e[1], str) and RUN_ID_RE.fullmatch(e[1]) is not None
+                     for e in evidence), "Discovery.evidence holds (code, run id) pairs")
+        _require(not evidence or self.outcome == "conflict", "only a contradicted listing keeps evidence of it")
+        _require(all(e[0] not in found for e in evidence), "the evidence of a contradiction names codes the listing left out")
+        object.__setattr__(self, "evidence", tuple(sorted(set(evidence), key=lambda e: (code_sort_key(e[0]), e[1]))))
         object.__setattr__(self, "parents", parents)
         object.__setattr__(self, "prefix", prefix)
         object.__setattr__(self, "clauses", _indexes(self.clauses, "Discovery.clauses"))
@@ -332,7 +354,7 @@ class Discovery:
         return (self.target, _codes_key(self.prefix))
 
     def to_json(self) -> dict:
-        return {
+        out = {
             "level": self.level,
             "parents": list(self.parents),
             "prefix": list(self.prefix),
@@ -343,7 +365,11 @@ class Discovery:
             "reason": self.reason,
             "serves": self.serves,
             "target": self.target,
+            "work": self.work,
         }
+        if self.evidence:
+            out["evidence"] = [list(e) for e in self.evidence]
+        return out
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -450,7 +476,8 @@ def read_leaf(r: Reader, value: Any, path: tuple) -> Any:
 
 
 def read_discovery(r: Reader, value: Any, path: tuple) -> Any:
-    o = r.obj(value, path, ("level", "parents", "prefix", "listed", "clauses", "outcome", "found", "reason", "serves", "target"))
+    o = r.obj(value, path, ("level", "parents", "prefix", "listed", "clauses", "outcome", "found", "reason", "serves", "target",
+                            "work"), ("evidence",))
     if o is BAD:
         return BAD
     return r.build(
@@ -466,6 +493,8 @@ def read_discovery(r: Reader, value: Any, path: tuple) -> Any:
         reason=r.text(o["reason"], path + ("reason",), nullable=True),
         serves=r.text(o["serves"], path + ("serves",)),
         target=r.integer(o["target"], path + ("target",)),
+        work=r.text(o["work"], path + ("work",), nullable=True),
+        evidence=r.array(o.get("evidence", []), path + ("evidence",), lambda v, p: _read_codes(r, v, p)),
     )
 
 
@@ -549,7 +578,7 @@ class _Walk:
         """Whether one wildcard leaf may ask for everything below the
         prefix: every remaining parent may be a wildcard, and an active
         clause covers the whole remaining subtree."""
-        return self.may_stop[k] and any(all(x is ALL for x in v[k:]) for _, v, _ in active)
+        return self.may_stop[k] and any(all(x is ALL for x in v[k:]) for _, v in active)
 
     def visit(self, prefix: tuple, active: list, listed: tuple) -> None:
         k = len(prefix)
@@ -561,7 +590,7 @@ class _Walk:
             return
         named: set = set()
         open_: list = []
-        for indexes, v, _ in active:
+        for indexes, v in active:
             if v[k] is ALL:
                 open_.extend(indexes)
             else:
@@ -575,12 +604,12 @@ class _Walk:
         # child of its own): refuse before visiting any.
         if self.built + len(children) > self.budget:
             raise _too_large(self.budget, "counted before descending")
-        shown = set(found)
         for code in children:
-            # A clause that left this level open admits the child only where
-            # the listing found it: elsewhere its named places are not owed
-            # (the child does not exist, or the listing is owed).
-            below = [(i, v, ok and (v[k] is not ALL or code in shown)) for i, v, ok in active if v[k] is ALL or code in v[k]]
+            # A clause that left this level open applies in full to every
+            # child the walk descends into, listed or named: what is owed
+            # under an explicit address is the query's, whatever a listing
+            # of its siblings said.
+            below = [(i, v) for i, v in active if v[k] is ALL or code in v[k]]
             self.visit(prefix + (code,), below, listed)
 
     def ask(self, prefix: tuple, clauses: list, serves: str = "children") -> tuple:
@@ -606,27 +635,24 @@ class _Walk:
 
     def target_leaf(self, prefix: tuple, active: list, listed: tuple) -> None:
         named: set = set()
-        owed: set = set()
         whole = False
-        for _, v, admitted in active:
+        for _, v in active:
             if v[-1] is ALL:
                 whole = True
             else:
                 named.update(v[-1])
-                if admitted:
-                    owed.update(v[-1])
         self.count(1 + len(named), "at a leaf")
-        indexes = tuple(i for idx, _, _ in active for i in idx)
+        indexes = tuple(i for idx, _ in active for i in idx)
         self.leaves.append(Leaf(level=self.name, parents=self.parents, prefix=prefix, codes=ALL if whole else tuple(named),
-                                expect=tuple(prefix + (c,) for c in owed), clauses=indexes, listings=listed, target=self.target))
+                                expect=tuple(prefix + (c,) for c in named), clauses=indexes, listings=listed, target=self.target))
 
     def wildcard_leaf(self, prefix: tuple, active: list, listed: tuple) -> None:
         k = len(prefix)
         self.count(1, "at a wildcard leaf")
         # The clauses that owe named places below: those that name the
-        # target and admit the prefix. Those that name nothing at the target
-        # are covered by the wildcard and owe nothing of their own.
-        owing = [(i, v) for i, v, admitted in active if v[-1] is not ALL and admitted]
+        # target. Those that name nothing at the target are covered by the
+        # wildcard and owe nothing of their own.
+        owing = [(i, v) for i, v in active if v[-1] is not ALL]
         room = self.budget - self.built
         # A clause that names every level below names at least its product
         # of places: refuse before spreading any of them.
@@ -634,17 +660,19 @@ class _Walk:
             raise _too_large(self.budget, "named places below a wildcard")
         expect: set = set()
         if owing:
-            self.expectations_below(prefix, owing, expect)
-        indexes = tuple(i for idx, _, _ in active for i in idx)
+            self.expectations_below(prefix, owing, expect, [v for _, v in active])
+        indexes = tuple(i for idx, _ in active for i in idx)
         self.leaves.append(Leaf(level=self.name, parents=self.parents, prefix=prefix, codes=ALL, expect=tuple(expect),
                                 clauses=indexes, listings=listed, target=self.target))
 
-    def expectations_below(self, prefix: tuple, owing: list, expect: set) -> None:
+    def expectations_below(self, prefix: tuple, owing: list, expect: set, active: list) -> None:
         """Gather into ``expect`` the places ``owing`` names below a wildcard
         leaf: a level a clause names is taken as named; a level it leaves
         open is listed (once for a prefix, the discovery serving
-        expectations only), and a listed code is admitted only where the
-        listing found it. Each place is counted before it is added."""
+        expectations only), and applies to every child descended into there:
+        those the listing found and those any clause still active there
+        (``active``, restrictions only) names. Each place is counted before
+        it is added."""
         j = len(prefix)
         if j == self.m:
             for _, v in owing:
@@ -664,14 +692,17 @@ class _Walk:
         found: tuple = ()
         if open_:
             found = self.ask(prefix, open_, "expectations")
+            # A clause left open here owes under every child some active
+            # clause names, listed or not.
+            named.update(c for v in active if v[j] is not ALL for c in v[j])
         children = sorted(named.union(found))
         # Every child owes at least one place or one listing.
         if self.built + len(children) > self.budget:
             raise _too_large(self.budget, "named places below a wildcard")
-        shown = set(found)
         for code in children:
-            below = [(i, v) for i, v in owing if (code in shown if v[j] is ALL else code in v[j])]
-            self.expectations_below(prefix + (code,), below, expect)
+            below = [(i, v) for i, v in owing if v[j] is ALL or code in v[j]]
+            still = [v for v in active if v[j] is ALL or code in v[j]]
+            self.expectations_below(prefix + (code,), below, expect, still)
 
 
 def walk(level: LevelRecord, clauses: Sequence, lookup: Callable[[str, tuple], Any], *, budget: int,
@@ -680,7 +711,7 @@ def walk(level: LevelRecord, clauses: Sequence, lookup: Callable[[str, tuple], A
 
     ``clauses`` holds ``(index, Clause)`` pairs for the clauses that apply
     to the target; the records name clauses by these indexes. ``lookup``
-    answers a listing as :func:`~.scope_merge.merge_scope`'s does. ``budget``
+    answers a listing (see the module docstring). ``budget``
     bounds the leaves, discoveries and expectations built together;
     :class:`~.errors.PlanLimitError` (``plan.too_large``) is raised before
     building past it. ``target`` is the query's index of the target, kept
@@ -703,6 +734,6 @@ def walk(level: LevelRecord, clauses: Sequence, lookup: Callable[[str, tuple], A
         if all(x is not ALL for x in v) and _product_size(v, budget) > budget:
             raise _too_large(budget, "counted before any listing")
     if rules:
-        state.visit((), [(i, v, True) for i, v in rules], ())
+        state.visit((), list(rules), ())
     return ScopeWalk(level=state.name, parents=state.parents, leaves=tuple(state.leaves),
                      discoveries=tuple(state.discoveries), target=target)

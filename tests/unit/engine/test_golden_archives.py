@@ -21,7 +21,7 @@ def _files(folder):
 
 
 def test_the_archive_format_version_is_stated():
-    assert A.ARCHIVE_SCHEMA == 2 and A.ARCHIVE_MIGRATIONS == {} and A.DEVELOPMENT_SCHEMAS == {1}
+    assert A.ARCHIVE_SCHEMA == 3 and A.ARCHIVE_MIGRATIONS == {} and A.DEVELOPMENT_SCHEMAS == {1, 2}
     for name in G.NAMES:
         assert (HERE / name / "manifest.json").is_file()
 
@@ -103,15 +103,15 @@ def test_a_newer_or_older_schema_is_handled_as_stated(tmp_path, monkeypatch):
     shutil.copytree(HERE / "complete_geometry", folder)
     manifest = folder / "manifest.json"
     document = json.loads(manifest.read_text(encoding="utf-8"))
-    document["schema"] = 3
+    document["schema"] = 4
     manifest.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(QueryFileError) as info:
         load_result(folder)
     assert info.value.codes == ("file.newer_schema",)
     # an older schema is migrated by its registered function, else refused
-    document["schema"] = 2
+    document["schema"] = 3
     manifest.write_text(json.dumps(document), encoding="utf-8")
-    monkeypatch.setattr(A, "ARCHIVE_SCHEMA", 3)
+    monkeypatch.setattr(A, "ARCHIVE_SCHEMA", 4)
     with pytest.raises(QueryFileError) as info:
         A.archive_info(folder)
     assert info.value.codes == ("file.malformed",) and "older" in str(info.value)
@@ -121,15 +121,16 @@ def test_a_newer_or_older_schema_is_handled_as_stated(tmp_path, monkeypatch):
         seen.append(doc["schema"])
         return dict(doc, schema=doc["schema"] + 1)
 
-    monkeypatch.setattr(A, "ARCHIVE_MIGRATIONS", {2: migrate})
-    assert A.archive_info(folder).query is not None and seen == [2]
+    monkeypatch.setattr(A, "ARCHIVE_MIGRATIONS", {3: migrate})
+    assert A.archive_info(folder).query is not None and seen == [3]
 
 
+@pytest.mark.parametrize("schema", [1, 2])
 @pytest.mark.parametrize("how", ["load_result", "archive_info"])
-def test_a_folder_of_the_development_schema_is_refused_in_plain_words(tmp_path, how):
-    """Schema 1 named two layouts of development versions (the second with
-    a ledger file and layouts at the end of the data files), never
-    released: such a folder is refused, saying so, whatever it holds."""
+def test_a_folder_of_a_development_schema_is_refused_in_plain_words(tmp_path, how, schema):
+    """Schemas 1 and 2 were written only by development versions (schema 2
+    kept the carve-outs of the ledger and no listings), never released:
+    such a folder is refused, saying so, whatever it holds."""
     import json
     import shutil
 
@@ -139,7 +140,7 @@ def test_a_folder_of_the_development_schema_is_refused_in_plain_words(tmp_path, 
     shutil.copytree(HERE / "complete_geometry", folder)
     manifest = folder / "manifest.json"
     document = json.loads(manifest.read_text(encoding="utf-8"))
-    document["schema"] = 1
+    document["schema"] = schema
     manifest.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(QueryFileError) as info:
         (load_result if how == "load_result" else A.archive_info)(folder)

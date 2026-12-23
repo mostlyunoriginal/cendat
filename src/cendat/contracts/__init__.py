@@ -80,7 +80,16 @@ from .events import (
     event_problems,
 )
 from .ledger_rules import deciding_work, split_kind, split_problems
-from .obligations import ObligationError, Obligations, Resolution, ResolutionListing, column_problems, obligation_problems, obligations
+from .obligations import (
+    RESOLVER_VERSION,
+    ObligationError,
+    Obligations,
+    Resolution,
+    column_problems,
+    leaf_partitions,
+    obligation_problems,
+    obligations,
+)
 from .patterns import (
     PatternIndex,
     extent_contains,
@@ -95,7 +104,6 @@ from .patterns import (
     patterns_disjoint,
 )
 from .retry import RETRY_ANSWERS, DiscoveryRetry, PartitionRetry, RetryEligibility, query_columns, retry_eligibility, retry_scope_problems
-from .scope_merge import LookupCall, ScopeMerge, merge_scope, scope_count
 from .scope_walk import DISCOVERY_OUTCOMES, DISCOVERY_SERVES, OWED_OUTCOMES, Discovery, Leaf, ScopeWalk, walk
 from .filters import (
     ColumnRef,
@@ -216,6 +224,7 @@ __all__ = [
     "CoverageSummary",
     "CredentialError",
     "deciding_work",
+    "leaf_partitions",
     "Discovery",
     "DISCOVERY_FAILURE_KINDS",
     "DISCOVERY_OUTCOMES",
@@ -273,14 +282,12 @@ __all__ = [
     "Listing",
     "load_document",
     "load_query",
-    "LookupCall",
-    "merge_scope",
     "obligation_problems",
     "obligations",
     "column_problems",
     "ObligationError",
-    "ResolutionListing",
     "Obligations",
+    "RESOLVER_VERSION",
     "Resolution",
     "MetadataUnavailableError",
     "NATION",
@@ -342,10 +349,8 @@ __all__ = [
     "RunState",
     "RunStateError",
     "save_query",
-    "scope_count",
     "scope_from_within",
     "ScopeError",
-    "ScopeMerge",
     "ScopeWalk",
     "Selection",
     "selection_from_query",

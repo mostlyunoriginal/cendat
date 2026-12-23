@@ -205,14 +205,14 @@ def test_a_lookup_expects_what_its_request_makes_the_reply_hold():
 
     from .test_store import TARGET
 
-    work = P.lookup_work(1, TARGET, (("state", "10"),), "county", ["p000001"])
+    work = P.lookup_work(1, TARGET, (("state", "10"),), "county")
     record = WorkRecord(work=work, state="answered", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="ok", rows=2),),
                         rows=2, found=("001", "003"))
-    assert A._work_problem(record, TARGET, None, set(), False) is None
+    assert A._work_problem(record, TARGET, None, set()) is None
     wrong = WorkRecord(work=Work(id=work.id, kind="lookup", partitions=work.partitions, request=work.request,
                                  expects=Expectation(columns=("county", "NAME"), path=work.expects.path)),
                        state="answered", attempts=record.attempts, rows=2, found=("001", "003"))
-    assert "lookup" in A._work_problem(wrong, TARGET, None, set(), False)
+    assert "lookup" in A._work_problem(wrong, TARGET, None, set())
 
 
 def test_the_settling_attempt_counted_the_works_rows(complete):

@@ -11,13 +11,22 @@ from cendat.contracts.selection import selection_from_query
 from cendat.testing import Fatal, ReferenceEngine, Retryable, Scenario, county_case, tract_case, wide_case
 
 #: Object fields written only when they are set, and so optional on reading:
-#: a work record's ``found`` and ``run``, a partition's ``found_by`` and
-#: ``excluding``, a work item's ``fragments``, a view column's ``conflicts``,
-#: a failure's ``cause``, ``target_index`` and ``partition_ids``, a column's
-#: ``added_for`` and a TIGERweb query's ``out_fields``. No other field of any
-#: document may be left out.
-OPTIONAL = {"found", "run", "found_by", "excluding", "fragments", "conflicts", "cause", "target_index", "partition_ids",
-            "added_for", "out_fields"}
+#: a work record's ``found`` and ``run``, a coverage's ``discoveries``, a
+#: listing's ``evidence``, a work item's ``fragments``, a view
+#: column's ``conflicts``, a failure's ``cause``, ``target_index`` and
+#: ``partition_ids``, a column's ``added_for`` and a TIGERweb query's
+#: ``out_fields``. No other field of any document may be left out.
+OPTIONAL = {"found", "run", "discoveries", "evidence", "fragments", "conflicts", "cause", "target_index",
+            "partition_ids", "added_for", "out_fields"}
+#: A listing of a walk (an entry of a coverage's ``discoveries``) always
+#: writes the codes it found: there ``found`` is required.
+REQUIRED_IN_LISTINGS = {"found"}
+
+
+def _optional(key, path) -> bool:
+    if "discoveries" in path and key in REQUIRED_IN_LISTINGS:
+        return False
+    return key in OPTIONAL
 
 
 @pytest.fixture(scope="module")
@@ -94,7 +103,7 @@ def test_every_written_field_is_required_and_only_the_listed_ones_are_optional(d
             shapes.add(shape)
             for key in obj:
                 doc = _dropped(document, path, key)
-                if key in OPTIONAL and not (cls is Plan and path == ()):
+                if _optional(key, path) and not (cls is Plan and path == ()):
                     seen_optional.add(key)
                     # Never missing; but where it was evidence (a re-join's
                     # fragments, a lookup's codes found), the document
@@ -115,6 +124,7 @@ def test_every_written_field_is_required_and_only_the_listed_ones_are_optional(d
 
 def test_optional_fields_are_written_only_when_set(documents):
     for _cls, document in documents:
-        for _path, obj in _objects(document):
+        for path, obj in _objects(document):
             for key in OPTIONAL & set(obj):
-                assert obj[key] not in (None, [], ""), key
+                if _optional(key, path):
+                    assert obj[key] not in (None, [], ""), key

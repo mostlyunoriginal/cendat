@@ -56,10 +56,10 @@ def part(pid, path=(("state", "10"),), codes=ALL, **kw):
     return Partition(id=pid, target=0, clauses=(0,), path=path, codes=codes, **kw)
 
 
-def lookup(wid, pid, level, path, found, *, state="answered", in_=None, run=None):
+def lookup(wid, level, path, found, *, state="answered", in_=None, run=None):
     request = Request(endpoint="data", product=ACS5, get=("NAME",), for_=(level, ALL),
                       in_=in_ if in_ is not None else tuple((n, (c,)) for n, c in path))
-    work = Work(id=wid, kind="lookup", partitions=(pid,), request=request, expects=Expectation(path=path))
+    work = Work(id=wid, kind="lookup", partitions=(), request=request, expects=Expectation(path=path))
     outcome = {"answered": "ok", "empty": "empty"}[state]
     return WorkRecord(work=work, state=state, attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome=outcome),),
                       found=tuple(found) if state == "answered" else (), run=run)
@@ -103,21 +103,36 @@ def rows_of(result, i=0):
 # --------------------------------------------------------------------------
 
 
-def test_a_refinement_that_loses_an_independently_supplied_explicit_county_is_reported():
-    p = part("p000001", path=(("state", ALL),))
-    explicit = part("p000099", path=(("state", "44"),), codes=("003",))
-    lk = lookup("w000001", p.id, "state", (), ("10",))
-    kids = L.split_refined(p, lk)
-    problems = check_conservation([[p, explicit]], [p, *kids], work=[lk])
-    assert any("state=44 <target>=003" in m and "no root partition holds it" in m for m in problems), problems
+def _counties(*clauses, wildcards=("state",), listing=None):
+    """What a county query of ``clauses`` owes, with the states listed as
+    ``listing`` says (a Discovery's outcome and codes) when they must be."""
+    from cendat.contracts import Options, Query, Resolution, Target, Variables, obligations
+    from cendat.contracts.scope_walk import Discovery
+
+    from .helpers import COUNTY
+
+    query = Query(targets=(Target(product=ACS5, level=COUNTY, measures=Variables(names=("A",))),), scope=tuple(clauses),
+                  options=Options())
+    found = ()
+    if listing is not None:
+        outcome, codes = listing
+        reason = "lookup_failed" if outcome == "failed" else None
+        found = (Discovery(level="county", parents=("state",), prefix=(), listed="state",
+                           clauses=tuple(i for i, c in enumerate(clauses) if "state" not in c.where_map),
+                           outcome=outcome, found=codes, reason=reason, work="w000001"),)
+    return obligations(query, Resolution(wildcards=(wildcards,), unique_rows=(True,), geometry=(True,)), found)
 
 
-def test_a_lookup_serving_a_partition_that_does_not_exist_is_evidence_of_nothing():
-    only10 = part("p000001", path=(("state", "10"),))
-    stray = lookup("w000001", "p999999", "state", (), ("10",))
-    problems = check_conservation({0: [((("state", ALL),), ALL)]}, [only10], work=[stray])
-    assert any("gap" in m for m in problems), problems
+def test_a_root_without_an_explicit_county_a_clause_names_is_reported():
+    from cendat.contracts import obligation_problems
 
+    owed = _counties(Clause(where=()), Clause(where={"state": "44", "county": "003"}))
+    (root,) = owed.roots
+    assert root.codes is ALL and root.expect == (("44", "003"),)
+    assert obligation_problems(owed, [root], []) == ()
+    lost = dataclasses.replace(root, expect=())
+    problems = obligation_problems(owed, [lost], [])
+    assert any("which the ledger does not hold" in m for m in problems), problems
 
 def test_two_roots_for_one_county_are_not_what_the_query_owes():
     from cendat.contracts import Options, Query, Resolution, Target, Variables, obligation_problems, obligations
@@ -127,44 +142,33 @@ def test_two_roots_for_one_county_are_not_what_the_query_owes():
     query = Query(targets=(Target(product=ACS5, level=COUNTY, measures=Variables(names=("A",))),),
                   scope=(Clause(where={"state": "10", "county": "001"}),), options=Options())
     owed = obligations(query, Resolution(wildcards=(("state",),), unique_rows=(True,), geometry=(True,)))
-    a = part("p000001", codes=("001",))
-    b = part("p000002", codes=("001",))
+    a = part("p000001", codes=("001",), expect=(("10", "001"),))
+    b = part("p000002", codes=("001",), expect=(("10", "001"),))
     work = [data("w000001", a, "answered"), data("w000002", b, "answered")]
     problems = obligation_problems(owed, [a, b], work)
     assert any("p000002" in m and "does not owe" in m for m in problems), problems
     assert obligation_problems(owed, [a], work[:1]) == ()
 
 
-def test_a_listing_for_another_state_does_not_leave_a_branch_empty():
-    p = part("p000001", path=(("state", "10"), ("county", ALL)), codes=ALL, excluding=(("10", "001", ALL),))
-    wrong = lookup("w000001", p.id, "county", (("state", "10"),), ("001",), in_=(("state", ("44",)),))
-    assert not L.listing_leaves_nothing(p, wrong, names=("state", "county"))
-    right = lookup("w000001", p.id, "county", (("state", "10"),), ("001",))
-    assert L.listing_leaves_nothing(p, right, names=("state", "county"))
+def test_a_failed_listing_still_walks_a_named_state_and_expects_its_named_county():
+    # Every county, the states to be listed (no wildcard), and 44/003 named:
+    # the listing fails; state 44 is walked whatever it says, and its leaf
+    # owes 003 a check of its own. The rest is under the listing still owed.
+    owed = _counties(Clause(where=()), Clause(where={"state": "44", "county": "003"}), wildcards=(), listing=("failed", ()))
+    (root,) = owed.roots
+    assert root.path == (("state", "44"),) and root.codes is ALL and root.expect == (("44", "003"),)
+    (d,) = owed.walks[0].owed()
+    assert d.under(("10", "001")) and d.prefix == ()
 
+def test_a_county_named_in_every_state_is_expected_under_each_state_a_listing_finds():
+    from cendat.contracts import obligation_problems
 
-def test_an_unresolved_nationwide_branch_with_an_assertion_is_not_settled_by_its_own_listing():
-    p = part("p000001", path=(("state", ALL),), asserted=((("44", "003")),), state="unresolved",
-             reason=Issue(code="failure.lookup_failed", message="x"))
-    listed = lookup("w000002", p.id, "state", (), ("10", "44"), run=RUN2)
-    cov = L.build_coverage(INTENT, [p], [listed])
-    assert cov.partitions[0].data == "unresolved" and not cov.complete
-    # Refined as the listing allows, the assertion is carried to the child for 44.
-    kids = L.split_refined(p, listed)
-    assert [k.asserted for k in kids] == [(), (("44", "003"),)]
-
-
-def test_an_assertion_below_a_wildcard_is_spread_over_the_codes_a_listing_finds():
-    # County 003 in every state, owed while the states could not be listed.
-    p = part("p000001", path=(("state", ALL),), asserted=((ALL, "003"),), state="unresolved",
-             reason=Issue(code="failure.lookup_failed", message="x"))
-    listed = lookup("w000002", p.id, "state", (), ("10", "44"), run=RUN2)
-    kids = L.split_refined(p, listed)
-    assert [(k.path, k.asserted) for k in kids] == [((("state", "10"),), (("10", "003"),)), ((("state", "44"),), (("44", "003"),))]
-    assert check_conservation([[p]], [p, *kids], work=[listed]) == ()
-    dropped = [dataclasses.replace(kids[0], asserted=()), kids[1]]
-    assert any("drops the assertion" in m for m in check_conservation([[p]], [p, *dropped], work=[listed]))
-
+    owed = _counties(Clause(where={"county": "003"}), wildcards=(), listing=("found", ("10", "44")))
+    assert [(p.path, p.codes, p.expect) for p in owed.roots] == [
+        ((("state", "10"),), ("003",), (("10", "003"),)), ((("state", "44"),), ("003",), (("44", "003"),))]
+    assert obligation_problems(owed, list(owed.roots), [lookup("w000001", "state", (), ("10", "44"))]) == ()
+    dropped = [dataclasses.replace(owed.roots[0], expect=()), owed.roots[1]]
+    assert obligation_problems(owed, dropped, [lookup("w000001", "state", (), ("10", "44"))])
 
 # --------------------------------------------------------------------------
 # Joins, rows and geometry
@@ -240,16 +244,17 @@ def test_a_place_twice_that_passes_the_reply_checks_is_still_not_published(engin
 
 def test_an_explicit_code_beside_an_unrestricted_clause_stays_owed_when_its_listing_fails(engines):
     case = county_case(scope=(Clause(where=()), Clause(where={"county": "003"})))
+    case.levels = ((),)  # the states must be listed
     case.on("lookup", Fatal()).on("data", Drop(("003",)))
     e = engines(case)
     r = e.start(case.query, settings=RunSettings(retries=0)).result(timeout=30)
     assert not r.complete
-    assert {f["kind"] for f in r.failures} == {"lookup_failed"}
-    counties = {(row[-2], row[-1]) for row in rows_of(r)}
-    assert all(c != "003" for _, c in counties)  # the wildcard reply's 003 rows belong to the owed branch
-    owed = [pc for pc in r.coverage.partitions if pc.is_leaf and pc.data == "unresolved"]
-    assert [pc.partition.codes for pc in owed] == [("003",)]
-
+    assert [(f["stage"], f["kind"]) for f in r.failures] == [("discovery", "lookup_failed")]
+    # Nothing is fetched under a listing still owed, and no placeholder
+    # partition stands for it: county 003 of every state is owed with it.
+    assert r.coverage.partitions == () and rows_of(r) == []
+    (d,) = r.coverage.owed_discoveries()
+    assert d.prefix == () and d.under(("44", "003"))
 
 # --------------------------------------------------------------------------
 # A saved result is evidence: edits that loaded before are refused
@@ -456,17 +461,12 @@ def _comparisons(n, monkeypatch):
     from cendat.contracts import patterns
 
     calls = [0]
-    contains, any_superset = L.pattern_contains, patterns.PatternIndex.any_superset
-
-    def counted_contains(*a):
-        calls[0] += 1
-        return contains(*a)
+    any_superset = patterns.PatternIndex.any_superset
 
     def counted_superset(self, *a):
         calls[0] += 1
         return any_superset(self, *a)
 
-    monkeypatch.setattr(L, "pattern_contains", counted_contains)
     monkeypatch.setattr(patterns.PatternIndex, "any_superset", counted_superset)
     codes = tuple(f"{k:03d}" for k in range(1, n + 1))
     p = part("p000001", codes=codes)
@@ -605,22 +605,21 @@ def test_a_retry_under_a_changed_catalog_is_incompatible_and_sends_nothing(engin
 
 def test_a_branch_whose_parent_cannot_be_listed_stays_owed_through_a_retry_a_save_and_a_load(engines, tmp_path):
     """County 003 under every state, where the metadata says the states
-    cannot be listed, beside every county of state 10: the branch stays
+    cannot be listed, beside every county of state 10: the listing stays
     owed with its reason, state 10 is returned, the result is not complete,
     a retry sends nothing and says why, and all of it survives a save and
     a load."""
     case = county_case(scope=(Clause(where={"state": "10"}), Clause(where={"county": "003"})))
+    case.levels = ((),)  # a county's state is never a wildcard here
     case.cannot_list("state")
     e = engines(case)
     first = e.start(case.query).result(timeout=30)
-    owed = [pc for pc in first.coverage.partitions if pc.is_leaf and pc.unresolved]
-    assert [(pc.partition.path, pc.partition.codes, pc.reason) for pc in owed] == [
-        ((("state", ALL),), ("003",), "scope.parent_not_listable")]
+    (owed,) = first.coverage.owed_discoveries()
+    assert (owed.prefix, owed.outcome, owed.reason, owed.work) == ((), "unlistable", "scope.parent_not_listable", None)
     assert not first.complete and [(f["stage"], f["kind"]) for f in first.failures] == [("discovery", "parent_not_listable")]
     assert {row[-2] for row in rows_of(first)} == {"10"} and len(rows_of(first)) == 3
     assert not [s for s in e.sent if s.kind == "lookup"]
     assert first.retry_eligibility().answer == "no"
-    assert first.resolution.listings[0].outcome == "unlistable"
     before = len(e.sent)
     again = e.retry(first).result(timeout=30)
     assert len(e.sent) == before and not again.complete
@@ -628,8 +627,7 @@ def test_a_branch_whose_parent_cannot_be_listed_stays_owed_through_a_retry_a_sav
     folder = tmp_path / "unlistable"
     again.save(folder)
     with load_result(folder) as loaded:
-        assert not loaded.complete and [pc.reason for pc in loaded.coverage.partitions if pc.is_leaf and pc.unresolved] == [
-            "scope.parent_not_listable"]
+        assert not loaded.complete and [d.reason for d in loaded.coverage.owed_discoveries()] == ["scope.parent_not_listable"]
         third = e.retry(loaded).result(timeout=30)
     assert len(e.sent) == before and not third.complete
     for r in (first, again, third):

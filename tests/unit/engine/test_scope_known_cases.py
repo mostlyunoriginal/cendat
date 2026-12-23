@@ -59,9 +59,6 @@ def an_assertion_on_a_root_that_excludes_its_place():
     return case, faults
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the named tract 000100 under 44/001 is asserted on a root that excludes 44/001, so the failed "
-    "state listing then a wildcard reply without that tract ends 8 of 9 complete after a healthy retry"))
 def test_an_assertion_on_a_root_that_excludes_its_place():
     case, faults = an_assertion_on_a_root_that_excludes_its_place()
     _assert_right(D.run_case(case, faults), defect="retry: complete, but missing [('44', '001', '000100')]")
@@ -80,9 +77,6 @@ def three_clauses_leave_a_hole():
     return case, D.Faults(sequence=("fail", "empty", "fail"))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "after failed, empty, failed listings every root excludes 44/001/000100/1, so a healthy retry "
-    "discards that row and reports 3 of 4 block groups complete"))
 def test_three_clauses_over_four_levels_leave_a_hole():
     case, faults = three_clauses_leave_a_hole()
     _assert_right(D.run_case(case, faults), defect="retry: complete, but missing [('44', '001', '000100', '1')]")
@@ -100,9 +94,6 @@ def a_named_county_left_out_of_a_wildcard_reply():
     return case, D.Faults(listings={("state", ()): "fail"}, drop=frozenset({("10", "003")}))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "filtering exclusions leaves the wildcard leaf empty and it is settled empty past its assertion "
-    "for county 003, so a healthy retry reports 1 of 2 counties complete"))
 def test_a_named_county_left_out_of_a_wildcard_reply():
     case, faults = a_named_county_left_out_of_a_wildcard_reply()
     _assert_right(D.run_case(case, faults), defect="retry: complete, but missing [('10', '003')]")
@@ -120,9 +111,6 @@ def overlapping_partitions_after_empty_listings():
     return case, D.Faults(sequence=("empty", "empty", "fail"))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "empty state and tract listings and a failed county listing make overlapping partitions; the "
-    "ledger refuses them and the run publishes an empty internal-error result instead of a correct incomplete one"))
 def test_overlapping_partitions_after_empty_listings_and_a_failed_county_listing():
     case, faults = overlapping_partitions_after_empty_listings()
     _assert_right(D.run_case(case, faults), defect="first run: the run ended in an internal error")
@@ -134,9 +122,6 @@ def intersecting_children_on_retry():
     return case, D.Faults(listings={("state", ()): "fail"})
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "after the state listing fails, the healthy retry requests intersecting children, the ledger "
-    "refuses the overlap and the retry publishes an empty internal-error result; only a second retry recovers"))
 def test_intersecting_children_on_the_retry_after_a_failed_state_listing():
     case, faults = intersecting_children_on_retry()
     _assert_right(D.run_case(case, faults), defect="retry: the run ended in an internal error")
@@ -154,10 +139,6 @@ def disjoint_clauses_and_a_short_listing():
     return case, D.Faults(listings={("county", ("10",)): ("003",)})
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "each clause is resolved on its own, so county 003, which the second clause names, "
-    "is never given the first clause's tract 000100 when the county listing leaves it out: 3 of 4 complete, "
-    "and the retry sends nothing"))
 def test_disjoint_clauses_and_a_short_county_listing():
     case, faults = disjoint_clauses_and_a_short_listing()
     _assert_right(D.run_case(case, faults), defect="first run: complete, but missing [('10', '003', '000100')]")
@@ -175,9 +156,6 @@ def a_short_listing_against_a_wildcard_reply():
     return case, D.Faults(listings={("county", ("44",)): ("005",)}, drop=frozenset({("44", "005", "000100")}))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "the named tract 000100 is checked only under the counties the short listing gave; "
-    "the wildcard reply shows county 005 (its tract 000200) yet nothing confirms 005/000100: 8 of 9 complete"))
 def test_a_short_county_listing_and_a_wildcard_reply_without_one_named_tract():
     case, faults = a_short_listing_against_a_wildcard_reply()
     _assert_right(D.run_case(case, faults), defect="first run: complete, but missing [('44', '005', '000100')]")
@@ -198,9 +176,6 @@ def a_join_left_empty():
     return case, D.Faults(listings={("state", ()): "fail"})
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "a join left empty after its rows were set aside for carve-outs is refused by the ledger, and the healthy "
-    "retry publishes an empty internal-error result instead of the two tracts"))
 def test_a_wide_query_whose_join_is_left_empty_on_the_retry():
     case, faults = a_join_left_empty()
     _assert_right(D.run_case(case, faults, settings=WIDE), defect="retry: the run ended in an internal error")

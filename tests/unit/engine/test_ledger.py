@@ -1,6 +1,7 @@
-"""Ledger operations: numbering, splitting, deriving outcomes, carrying
-settled partitions into a retry, and what a retry must do. The ledger is
-checked for conservation after every operation."""
+"""Ledger operations: numbering, splitting, deriving outcomes (a wildcard
+leaf's checks included), carrying settled partitions into a retry, and what
+a retry must do. The ledger is checked for conservation after every
+operation."""
 
 import dataclasses
 
@@ -77,7 +78,7 @@ def fitted(work, partitions):
     out = []
     for r in work:
         w = r.work
-        if w.kind in ("data", "confirm", "join") and w.partitions[0] in by_id:
+        if w.kind in ("data", "confirm", "join") and w.partitions[0] in by_id and w.expects.codes is None:
             p = by_id[w.partitions[0]]
             req = None if w.request is None else Request(
                 endpoint="data", product=ACS5, get=w.request.get,
@@ -135,15 +136,16 @@ def test_ledger_order_places_children_after_their_parent():
 
 
 def test_an_explicit_partition_splits_into_explicit_children():
-    p = part("p000001", codes=("001", "003", "999"), asserted=(("10", "003"),))
+    p = part("p000001", codes=("001", "003", "999"), expect=(("10", "003"), ("10", "999")))
     kids = L.split_explicit(p, [["003", "001"], ["999"]])
     assert [k.codes for k in kids] == [("001", "003"), ("999",)]
     assert [k.split_from for k in kids] == ["p000001", "p000001"]
-    # An assertion that is one of a child's own codes is that code: the code itself is owed.
-    assert kids[0].asserted == () and kids[1].asserted == ()
-    assert_conserved({0: [(p.path, p.codes)]}, [p, *kids])
-
-
+    # Each child keeps the expected places among its codes.
+    assert kids[0].expect == (("10", "003"),) and kids[1].expect == (("10", "999"),)
+    assert_conserved({0: [p]}, [p, *kids])
+    # Only explicit codes are split.
+    with pytest.raises(ValueError, match="only explicit codes are split"):
+        L.split_explicit(part("p000002"), [["001"], ["003"]])
 @pytest.mark.parametrize(
     "groups",
     [[["001", "003"]], [["001"], []], [["001"], ["001", "003"]], [["001"], ["002"]], [["001"]]],
@@ -152,47 +154,6 @@ def test_a_split_must_cover_the_codes_exactly_once(groups):
     p = part("p000001", codes=("001", "003"))
     with pytest.raises(ValueError):
         L.split_explicit(p, groups)
-
-
-def test_a_wildcard_partition_splits_into_a_remainder_and_carved_codes():
-    p = part("p000001")
-    kids = L.split_wildcard(p, ["003", "005"])
-    assert kids[0].codes is ALL and kids[0].path == p.path
-    assert [k.codes for k in kids[1:]] == [("003",), ("005",)]
-    assert_conserved({0: [(p.path, p.codes)]}, [p, *kids])
-
-
-def test_a_wildcard_partition_splits_off_its_asserted_entries():
-    p = part("p000001", path=(("state", ALL),), asserted=(("10", "003"), ("44", "001")))
-    kids = L.split_wildcard(p, [("10", "003")])
-    assert kids[0].asserted == (("44", "001"),)
-    assert kids[1].path == (("state", "10"),) and kids[1].codes == ("003",)
-    assert_conserved({0: [(p.path, p.codes)]}, [p, *kids])
-    # The remainder can split again on what it still asserts.
-    more = L.split_wildcard(kids[0], [("44", "001")])
-    assert_conserved({0: [(p.path, p.codes)]}, [p, *kids, *more])
-
-
-def test_wildcard_split_refusals():
-    p = part("p000001", path=(("state", ALL),), asserted=(("10", "003"),))
-    with pytest.raises(ValueError):
-        L.split_wildcard(p, [])
-    with pytest.raises(ValueError):
-        L.split_wildcard(p, ["003"])  # a bare code needs an explicit path
-    with pytest.raises(ValueError):
-        L.split_wildcard(part("p000009", path=(("state", "10"),)), [("44", "001")])  # outside the partition
-    with pytest.raises(ValueError):
-        L.split_wildcard(p, [("10", "003"), ("10", "003")])
-    with pytest.raises(ValueError):
-        L.split_wildcard(part("p000002", codes=("001",)), ["001"])
-    with pytest.raises(ValueError):
-        L.split_explicit(part("p000003"), [["001"], ["002"]])
-    q = part("p000004", path=(("state", ALL),), asserted=((ALL, ALL),))
-    with pytest.raises(ValueError):
-        L.split_wildcard(q, [(ALL, ALL)])
-    r = part("p000005")
-    with pytest.raises(ValueError):
-        L.split_wildcard(r, ["001", "001"])
 
 
 def test_a_broken_split_is_caught_by_the_checker():
@@ -312,37 +273,16 @@ def test_a_rejoin_in_a_retry_decides_over_the_earlier_join():
 
 
 def test_without_data_work_a_partition_keeps_its_resolver_state():
-    a = part("p000001", state="empty")
     b = part("p000002", path=(("state", "44"),), state="unresolved",
              reason=Issue(code="scope.parent_not_listable", message="cannot list"))
     c = part("p000003", path=(("state", "72"),))
-    by, _ = outcome([a, b, c], [record("w000001", ["p000001"], "empty", kind="lookup")])
-    assert by["p000001"].data == "empty"
-    # An empty partition needs the lookup that found it empty.
-    with pytest.raises(ValueError, match="no work on record found it empty"):
-        outcome([a, b, c], [])
+    by, _ = outcome([b, c], [])
     assert by["p000002"].data == "unresolved" and by["p000002"].reason == "scope.parent_not_listable"
     assert by["p000003"].data == "unresolved" and by["p000003"].reason == "not_attempted"
-
-
-def test_a_lookup_decides_a_leaf_that_has_no_data_work():
-    failed = part("p000001", path=(("state", ALL),), state="unresolved", reason=Issue(code="failure.lookup_failed", message="x"),
-                  excluding=(("44", ALL),))
-    empty = part("p000002", path=(("state", "44"),), state="empty")
-    work = [
-        lookup_record("w000001", "p000001", "state", (), (), state="failed"),
-        record("w000002", ["p000002"], "empty", kind="lookup"),
-    ]
-    by, _ = outcome([failed, empty], work)
-    assert by["p000001"].reason == "lookup_failed" and by["p000002"].data == "empty"
-    # A retry's listing of the branch that finds nothing settles it as empty.
-    by, cov = outcome([failed, empty], work + [lookup_record("w000003", "p000001", "state", (), (), state="empty", run=RUN2)])
-    assert by["p000001"].data == "empty" and cov.complete
-    # A lookup that is not the listing the branch needs settles nothing.
-    by, cov = outcome([failed, empty], work + [record("w000003", ["p000001"], "empty", kind="lookup", run=RUN2)])
-    assert by["p000001"].data == "unresolved" and not cov.complete
-
-
+    # A partition is never settled empty without a reply that found nothing;
+    # a listing settles none.
+    with pytest.raises(ValueError, match="no work on record found it empty"):
+        outcome([part("p000001", state="empty")], [])
 @pytest.mark.parametrize(
     "facts,geometry,reason,without",
     [
@@ -378,14 +318,15 @@ def test_geometry_is_not_owed_to_empty_data_and_unresolved_with_unresolved_data(
 
 def ledger_with_everything():
     """Answered, empty, split (one child unresolved), failed, unlistable,
-    lookup failed, invalid key, geometry missing."""
+    failed again, invalid key, geometry missing; and a listing still owed
+    of another target."""
     ps = [
         part("p000001", path=(("state", "01"),)),
         part("p000002", path=(("state", "02"),)),
         part("p000003", path=(("state", "10"),), codes=("001", "999")),
         part("p000004", path=(("state", "44"),)),
         part("p000005", path=(("state", "50"),), state="unresolved", reason=Issue(code="scope.parent_not_listable", message="x")),
-        part("p000006", path=(("state", "60"),), state="unresolved", reason=Issue(code="failure.lookup_failed", message="x")),
+        part("p000006", path=(("state", "60"),)),
         part("p000007", path=(("state", "70"),)),
         part("p000008", path=(("state", "72"),)),
     ]
@@ -396,7 +337,7 @@ def ledger_with_everything():
         record("w000003", ["p000003"], "expanded", children=("w000004",)),
         record("w000004", ["p000003.2"], "failed", kind="confirm", parent="w000003", failure_kind="code_unconfirmed"),
         record("w000005", ["p000004"], "failed", failure_kind="server_error"),
-        record("w000006", ["p000006"], "failed", kind="lookup", failure_kind="lookup_failed"),
+        record("w000006", ["p000006"], "failed", failure_kind="connection_error"),
         record("w000007", ["p000007"], "failed", failure_kind="invalid_key"),
         record("w000009", ["p000008"], "answered"),
     ]
@@ -406,6 +347,18 @@ def ledger_with_everything():
     return cov
 
 
+def with_an_owed_listing(cov, outcome="failed"):
+    """``cov`` with a second target accounted for only by a listing of its
+    states still owed (``failed``) or that the product cannot make
+    (``unlistable``)."""
+    from cendat.contracts import Coverage
+    from cendat.contracts.scope_walk import Discovery
+
+    reason = "lookup_failed" if outcome == "failed" else "scope.parent_not_listable"
+    owed = Discovery(level="county", parents=("state",), prefix=(), listed="state", clauses=(0,), outcome=outcome, reason=reason,
+                     target=1)
+    return Coverage(intents=cov.intents + (Intent(id="i0002", target=1, clauses=(0,), geometry=True),), partitions=cov.partitions,
+                    work=cov.work, discoveries=(owed,))
 def test_carry_settled_keeps_the_ledger_and_every_attempt():
     cov = ledger_with_everything()
     carried = L.carry_settled(cov)
@@ -420,13 +373,28 @@ def test_carry_settled_keeps_the_ledger_and_every_attempt():
 def test_retry_needs_for_all():
     needs = L.retry_needs(ledger_with_everything(), RetrySelector(), key_replaced=True)
     assert needs.data == ("p000003.2", "p000004", "p000006", "p000007")
-    assert needs.relookup == ("p000006",)
+    assert needs.walk == (0,)
     assert needs.geometry == ("p000008",)
     assert dict(needs.left) == {"p000005": "scope.parent_not_listable"}
     assert set(needs.carried) == {"p000001", "p000002", "p000003.1", "p000008"}
     assert not needs.empty
 
 
+def test_a_listing_still_owed_is_walked_again_unless_it_cannot_be_made():
+    cov = with_an_owed_listing(ledger_with_everything())
+    needs = L.retry_needs(cov, RetrySelector())
+    assert needs.walk == (0, 1) and needs.left_discoveries == ()
+    # Boundaries only: nothing is listed.
+    assert L.retry_needs(cov, RetrySelector(what="geometry")).walk == ()
+    # Partitions named: only their targets are walked.
+    assert L.retry_needs(cov, RetrySelector(partitions=("p000004",))).walk == (0,)
+    unlistable = with_an_owed_listing(ledger_with_everything(), "unlistable")
+    needs = L.retry_needs(unlistable, RetrySelector())
+    assert needs.walk == (0,) and [reason for _, reason in needs.left_discoveries] == ["scope.parent_not_listable"]
+    # A set whose only debt is a listing still owed is not data.
+    from cendat.engine.store import set_state
+
+    assert set_state(cov, 1, 0) == "unresolved" and set_state(cov, 0, 4) == "partial"
 def test_a_key_refused_in_the_latest_run_stops_the_whole_retry_until_it_is_replaced():
     needs = L.retry_needs(ledger_with_everything(), RetrySelector(), key_replaced=False)
     assert needs.data == () and needs.geometry == () and needs.empty
@@ -511,100 +479,35 @@ def lookup_record(wid, pid, level, path, found, state="answered", run=None):
                       found=tuple(found) if state == "answered" else (), failure=failure, run=run)
 
 
-def test_split_refined_lists_one_child_per_code_the_lookup_found():
-    p = failed_branch()
-    look = lookup_record("w000009", "p000001", "county", (("state", "44"),), ("003", "001"))
-    kids = L.split_refined(p, look)
-    assert [k.path for k in kids] == [(("state", "44"), ("county", "001")), (("state", "44"), ("county", "003"))]
-    assert {k.found_by for k in kids} == {"w000009"} and all(k.codes is ALL and k.state == "resolved" for k in kids)
-    assert_conserved({0: [(p.path, p.codes)]}, [p, *kids], work=[look])
-    # The children keep the partition's own target codes; none can be passed in.
-    explicit = part("p000004", path=(("state", "44"), ("county", ALL)), codes=("000100",), state="unresolved",
-                    reason=Issue(code="failure.lookup_failed", message="x"))
-    kid = L.split_refined(explicit, lookup_record("w000010", "p000004", "county", (("state", "44"),), ("001",)))
-    assert kid[0].codes == ("000100",) and kid[0].path == (("state", "44"), ("county", "001"))
-    wildcard_path = part("p000002", path=(("state", "44"), ("county", ALL)))
-    look = lookup_record("w000011", "p000002", "county", (("state", "44"),), ("005",))
-    assert L.split_refined(wildcard_path, look)[0].path == (("state", "44"), ("county", "005"))
-
-
-@pytest.mark.parametrize(
-    "call",
-    [
-        lambda p: L.split_refined(p, lookup_record("w000009", "p000001", "county", (("state", "44"),), (), state="failed")),
-        lambda p: L.split_refined(p, lookup_record("w000009", "p000007", "county", (("state", "44"),), ("001",))),
-        lambda p: L.split_refined(p, lookup_record("w000009", "p000001", "state", (), ("44",))),
-        lambda p: L.split_refined(p, lookup_record("w000009", "p000001", "county", (("state", "45"),), ("001",))),
-        lambda p: L.split_refined(part("p000002", codes=("001",)), lookup_record("w000009", "p000002", "county", (("state", "10"),), ("001",))),
-        lambda p: L.split_refined(part("p000003", path=(("state", "44"), ("county", ALL))),
-                                  lookup_record("w000009", "p000003", "tract", (("state", "44"),), ("1",))),
-        lambda p: L.split_refined(p, "w000009"),
-    ],
-    ids=["failed", "for_another_partition", "an_explicit_level", "another_path", "explicit_codes", "wrong_level", "no_record"],
-)
-def test_split_refined_refusals(call):
-    with pytest.raises((ValueError, TypeError)):
-        call(failed_branch())
-
-
-def test_a_listing_that_finds_nothing_leaves_only_the_codes_asserted_there_to_confirm():
-    empty = lookup_record("w000009", "p000001", "county", (("state", "44"),), (), state="empty")
-    assert L.split_refined(failed_branch(), empty) == ()
-    asserted = dataclasses.replace(failed_branch(), asserted=(("44", "007", ALL),))
-    (kid,) = L.split_refined(asserted, empty)
-    assert kid.path == (("state", "44"), ("county", "007")) and kid.found_by == "w000009"
-    assert check_conservation(roots_of([asserted]), [asserted, kid], work=[empty]) == ()
-
-
-def refined_ledger():
-    p = failed_branch()
-    look = lookup_record("w000002", "p000001", "county", (("state", "44"),), ("001", "003", "005"), run=RUN2)
-    kids = L.split_refined(p, look)
+def split_ledger():
+    p = part("p000001", path=(("state", "44"),), codes=("001", "003", "005"))
+    kids = L.split_explicit(p, [["001"], ["003"], ["005"]])
     work = [
-        record("w000001", ["p000001"], "failed", kind="lookup", failure_kind="lookup_failed", run=RUN1),
-        look,
-        record("w000003", ["p000001.1"], "answered", run=RUN2),
-        record("w000004", ["p000001.2"], "failed", failure_kind="server_error", run=RUN2),
+        record("w000001", ["p000001"], "expanded", children=("w000002", "w000003"), run=RUN1),
+        record("w000002", ["p000001.2"], "failed", kind="confirm", parent="w000001", failure_kind="server_error", run=RUN1),
+        record("w000003", ["p000001.3"], "not_attempted", kind="confirm", parent="w000001", run=RUN1),
     ]
     cov = L.build_coverage(INTENT, [p, *kids], fitted(work, [p, *kids]), rows={"p000001.1": 3})
-    assert_conserved({0: [(p.path, p.codes)]}, cov.partitions, work=cov.work)
+    assert_conserved({0: [p]}, cov.partitions)
     return cov
-
-
-def test_a_refined_ledger_derives_carries_and_retries():
-    cov = refined_ledger()
+def test_a_split_ledger_derives_carries_and_retries():
+    cov = split_ledger()
     by = {pc.id: pc for pc in cov.partitions}
     assert by["p000001"].data == "split"
     assert (by["p000001.1"].data, by["p000001.2"].reason, by["p000001.3"].reason) == ("answered", "server_error", "not_attempted")
     carried = L.carry_settled(cov)
     assert carried.settled == ("p000001.1",) and carried.unresolved == ("p000001.2", "p000001.3")
-    assert any(p.found_by == "w000002" for p in carried.partitions)
     needs = L.retry_needs(cov)
-    assert needs.data == ("p000001.2", "p000001.3") and needs.relookup == () and needs.carried == ("p000001.1",)
+    assert needs.data == ("p000001.2", "p000001.3") and needs.walk == (0,) and needs.carried == ("p000001.1",)
     assert L.retry_needs(cov, RetrySelector(partitions=("p000001",))).data == ("p000001.2", "p000001.3")
-    assert_conserved(roots_of(carried.partitions), carried.partitions, work=carried.work)
-    # Without the lookup's record the refinement is not accepted.
-    assert any("not among the work records" in m for m in check_conservation(roots_of(carried.partitions), carried.partitions))
-
-
-def test_a_lookup_that_finds_nothing_on_retry_settles_the_branch_empty_without_children():
-    p = failed_branch()
-    work = [lookup_record("w000001", "p000001", "county", (("state", "44"),), (), state="failed"),
-            lookup_record("w000002", "p000001", "county", (("state", "44"),), (), state="empty")]
-    cov = L.build_coverage(INTENT, [p], work)
-    assert cov.partitions[0].data == "empty" and cov.complete
-    # A lookup for another place, or of another level, settles nothing.
-    for other in (lookup_record("w000002", "p000001", "county", (("state", "10"),), (), state="empty"),
-                  lookup_record("w000002", "p000001", "state", (), (), state="empty")):
-        cov = L.build_coverage(INTENT, [p], work[:1] + [other])
-        assert cov.partitions[0].data == "unresolved"
-
-
-# --------------------------------------------------------------------------
-# Rows agree with the ledger
-# --------------------------------------------------------------------------
-
-
+    assert_conserved(roots_of(carried.partitions), carried.partitions)
+    # A retry matches a fresh root to this one by what identifies it, not
+    # by its id, and carries its whole tree.
+    root = by["p000001"].partition
+    assert L.root_identity(root, ("A",)) == L.root_identity(dataclasses.replace(root, id="p000009"), ("A",))
+    assert L.root_identity(root, ("A",)) != L.root_identity(dataclasses.replace(root, expect=(("44", "001"),)), ("A",))
+    assert L.root_identity(root, ("A",)) != L.root_identity(root, ("B",))
+    assert [p.id for p in L.tree_of(carried.partitions, "p000001")] == ["p000001", "p000001.1", "p000001.2", "p000001.3"]
 def _stored(partitions, work, segments, *, intents=INTENT, columns=None, features=None, fragments=(), rows=None):
     from cendat.contracts import Column, Options, Query, Target, Variables, scope_from_within
     from cendat.engine.store import StoredResult, StoredSet
@@ -639,20 +542,49 @@ def _messages(result):
     return "\n".join(m for _, m in L.rows_problems(result))
 
 
-def test_rows_of_a_wildcard_leaf_lie_in_its_extent_and_include_its_assertions():
-    p = part("p000001", asserted=(("10", "003"),), excluding=(("10", "009"),))
-    good = _stored([p], [record("w000001", ["p000001"], "answered")],
-                   [_seg("p000001", "w000001", [("1", "g1", "10", "001"), ("2", "g3", "10", "003")])])
+def check_record(wid, codes, state, parent="w000001"):
+    """A check of places of the wildcard leaf p000001 (state 10)."""
+    work = Work(id=wid, kind="confirm", partitions=("p000001",), parent=parent,
+                request=request(codes=codes), expects=Expectation(path=(("state", "10"),), codes=codes))
+    attempts = (Attempt(n=1, at=0.0, seconds=0.0, outcome="ok" if state == "answered" else "empty"),)
+    return WorkRecord(work=work, state=state, attempts=attempts)
+
+
+def test_rows_of_a_wildcard_leaf_lie_in_its_pattern_and_show_or_check_its_expectations():
+    p = part("p000001", expect=(("10", "003"), ("10", "005")))
+    primary = record("w000001", ["p000001"], "answered")
+    rows_001_003 = _seg("p000001", "w000001", [("1", "g1", "10", "001"), ("2", "g3", "10", "003")])
+    # 005 not in the reply: checked alone, and the service has none.
+    good = _stored([p], [primary, check_record("w000002", ("005",), "empty")], [rows_001_003])
     assert L.rows_problems(good) == ()
-    lacking = _stored([p], [record("w000001", ["p000001"], "answered")], [_seg("p000001", "w000001", [("1", "g1", "10", "001")])])
-    assert "no row for its assertion 10/003" in _messages(lacking)
-    excluded = _stored([p], [record("w000001", ["p000001"], "answered")],
-                       [_seg("p000001", "w000001", [("1", "g3", "10", "003"), ("1", "g9", "10", "009")])])
-    assert "outside its extent (10 009)" in _messages(excluded)
+    # 005 neither shown nor checked.
+    unchecked = _stored([p], [primary], [rows_001_003])
+    assert "expects 10/005, which its reply does not show and no check of it was made" in _messages(unchecked)
+    # A check that answered holds the row of the place it asked for, and
+    # only that; a place the reply showed is not checked.
+    found = _seg("p000001", "w000002", [("5", "g5", "10", "005")])
+    assert L.rows_problems(_stored([p], [primary, check_record("w000002", ("005",), "answered")], [rows_001_003, found])) == ()
+    stray = _seg("p000001", "w000002", [("7", "g7", "10", "007")])
+    assert "which that check did not ask for" in _messages(
+        _stored([p], [primary, check_record("w000002", ("005",), "answered")], [rows_001_003, stray]))
+    again = _seg("p000001", "w000002", [("3", "g3", "10", "003")])
+    assert "which its primary reply already showed" in _messages(
+        _stored([p], [primary, check_record("w000002", ("003", "005"), "answered")], [rows_001_003, again]))
     blank = _stored([p], [record("w000001", ["p000001"], "answered")], [_seg("p000001", "w000001", [("1", "g3", "10", None)])])
     assert "without a complete geography" in _messages(blank)
 
 
+def test_an_unresolved_wildcard_leaf_keeps_the_rows_that_arrived_for_it():
+    p = part("p000001", expect=(("10", "005"),))
+    primary = record("w000001", ["p000001"], "answered")
+    failed = check_record("w000002", ("005",), "answered")
+    failed = dataclasses.replace(failed, state="failed", attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome="fatal", kind="server_error"),),
+                                 failure=FailureRecord(stage="data", kind="code_unconfirmed", reason="r", work_id="w000002"))
+    result = _stored([p], [primary, failed], [_seg("p000001", "w000001", [("1", "g1", "10", "001")])])
+    (pc,) = result.coverage.partitions
+    assert (pc.data, pc.reason, pc.rows) == ("unresolved", "code_unconfirmed", 1)
+    assert L.rows_problems(result) == ()
+    assert L.decide_leaves([p], result.coverage.work)["p000001"].producers == ("w000001",)
 def test_rows_where_the_ledger_has_none():
     p = part("p000001", codes=("001", "003"))
     kids = L.split_explicit(p, [["001"], ["003"]])
@@ -700,20 +632,7 @@ def test_columns_geometry_and_fragments_are_checked():
     assert "columns were never learned" in _messages(blind)
 
 
-def test_a_refined_branch_whose_lookup_found_only_excluded_codes_is_empty():
-    p = part("p000001", path=(("state", "44"), ("county", ALL)), state="unresolved", excluding=(("44", "001", ALL),),
-             reason=Issue(code="failure.lookup_failed", message="x"))
-    look = lookup_record("w000002", "p000001", "county", (("state", "44"),), ("001",))
-    assert L.split_refined(p, look) == ()
-    cov = L.build_coverage(INTENT, [p], [look])
-    assert cov.partitions[0].data == "empty"
-
-
-def test_batching_and_carving_refusals():
+def test_batching_refusals():
     with pytest.raises(ValueError):
         L.split_for_batches(part("p000001"), [["001"], ["003"]])
     assert L.split_for_batches(part("p000001"), [ALL]) == (part("p000001"),)
-    with pytest.raises(ValueError):
-        L.split_wildcard(part("p000001"), [("10", "001", "000100")])
-    with pytest.raises(ValueError):
-        L.split_wildcard(part("p000001", path=(("state", ALL),)), [(ALL, "001")])

@@ -7,11 +7,16 @@ its cancel token, its events and the account of its counted limits
 :mod:`cendat.engine.attempts` (:meth:`_Context.send`), checking each reply
 for a key the engine holds, and records each attempt. It resolves a query (:meth:`_Context.resolve`):
 one metadata request per product the query names, then each target's
-clauses merged by :func:`cendat.contracts.merge_scope`, its lookups sent
-through the transport; a listing the facts say cannot be made is answered
-so, nothing sent. The evidence of what was resolved
-(:func:`_evidence`) is kept on the result, and the initial plan is made
-from the resolution by :mod:`cendat.engine.planner`.
+geography walked by :func:`cendat.contracts.scope_walk.walk`, its listings
+sent through the transport (a listing the facts say cannot be made is
+answered so, nothing sent). Each leaf of a walk is one root partition
+(:func:`cendat.contracts.leaf_partitions`) and each listing a
+:class:`~cendat.contracts.scope_walk.Discovery` naming its lookup. The
+evidence of what was resolved (:func:`_evidence`) is kept on the result,
+and the initial plan is made from the resolution by
+:mod:`cendat.engine.planner`. A reply over the run's ceiling while
+resolving (a metadata document or a listing) stops resolving with
+``PlanLimitError`` naming ``budgets.reply_bytes``.
 """
 
 from __future__ import annotations
@@ -21,6 +26,7 @@ from dataclasses import replace
 from typing import Any, Optional, Sequence
 
 from cendat.contracts import (
+    ALL,
     Attempt,
     AttemptFinished,
     FAILURE_KINDS,
@@ -30,13 +36,14 @@ from cendat.contracts import (
     Plan,
     PlanPolicy,
     Request,
+    PlanLimitError,
     Resolution,
-    ResolutionListing,
     ResolvedQuery,
     RunSettings,
+    leaf_partitions,
 )
 from cendat.contracts.errors import clipped
-from cendat.contracts.scope_merge import merge_scope
+from cendat.contracts.scope_walk import walk
 
 from . import attempts as A
 from . import budget as B
@@ -60,14 +67,18 @@ class _Resolution:
     """A resolution as the engine keeps it while it runs: the contract's
     :class:`~cendat.contracts.ResolvedQuery` (with the evidence of what was
     resolved, which the result keeps), the columns as the facts give them,
-    the lookups' work states and the next work number."""
+    the lookups' work states, the walks and their listings, and the next
+    work number."""
 
-    def __init__(self, facts: QueryFacts, resolved: ResolvedQuery, columns: tuple, lookups: tuple, next_work: int) -> None:
+    def __init__(self, facts: QueryFacts, resolved: ResolvedQuery, columns: tuple, lookups: tuple, next_work: int,
+                 walks: tuple = ()) -> None:
         self.facts = facts
         self.resolved = resolved
         self.intents = resolved.intents
         self.columns = columns
         self.partitions = resolved.partitions
+        self.discoveries = resolved.discoveries
+        self.walks = walks
         self.lookups = lookups
         self.notices = resolved.notices
         self.next_work = next_work
@@ -79,19 +90,11 @@ class _Resolution:
         return self.resolved.resolution
 
 
-def _listings_so_far(lookups: Sequence) -> tuple:
-    """The listings a resolution made before it stopped, as evidence of
-    what was established (never replayed)."""
-    out = []
-    for ws in lookups:
-        outcome = {"answered": "found", "empty": "empty"}.get(ws.state, "failed")
-        request = ws.work.request
-        key = (ws.target, request.for_[0], tuple(ws.work.expects.path))
-        if key in {(x.target, x.level, x.path) for x in out}:
-            continue
-        out.append(ResolutionListing(target=ws.target, level=request.for_[0], path=tuple(ws.work.expects.path), outcome=outcome,
-                                     found=ws.found if outcome == "found" else (), work=ws.work.id))
-    return tuple(out)
+def walk_count(w: Any) -> int:
+    """What a walk counted against its budget: each leaf (and each code of
+    an explicit leaf, or each named place of a wildcard leaf) and each
+    listing."""
+    return (sum(1 + (len(x.expect) if x.codes is ALL else len(x.codes)) for x in w.leaves) + len(w.discoveries))
 
 
 def _not_listable() -> Issue:
@@ -107,12 +110,13 @@ def _unique_rows(products: Sequence, query: Any) -> tuple:
     return tuple(kinds.get(t.product, "aggregate") != "microdata" for t in query.targets)
 
 
-def _evidence(facts: QueryFacts, listings: Sequence = (), *, finished: bool = True, products: Sequence = ()) -> Resolution:
+def _evidence(facts: QueryFacts, *, finished: bool = True, products: Sequence = ()) -> Resolution:
     """The resolution evidence of a query's facts: each target's wildcard parents
     (None when the resolution did not finish), whether its rows are one per
     place (from the product records in ``products``, :func:`_unique_rows`),
-    whether boundaries are available, the members, attributes and
-    identifiers resolved, and the listings made."""
+    whether boundaries are available, and the members, attributes and
+    identifiers resolved. The listings made are the coverage's
+    discoveries."""
     query = facts.query
     n = len(query.targets)
     members, attributes, identifiers = [], [], []
@@ -131,7 +135,6 @@ def _evidence(facts: QueryFacts, listings: Sequence = (), *, finished: bool = Tr
         wildcards=tuple(tuple(facts.targets[t].level.wildcard) for t in range(n)) if finished else None,
         unique_rows=_unique_rows(products, query),
         geometry=tuple(facts.targets[t].capability is not None for t in range(n)),
-        listings=tuple(listings),
         members=tuple(members),
         attributes=tuple(attributes),
         identifiers=tuple(identifiers),
@@ -259,11 +262,12 @@ class _Context:
 
     # -- resolving -----------------------------------------------------------
 
-    def resolve(self, *, first_work: int = 1) -> _Resolution:
-        """Metadata, then each target's scope: merged from the query's
-        clauses by :func:`cendat.contracts.merge_scope`, its lookups answered
-        through the transport (a listing the facts say cannot be made is
-        answered so from the metadata, nothing sent)."""
+    def resolve(self, *, first_work: int = 1, targets: Optional[Sequence[int]] = None) -> _Resolution:
+        """Metadata, then each target's geography walked
+        (:func:`cendat.contracts.scope_walk.walk`), its listings sent through
+        the transport (a listing the facts say cannot be made is answered
+        so from the metadata, nothing sent). ``targets`` limits the walks
+        to those targets (a retry walks only what it owes)."""
         facts = self.facts
         query = facts.query
         # The metadata is the facts'; one request for each product the query
@@ -286,20 +290,27 @@ class _Context:
                 )
         self.check_metadata(facts.columns)
         intents = _intents(query)
-        return self._resolve_clauses(intents, first_work)
+        return self._resolve_clauses(intents, first_work, targets)
 
-    def _resolve_clauses(self, intents: tuple, first_work: int) -> _Resolution:
+    def walk_targets(self, intents: tuple, first_work: int, targets: Optional[Sequence[int]] = None) -> tuple:
+        """Walk the geography of each intent's target (those in ``targets``
+        only, when given): ``(walks, lookups, next work number)``. The walks'
+        discoveries name the lookups that decided them. Every walk counts
+        against ``budgets.partitions`` together; past it the query is
+        refused (``PlanLimitError`` naming the setting)."""
         facts = self.facts
         query = facts.query
         budget = self.settings.budgets.partitions
         lookups: list = []
-        partitions: list = []
-        listings: list = []
+        walks: list = []
+        used = 0
         n = first_work
         for intent in intents:
-            made: list = []
+            if targets is not None and intent.target not in targets:
+                continue
+            made: dict = {}
 
-            def answer(level: str, path: tuple, target_index: int = intent.target, made: list = made) -> Any:
+            def answer(level: str, path: tuple, target_index: int = intent.target, made: dict = made) -> Any:
                 nonlocal n
                 try:
                     self.checkpoint()
@@ -308,12 +319,11 @@ class _Context:
                 if facts.targets[target_index].cannot_list(level, path):
                     # Decided from the metadata: no level of that name has
                     # these parents. Nothing is sent.
-                    made.append(None)
                     return _not_listable()
                 ws = self.lookup_at(n, target_index, path, level)
                 n += 1
                 lookups.append(ws)
-                made.append(ws)
+                made[tuple(c for _, c in path)] = ws.work.id
                 if ws.state == "cancelled":
                     raise _CancelledBeforePlan(True, lookups)
                 if ws.state == "answered":
@@ -322,33 +332,42 @@ class _Context:
                     return ()
                 return None
 
-            merged = merge_scope(facts.targets[intent.target].level, [(ci, query.scope[ci]) for ci in intent.clauses], answer,
-                                 budget=budget, target=intent.target, first_id=len(partitions) + 1)
-            for call, ws in zip(merged.lookups, made):
-                if ws is None:
-                    listings.append(ResolutionListing(target=intent.target, level=call.level, path=call.path, outcome="unlistable",
-                                                      reason=_not_listable().code))
-                    continue
-                if call.partitions:
-                    ws.work = replace(ws.work, partitions=call.partitions)
-                listings.append(ResolutionListing(target=intent.target, level=call.level, path=call.path, outcome=call.outcome,
-                                                  found=call.found, work=ws.work.id))
-            partitions.extend(merged.partitions)
-        refused = self.account.fits({"partitions": len(partitions)})
-        if refused is not None:
-            raise B.plan_refusal(refused, what="The query")
+            record = facts.targets[intent.target].level
+            try:
+                w = walk(record, [(ci, query.scope[ci]) for ci in intent.clauses], answer, budget=max(0, budget - used),
+                         target=intent.target)
+            except PlanLimitError as exc:
+                if any(i.path for i in exc.issues):
+                    raise  # a limit met while listing, named already
+                raise PlanLimitError(_issue(
+                    "plan.too_large",
+                    f"The query needs more than {budget:,} leaves, listings and named places of its geography "
+                    f"(budgets.partitions leaves room for {max(0, budget - used):,} more).",
+                    field="settings", path=("budgets", "partitions"), value="partitions")) from None
+            used += walk_count(w)
+            discoveries = tuple(replace(d, work=made.get(d.prefix)) if d.outcome not in ("unlistable", "pending") else d
+                                for d in w.discoveries)
+            walks.append(replace(w, discoveries=discoveries))
+        return tuple(walks), lookups, n
+
+    def _resolve_clauses(self, intents: tuple, first_work: int, targets: Optional[Sequence[int]] = None) -> _Resolution:
+        facts = self.facts
+        query = facts.query
+        walks, lookups, n = self.walk_targets(intents, first_work, targets)
+        partitions = leaf_partitions(walks)
         resolved = ResolvedQuery(
             query=query, catalog_generation=self.engine.catalog.generation, capability_version=self.engine._metadata.capability_version,
-            intents=intents, columns=tuple(tuple(c.name for c in cols) for cols in facts.columns), partitions=tuple(partitions),
-            lookups=tuple(ws.record() for ws in lookups), resolution=_evidence(facts, listings, products=self.engine._metadata.products),
+            intents=intents, columns=tuple(tuple(c.name for c in cols) for cols in facts.columns), partitions=partitions,
+            lookups=tuple(ws.record() for ws in lookups), resolution=_evidence(facts, products=self.engine._metadata.products),
+            discoveries=tuple(d for w in walks for d in w.discoveries),
         )
-        return _Resolution(facts, resolved, facts.columns, tuple(lookups), n)
+        return _Resolution(facts, resolved, facts.columns, tuple(lookups), n, walks)
 
-    def lookup_at(self, n: int, target_index: int, path: tuple, level: str, partitions: Sequence[str] = ("p000000",)) -> _WorkState:
+    def lookup_at(self, n: int, target_index: int, path: tuple, level: str) -> _WorkState:
         """List the codes of ``level`` under ``path`` (explicit ``(name, code)``
         pairs). The work state carries ``found`` codes when answered."""
         target = self.facts.query.targets[target_index]
-        ws = _WorkState(P.lookup_work(n, target, path, level, partitions), target_index, self.run_id)
+        ws = _WorkState(P.lookup_work(n, target, path, level), target_index, self.run_id)
         if self.key_refused and ws.work.request.keyed:
             ws.state = "not_attempted"
             ws.failure = _failure(ws, "lookup_failed", "Not attempted: the API refused the key.", cause="invalid_key",
@@ -377,7 +396,8 @@ class _Context:
             return ws
         if status == "limit":
             # A listing that cannot be made fails resolving: what it would
-            # have found decides the ledger.
+            # have found decides the ledger. A reply over the run's ceiling
+            # names ``budgets.reply_bytes``.
             raise B.plan_refusal(outcome, what="Listing a level")
         if status != "ok":
             ws.state = "failed"

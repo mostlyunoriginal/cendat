@@ -315,14 +315,24 @@ def test_the_attempts_limit_is_named_on_the_failure_and_on_its_event(h):
         result.close()
 
 
-def test_the_partitions_limit_is_named_on_the_failure_and_on_its_event(h):
+def test_the_partitions_limit_counts_what_the_walk_counts_and_is_named_before_any_data_is_sent(h):
+    """One leaf of state 10 naming three counties counts four against
+    budgets.partitions (the leaf and each of its codes): a limit of three
+    refuses the query while it is resolved, naming the setting, and no data
+    request is sent; four is enough, and a split of the leaf's codes never
+    needs more than its codes counted."""
     query = Query(targets=(_target(ACS5_2023, COUNTY),), scope=(Clause(where={"state": "10", "county": ["001", "003", "999"]}),))
+    run = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=3)))
+    with pytest.raises(PlanLimitError) as info:
+        run.result(timeout=WAIT)
+    assert run.state == RunState.FAILED
+    assert [i.path for i in info.value.issues] == [("budgets", "partitions")]
+    assert not [x for x in run_sends(h, run) if x.kind == "data"]
     h.inject(Fault("data", "withhold", path={"state": "10"}, withhold=("003",), times=1))
-    events = Events()
-    run = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=3)), on_event=events)
-    result = run.result(timeout=WAIT)
+    enough = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=4)))
+    result = enough.result(timeout=WAIT)
     try:
-        _limited_everywhere(run, result, events, "partitions")
+        assert result.complete and not [w for w in result.coverage.work if w.state == "limit_exceeded"]
     finally:
         result.close()
 
@@ -551,8 +561,11 @@ def test_a_longer_key_set_after_planning_divides_the_request_it_would_make_too_l
 def test_every_account_is_settled_when_its_run_ends(h, accounts):
     h.inject(Fault("data", "withhold", path={"state": "10"}, withhold=("003",), times=1))
     query = Query(targets=(_target(ACS5_2023, COUNTY),), scope=(Clause(where={"state": "10", "county": ["001", "003", "999"]}),))
-    run = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=3)))
+    run = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=4)))
     run.result(timeout=WAIT).close()
+    refused = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=3)))
+    with pytest.raises(PlanLimitError):
+        refused.result(timeout=WAIT)
     assert accounts and all(a.outstanding() == {} for a in accounts)
 
 

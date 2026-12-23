@@ -166,14 +166,18 @@ def batches(target: Target, partition: Partition, get: Sequence[str], url_budget
 def expansions(partition: Partition, per_request: int = 1) -> tuple:
     """What the data of the partition may add at run time, and its one
     allowance, in work items admitted (shared by every kind it names and by
-    everything descended from the planned item): room for the codes it asks
-    for plus eight, each asked for again as ``per_request`` work items (one
-    request, or every chunk of columns and their join)."""
+    everything descended from the planned item), each asked for as
+    ``per_request`` work items (one request, or every chunk of columns and
+    their join). An explicit partition: room for the codes it asks for plus
+    eight (a code missing from the reply is asked for again alone, and an
+    over-long request divided). A wildcard partition with expected places:
+    room for a check of each place in a batch under its parent and again
+    alone, plus eight."""
     if partition.codes is not ALL and len(partition.codes) > 1:
         n = (len(partition.codes) + 8) * per_request
         return (Expansion(kind="confirm", limit=n), Expansion(kind="subdivide", limit=n))
-    if partition.codes is ALL and partition.asserted:
-        return (Expansion(kind="confirm", limit=(len(partition.asserted) + 8) * per_request),)
+    if partition.codes is ALL and partition.expect:
+        return (Expansion(kind="confirm", limit=(2 * len(partition.expect) + 8) * per_request),)
     return ()
 
 
@@ -209,7 +213,7 @@ def data_work(next_id: int, partition: Partition, target: Target, columns: Seque
     geo = geography_names(target)
     chunks = chunk_columns(target, columns, max_columns, key)
     expects_all = Expectation(columns=tuple(columns), level=target.level, path=partition.path, codes=partition.codes,
-                              asserted=partition.asserted)
+                              expect=partition.expect)
     if len(chunks) == 1:
         get = chunks[0]
         return [
@@ -275,11 +279,13 @@ def geometry_work(next_id: int, partition: Partition, target: Target, page_size:
     )
 
 
-def lookup_work(next_id: int, target: Target, path: tuple, parent_level: str, partitions: Sequence[str]) -> Work:
+def lookup_work(next_id: int, target: Target, path: tuple, parent_level: str) -> Work:
+    """The listing of ``parent_level`` under the explicit ``path``: it serves
+    a discovery of a walk, no partition."""
     return Work(
         id=work_id(next_id),
         kind="lookup",
-        partitions=tuple(partitions),
+        partitions=(),
         request=Request(endpoint="data", product=target.product, get=("NAME",), for_=(parent_level, ALL), in_=_predicates(path)),
         expects=Expectation(columns=("NAME",) + tuple(n for n, _ in path) + (parent_level,), path=path),
     )

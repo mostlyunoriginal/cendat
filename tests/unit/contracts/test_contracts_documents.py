@@ -266,21 +266,21 @@ def test_filter_documents_from_constructors_read_back():
     assert Filter.from_json(f.to_json()) == f
 
 
-def test_a_partition_may_leave_out_only_what_it_writes_when_set():
-    from cendat.contracts import ALL, Partition
+def test_a_partition_leaves_out_no_field():
+    from cendat.contracts import Partition
     from cendat.contracts.plan import _read_partition
     from cendat.contracts.query import read_part
 
-    p = Partition(id="p000001.1", target=0, clauses=(0,), path=(("state", "10"),), codes=ALL, split_from="p000001",
-                  excluding=(("10", "003"),), found_by="w000002")
+    p = Partition(id="p000001.1", target=0, clauses=(0,), path=(("state", "10"),), codes=("003",), split_from="p000001",
+                  expect=(("10", "003"),))
     doc = p.to_json()
     assert read_part(_read_partition, doc, ()) == p
     for key in doc:
         short = dict(doc)
         short.pop(key)
-        if key in ("found_by", "excluding"):
+        with pytest.raises(QueryFileError) as info:
             read_part(_read_partition, short, ())
-        else:
-            with pytest.raises(QueryFileError) as info:
-                read_part(_read_partition, short, ())
-            assert codes_of(info.value) == ["file.missing_field"]
+        assert codes_of(info.value) == ["file.missing_field"]
+    for key in ("excluding", "found_by", "asserted"):
+        with pytest.raises(QueryFileError):
+            read_part(_read_partition, {**doc, key: []}, ())

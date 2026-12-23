@@ -35,7 +35,8 @@ from pathlib import Path
 MANIFEST = "manifest.json"
 LEDGER = "ledger.jsonl"
 TRAILER = struct.Struct("<QQ")
-KINDS = (("intent", "intents"), ("partition", "partitions"), ("work", "work"), ("failure", "failures"), ("notice", "notices"))
+KINDS = (("intent", "intents"), ("partition", "partitions"), ("work", "work"), ("discovery", "discoveries"), ("failure", "failures"),
+         ("notice", "notices"))
 LISTS = (("request", "get"), ("expects", "columns"))
 
 
@@ -70,7 +71,7 @@ def ledger_bytes(ledger: dict) -> tuple:
     """``(the ledger file's bytes, the manifest's counts)``: each list of
     columns written once, before the first work record that uses it."""
     lines = []
-    counts = {"column_lists": 0, "intents": 0, "partitions": 0, "work": 0, "failures": 0, "notices": 0}
+    counts = {"column_lists": 0, "intents": 0, "partitions": 0, "work": 0, "discoveries": 0, "failures": 0, "notices": 0}
     numbers: dict = {}
     for kind, plural in KINDS:
         for value in ledger[plural]:

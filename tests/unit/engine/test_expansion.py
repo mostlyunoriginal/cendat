@@ -103,7 +103,17 @@ def test_a_split_needs_every_first_send_but_none_for_a_join(h, accounts, shape, 
         sent = [s for s in h.sends() if s.run == run.id]
         assert account.used("attempts") == account.used("planned_sends") == len(sent)
         assert account.outstanding() == {}
-        if short:
+        if short and shape == "wildcard":
+            # The reply's rows are kept (paid for and checked); its check,
+            # which the limit refused, is recorded, never sent.
+            assert not result.complete and result[0].n_rows == rows - 1
+            assert len(result.coverage.partitions) == len(plan.partitions)
+            planned = [w.id for w in plan.work]
+            assert [r.work.id for r in result.coverage.work][:len(planned)] == planned
+            (limited,) = [r for r in result.coverage.work if r.state == "limit_exceeded"]
+            assert limited.work.kind == "confirm" and limited.attempts == () and limited.failure.limit == "attempts"
+            assert [n.path for n in result.notices if n.code == "plan.too_large"] == [("budgets", "attempts")]
+        elif short:
             assert not result.complete and result[0].n_rows == 0
             assert len(result.coverage.partitions) == len(plan.partitions)
             assert [r.work.id for r in result.coverage.work] == [w.id for w in plan.work]
@@ -194,16 +204,19 @@ def test_a_thousand_codes_with_no_room_for_work_build_no_replacements(h, account
 # --------------------------------------------------------------------------
 
 
-def test_a_partition_limit_of_three_with_two_codes_missing_from_a_batch_makes_nothing(h, accounts):
+def test_a_split_of_a_batch_with_two_codes_missing_fits_the_partitions_its_codes_counted(h, accounts):
+    """The walk counts an explicit leaf and each of its codes against
+    budgets.partitions, so a split for the codes a reply missed (the leaf,
+    the codes returned, and each code missing) never needs more: at exactly
+    that count the split is made and each missing code confirmed."""
     query = single_query()  # county 999 does not exist
     h.inject(Fault("data", "withhold", path={"state": "10"}, withhold=("003",), times=1))
-    result = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=3))).result(timeout=WAIT)
+    result = h.engine.start(query, settings=RunSettings(budgets=Budgets(partitions=4))).result(timeout=WAIT)
     try:
-        # The split would make a holder and two children: five partitions.
-        assert len(result.coverage.partitions) == 1 and not result.complete and result[0].n_rows == 0
+        assert len(result.coverage.partitions) == 4 and result.complete
         (record,) = [r for r in result.coverage.work if r.work.kind == "data"]
-        assert record.state == "limit_exceeded" and record.children == () and "budgets.partitions" in record.failure.reason
-        assert [n.path for n in result.notices if n.code == "plan.too_large"] == [("budgets", "partitions")]
+        assert record.state == "expanded" and len(record.children) == 2
+        assert not [n for n in result.notices if n.code == "plan.too_large"]
         assert all(a.outstanding() == {} for a in accounts)
     finally:
         result.close()

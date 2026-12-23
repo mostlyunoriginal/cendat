@@ -83,13 +83,13 @@ def make(key):
 
 def conserved(result, roots=None):
     """The result's ledger is what its query owes, computed from the query
-    and the resolver's evidence (``roots``, the result it continues, must
-    owe the same), and its rows agree with it."""
+    and its own evidence (a retry walks again, so its listings are its
+    own; ``roots``, the result it continues, has the same query)."""
     from cendat.contracts import obligation_problems, obligations
 
-    for r in (result, roots if roots is not None else result):
-        owed = obligations(r.query, r.resolution)
-        assert obligation_problems(owed, result.coverage.partitions, result.coverage.work) == ()
+    owed = obligations(result.query, result.resolution, result.coverage.discoveries)
+    assert obligation_problems(owed, result.coverage.partitions, result.coverage.work) == ()
+    assert roots is None or roots.query == result.query
     return result
 
 
@@ -365,18 +365,23 @@ def test_an_empty_batch_settles_every_code_without_confirmations(make):
     assert len(r.notices) == 2
 
 
-def test_an_asserted_code_missing_from_a_wildcard_reply_is_carved_out(make):
-    # County 003 named under state 10 beside every county of 10 and 44: an assertion of the wildcard.
+def test_an_expected_county_missing_from_a_wildcard_reply_is_checked_for_the_same_leaf(make):
+    # County 003 named under state 10 beside every county of 10 and 44: a
+    # place the wildcard leaf of state 10 expects.
     case = county_case(DE_RI, scope=(Clause(where={"state": ["10", "44"]}), Clause(where={"state": "10", "county": "003"})))
     case.on("data", Drop(("003",)), where={"state": "10"})
     case.on("confirm", Empty())
     e = make(case)
     _, r = finish(e, case.query)
     by = {pc.id: pc for pc in r.coverage.partitions}
-    assert by["p000001.1"].partition.codes is ALL and by["p000001.1"].data == "answered"
-    assert by["p000001.2"].partition.codes == ("003",) and by["p000001.2"].data == "empty"
+    # No child partition: the check is more evidence for the leaf itself.
+    assert set(by) == {"p000001", "p000002"} and by["p000001"].partition.expect == (("10", "003"),)
+    assert by["p000001"].partition.codes is ALL and by["p000001"].data == "answered"
+    (check,) = [w for w in r.coverage.work if w.work.kind == "confirm"]
+    assert check.work.partitions == ("p000001",) and check.work.expects.codes == ("003",) and check.state == "empty"
     assert r.complete and r[0].n_rows == 7
-
+    # What the user is told of the place comes from the check's own record.
+    assert [n.value for n in r.notices if n.code == "scope.code_returned_nothing"] == ["003"]
 
 def test_an_over_long_batch_is_subdivided(make):
     case = county_case(DE_RI, codes={"44": ["001", "003", "005", "007"]})
@@ -602,46 +607,46 @@ def test_lookups_find_the_branches(make):
     assert r.complete and r[0].n_rows == 5
     assert [pc.partition.path for pc in r.coverage.partitions] == [(("state", "44"), ("county", "001")), (("state", "44"), ("county", "003"))]
     assert run.plan().lookups_sent == 1 and r.coverage.work[0].work.kind == "lookup"
-    assert r.coverage.work[0].work.partitions == ("p000001", "p000002")
+    # The lookup serves the listing that names it, not a partition.
+    (listing,) = r.coverage.discoveries
+    assert r.coverage.work[0].work.partitions == () and listing.work == r.coverage.work[0].work.id
+    assert (listing.prefix, listing.listed, listing.outcome, listing.found) == (("44",), "county", "found", ("001", "003"))
 
-
-def test_a_failed_lookup_leaves_its_branch_unresolved_and_a_retry_resolves_it_again(make):
+def test_a_failed_lookup_leaves_its_listing_owed_and_a_retry_walks_again(make):
     case = tract_case("44", {"001": 2, "003": 3})
     case.on("lookup", *[Retryable()] * 4)
     e = make(case)
     run, r = finish(e, case.query)
-    (pc,) = r.coverage.partitions
-    assert pc.data == "unresolved" and pc.reason == "lookup_failed"
+    assert r.coverage.partitions == () and not r.complete
+    (owed,) = r.coverage.owed_discoveries()
+    assert (owed.outcome, owed.reason, owed.prefix) == ("failed", "lookup_failed", ("44",))
     assert [f["stage"] for f in r.failures] == ["discovery"]
     events = []
     rerun = run.retry(on_event=events.append)
     again = conserved(rerun.result(timeout=5), r)
     assert again.complete and again[0].n_rows == 5
-    by = {pc.id: pc for pc in again.coverage.partitions}
     lookup = [w for w in again.coverage.work if w.work.kind == "lookup"][-1]
-    assert by["p000001"].data == "split"
-    kids = [pc.partition for pc in again.coverage.partitions if pc.partition.split_from == "p000001"]
-    assert [k.path for k in kids] == [(("state", "44"), ("county", "001")), (("state", "44"), ("county", "003"))]
-    assert {k.found_by for k in kids} == {lookup.work.id} and lookup.work.partitions == ("p000001",)
+    assert [pc.partition.path for pc in again.coverage.partitions] == [
+        (("state", "44"), ("county", "001")), (("state", "44"), ("county", "003"))]
+    (listing,) = again.coverage.discoveries
+    assert listing.work == lookup.work.id and lookup.run == again.run_id and listing.outcome == "found"
     data = [w for w in again.coverage.work if w.work.kind == "data"]
     assert [w.work.request.in_ for w in data] == [(("state", ("44",)), ("county", ("001",))), (("state", ("44",)), ("county", ("003",)))]
-    assert [w.work.partitions for w in data] == [("p000001.1",), ("p000001.2",)]
     rerun._core.dispatcher.join(5)
     assert "resolving" in [getattr(x, "phase", None) for x in events]
 
-
-def test_a_lookup_that_finds_nothing_settles_the_branch_empty(make):
+def test_a_lookup_that_finds_nothing_is_complete_with_no_leaf(make):
     case = tract_case("44", {"001": 2})
     case.on("lookup", Empty())
     _, r = finish(make(case), case.query)
-    assert r.complete and r[0].state == "empty" and r.coverage.partitions[0].partition.state == "empty"
+    assert r.complete and r[0].state == "empty" and r.coverage.partitions == ()
+    assert [d.outcome for d in r.coverage.discoveries] == ["empty"]
     again_case = tract_case("44", {"001": 2})
     again_case.on("lookup", *[Retryable()] * 4, Empty())
     e = make(again_case)
     run, first = finish(e, again_case.query)
     second = conserved(run.retry().result(timeout=5), first)
     assert second.complete and second[0].state == "empty"
-
 
 def test_a_lookup_can_be_scripted_with_rows_or_drops(make):
     case = tract_case("44", {"001": 2, "003": 1})
@@ -654,18 +659,17 @@ def test_a_lookup_can_be_scripted_with_rows_or_drops(make):
     assert r2[0].n_rows == 1
 
 
-def test_a_retry_lists_a_failed_branch_from_its_own_ledger_entry_not_from_the_scenario(make):
+def test_a_retry_lists_a_failed_branch_from_its_query_not_from_the_scenario(make):
     case = tract_case("44", {"001": 2})
     case.on("lookup", *[Retryable()] * 4)
     e = make(case)
     run, r = finish(e, case.query)
-    (pc,) = r.coverage.partitions
-    assert pc.partition.path == (("state", "44"), ("county", ALL)) and pc.reason == "lookup_failed"
+    (owed,) = r.coverage.owed_discoveries()
+    assert owed.path == (("state", "44"),) and owed.reason == "lookup_failed"
     again = conserved(run.retry().result(timeout=5), r)
     assert again.complete and again[0].n_rows == 2
     lookup = [w for w in again.coverage.work if w.work.kind == "lookup"][-1]
     assert lookup.work.request.in_ == (("state", ("44",)),) and lookup.found == ("001",)
-
 
 # --------------------------------------------------------------------------
 # Plans and starting
@@ -942,10 +946,11 @@ def test_cancel_during_a_retry_lookup(make):
     assert gate.wait_entered(5)
     retry.cancel()
     again = conserved(retry.result(timeout=5), r)
-    # Cancelled while listing again: the parent's ledger and plan provenance are kept.
+    # Cancelled while listing again: the parent's ledger, listings and plan
+    # provenance are kept, with the cancelled lookup on record.
     assert retry.state == RunState.CANCELLED and again.plan_digest == r.plan_digest
-    assert again.coverage.unresolved()[0].reason == "cancelled"
-
+    assert again.coverage.discoveries == r.coverage.discoveries and not again.complete
+    assert again.coverage.work[-1].work.kind == "lookup" and again.coverage.work[-1].state == "cancelled"
 
 def test_cancel_before_the_run_starts_working(make):
     case = county_case(DE_RI)
@@ -1025,21 +1030,22 @@ def test_a_retry_reads_the_versions_from_the_result_interface(make):
         e.retry(NotAResult())
 
 
-def test_a_refined_branch_whose_child_fails_is_finished_by_a_further_retry(make):
+def test_a_leaf_that_fails_after_a_retry_walks_again_is_finished_by_a_further_retry(make):
     case = tract_case("44", {"001": 2, "003": 3, "005": 1})
     case.on("lookup", *[Retryable()] * 4)
     case.on("data", *[Retryable()] * 4, where={"county": "003"})
     e = make(case)
     run, first = finish(e, case.query)
     second = conserved(run.retry().result(timeout=5), first)
-    by = {pc.id: pc for pc in second.coverage.partitions}
-    assert by["p000001.2"].data == "unresolved" and by["p000001.1"].data == "answered"
+    by = {pc.partition.path[1][1]: pc for pc in second.coverage.partitions}
+    assert by["003"].data == "unresolved" and by["001"].data == "answered"
     before = len(e.sent)
     third = conserved(e.retry(second).result(timeout=5), first)
     assert third.complete and third[0].n_rows == 6
-    assert {s.partitions for s in e.sent[before:]} == {("p000001.2",)}
-    assert not [s for s in e.sent[before:] if s.kind == "lookup"]
-
+    # The target is walked again (one listing), and only the leaf still
+    # owed is fetched: the others are carried, with their ids.
+    assert {s.partitions for s in e.sent[before:] if s.kind != "lookup"} == {(by["003"].id,)}
+    assert len([s for s in e.sent[before:] if s.kind == "lookup"]) == 1
 
 def test_a_chunk_that_came_back_without_rows_is_not_kept_and_the_result_reads_back(tmp_path):
     """A failed join whose other chunk came back empty keeps no fragment of

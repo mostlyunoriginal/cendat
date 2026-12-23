@@ -23,7 +23,6 @@ from cendat.contracts import (
     QueryFileError,
     Request,
     Resolution,
-    ResolutionListing,
     Target,
     Variables,
     Work,
@@ -32,7 +31,8 @@ from cendat.contracts import (
     obligation_problems,
     obligations,
 )
-from cendat.contracts.obligations import read_resolution
+from cendat.contracts.obligations import RESOLVER_VERSION, agrees, leaf_partition, read_resolution
+from cendat.contracts.scope_walk import Discovery
 from cendat.contracts.query import read_part
 
 ACS5 = ProductRef(dataset="acs/acs5", vintage=2023)
@@ -52,9 +52,9 @@ def evidence(**kw):
     return Resolution(**base)
 
 
-def lookup(wid, pids, level, path, state="answered", found=("10",), product=ACS5):
+def lookup(wid, level, path, state="answered", found=("10",), product=ACS5):
     request = Request(endpoint="data", product=product, get=("NAME",), for_=(level, ALL), in_=tuple((n, (c,)) for n, c in path))
-    work = Work(id=wid, kind="lookup", partitions=tuple(pids), request=request, expects=Expectation(path=path))
+    work = Work(id=wid, kind="lookup", partitions=(), request=request, expects=Expectation(path=path))
     failure = FailureRecord(stage="discovery", kind="lookup_failed", reason="r", work_id=wid) if state == "failed" else None
     outcome = {"answered": "ok", "empty": "empty"}.get(state, "fatal")
     return WorkRecord(work=work, state=state, attempts=(Attempt(n=1, at=0.0, seconds=0.0, outcome=outcome,
@@ -73,19 +73,44 @@ def data(wid, p, *, product=ACS5, level="county", target_partitions=None):
 ROOT = Partition(id="p000001", target=0, clauses=(0,), path=(("state", "10"),), codes=ALL)
 
 
+def states(outcome="found", found=("10",), work="w000001", **kw):
+    """The listing of the states, for target 0 of :func:`query`."""
+    return Discovery(level="county", parents=("state",), prefix=(), listed="state", clauses=(0,), outcome=outcome,
+                     found=found, work=work, **kw)
+
+
 # -- the evidence ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize("kw", [
-    dict(level="county", outcome="empty", found=("01",), work="w000001"),
-    dict(level="county", outcome="unlistable"),
-    dict(level="county", outcome="found", found=("01",)),
-    dict(level="county", outcome="unlistable", reason="not.a.code"),
-    dict(level="county", path=(("state", ALL),), outcome="failed", work="w000001"),
+    dict(outcome="empty", found=("01",)),
+    dict(outcome="unlistable", reason="scope.parent_not_listable"),  # names a lookup, but nothing was sent
+    dict(outcome="found", found=()),
+    dict(outcome="failed", reason="not.a.code"),
+    dict(outcome="found", work="not a work id"),
+    dict(outcome="conflict", reason="listing_conflict", evidence=(("10", "r-0000000a"),)),  # evidence of a code it found
+    dict(outcome="found", evidence=(("44", "r-0000000a"),)),  # evidence only on a conflict
 ])
 def test_a_listing_that_breaks_its_own_rules_cannot_be_built(kw):
+    base = dict(outcome="found", found=("10",), work="w000001")
+    base.update(kw)
     with pytest.raises(ValueError):
-        ResolutionListing(target=0, **kw)
+        Discovery(level="county", parents=("state",), prefix=(), listed="state", clauses=(0,), **base)
+
+
+def test_a_contradicted_listing_keeps_its_answer_and_its_evidence():
+    d = states(outcome="conflict", reason="listing_conflict", evidence=(("44", "r-0000000a"),))
+    assert d.owed and d.found == ("10",) and d.evidence == (("44", "r-0000000a"),)
+    empty = states(outcome="conflict", found=(), reason="listing_conflict")
+    assert empty.found == () and empty.owed
+    from cendat.contracts._json import Reader
+    from cendat.contracts.scope_walk import read_discovery
+
+    r = Reader()
+    assert r.finish(read_discovery(r, d.to_json(), ())) == d
+    # A conflict stands for the outcome its answer gives when replayed.
+    assert agrees(d, states()) and agrees(empty, states(outcome="empty", found=()))
+    assert not agrees(d, states(found=("10", "44")))
 
 
 def test_resolution_evidence_is_checked_when_built_and_read():
@@ -96,13 +121,12 @@ def test_resolution_evidence_is_checked_when_built_and_read():
     with pytest.raises(ValueError):
         Resolution(identifiers=(("POP",),))
     with pytest.raises(ValueError):
-        twice = ResolutionListing(target=0, level="state", outcome="failed", work="w000001")
-        Resolution(wildcards=((),), listings=(twice, twice))
-    good = evidence(listings=(ResolutionListing(target=0, level="state", outcome="found", found=("10",), work="w000001"),),
-                    members=(None,), attributes=((),), identifiers=(("NAME",),))
+        Resolution(resolver=0)
+    good = evidence(members=(None,), attributes=((),), identifiers=(("NAME",),))
+    assert good.resolver == RESOLVER_VERSION
     assert read_part(read_resolution, good.to_json(), ()) == good
     bad = good.to_json()
-    bad["listings"][0]["path"] = ["state"]
+    bad["listings"] = []
     with pytest.raises(QueryFileError):
         read_part(read_resolution, bad, ())
     with pytest.raises(QueryFileError):
@@ -116,8 +140,11 @@ def test_resolution_evidence_is_checked_when_built_and_read():
     (lambda: obligations(query(), evidence(wildcards=(("state",), ("state",)))), "describes 2 targets"),
     (lambda: obligations(query(Clause(where={"county": "003"})), evidence()), "no record of listing state under the whole nation"),
     (lambda: obligations(query(), evidence(), budget=0), "more than 0"),
-    (lambda: obligations(query(), evidence(listings=(ResolutionListing(target=0, level="state", outcome="failed", work="w000001"),))),
-     "does not make"),
+    (lambda: obligations(query(), evidence(), (states(outcome="failed", found=(), reason="lookup_failed"),)), "does not make"),
+    (lambda: obligations(query(Clause(where={"county": "003"})), evidence(), (states(), states())), "two listings of one prefix"),
+    (lambda: obligations(query(Clause(where={"county": "003"})), evidence(), (states(serves="expectations"),)),
+     "is not the one resolving the query makes"),
+    (lambda: obligations(query(), Resolution(), (states(),)), "did not finish"),
     (lambda: obligations(query(), evidence(members=(("A",),), attributes=((),))), "group members"),
     (lambda: obligations(query(options=Options(names=True)), evidence(members=(None,), attributes=((),), identifiers=(("GEO_ID",),))),
      "did not offer"),
@@ -130,6 +157,8 @@ def test_evidence_that_cannot_give_what_is_owed_is_refused(make, words):
 def test_obligations_take_a_query_and_its_evidence():
     with pytest.raises(TypeError):
         obligations("not a query", evidence())
+    with pytest.raises(TypeError):
+        obligations(query(), evidence(), ("not a listing",))
     owed = obligations(query(), evidence(members=(None,), attributes=((),), identifiers=(("NAME", "GEO_ID"),)))
     assert owed.roots_of(0) == owed.roots and owed.columns == ((("A", None), ("state", None), ("county", None)),)
 
@@ -143,8 +172,10 @@ def test_a_ledger_without_the_owed_root_or_with_a_request_for_elsewhere_is_repor
     assert any("which the ledger does not hold" in m for m in obligation_problems(owed, [], []))
     problems = "\n".join(obligation_problems(owed, [ROOT], [data("w000001", ROOT, product=OTHER), data("w000002", ROOT, level="tract")]))
     assert "asks acs/acs1@2023 for target 0" in problems and "asks for tract, not county" in problems
-    listed = lookup("w000003", ("p000001",), "tract", (("state", "10"),))
-    assert any("is not a parent of county" in m for m in obligation_problems(owed, [ROOT], [listed]))
+    # A root is matched apart from its id, field for field otherwise.
+    assert obligation_problems(owed, [Partition(id="p000009", target=0, clauses=(0,), path=ROOT.path, codes=ALL)], []) == ()
+    assert any("which the query does not owe" in m for m in obligation_problems(
+        owed, [Partition(id="p000001", target=0, clauses=(0,), path=ROOT.path, codes=("001",))], []))
     stray = Partition(id="p000002", target=3, clauses=(0,), path=(("state", "44"),), codes=ALL)
     assert any("which the query does not have" in m for m in obligation_problems(owed, [ROOT, stray], [data("w000004", stray)]))
 
@@ -156,18 +187,34 @@ def test_work_serving_two_targets_is_reported():
     assert any("more than one target" in m for m in obligation_problems(owed, [ROOT, second], [both]))
 
 
-def test_the_resolvers_listings_must_be_the_lookups_on_record():
+def test_the_listings_must_be_the_lookups_on_record():
     q = query(Clause(where={"county": "003"}))
-    listing = ResolutionListing(target=0, level="state", outcome="found", found=("10",), work="w000001")
-    owed = obligations(q, evidence(listings=(listing,)))
+    owed = obligations(q, evidence(), (states(),))
     roots = list(owed.roots)
-    record = lookup("w000001", [p.id for p in roots], "state", ())
-    assert not [m for m in obligation_problems(owed, roots, [record]) if "listing" in m]
+    assert [(p.path, p.codes, p.expect) for p in roots] == [((("state", "10"),), ("003",), (("10", "003"),))]
+    assert roots == [leaf_partition(owed.walks[0].leaves[0], "p000001")]
+    record = lookup("w000001", "state", ())
+    assert obligation_problems(owed, roots, [record]) == ()
     assert any("not a lookup on record" in m for m in obligation_problems(owed, roots, []))
-    other = lookup("w000001", [p.id for p in roots], "state", (), product=OTHER)
+    other = lookup("w000001", "state", (), product=OTHER)
     assert any("asked for something else" in m for m in obligation_problems(owed, roots, [other]))
-    failed = lookup("w000001", [p.id for p in roots], "state", (), state="failed")
+    failed = lookup("w000001", "state", (), state="failed")
     assert any("came to found" in m for m in obligation_problems(owed, roots, [failed]))
+    unnamed = obligations(q, evidence(), (states(work=None),))
+    assert any("names no lookup" in m for m in obligation_problems(unnamed, roots, [record]))
+    # A lookup serves a listing, not a partition.
+    with pytest.raises(ValueError, match="serves a listing"):
+        Work(id="w000002", kind="lookup", partitions=("p000001",), request=record.work.request, expects=record.work.expects)
+
+
+def test_a_listing_still_owed_leaves_its_places_to_no_leaf():
+    q = query(Clause(where={"county": "003"}))
+    owed = obligations(q, evidence(), (states(outcome="failed", found=(), reason="lookup_failed"),))
+    assert owed.roots == () and owed.walks[0].owed()
+    empty = obligations(q, evidence(), (states(outcome="empty", found=()),))
+    assert empty.roots == () and not empty.walks[0].owed()
+    unlistable = obligations(q, evidence(), (states(outcome="unlistable", found=(), work=None, reason="scope.parent_not_listable"),))
+    assert unlistable.roots == () and unlistable.walks[0].owed()
 
 
 def test_a_result_that_did_not_finish_resolving_settles_nothing():

@@ -70,8 +70,8 @@ def partition(**kw):
 
 
 def test_partition_normalises_lists():
-    p = partition(path=[["state", "10"]], codes=["001"], asserted=[["10", "001"]], clauses=[0])
-    assert p.path == (("state", "10"),) and p.codes == ("001",) and p.asserted == (("10", "001"),)
+    p = partition(path=[["state", "10"]], codes=["001"], expect=[["10", "001"]], clauses=[0])
+    assert p.path == (("state", "10"),) and p.codes == ("001",) and p.expect == (("10", "001"),)
 
 
 @pytest.mark.parametrize(
@@ -84,9 +84,9 @@ def test_partition_normalises_lists():
         {"path": (("state", 10),)},
         {"codes": ()},
         {"codes": "001"},
-        {"asserted": (("10",),)},  # wrong width
-        {"asserted": (("44", "001"),)},  # outside the path
-        {"asserted": (("10", "999"),)},  # outside the codes
+        {"expect": (("10",),)},  # wrong width
+        {"expect": (("44", "001"),)},  # outside the path
+        {"expect": (("10", "999"),)},  # outside the codes
         {"state": "split"},
         {"state": "unresolved"},  # needs a reason
         {"state": "resolved", "reason": REASON},
@@ -102,8 +102,8 @@ def test_partition_rules(kwargs):
 def test_partition_states_and_sorting():
     assert partition(state="unresolved", reason=REASON).reason is REASON
     assert partition(state="empty").state == "empty"
-    wild = partition(path=(("state", "10"),), codes=ALL, asserted=(("10", "003"),))
-    assert wild.asserted == (("10", "003"),)
+    wild = partition(path=(("state", "10"),), codes=ALL, expect=(("10", "003"),))
+    assert wild.expect == (("10", "003"),)
     a = partition(id="p000002", path=(("state", ALL),), codes=ALL)
     b = partition(id="p000003", path=(("state", "44"),))
     c = partition(id="p000004", path=(("state", "10"),))
@@ -321,8 +321,8 @@ def test_work_rules():
 
 
 def test_expectation():
-    e = Expectation(columns=["NAME"], level=COUNTY, path=[("state", "10")], codes=ALL, asserted=[("10", "003")])
-    assert e.columns == ("NAME",) and e.asserted == (("10", "003"),)
+    e = Expectation(columns=["NAME"], level=COUNTY, path=[("state", "10")], codes=ALL, expect=[("10", "003")])
+    assert e.columns == ("NAME",) and e.expect == (("10", "003"),)
     assert Expectation().codes is None
     with pytest.raises(ValueError):
         Expectation(columns=("",))
@@ -374,12 +374,12 @@ def test_plan_estimates():
 def rich_plan(**kw):
     q = query(target(), target(level=STATE), scope=(Clause(where={"state": ["10", "44"]}),))
     partitions = (
-        Partition(id="p000001", target=0, clauses=(0,), path=(("state", "10"),), codes=ALL, asserted=(("10", "003"),)),
+        Partition(id="p000001", target=0, clauses=(0,), path=(("state", "10"),), codes=ALL, expect=(("10", "003"),)),
         Partition(id="p000002", target=0, clauses=(0,), path=(("state", "44"),), codes=ALL, state="unresolved", reason=REASON),
         Partition(id="p000003", target=1, clauses=(0,), path=(), codes=("10", "44")),
     )
     work = (
-        Work(id="w000001", kind="data", partitions=("p000001",), request=data_request(codes=ALL), expects=Expectation(columns=("B01001_001E",), level=COUNTY, path=(("state", "10"),), codes=ALL, asserted=(("10", "003"),)), may_expand=(Expansion(kind="confirm", limit=9),)),
+        Work(id="w000001", kind="data", partitions=("p000001",), request=data_request(codes=ALL), expects=Expectation(columns=("B01001_001E",), level=COUNTY, path=(("state", "10"),), codes=ALL, expect=(("10", "003"),)), may_expand=(Expansion(kind="confirm", limit=9),)),
         Work(id="w000002", kind="data", partitions=("p000003",), request=Request(endpoint="data", product=ACS5, get=("B01001_001E",), for_=("state", ("10", "44")))),
         Work(id="w000003", kind="geometry_count", partitions=("p000001",), request=Request(endpoint="tiger_count", tiger=TigerQuery(service="tigerWMS_ACS2023", layer=82, filters=(("STATE", ("10",)),))), may_expand=(Expansion(kind="pages", limit=10), Expansion(kind="refetch", limit=1))),
         Work(id="w000004", kind="geometry_join", partitions=("p000001",), depends_on=("w000001", "w000003")),
@@ -507,11 +507,11 @@ def test_plan_from_json_requires_what_it_writes_and_limits_size(monkeypatch):
 
 
 def test_partition_and_expectation_codes_are_sets():
-    a = partition(codes=("003", "001"), asserted=(("10", "003"), ("10", "001")))
-    b = partition(codes=("001", "003"), asserted=(("10", "001"), ("10", "003")))
-    assert a == b and a.codes == ("001", "003") and a.asserted == (("10", "001"), ("10", "003"))
-    wild = partition(codes=ALL, asserted=(("10", "005"), ("10", "001")))
-    assert wild.asserted == (("10", "001"), ("10", "005"))
-    e1 = Expectation(path=(("state", "10"),), codes=("003", "001"), asserted=(("10", "003"), ("10", "001")))
-    e2 = Expectation(path=(("state", "10"),), codes=("001", "003"), asserted=(("10", "001"), ("10", "003")))
+    a = partition(codes=("003", "001"), expect=(("10", "003"), ("10", "001")))
+    b = partition(codes=("001", "003"), expect=(("10", "001"), ("10", "003")))
+    assert a == b and a.codes == ("001", "003") and a.expect == (("10", "001"), ("10", "003"))
+    wild = partition(codes=ALL, expect=(("10", "005"), ("10", "001")))
+    assert wild.expect == (("10", "001"), ("10", "005"))
+    e1 = Expectation(path=(("state", "10"),), codes=("003", "001"), expect=(("10", "003"), ("10", "001")))
+    e2 = Expectation(path=(("state", "10"),), codes=("001", "003"), expect=(("10", "001"), ("10", "003")))
     assert e1 == e2

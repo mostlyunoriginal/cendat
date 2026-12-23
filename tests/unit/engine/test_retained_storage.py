@@ -639,13 +639,13 @@ def test_a_join_takes_its_staged_result_and_a_bounded_index_beyond_its_bodies(mo
 # --------------------------------------------------------------------------
 
 
-def test_a_retry_is_charged_what_it_carries_from_the_first_moment_and_not_its_parents_fragments(make, monkeypatch):
+def test_a_retry_is_charged_what_it_carries_once_matched_and_not_its_parents_fragments(make, monkeypatch):
     charged = []
     real = D._Driver._charge_carried
 
-    def recording(self, carried):
-        real(self, carried)
-        charged.append((carried, self.ctx.account.used("retained_bytes"), self.control.state))
+    def recording(self, segments, features):
+        real(self, segments, features)
+        charged.append((S.held_bytes(segments, features), self.ctx.account.used("retained_bytes"), self.control.state))
 
     monkeypatch.setattr(D._Driver, "_charge_carried", recording)
     case = wide_case(60, {"10": ["001", "003"], "44": ["001", "003"]}, name="carried_fragments")
@@ -657,8 +657,9 @@ def test_a_retry_is_charged_what_it_carries_from_the_first_moment_and_not_its_pa
         child = engine.retry(parent).result(timeout=WAIT)
         ((carried, used, state),) = charged
         pieces = [p for p in parent[0].pieces if p.partition in {q.partition for q in child[0].pieces}]
-        # charged before the retry resolves or plans anything
-        assert carried == used == S.held_bytes(pieces) > 0 and state < RunState.RESOLVING
+        # charged while the retry resolves, for what it matched, before it
+        # plans anything
+        assert carried == used == S.held_bytes(pieces) > 0 and state == RunState.RESOLVING
         assert carried < parent.retained_bytes  # the parent's fragment is not carried, nor charged
         assert child.retained_bytes == S.retained_of(child)
         child.close()

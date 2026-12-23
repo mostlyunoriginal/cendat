@@ -501,7 +501,9 @@ def _same_request(sent, request) -> bool:
 
 def check_trace(result, trace) -> None:
     """The result's work records against the trace: every send the trace
-    gives a run of the result is of a work item the result records; each
+    gives the result's own run is of a work item the result records (a
+    retry keeps an earlier run's records only for the roots its fresh walk
+    still makes, so an earlier run's send may have no record); each
     record's attempts are the sends of its work, one for one: the n-th send
     is attempt n by the engine's account and on record, the request sent is
     the request on record, and each attempt records the status and bytes
@@ -513,12 +515,11 @@ def check_trace(result, trace) -> None:
     by = collections.defaultdict(list)
     for sent in trace:
         if sent.run in runs and sent.work is not None:
+            if sent.run != result.run_id and (sent.run, sent.work) not in recorded:
+                continue
             expect((sent.run, sent.work) in recorded, "trace",
                    f"run {sent.run} sent for work {sent.work}, which the result does not record: {sent.url[:160]}")
             by[(sent.run, sent.work)].append(sent)
-    parts = {pc.id: pc.partition for pc in result.coverage.partitions}
-    # A chunk of columns holds its reply whole; its join drops carved rows.
-    chunks = {d for r in result.coverage.work if r.work.kind == "join" for d in r.work.depends_on}
     for record in result.coverage.work:
         if record.work.request is None:
             continue
@@ -548,12 +549,12 @@ def check_trace(result, trace) -> None:
         expect(last.status in (200, 204), "trace", f"{who} settled from a reply of status {last.status}")
         kind = record.work.kind
         if kind in ("data", "confirm"):
-            partition = None if record.work.id in chunks else parts.get(record.work.partitions[0])
-            rows = _rows_left(last, partition, result.query)
+            # Every row of a reply is kept: none is dropped for another leaf.
+            rows = 0 if last.reply is None else len(last.reply[1])
             if record.state == "empty":
-                expect(rows == 0, "trace", f"{who} settled as empty from a reply of {rows} rows (carve-outs aside)")
+                expect(rows == 0, "trace", f"{who} settled as empty from a reply of {rows} rows")
             else:
-                expect(record.rows == rows, "trace", f"{who} settled {record.rows} rows from a reply of {rows} (carve-outs aside)")
+                expect(record.rows == rows, "trace", f"{who} settled {record.rows} rows from a reply of {rows}")
         elif kind == "lookup":
             level = record.work.request.for_[0]
             found = _reply_codes(last, level)
@@ -562,23 +563,6 @@ def check_trace(result, trace) -> None:
             features = (last.document or {}).get("features") if isinstance(last.document, collections.abc.Mapping) else None
             count = len(features) if isinstance(features, (list, tuple)) else 0
             expect((record.rows or 0) <= count, "trace", f"{who} settled {record.rows} boundaries from a reply of {count}")
-
-
-def _rows_left(sent, partition, query) -> int:
-    """How many rows of a delivered reply belong to the partition: all of
-    them, less those whose place lies in a pattern carved out of it (the
-    carve-out's own partition holds those)."""
-    if sent.reply is None:
-        return 0
-    header, rows = sent.reply
-    if partition is None or not partition.excluding:
-        return len(rows)
-    hierarchy = tuple(query.targets[partition.target].level.hierarchy)
-    if not all(n in header for n in hierarchy):
-        return len(rows)
-    at = [list(header).index(n) for n in hierarchy]
-    places = [tuple(row[q] for q in at) for row in rows]
-    return sum(1 for place in places if not any(_pattern_has(e, place) for e in partition.excluding))
 
 
 def delivered_places(tracked, te, kind: str = "data") -> set:
@@ -615,26 +599,33 @@ def _pattern_has(pattern, place) -> bool:
 
 
 def partition_has(partition, place) -> bool:
-    """Whether a place lies in a partition's extent: its own pattern, less
-    what was carved out of it."""
+    """Whether a place lies in a partition's own pattern (nothing is ever
+    excluded from a partition)."""
     return _in_extent(_extent(partition, len(place)), place)
 
 
 def _extent(partition, width: int) -> tuple:
-    """A partition's extent for places of ``width`` codes, made once: the
-    patterns that name a whole place (looked up as a set), the others, and
-    what was carved out."""
+    """A partition's pattern for places of ``width`` codes, made once: the
+    patterns that name a whole place (looked up as a set), and the
+    others."""
     values = tuple(code for _, code in partition.path)
     bases = [values + (ALL,)] if partition.codes is ALL else [values + (c,) for c in partition.codes]
     whole = frozenset(b for b in bases if len(b) == width and ALL not in b)
     rest = tuple(b for b in bases if not (len(b) == width and ALL not in b))
-    return whole, rest, tuple(partition.excluding)
+    return whole, rest
 
 
 def _in_extent(extent, place) -> bool:
-    whole, rest, excluding = extent
-    return ((place in whole or any(_pattern_has(b, place) for b in rest))
-            and not any(_pattern_has(e, place) for e in excluding))
+    whole, rest = extent
+    return place in whole or any(_pattern_has(b, place) for b in rest)
+
+
+def owed_places(result, te) -> set:
+    """The places asked for that lie under a listing the result still owes
+    (at a code that listing did not find): no leaf need hold them, and they
+    are unresolved."""
+    owed = [d for d in result.coverage.owed_discoveries() if d.target == te.target]
+    return {p for p in te.places if any(d.under(p) for d in owed)}
 
 
 def leaves(result, te) -> list:
@@ -650,6 +641,7 @@ def leaf_map(result, te) -> dict:
     out = {}
     unplanned = result.plan_digest is None
     width = len(te.hierarchy)
+    owed = owed_places(result, te)
     extents = [(pc, _extent(pc.partition, width)) for pc in own]
     for place in te.universe:
         hits = [pc for pc, extent in extents if _in_extent(extent, place)]
@@ -660,6 +652,8 @@ def leaf_map(result, te) -> dict:
                 out[place] = hits[0]
             continue
         wanted = 1 if place in te.places else 0
+        if place in owed and not hits:
+            continue  # under a listing still owed: no leaf is made for it
         expect(len(hits) == wanted, "coverage",
                f"target {te.target}: {place} is in {len(hits)} leaves ({[pc.id for pc in hits]}), not {wanted}")
         if hits:
@@ -725,8 +719,13 @@ def check_result(result, expected, *, final: bool = False, withheld=None) -> Non
         s = result.sets[te.target]
         expect(s.target == expected.query.targets[te.target], "result", f"set {te.target} answers another target")
         where = leaf_map(result, te)
-        done = {p for p, pc in where.items() if pc.data in ("answered", "empty")}
-        unresolved = unresolved or any(pc.unresolved for pc in leaves(result, te))
+        # A place under a listing still owed is owed, even inside a leaf
+        # that answered: its rows may or may not have arrived.
+        owed = owed_places(result, te)
+        done = {p for p, pc in where.items() if pc.data in ("answered", "empty")} - owed
+        kept = {p for p, pc in where.items() if pc.data == "unresolved"} | owed
+        unresolved = unresolved or any(pc.unresolved for pc in leaves(result, te)) or bool(
+            [d for d in result.coverage.owed_discoveries() if d.target == te.target])
         if s.columns is None:
             # An engine that says it learned no columns still owes the rows of
             # every place it settled.
@@ -738,13 +737,17 @@ def check_result(result, expected, *, final: bool = False, withheld=None) -> Non
             expect(names == te.columns, "columns", f"set {te.target}: columns {names}, expected {te.columns}")
             got = collections.Counter(s.page(0, s.n_rows).rows)
             want = collections.Counter(r for r in te.rows if row_place(r, te) in done)
-            if got != want:
-                extra = sorted((got - want).elements(), key=repr)[:3]
+            # An unresolved leaf keeps the rows that arrived for it: each a
+            # row of the world, of a place in it.
+            may = collections.Counter(r for r in te.rows if row_place(r, te) in kept)
+            extra = got - want
+            if want - got or extra - may:
+                shown = sorted((extra - may).elements(), key=repr)[:3]
                 lacking = sorted((want - got).elements(), key=repr)[:3]
-                raise AcceptanceFailure("rows", f"set {te.target}: rows not expected {extra}; rows lacking {lacking}")
+                raise AcceptanceFailure("rows", f"set {te.target}: rows not expected {shown}; rows lacking {lacking}")
         check_boundaries(result, te)
         if withheld is not None:
-            missing = {p for p, pc in where.items() if pc.data == "unresolved"}
+            missing = {p for p, pc in where.items() if pc.data == "unresolved"} | owed_places(result, te)
             wanted = set(withheld.get(te.target, ()))
             expect(missing == wanted, "missing",
                    f"set {te.target}: unresolved {sorted(missing - wanted)[:4]} not withheld; "
@@ -769,8 +772,8 @@ def _subsequence(short, long) -> bool:
 def check_row_order(result, expected, sends) -> None:
     """Rows are in ledger order, then in reply order: every leaf's rows are
     one block; the blocks follow the ledger; within a block the rows are in
-    the order of a reply that answered them (a subsequence of it, since a
-    reply may also hold rows of carved-out or missing codes)."""
+    the order of the replies that answered them (each run of rows a
+    subsequence of one reply: a leaf's own reply, then its checks')."""
     for te in expected.targets:
         s = result.sets[te.target]
         if s.columns is None or s.n_rows == 0:
@@ -802,8 +805,32 @@ def check_row_order(result, expected, sends) -> None:
             for place in set(got):
                 replies.setdefault(place, []).append(got)
         for leaf, block in blocks:
-            expect(any(_subsequence(block, got) for got in replies.get(block[0], ())), "row-order",
+            expect(_in_reply_order(block, replies), "row-order",
                    f"set {te.target}: the rows of {leaf} are not in the order of any reply ({block[:4]})")
+
+
+def _in_reply_order(block, replies) -> bool:
+    """Whether ``block`` is made of consecutive runs, each a subsequence of
+    a reply of its own (a leaf's reply, then each of its checks'): no reply
+    gives two runs."""
+    start = 0
+    used: set = set()
+    while start < len(block):
+        best, which = 0, None
+        for got in replies.get(block[start], ()):
+            if id(got) in used:
+                continue
+            k = start
+            for place in got:
+                if k < len(block) and place == block[k]:
+                    k += 1
+            if k - start > best:
+                best, which = k - start, got
+        if not best:
+            return False
+        used.add(id(which))
+        start += best
+    return True
 
 
 def check_same_order(a, b) -> None:
@@ -928,15 +955,30 @@ def _widen(pattern, width: int) -> tuple:
     return pattern[:-1] + (ALL,) * (width - len(pattern)) + pattern[-1:]
 
 
-def _carved_out(sent, partition, te) -> bool:
-    """Whether everything a request asks for was carved out of the
-    partition (pattern by pattern, not place by place)."""
-    asked = dict(sent.path)
-    values = tuple(asked.get(n, ALL) for n in te.hierarchy[:-1])
-    bases = [values + (ALL,)] if sent.codes is ALL else [values + (c,) for c in sent.codes]
-    width = len(te.hierarchy)
-    carved = [_widen(e, width) for e in partition.excluding]
-    return all(any(all(o is ALL or (i is not ALL and i == o) for i, o in zip(b, e)) for e in carved) for b in bases)
+def _root_key(p) -> tuple:
+    """A root partition apart from its id: what a retry matches a fresh
+    root of its walk with."""
+    return (p.target, tuple(p.path), p.codes, tuple(p.expect))
+
+
+def _fresh_roots(before, after) -> list:
+    """The roots of ``after`` that ``before`` has no identical root for:
+    places a retry fetches whole."""
+    if after is None:
+        return []
+    old = {_root_key(pc.partition) for pc in before.coverage.partitions if pc.partition.split_from is None}
+    return [pc.partition for pc in after.coverage.partitions if pc.partition.split_from is None
+            and _root_key(pc.partition) not in old]
+
+
+class _Root:
+    """A fresh root of a retry, seen as an outstanding leaf of it."""
+
+    data = "unresolved"
+
+    def __init__(self, partition) -> None:
+        self.partition = partition
+        self.id = partition.id
 
 
 def _descendants(result, ids) -> set:
@@ -951,19 +993,22 @@ def _descendants(result, ids) -> set:
     return out
 
 
-def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceeds: bool = True) -> None:
+def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceeds: bool = True, after=None) -> None:
     """The requests of a retry of ``before`` asked only for what was
     outstanding there (within ``which``), and, when the retry could
     ``proceed``, left nothing outstanding unasked.
 
-    On the wire a request asks for a pattern: a leaf's own pattern covers
-    what was carved out of it, so a data request is for what was outstanding
-    when it lies within the pattern of a leaf whose data was outstanding and
-    was not wholly carved out of it; a boundary request likewise, for a leaf
-    with rows lacking a boundary or whose data was outstanding (boundaries
-    are planned before the data is known); a lookup lists a level
-    under the pattern of a leaf whose data was outstanding."""
+    A data request is for what was outstanding when it lies within the
+    pattern of a leaf whose data was outstanding, or within a root of the
+    retry's result (``after``) that ``before`` has no identical root for
+    (the retry walked its target afresh and fetches such a root whole); a
+    boundary request likewise, for a leaf with rows lacking a boundary or
+    whose data was outstanding (boundaries are planned before the data is
+    known); a lookup lists a level of a target whose data was outstanding
+    (a leaf unresolved, or a listing still owed): the retry walks it
+    afresh."""
     chosen_ids = None if which.partitions is None else _descendants(before, which.partitions)
+    fresh = _fresh_roots(before, after) if which.what in ("all", "data") else []
     owed = {}
     for te in expected.targets:
         own = [pc for pc in leaves(before, te) if chosen_ids is None or pc.id in chosen_ids]
@@ -978,7 +1023,15 @@ def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceed
                     geo_leaves.append((pc, extent & existing))
             elif pc.data == "answered" and which.what in ("all", "geometry") and extent & lacking:
                 geo_leaves.append((pc, extent & lacking))
-        owed[te.target] = (existing, lacking, data_leaves, geo_leaves)
+        for p in fresh:
+            if p.target == te.target:
+                extent = {x for x in te.universe if partition_has(p, x)}
+                data_leaves.append((_Root(p), extent))
+                if te.geometry:
+                    geo_leaves.append((_Root(p), extent & existing))
+        listed = chosen_ids is None and which.what in ("all", "data") and any(
+            d.target == te.target for d in before.coverage.owed_discoveries())
+        owed[te.target] = (existing, lacking, data_leaves, geo_leaves, listed)
     data_cover = collections.defaultdict(set)
     lookup_cover = collections.defaultdict(set)
     geo_cover = collections.defaultdict(set)
@@ -993,15 +1046,13 @@ def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceed
             mine = [te for te in touched if projection_fits(sent.columns, permitted_columns(expected.query, te.target))]
             mine = mine or touched
             fits = [te for te in mine
-                    if any(asked[te.target] <= _base_places(pc.partition, te) and not _carved_out(sent, pc.partition, te)
-                           for pc, _ in owed[te.target][2])]
+                    if any(asked[te.target] <= _base_places(pc.partition, te) for pc, _ in owed[te.target][2])]
             expect(fits, "retry-sends", f"set {mine[0].target}: a retry asked again for "
                                         f"{sorted(asked[mine[0].target] & mine[0].places)[:3]}")
             for te in fits:
                 data_cover[te.target] |= asked[te.target]
         elif sent.kind == "lookup":
-            under = [te for te in touched if any(all(dict(pc.partition.path).get(n, ALL) in (ALL, c) for n, c in sent.path)
-                                                 for pc, _ in owed[te.target][2])]
+            under = [te for te in touched if owed[te.target][4] or any(pc.data == "unresolved" for pc, _ in owed[te.target][2])]
             expect(under, "retry-sends", f"set {touched[0].target}: a retry listed a branch with nothing outstanding ({sent.path})")
             for te in touched:
                 lookup_cover[te.target] |= asked[te.target]
@@ -1010,16 +1061,17 @@ def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceed
             if not rows:
                 continue
             fits = [te for te in rows
-                    if any(asked[te.target] <= _base_places(pc.partition, te) and not _carved_out(sent, pc.partition, te)
-                           for pc, _ in owed[te.target][3])]
+                    if any(asked[te.target] <= _base_places(pc.partition, te) for pc, _ in owed[te.target][3])]
             expect(fits, "retry-sends", f"set {rows[0].target}: a retry asked again for boundaries of "
                                         f"{sorted(asked[rows[0].target] & owed[rows[0].target][0])[:3]}")
             for te in fits:
                 geo_cover[te.target] |= asked[te.target]
     if proceeds:
+        held = None if after is None else {pc.id for pc in after.coverage.partitions if pc.is_leaf}
         for te in expected.targets:
-            existing, lacking, data_leaves, geo_leaves = owed[te.target]
-            data_out = set().union(*(e for _, e in data_leaves)) & te.places
+            existing, lacking, data_leaves, geo_leaves, _ = owed[te.target]
+            # What the retry's fresh walk no longer asks for is not owed by it.
+            data_out = set().union(*(e for pc, e in data_leaves if held is None or pc.id in held)) & te.places
             geo_out = set().union(*(e & lacking for pc, e in geo_leaves if pc.data == "answered"))
             skipped = {p for p in data_out - data_cover[te.target] if p in existing or p not in lookup_cover[te.target]}
             expect(not skipped, "retry-sends", f"set {te.target}: a retry left {sorted(skipped)[:3]} unasked")
@@ -1103,7 +1155,7 @@ def recover(session, before, expected, folder, lift=(), *, which=RetrySelector()
         tracked = session.retry(loaded, which=which, settings=settings)
         after = session.finish(tracked)
         expect(after.parent_run_id == loaded.run_id, "history", "a retry does not name its parent")
-        check_retry_sends(loaded, tracked.sends, expected, which=which)
+        check_retry_sends(loaded, tracked.sends, expected, which=which, after=after)
         check_result(after, expected, final=True)
         return after, tracked
     finally:
@@ -1215,7 +1267,7 @@ def exercise_boundaries(h, tmp_path) -> None:
     expect(any(f["stage"] == "geometry" for f in gap.failures), "boundaries", "no failure for a missing boundary")
     tracked = s.retry(gap)
     again = s.finish(tracked)
-    check_retry_sends(gap, tracked.sends, ex)
+    check_retry_sends(gap, tracked.sends, ex, after=again)
     check_result(again, ex, final=True)
 
 
@@ -1293,7 +1345,7 @@ def exercise_cancel_after_first_batch_twice(h, tmp_path) -> None:
         again = h.barrier("submitted", "data", skip=1)
         t2 = s.retry(loaded1)
         r2 = cancel_at(s, t2, again)
-        check_retry_sends(loaded1, t2.sends, ex, proceeds=False)
+        check_retry_sends(loaded1, t2.sends, ex, proceeds=False, after=r2)
         check_result(r2, ex)
         kept2 = settled(r2, te)
         expect(kept2 == kept1 | delivered_places(t2, te), "kept", f"kept {sorted(kept2)}")
@@ -1410,11 +1462,11 @@ def exercise_retry_named_partitions(h, tmp_path) -> None:
     which = RetrySelector(partitions=(pid,))
     tracked = s.retry(first, which=which)
     second = s.finish(tracked)
-    check_retry_sends(first, tracked.sends, ex, which=which)
+    check_retry_sends(first, tracked.sends, ex, which=which, after=second)
     check_result(second, ex, withheld={0: places(te, state="72")})
     tracked = s.retry(second)
     third = s.finish(tracked)
-    check_retry_sends(second, tracked.sends, ex)
+    check_retry_sends(second, tracked.sends, ex, after=third)
     check_result(third, ex, final=True)
 
 
@@ -1434,23 +1486,28 @@ def exercise_retry_data_then_geometry(h, tmp_path) -> None:
     which = RetrySelector(what="data")
     tracked = s.retry(first, which=which)
     second = s.finish(tracked)
-    check_retry_sends(first, tracked.sends, ex, which=which)
+    check_retry_sends(first, tracked.sends, ex, which=which, after=second)
     check_result(second, ex)
     expect(second.data_complete and lacking_boundaries(second, te) == places(te, state="10"), "retry-sends",
            "a retry of data changed the boundaries owed to rows already held")
     which = RetrySelector(what="geometry")
     tracked = s.retry(second, which=which)
     third = s.finish(tracked)
-    check_retry_sends(second, tracked.sends, ex, which=which)
+    check_retry_sends(second, tracked.sends, ex, which=which, after=third)
     expect(not any(x.kind in ("data", "lookup") for x in tracked.sends), "retry-sends", "a retry of geometry asked for data")
     check_result(third, ex, final=True)
 
 
 def exercise_geometry_retry_asks_only_for_missing(h, tmp_path) -> None:
     """After rows came back without boundaries, a retry asks for the
-    boundaries of those rows only."""
+    boundaries of those rows only: of the codes of an explicit leaf whose
+    rows lack one (the leaf's own codes, never a value read from a row);
+    a wildcard leaf's boundaries are asked for whole."""
     s = Session(h)
-    name = "geometry"
+    base = h.query("geometry")
+    name = "geometry_named"
+    counties = sorted({p[1] for p in h.places(base.targets[0].product, "county") if p[0] == "44"})
+    h.add_case(name, dataclasses.replace(base, scope=(Clause(where={"state": "44", "county": counties}),)))
     ex = h.expected(name)
     te = ex.targets[0]
     missing = {("44", "003"), ("44", "007")}
@@ -1461,7 +1518,7 @@ def exercise_geometry_retry_asks_only_for_missing(h, tmp_path) -> None:
     f.lift()
     tracked = s.retry(first)
     second = s.finish(tracked)
-    check_retry_sends(first, tracked.sends, ex)
+    check_retry_sends(first, tracked.sends, ex, after=second)
     asked = set().union(*(send_places(x, te) for x in tracked.sends if x.kind == "geometry" and not counts_only(x)))
     expect(asked & te.places == missing, "retry-sends", f"a retry asked for boundaries of {sorted(asked & te.places)}")
     check_result(second, ex, final=True)
@@ -1536,7 +1593,55 @@ def exercise_asserted_code_missing_from_wildcard(h, tmp_path) -> None:
     expect(len(wild) == 1 and len(alone) == 1, "confirmation", "the asserted code was not asked for alone, once")
 
 
-def exercise_lookup_fails_then_refined(h, tmp_path) -> None:
+def exercise_expected_place_checked_after_an_empty_wildcard_reply(h, tmp_path) -> None:
+    """Every county of state 10, and county 003 named: the reply for every
+    county comes back empty (HTTP 204). An empty wildcard reply settles no
+    named place: county 003 is asked for alone, and its row is held."""
+    s = Session(h)
+    h.inject(Fault("data", "empty", path={"state": "10"}, codes="*", times=1))
+    tracked = s.start(h.query("asserted"))
+    result = s.finish(tracked)
+    te = h.expected("asserted").targets[0]
+    alone = [x for x in tracked.sends if x.kind == "data" and x.codes == ("003",)]
+    expect(len(alone) == 1, "confirmation", "the named county was not asked for alone after an empty wildcard reply")
+    held = {row_place(r, te) for r in result.sets[0].page(0, result.sets[0].n_rows).rows} if result.sets[0].n_rows else set()
+    expect(("10", "003") in held, "confirmation", "the named county's row is not held")
+
+
+def _contradicted_case(h):
+    """Every tract of state 44 and tract 000100 under each of its counties
+    (the county may stay a wildcard): the counties are listed for the
+    named tracts."""
+    target = h.query("tracts_open").targets[0]
+    name = "contradicted"
+    h.add_case(name, Query(targets=(target,), scope=(Clause(where={"state": "44"}), Clause(where={"state": "44", "tract": "000100"})),
+                           options=Options(geoids=True)))
+    return name
+
+
+def exercise_contradicted_listing(h, tmp_path) -> None:
+    """The listing of state 44's counties leaves out county 005, and the
+    reply for every tract of 44 shows it: the listing is contradicted. The
+    result is incomplete with ``listing_conflict``, nothing is listed again
+    within the run, and its tract 000100, never named a check, is owed; a
+    retry lists afresh and checks it."""
+    s = Session(h)
+    name = _contradicted_case(h)
+    ex = h.expected(name)
+    te = ex.targets[0]
+    short = h.inject(Fault("lookup", "withhold", path={"state": "44"}, withhold=("005",), times=1))
+    h.inject(Fault("data", "withhold", path={"state": "44"}, codes="*", withhold=("000100",), times=1))
+    tracked = s.start(h.query(name))
+    first = s.finish(tracked)
+    check_result(first, ex, withheld={0: {p for p in te.places if p[1] == "005"}})
+    kinds = [f["kind"] for f in first.failures]
+    expect(not first.complete and "listing_conflict" in kinds, "conflict", f"a contradicted listing ended complete ({kinds})")
+    expect(len([x for x in tracked.sends if x.kind == "lookup"]) == 1, "conflict", "a listing was made again within the run")
+    after, retry = recover(s, first, ex, tmp_path / "contradicted", lift=[short])
+    expect(after.complete, "conflict", "a retry did not complete")
+
+
+def exercise_lookup_fails_then_walked_again(h, tmp_path) -> None:
     s = Session(h)
     name = "tracts"
     ex = h.expected(name)
@@ -1604,7 +1709,7 @@ def exercise_key_refused_mid_run(h, tmp_path) -> None:
     h.engine.set_credential(Credential(OTHER_KEY))
     tracked = s.retry(second)
     third = s.finish(tracked)
-    check_retry_sends(second, tracked.sends, ex)
+    check_retry_sends(second, tracked.sends, ex, after=third)
     check_result(third, ex, final=True)
 
 
@@ -1753,9 +1858,10 @@ def exercise_join_fails_then_retry(h, tmp_path) -> None:
 
 def exercise_listing_fails_under_a_broader_clause(h, tmp_path) -> None:
     """Every county, and county 003 under every state: the listing of states
-    that county 003 needs fails. County 003 stays owed, apart from the
-    wildcard (whose reply also lacks it), until a retry lists the states and
-    confirms it."""
+    that county 003 needs fails. The leaf asking for every county is
+    answered (its reply lacks 003), but the places it must check cannot be
+    enumerated: the listing stays owed, and with it every place under it,
+    until a retry lists the states and checks county 003 under each."""
     s = Session(h)
     base = h.query("counties")
     name = "counties_and_003"
@@ -1765,9 +1871,12 @@ def exercise_listing_fails_under_a_broader_clause(h, tmp_path) -> None:
     te = ex.targets[0]
     fail = h.inject(Fault("lookup", "fail"))
     h.inject(Fault("data", "withhold", codes="*", withhold=("003",), times=1))
-    first, _ = run_case(s, name, settings=RunSettings(retries=0), withheld={0: {p for p in te.places if p[-1] == "003"}})
+    first, _ = run_case(s, name, settings=RunSettings(retries=0), withheld={0: set(te.places)})
     expect({f["kind"] for f in first.failures} == {"lookup_failed"}, "missing", "the failure of the listing county 003 needed")
-    recover(s, first, ex, tmp_path / "owed", lift=[fail])
+    after, _ = recover(s, first, ex, tmp_path / "owed", lift=[fail])
+    checks = [w for w in after.coverage.work if w.work.kind == "confirm" and w.run == after.run_id]
+    expect(checks and {c for w in checks for c in w.work.expects.codes} == {"003"}, "confirmation",
+           "county 003 was not checked under each state the retry listed")
 
 
 def exercise_chunk_fails_then_retry(h, tmp_path) -> None:

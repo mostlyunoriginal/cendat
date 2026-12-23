@@ -3,9 +3,10 @@ engines.
 
 :class:`_Execution` does the work in plan order, one request at a time:
 data and confirmation tables settle into stored rows (a batch missing some
-codes is split and each missing code confirmed on its own; an asserted
-code or pattern missing from a wildcard reply is carved out; a leaf whose
-request is too long is divided), column chunks are joined
+codes is split and each missing code confirmed on its own; a named place a
+wildcard leaf expects that its reply did not show, an empty reply included,
+is checked by a request of its own for the same leaf; a leaf whose request
+is too long is divided), column chunks are joined
 (:func:`_join_tables`), and boundaries are fetched and reconciled after the
 data.
 
@@ -59,12 +60,14 @@ from cendat.contracts import (
     ALL,
     Attempt,
     Column,
+    Expectation,
     FAILURE_KINDS,
     FailureRecord,
     Issue,
     Notice,
     Partition,
     Plan,
+    PlanLimitError,
     PlanPolicy,
     Progress,
     ReplyTable,
@@ -82,10 +85,10 @@ from cendat.contracts import (
 from contextlib import nullcontext
 
 from cendat.contracts.errors import quoted, shown_text
+from cendat.contracts.ids import code_sort_key
 from cendat.contracts.plan import REPLY_BATCH_ROWS
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES, failure_records
-from cendat.contracts.patterns import PatternIndex, is_prefix_pattern
-from cendat.contracts.ledger_rules import outermost
+from cendat.contracts.ledger_rules import check_addresses, is_primary
 
 from . import budget as B
 from . import checks as C
@@ -199,9 +202,9 @@ class _Intake:
     Each batch is given to the reply's checks
     (:class:`~cendat.engine.checks.TableCheck`, none for a join), and, for
     rows that settle a leaf, to the decisions of settling as they pass (the
-    rows a partition carved out are dropped; the explicit codes and the
-    asserted places that came back are noted, which are bounded by the
-    partition's own lists), and written to private storage
+    explicit codes asked for and the expected places that came back are
+    noted, which are bounded by the request's own lists), and written to
+    private storage
     (:class:`~cendat.engine.store.StagedRows`) that nothing else can see:
     each batch's rows and storage are reserved in the run's account
     (``rows``, ``retained_bytes``) before it is written. When a limit
@@ -215,10 +218,11 @@ class _Intake:
     that takes an intake closes it, an exception's included."""
 
     __slots__ = ("account", "check", "staged", "storage", "committed", "body", "refused", "kept", "nbytes", "n_rows",
-                 "_excluded", "_ex_key", "_wanted", "returned", "_asserted", "_as_key", "hit", "_level")
+                 "_wanted", "returned", "_expect", "_key", "hit", "_level")
 
     def __init__(self, account: Any, *, header: Sequence, p: Partition, level: str, check: Optional[C.TableCheck],
-                 positions: Optional[Sequence], width: int, nbytes: Optional[int]) -> None:
+                 positions: Optional[Sequence], width: int, nbytes: Optional[int], codes: Any = ALL,
+                 expect: Sequence = ()) -> None:
         self.account = account
         self.check = check
         self.nbytes = nbytes
@@ -231,23 +235,19 @@ class _Intake:
         self.staged = StagedRows(width, positions, account) if positions is not None else None
         self.returned: set = set()
         self.hit: set = set()
-        self._excluded = self._ex_key = self._wanted = self._asserted = self._as_key = self._level = None
+        self._wanted = self._expect = self._key = self._level = None
         names = tuple(p.names) + (level,)
         if self.staged is None or not all(n in header for n in names):
             return  # no rows settle (a chunk), or the checks will refuse the header
         header = list(header)
         key = operator.itemgetter(*[header.index(n) for n in names])
         single = len(names) == 1
-        as_tuple = (lambda r: (key(r),)) if single else key
-        if p.excluding:
-            self._excluded = PatternIndex((e, None) for e in p.excluding)
-            self._ex_key = as_tuple
         self._level = header.index(level)
-        if p.codes is not ALL:
-            self._wanted = set(p.codes)
-        elif p.asserted:
-            self._asserted = PatternIndex((a, None) for a in p.asserted)
-            self._as_key = as_tuple
+        if codes is not ALL:
+            self._wanted = set(codes)
+        elif expect:
+            self._expect = frozenset(tuple(a) for a in expect)
+            self._key = (lambda r: (key(r),)) if single else key
 
     def hold(self, nbytes: int) -> Optional[str]:
         """Reserve a reply's body as it arrives: None, or the name of the
@@ -276,24 +276,18 @@ class _Intake:
             self.stage(rows)
 
     def stage(self, rows: Sequence) -> None:
-        """The settling half of :meth:`feed`: drop the rows carved out, note
-        what came back, and write the rest to the private storage, reserved
-        first."""
-        if self._excluded is not None:
-            excluded, key = self._excluded, self._ex_key
-            rows = [r for r in rows if not excluded.any_superset(key(r))]
-            if not rows:
-                return
+        """The settling half of :meth:`feed`: note what came back, and write
+        the rows to the private storage, reserved first. Every row is kept:
+        none is dropped because another leaf would own it."""
         self.kept += len(rows)
         if self._level is not None:
             k = self._level
             if self._wanted is not None:
                 wanted = self._wanted
                 self.returned.update(c for c in (r[k] for r in rows) if c in wanted)
-            elif self._asserted is not None:
-                asserted, key = self._asserted, self._as_key
-                for r in rows:
-                    self.hit.update(a for a, _ in asserted.supersets(key(r)))
+            elif self._expect is not None:
+                expect, key = self._expect, self._key
+                self.hit.update(a for a in (tuple(key(r)) for r in rows) if a in expect)
         if self.refused is not None:
             return
         if self.storage is None:
@@ -461,8 +455,13 @@ class _Execution:
 
     def __init__(self, driver: _Driver, *, plan: Optional[Plan], intents: tuple, columns: tuple, partitions: list,
                  prior: list, segments: dict, fragments: dict, features: dict, notices: list,
-                 holders: tuple = (), provenance: Optional[_Provenance] = None, resolution: Optional[Resolution] = None) -> None:
+                 holders: tuple = (), provenance: Optional[_Provenance] = None, resolution: Optional[Resolution] = None,
+                 discoveries: tuple = ()) -> None:
         self.driver = driver
+        #: The listings of the walks the ledger was made from; a listing the
+        #: rows held contradict is marked ``conflict`` when the result is
+        #: built.
+        self.discoveries = tuple(discoveries)
         #: The resolution evidence the result keeps.
         self.resolution = resolution if resolution is not None else _evidence(driver.ctx.facts, finished=False,
                                                                                          products=driver.engine._metadata.products)
@@ -666,11 +665,13 @@ class _Execution:
         return self.account.reserve_expansion({"partitions": partitions, "work": work, allowance: work}, sends, retiring)
 
     def _admit_expansion(self, ws: _WorkState, partitions: Sequence[Partition], items: Sequence[Work],
-                         reservation: Any, intake: Optional[_Intake] = None) -> tuple:
+                         reservation: Any, intake: Optional[_Intake] = None, *, expand: bool = True) -> tuple:
         """Stage the replacement in the run's private ledger before storing
         the rows of a split. Until the parent has children, undo any partial
         additions on refusal or interruption. Only the new tail can change.
-        Once published, even an event failure leaves a whole expansion."""
+        Once published, even an event failure leaves a whole expansion.
+        ``expand`` false: the items are checks of ``ws``'s leaf, which
+        ``ws`` does not hand its outcome to (it keeps no children)."""
         children = [item.id for item in items]
         following = max(self.next_work, 1 + max(int(wid[1:]) for wid in children))
         part_count, work_count, expandable = len(self.partitions), len(self.order), self.expandable
@@ -690,7 +691,8 @@ class _Execution:
                 # committed rows reachable through their new leaf.
                 if intake is not None:
                     ws.rows = intake.kept
-                ws.children = children
+                if expand:
+                    ws.children = children
                 self.next_work = following
                 reservation.commit()
             else:
@@ -812,7 +814,7 @@ class _Execution:
             # check has passed (_settle_rows).
             header = reply.table.header
             intake = self._intake(p, header, C.TableCheck(header, expectation, reread=reply.table.batches),
-                                  store=not siblings, nbytes=reply.bytes)
+                                  store=not siblings, nbytes=reply.bytes, work=w)
             try:
                 over = intake.hold(reply.bytes)
                 if over is not None:
@@ -846,6 +848,11 @@ class _Execution:
             self._end(ws, "failed", kind=fkind, reason=outcome.reason, retryable=outcome.retryable, cause=outcome.kind)
             return
         if status == "toolong":
+            if not is_primary(ws, p) and len(check_addresses(ws)) > 1 and join is None:
+                # A batch of checks too long to send: each place is asked
+                # for alone.
+                self._recheck(ws, p, check_addresses(ws), state="expanded")
+                return
             self._divide(ws, p)
             return
         if isinstance(outcome, _Over):
@@ -860,13 +867,11 @@ class _Execution:
             nbytes = reply.bytes
             if not n:
                 self.ctx.attempt(ws, "empty", status=reply.status, rows=0, nbytes=nbytes, started=started)
-                self._end(ws, "empty", rows=0)
                 if siblings:
+                    self._end(ws, "empty", rows=0)
                     self.chunks[w.id] = _Chunk(header)
-                elif p.codes is not ALL:
-                    for code in p.codes:
-                        self._notice(_issue("scope.code_returned_nothing", f"Code {quoted(code)} returned nothing; a code typed without its leading zeros is the usual cause.",
-                                            field="within", value=code))
+                    return
+                self._settled_empty(ws, p)
                 return
             self.ctx.attempt(ws, "ok", status=reply.status, rows=n, nbytes=nbytes, started=started)
             if siblings:
@@ -921,14 +926,19 @@ class _Execution:
         return [index.get((c.name, c.occurrence)) for c in self.columns[target]]
 
     def _intake(self, p: Partition, header: Sequence[str], check: Optional[C.TableCheck], *, store: bool,
-                nbytes: Optional[int]) -> _Intake:
+                nbytes: Optional[int], work: Work) -> _Intake:
         """An intake for a table's rows (:class:`_Intake`); ``store``: the
-        rows settle ``p`` (else they are only checked: a chunk)."""
+        rows settle ``p`` (else they are only checked: a chunk). ``work`` is
+        the item whose rows they are: the codes it asked for are noted, and,
+        for the primary request of a wildcard leaf, the places the leaf
+        expects."""
         level = self.query.targets[p.target].level.name
         positions = self._positions(p.target, header) if store else None
         width = len(self.columns[p.target]) if store else 0
+        codes = work.expects.codes if work.expects.codes is not None else ALL
+        expect = p.expect if p.codes is ALL and _asks_whole(work, p) else ()
         return _Intake(self.account, header=header, p=p, level=level, check=check, positions=positions, width=width,
-                       nbytes=nbytes)
+                       nbytes=nbytes, codes=codes, expect=expect)
 
     def _store(self, pid: str, wid: str, target: int, intake: _Intake) -> Optional[str]:
         """Commit the rows an intake staged as ``pid``'s piece, in one step:
@@ -1005,11 +1015,11 @@ class _Execution:
                      replies: Optional[list] = None) -> None:
         """Commit the rows ``intake`` staged for ``p`` (a reply's, checked
         whole, or a join of ``replies``, the chunks it joined), splitting
-        ``p`` first when some codes it asked for did not come back. Every
-        decision is made from what the intake noted as the rows passed (how
-        many were kept once the rows ``p`` carved out were dropped, the
-        explicit codes and the asserted places that came back), never from a
-        list of rows. The split is made whole or not at all
+        ``p`` first when some codes it asked for did not come back (or, for
+        a wildcard leaf and its checks, :meth:`_settle_checked`). Every
+        decision is made from what the intake noted as the rows passed (the
+        explicit codes and the expected places that came back), never from
+        a list of rows. The split is made whole or not at all
         (:meth:`_reserve_expansion`); when it, or the rows, do not fit, the
         item ends ``limit_exceeded`` and the chunks are kept for inspection
         only. The caller closes the intake: what was not committed is let go
@@ -1028,26 +1038,13 @@ class _Execution:
             return
         # The leaf's rows have arrived whole: chunks kept for inspection are
         # spent, whatever request brought them.
-        self._drop_fragments(p.id)
+        if _asks_whole(w, p):
+            self._drop_fragments(p.id)
         target = self.query.targets[p.target]
-        # What the request carved out belongs to other partitions: those rows
-        # were dropped as they passed.
-        if p.excluding and not intake.kept:
-            self._end(ws, "empty", rows=0)
+        if p.codes is ALL or not _asks_whole(w, p):
+            self._settle_checked(ws, p, intake, replies)
             return
-        lacking_asserted: list = []
-        if p.codes is not ALL:
-            missing = len(p.codes) - len(intake.returned)
-        elif p.asserted:
-            hit = intake.hit
-            whole = p.bases()[0]
-            excluded = PatternIndex((e, None) for e in p.excluding)
-            lacking_asserted = [a for a in p.asserted
-                                if a != whole and is_prefix_pattern(a) and not excluded.any_superset(a) and a not in hit]
-            lacking_asserted = outermost(lacking_asserted)
-            missing = len(lacking_asserted)
-        else:
-            missing = 0
+        missing = len(p.codes) - len(intake.returned)
         reservation: Any = None
         if missing:
             reservation = self._reserve_expansion(ws, "confirm", missing)
@@ -1059,11 +1056,8 @@ class _Execution:
         n = intake.kept
         with reservation if reservation is not None else nullcontext():
             if missing:
-                if p.codes is ALL:
-                    kids = L.split_wildcard(p, lacking_asserted)
-                else:
-                    returned = intake.returned
-                    kids = L.split_explicit(p, [sorted(returned)] + [[c] for c in p.codes if c not in returned])
+                returned = intake.returned
+                kids = L.split_explicit(p, [sorted(returned)] + [[c] for c in p.codes if c not in returned])
                 items = self._confirmations(w, target, p.target, kids[1:])
                 added, refused = self._admit_expansion(ws, kids, items, reservation, intake)
             else:
@@ -1083,6 +1077,170 @@ class _Execution:
         for cws in reversed(added):
             self.queue.appendleft(cws)
 
+    # -- checks of a wildcard leaf -------------------------------------------
+
+    def _settle_checked(self, ws: _WorkState, p: Partition, intake: _Intake, replies: Optional[list]) -> None:
+        """Commit the rows of a wildcard leaf's primary reply, or of one of
+        its checks, as the leaf's rows from that work; then check, each by a
+        request of its own for the same leaf, the expected places the
+        primary reply did not show, or ask again alone for the places a
+        batch of checks did not show. What is checked is reserved first; if
+        it does not fit, nothing is stored and the item ends
+        ``limit_exceeded``."""
+        w = ws.work
+        if _asks_whole(w, p):
+            follow = [a for a in p.expect if a not in intake.hit]
+        else:
+            asked = check_addresses(ws)
+            follow = [a for a in asked if a[-1] not in intake.returned] if len(asked) > 1 else []
+        reservation: Any = None
+        items: list = []
+        if follow:
+            items = self._check_items(ws, p, follow, single=not _asks_whole(w, p))
+            reservation = self._reserve_checks(ws, items)
+            if not reservation:
+                self._checks_refused(ws, p, intake, replies, items, reservation)
+                return
+        with reservation if reservation is not None else nullcontext():
+            refused = self._store(p.id, w.id, p.target, intake)
+            if refused is not None:
+                if replies:
+                    self._keep_fragments(p, replies)
+                self._limited(ws, refused)
+                return
+            self._end(ws, "answered", rows=intake.kept)
+            if items:
+                added, _ = self._admit_expansion(ws, [], items, reservation, expand=False)
+        if items:
+            for cws in reversed(added):
+                self.queue.appendleft(cws)
+
+    def _checks_refused(self, ws: _WorkState, p: Partition, intake: _Intake, replies: Optional[list], items: list,
+                        refused: Any) -> None:
+        """The checks a reply calls for do not fit a limit: the reply's rows,
+        paid for and checked, are kept as the leaf's (an unresolved leaf
+        keeps what arrived), and each check is recorded, never sent,
+        ``limit_exceeded`` naming the limit, so the leaf is unresolved for
+        it and a retry fetches it whole. When the rows themselves do not
+        fit, the work ends ``limit_exceeded`` instead and keeps nothing."""
+        stored = self._store(p.id, ws.work.id, p.target, intake)
+        if stored is not None:
+            if replies:
+                self._keep_fragments(p, replies)
+            self._limited(ws, stored)
+            return
+        self._end(ws, "answered", rows=intake.kept)
+        if items:
+            self.next_work = max(self.next_work, 1 + max(int(item.id[1:]) for item in items))
+        for item in items:
+            self._limited(self._add(item), refused)
+
+    def _settled_empty(self, ws: _WorkState, p: Partition) -> None:
+        """A reply (or a join) with no rows for ``p``: the work ends
+        ``empty``. A named code an explicit request or a check asked for is
+        noted as returning nothing; the primary reply of a wildcard leaf
+        that came back empty settles none of the places the leaf expects:
+        each is checked by a request of its own."""
+        w = ws.work
+        if p.codes is ALL and _asks_whole(w, p) and p.expect:
+            self._recheck(ws, p, p.expect, state="empty")
+            return
+        self._end(ws, "empty", rows=0)
+        if not _asks_whole(w, p):
+            codes = [a[-1] for a in check_addresses(ws)]
+        else:
+            codes = list(p.codes) if p.codes is not ALL else []
+        for code in codes:
+            self._notice(_issue("scope.code_returned_nothing",
+                                f"Code {quoted(code)} returned nothing; a code typed without its leading zeros is the usual cause.",
+                                field="within", value=code))
+
+    def _recheck(self, ws: _WorkState, p: Partition, places: Sequence, *, state: str) -> None:
+        """End ``ws`` (``state``: ``empty`` for an empty primary reply,
+        ``expanded`` for a batch of checks too long to send) and check each
+        of ``places`` (in batches under their parents after a primary
+        reply, alone after a batch)."""
+        items = self._check_items(ws, p, places, single=state == "expanded")
+        reservation = self._reserve_checks(ws, items)
+        if not reservation:
+            if state == "empty":
+                # The reply (no rows) is the leaf's answer; its checks are
+                # recorded, never sent, naming the limit.
+                self._end(ws, "empty", rows=0)
+                if items:
+                    self.next_work = max(self.next_work, 1 + max(int(item.id[1:]) for item in items))
+                for item in items:
+                    self._limited(self._add(item), reservation)
+                return
+            self._limited(ws, reservation)
+            return
+        with reservation:
+            added, _ = self._admit_expansion(ws, [], items, reservation, expand=state == "expanded")
+        self._end(ws, state, rows=0 if state == "empty" else None)
+        for cws in reversed(added):
+            self.queue.appendleft(cws)
+
+    def _reserve_checks(self, ws: _WorkState, items: Sequence[Work]) -> Any:
+        """Reserve the work, first sends and allowance of ``items`` (checks
+        of a leaf: no partition is made)."""
+        sends = sum(1 for item in items if item.request is not None)
+        root = self.states[self._root(ws)].work
+        allowance = (B.EXPANSION, root.id)
+        if self.account.limit(allowance) is None:
+            self.account.set_limit(allowance, P.allowance(root))
+        if not P.allowance(root, "confirm"):
+            return B.Refused(allowance, len(items), 0)
+        return self.account.reserve_expansion({"work": len(items), allowance: len(items)}, sends, ())
+
+    def _check_items(self, ws: _WorkState, p: Partition, places: Sequence, *, single: bool) -> list:
+        """The work that checks ``places`` (full addresses a wildcard leaf
+        expects) for leaf ``p``: under each parent path one request for its
+        codes, batched within the URL budget (one per place when
+        ``single``), or every chunk of columns and their join. Each serves
+        ``p`` and expands ``ws``. Numbered from the next work id; nothing is
+        added."""
+        target = self.query.targets[p.target]
+        names = [c.name for c in self.columns[p.target]]
+        get = P.get_names(target, names)
+        parents = tuple(n for n, _ in p.path)
+        by_parent: dict = {}
+        for a in places:
+            by_parent.setdefault(tuple(a[:-1]), []).append(a[-1])
+        n = self.next_work
+        items: list = []
+        chunked = len(P.chunk_columns(target, names, self.policy.max_columns)) > 1
+        key_length = self.ctx.credential.length if self.ctx.credential is not None else 0
+        for values in sorted(by_parent, key=lambda v: tuple(code_sort_key(c) for c in v)):
+            path = tuple(zip(parents, values))
+            codes = sorted(set(by_parent[values]))
+            shape = Partition(id=p.id, target=p.target, clauses=p.clauses, path=path, codes=tuple(codes))
+            if single:
+                groups = [[c] for c in codes]
+            else:
+                try:
+                    groups = P.batches(target, shape, get, self.policy.url_budget, key_length=key_length)
+                except PlanLimitError:
+                    groups = [[c] for c in codes]
+            for group in groups:
+                group = tuple(group)
+                if chunked:
+                    piece = dataclasses.replace(shape, codes=group)
+                    more = P.data_work(n, piece, target, names, self.policy.max_columns, parent=ws.work.id)
+                    more = [dataclasses.replace(x, may_expand=()) for x in more]
+                    items.extend(more)
+                    n += len(more)
+                    continue
+                items.append(Work(
+                    id=work_id(n),
+                    kind="confirm",
+                    partitions=(p.id,),
+                    parent=ws.work.id,
+                    request=P.data_request(target, path, group, get),
+                    expects=Expectation(columns=tuple(names), level=target.level, path=path, codes=group),
+                ))
+                n += 1
+        return items
+
     def _confirmations(self, w: Work, target: Any, t: int, children: Sequence[Partition]) -> list:
         """The work that asks for each child of a split again: one
         confirmation, or every chunk of columns and their join. Numbered
@@ -1099,7 +1257,7 @@ class _Execution:
                     partitions=(child.id,),
                     parent=w.id,
                     request=P.data_request(target, child.path, child.codes, P.get_names(target, names)),
-                    expects=replace(w.expects, path=child.path, codes=child.codes, asserted=(), columns=tuple(names)),
+                    expects=replace(w.expects, path=child.path, codes=child.codes, expect=child.expect, columns=tuple(names)),
                 ))
                 n += 1
             else:  # a code missing from joined chunks is asked for again, in chunks
@@ -1193,7 +1351,7 @@ class _Execution:
             return
         if all(not chunk.n_rows for _, chunk in chunks):
             self._drop_fragments(p.id)
-            self._end(ws, "empty", rows=0)
+            self._settled_empty(ws, p)
             return
         intakes = []
 
@@ -1201,7 +1359,7 @@ class _Execution:
             # Two places with one hash: what was staged is let go, and the
             # join is made again by the exact rule, from the start.
             intakes[-1].close()
-            intakes.append(self._intake(p, header, None, store=True, nbytes=None))
+            intakes.append(self._intake(p, header, None, store=True, nbytes=None, work=w))
 
         grant = _join_workspace(chunks, self.account.left("bytes_in_flight"))
         workspace = self.account.reserve({"bytes_in_flight": grant})
@@ -1214,7 +1372,7 @@ class _Execution:
                 header = _joined_header(chunks)
                 # Joined rows have no single reply size. They are staged
                 # and committed the same way as a reply's rows.
-                intakes.append(self._intake(p, header, None, store=True, nbytes=None))
+                intakes.append(self._intake(p, header, None, store=True, nbytes=None, work=w))
                 problem = _join_tables(chunks, target, lambda rows: intakes[-1].feed(rows), restart=restart,
                                        workspace_bytes=grant)
             intake = intakes[-1]
@@ -1512,7 +1670,7 @@ class _Execution:
         empty = _Execution(self.driver, plan=None, intents=self.intents, columns=columns, partitions=partitions,
                            prior=[], segments={}, fragments={}, features={}, notices=[],
                            provenance=dataclasses.replace(self.provenance, plan_digest=None),
-                           resolution=dataclasses.replace(self.resolution, wildcards=None, listings=()))
+                           resolution=dataclasses.replace(self.resolution, wildcards=None))
         result, _ = empty.assemble(started_at, finished_at, digest=None, safe=True)
         return result
 
@@ -1536,8 +1694,17 @@ class _Execution:
         facts = self._geometry_facts(records, rows, segments)
         # The one way a publishable coverage is built: from what the query
         # owes, the ledger, the work and the facts of the data held.
-        coverage = L.derive_coverage(obligations(self.query, self.resolution), self.partitions, records, rows=rows,
-                                     geometry=facts, broken={pid: "exception" for pid in broken})
+        # A listing the rows held contradict is ``conflict``: derived from the
+        # rows and the listing's answer, as every check of a saved result
+        # derives it again.
+        discoveries = self.discoveries
+        if discoveries:
+            held_sets = [_Held(self.columns[i], [s for p in self.partitions if p.target == i for s in segments.get(p.id, ())])
+                         for i in range(len(self.query.targets))]
+            discoveries = L.mark_conflicts(discoveries, L.shown_codes(held_sets, self.query, discoveries))
+        coverage = L.derive_coverage(obligations(self.query, self.resolution, self.discoveries), self.partitions, records,
+                                     rows=rows, geometry=facts, broken={pid: "exception" for pid in broken},
+                                     discoveries=discoveries)
         leaves = [pc for pc in coverage.partitions if pc.is_leaf]
         notices = list(self.notices)
         sets = []
@@ -1587,6 +1754,24 @@ class _Execution:
             holders=self.holders,
             resolution=self.resolution,
         )
+
+
+class _Held:
+    """A target's columns and the pieces of rows held for it, as
+    :func:`cendat.engine.ledger.shown_codes` reads a set."""
+
+    __slots__ = ("columns", "segments")
+
+    def __init__(self, columns: Any, segments: list) -> None:
+        self.columns = columns
+        self.segments = segments
+
+
+def _asks_whole(w: Any, p: Partition) -> bool:
+    """Whether work ``w`` (an item or its state) asks for exactly ``p``'s
+    pattern: the leaf's primary request (else a check of it)."""
+    work = getattr(w, "work", w)
+    return tuple(work.expects.path) == tuple(p.path) and work.expects.codes == p.codes
 
 
 def _describe(exc: BaseException) -> str:

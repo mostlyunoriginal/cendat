@@ -25,9 +25,9 @@ Run with other seeds by setting ``CENDAT_ACCEPTANCE_SEED`` (an integer, the
 first seed of the batch); ``CENDAT_ACCEPTANCE_CASES`` sets how many cases.
 The run prints how many cases made at least one lookup and how many
 lookups they made in all (a third of the cases ask for tracts whose
-counties must be listed). A generated case known to fail for a defect of the engine
-(:data:`KNOWN_ENGINE_DEFECTS`) is run on its own, as an expected failure
-that must fail that way, with the smallest case of the defect beside it.
+counties must be listed). Generated cases that once met a defect of the
+engine (:data:`REGRESSIONS`) are run on their own as well, with the
+smallest case of that defect beside them.
 """
 
 from __future__ import annotations
@@ -46,18 +46,10 @@ from . import acceptance as A
 SEED = int(os.environ.get("CENDAT_ACCEPTANCE_SEED", "20261219"))
 CASES = int(os.environ.get("CENDAT_ACCEPTANCE_CASES", "300"))
 
-#: A defect of the engine, not of the exercise: on a retry, a partition
-#: split from a root with carve-outs is asked for in chunks of columns; every
-#: row of its chunks belongs to a carved-out pattern, so its join ends empty
-#: while its chunks ended answered; the ledger refuses that coverage ("join
-#: ... ended empty, but ... (chunk) ended answered") and the run publishes an
-#: empty INCOMPLETE result without its work records (the exercise first sees
-#: the listings' events with no listing on record).
-JOIN_LEFT_EMPTY = ("engine defect: a join left empty after its rows were set aside for carve-outs is refused by the "
-                   "ledger, and the retry publishes an empty result")
-#: Generated cases that fail for that defect: (seed, case). They are run on
-#: their own below, as expected failures, and skipped in the batch.
-KNOWN_ENGINE_DEFECTS = {(710, 1300): JOIN_LEFT_EMPTY, (710, 1347): JOIN_LEFT_EMPTY}
+#: Generated cases that once met a defect of the engine (a join left empty
+#: on a retry, when rows of a leaf in chunks of columns were dropped for
+#: another leaf): (seed, case), each run on its own below.
+REGRESSIONS = ((710, 1300), (710, 1347))
 MAX_RETRIES = 8
 #: The group the aggregate products offer.
 GROUP = "B01001"
@@ -207,7 +199,7 @@ def check_implied(result, ex, sends, cancelled):
         return
     te = ex.targets[0]
     where = A.leaf_map(result, te)
-    unresolved = {p for p, pc in where.items() if pc.data == "unresolved"}
+    unresolved = {p for p, pc in where.items() if pc.data == "unresolved"} | A.owed_places(result, te)
     faulted = A.faulted_places(sends, te, FAILING_BEHAVIORS + ("withhold",))
     A.expect(unresolved <= faulted, "missing", f"unresolved without a fault: {sorted(unresolved - faulted)[:3]}")
     no_boundary = {A.row_place(r, te) for r in te.rows if te.columns and "GEO_ID" in te.columns
@@ -246,7 +238,7 @@ def one_case(h, rng, name, folder):
             result, cancelled = run_maybe_cancelled(s, tracked, stall)
             if stall is not None:
                 stall.lift()
-            A.check_retry_sends(parent, tracked.sends, ex, which=RetrySelector(), proceeds=not cancelled)
+            A.check_retry_sends(parent, tracked.sends, ex, which=RetrySelector(), proceeds=not cancelled, after=result)
             check_implied(result, ex, tracked.sends, cancelled)
         finally:
             if loaded is not None:
@@ -258,8 +250,6 @@ def one_case(h, rng, name, folder):
 def test_generated_cases_end_at_the_expected_answer(harness, tmp_path):
     with_lookups = lookups = 0
     for case in range(CASES):
-        if (SEED, case) in KNOWN_ENGINE_DEFECTS:
-            continue  # run on its own, as an expected failure
         rng = random.Random(SEED * 1_000_003 + case)
         try:
             n = one_case(harness, rng, f"generated-{SEED}-{case}", tmp_path / f"c{case}")
@@ -272,28 +262,15 @@ def test_generated_cases_end_at_the_expected_answer(harness, tmp_path):
     print(f"seed {SEED}, {CASES} cases: {with_lookups} made at least one lookup, {lookups} lookups in all")
 
 
-@pytest.mark.xfail(strict=True, raises=A.AcceptanceFailure, reason=JOIN_LEFT_EMPTY)
-@pytest.mark.parametrize("seed,case", sorted(KNOWN_ENGINE_DEFECTS), ids=lambda v: str(v))
-def test_generated_cases_that_meet_a_known_engine_defect(seed, case, harness, tmp_path):
+@pytest.mark.parametrize("seed,case", REGRESSIONS, ids=lambda v: str(v))
+def test_generated_cases_that_once_met_an_engine_defect(seed, case, harness, tmp_path):
     try:
         one_case(harness, random.Random(seed * 1_000_003 + case), f"generated-{seed}-{case}", tmp_path / f"c{case}")
-    except A.AcceptanceFailure as failure:
-        _is_the_known_defect(failure)
-        raise
     finally:
         A.close_sessions()
 
 
-def _is_the_known_defect(failure):
-    """The defect shows as a published empty result whose stream holds the
-    listings' events and no listing on record; any other failure is not
-    this defect, and fails the test."""
-    if not (failure.check == "events" and "before PlanReady" in str(failure)):
-        pytest.fail(f"not the known defect: {failure}")
-
-
-@pytest.mark.xfail(strict=True, raises=A.AcceptanceFailure, reason=JOIN_LEFT_EMPTY)
-def test_the_smallest_case_of_the_known_engine_defect(harness, tmp_path):
+def test_the_smallest_case_of_the_join_once_left_empty(harness, tmp_path):
     """Every tract of ACS 5-year 2023, the tracts of counties 001 and 009,
     and tract 000100, everywhere; two measures and the identifier, two
     columns to a request; one listing answered with an HTML page and no
@@ -304,7 +281,7 @@ def test_the_smallest_case_of_the_known_engine_defect(harness, tmp_path):
                                   measures=Variables(names=("B00001_001E", "B00002_001E"))),),
                   scope=(Clause(where={"county": ["001", "009"]}), Clause(where={"tract": ["000100"]}), Clause(where=())),
                   options=Options(geoids=True))
-    name = "known-defect-join-left-empty"
+    name = "join-once-left-empty"
     harness.add_case(name, query)
     ex = harness.expected(name)
     settings = RunSettings(retries=0, plan=PlanPolicy(max_columns=2))
@@ -315,10 +292,7 @@ def test_the_smallest_case_of_the_known_engine_defect(harness, tmp_path):
         listing.lift()
         tracked = s.retry(first, settings=settings)
         after = s.finish(tracked)
-        A.check_retry_sends(first, tracked.sends, ex)
+        A.check_retry_sends(first, tracked.sends, ex, after=after)
         A.check_result(after, ex, final=True)
-    except A.AcceptanceFailure as failure:
-        _is_the_known_defect(failure)
-        raise
     finally:
         A.close_sessions()

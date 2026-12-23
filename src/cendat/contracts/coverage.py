@@ -4,16 +4,17 @@ For every target, every clause that applies to it, every part of its
 geography and every column asked for, exactly one outcome is on record: a
 validated answer, a confirmed-empty answer, or an explicit unresolved outcome
 with its reason. :func:`check_conservation` tests that invariant on a ledger
-of partitions; engine tests call it after every operation that touches the
-ledger.
+of partitions.
 
-Where the places of a target are worked out by a walk of its geography,
-the listings still owed (:class:`~.scope_walk.Discovery` records whose
-outcome is pending, failed, unlistable or conflict) are part of the
-coverage too: an owed listing means the set of places under it is not known
-to be all there are, so the data is incomplete, the listing is among what
-is unresolved and among the failures, and a retry is about it. A coverage
-without discoveries is judged by its partitions alone.
+The places of a target are worked out by a walk of its geography: its
+leaves are the root partitions, and its listings are the coverage's
+:class:`~.scope_walk.Discovery` records. Every target is accounted for by
+its leaves, its listings, or both: a walk whose listings all answered
+"none" has no leaf and is complete with no rows. A listing still owed
+(pending, failed, unlistable or conflict) means the set of places under it
+is not known to be all there are, so the data is incomplete, the listing is
+among what is unresolved and among the failures, and a retry is about
+it.
 
 These values are built by the library, so a value that breaks its own rules
 is a programming error and raises ``ValueError``.
@@ -148,8 +149,8 @@ class WorkRecord:
 
     ``expanded`` means the item's outcome is carried by ``children``. A work
     item that ended unresolved carries its :class:`~.result.FailureRecord`.
-    ``found`` holds the codes an answered lookup returned: the evidence a
-    refinement of the ledger is checked against. ``run`` names the run that
+    ``found`` holds the codes an answered lookup returned: the evidence the
+    listing that names it is checked against. ``run`` names the run that
     made the record, so that a leaf's outcome is decided by its latest
     run's work.
     """
@@ -364,18 +365,20 @@ class Coverage:
     listings of a walk of the geography (``discoveries``).
 
     ``complete`` and ``data_complete`` are derived from the partitions and
-    the discoveries: false when there is no partition to be complete about,
-    and false while any discovery is owed (:meth:`owed_discoveries`; a
-    ``conflict`` is always owed).
+    the discoveries: false while any partition is unresolved (in data, or
+    for ``complete`` also in geometry) and while any discovery is owed
+    (:meth:`owed_discoveries`; a ``conflict`` is always owed).
     Construction checks that the record is internally consistent and raises
     ``ValueError`` listing every inconsistency found: ids unique; every
     partition, work, child, parent and dependency named exists; splits
-    marked; no dependency cycle and no cycle of ``split_from``; a root
-    partition for every intent's target and no partition without an intent;
-    every split one of the three kinds (:func:`~.ledger_rules.split_problems`,
-    a refinement checked against the lookups among the work records); every
-    data, confirmation or join item serving exactly one partition and asking
-    for exactly its pattern; no run with two items deciding one partition.
+    marked; no dependency cycle and no cycle of ``split_from``; every
+    intent's target accounted for by a root partition or a discovery (a
+    target with no evidence at all is refused) and no partition without an
+    intent; every split explicit (:func:`~.ledger_rules.split_problems`);
+    every data, confirmation or join item serving exactly one partition and
+    asking for exactly its pattern or being a check of it; a lookup serving
+    no partition, and every lookup a discovery names on record; no run with
+    two items deciding one partition.
     """
 
     intents: tuple
@@ -391,10 +394,10 @@ class Coverage:
         work = _tuple(self.work, "Coverage.work")
         _require(all(isinstance(w, WorkRecord) for w in work), "Coverage.work holds WorkRecord")
         problems = _coverage_inconsistencies(partitions, work)
-        problems.extend(p for p in _structure_problems(intents, partitions, work) if p not in problems)
         discoveries = _tuple(self.discoveries, "Coverage.discoveries")
         _require(all(isinstance(d, Discovery) for d in discoveries), "Coverage.discoveries holds Discovery")
-        problems.extend(_discovery_problems(intents, discoveries))
+        problems.extend(p for p in _structure_problems(intents, partitions, work, discoveries) if p not in problems)
+        problems.extend(_discovery_problems(intents, discoveries, work))
         if problems:
             raise ValueError("Coverage is inconsistent:\n  " + "\n  ".join(bounded(problems, 100)))
         object.__setattr__(self, "intents", intents)
@@ -404,11 +407,11 @@ class Coverage:
 
     @property
     def complete(self) -> bool:
-        return bool(self.partitions) and is_complete(self.partitions) and not self.owed_discoveries()
+        return is_complete(self.partitions) and not self.owed_discoveries()
 
     @property
     def data_complete(self) -> bool:
-        return bool(self.partitions) and is_data_complete(self.partitions) and not self.owed_discoveries()
+        return is_data_complete(self.partitions) and not self.owed_discoveries()
 
     def unresolved(self) -> tuple:
         """The partitions unresolved in data or geometry. The listings
@@ -458,11 +461,13 @@ class Coverage:
         )
 
 
-def _discovery_problems(intents: tuple, discoveries: tuple) -> list:
-    """Each discovery belongs to a target that has an intent, and no target
-    has two discoveries of one prefix."""
+def _discovery_problems(intents: tuple, discoveries: tuple, work: tuple = ()) -> list:
+    """Each discovery belongs to a target that has an intent, no target has
+    two discoveries of one prefix, and the lookup a discovery names is a
+    lookup on record."""
     problems: list = []
     targets = {i.target for i in intents}
+    records = {r.work.id: r for r in work}
     seen: set = set()
     for d in discoveries:
         if d.target not in targets:
@@ -471,6 +476,8 @@ def _discovery_problems(intents: tuple, discoveries: tuple) -> list:
         if key in seen:
             problems.append(f"target {d.target} has two discoveries of one prefix")
         seen.add(key)
+        if d.work is not None and (d.work not in records or records[d.work].work.kind != "lookup"):
+            problems.append(f"a discovery of target {d.target} names {d.work}, which is not a lookup on record")
     return problems
 
 
@@ -509,7 +516,7 @@ def _coverage_inconsistencies(partitions: tuple, work: tuple) -> list:
     return problems
 
 
-def _structure_problems(intents: tuple, partitions: tuple, work: tuple) -> list:
+def _structure_problems(intents: tuple, partitions: tuple, work: tuple, discoveries: tuple = ()) -> list:
     """The ledger's shape: roots, split graph, splits, and which work serves
     which partition."""
     problems: list = []
@@ -530,9 +537,10 @@ def _structure_problems(intents: tuple, partitions: tuple, work: tuple) -> list:
             extra = set(p.clauses) - set(by_target_intent[p.target].clauses)
             if extra:
                 problems.append(f"partition {p.id} names clauses {sorted(extra)}, which do not apply to target {p.target}")
+    listed = {d.target for d in discoveries}
     for t in sorted(by_target_intent):
-        if t not in roots:
-            problems.append(f"target {t} has no root partition")
+        if t not in roots and t not in listed:
+            problems.append(f"target {t} has no root partition and no listing: nothing accounts for it")
     records = {r.work.id: r for r in work}
     by_target: dict = {}
     for p in entries.values():
@@ -544,12 +552,14 @@ def _structure_problems(intents: tuple, partitions: tuple, work: tuple) -> list:
     for parent, kids in sorted(children.items()):
         if parent in cyclic or isinstance(names_of.get(entries[parent].target), str):
             continue
-        found = split_problems(entries[parent], [entries[k] for k in kids], names=names_of[entries[parent].target], lookups=records)
+        found = split_problems(entries[parent], [entries[k] for k in kids], names=names_of[entries[parent].target])
         problems.extend(found)
     order = run_order(work)
     serving: dict = {}
     for r in work:
         w = r.work
+        if w.kind == "lookup" and w.partitions:
+            problems.append(f"work {w.id} is a lookup that serves partitions; a lookup serves a listing")
         if w.kind not in DATA_WORK_KINDS:
             continue
         if len(w.partitions) != 1:
@@ -559,12 +569,11 @@ def _structure_problems(intents: tuple, partitions: tuple, work: tuple) -> list:
         if pid in entries:
             problems.extend(asks_for_problems(r, entries[pid]))
             serving.setdefault(pid, []).append(r)
-    looked = {pid for r in work if r.work.kind == "lookup" for pid in r.work.partitions}
     for pid, own in serving.items():
-        decider, found = deciding_work(own, order)
+        decider, found = deciding_work(own, order, entries.get(pid))
         problems.extend(f"partition {pid}: {m}" for m in found)
         if decider is not None and decider.state == "expanded" and pid in children:
-            idle = [k for k in children[pid] if k not in serving and k not in looked]
+            idle = [k for k in children[pid] if k not in serving]
             if len(idle) > 1:
                 problems.append(
                     f"partition {pid}: the reply of {decider.work.id} can settle only one of its children without work of "
@@ -587,16 +596,12 @@ def _outcome_problems(intents: Mapping, partitions: tuple, work: tuple) -> list:
         if r.work.kind == "join" and r.state in ("answered", "expanded", "empty"):
             out.extend(f"partition {', '.join(r.work.partitions)}: {m}" for m in join_problems(r, records))
     decisions = decide_leaves([pc.partition for pc in partitions], work)
-    looked = {pid for r in work if r.work.kind == "lookup" and r.state in ("answered", "empty") for pid in r.work.partitions}
     for pc in partitions:
         if not pc.is_leaf:
             continue
         p = pc.partition
         d = decisions.get(p.id)
-        if pc.data == "empty" and d is not None and d.data == "empty" and d.work is None and p.id not in looked:
-            # Empty as the resolver made it: a listing must have found it so
-            # (whether it is the right listing is checked against the
-            # query's obligations, which know the listings).
+        if pc.data == "empty" and d is not None and d.data == "empty" and d.work is None:
             out.append(f"partition {p.id} is empty, but no work on record found it empty")
             continue
         if d is not None and pc.data != d.data and not (pc.data == "unresolved" and pc.reason == "exception"):
@@ -738,6 +743,9 @@ class ResolvedQuery:
     partitions: tuple
     lookups: tuple = ()
     notices: tuple = ()
+    #: The listings the walk of each target's geography recorded
+    #: (:class:`~.scope_walk.Discovery`, each naming its lookup).
+    discoveries: tuple = ()
     #: What the resolver resolved (:class:`~.obligations.Resolution`), which
     #: a result keeps and an archive saves so what the query owes can be
     #: computed again; None only for a resolution made without it.
@@ -762,6 +770,9 @@ class ResolvedQuery:
         _require(all(p.target < len(self.query.targets) for p in partitions), "a partition names a target of the query")
         lookups = _tuple(self.lookups, "ResolvedQuery.lookups")
         _require(all(isinstance(w, WorkRecord) and w.work.kind == "lookup" for w in lookups), "lookups are lookup work records")
+        _require(all(isinstance(d, Discovery) for d in _tuple(self.discoveries, "ResolvedQuery.discoveries")),
+                 "ResolvedQuery.discoveries holds Discovery")
+        object.__setattr__(self, "discoveries", tuple(self.discoveries))
         notices = _tuple(self.notices, "ResolvedQuery.notices")
         _require(all(isinstance(n, E.Issue) for n in notices), "notices are Issue values")
         object.__setattr__(self, "intents", intents)
@@ -866,8 +877,9 @@ def failure_records(coverage: Coverage, query: Query, extra: Optional[Mapping] =
                             kind=kind, reason=f"Partition {p.id} is unresolved: {pc.reason}.",
                             product=target.product, level=target.level, target_index=p.target, partition_ids=(pc.id,))
         out.append((rec.sort_key(n + k), rec))
+    by_work = {r.work.id: r for r in records}
     for k, d in enumerate(coverage.owed_discoveries()):
-        rec = discovery_failure(d, query)
+        rec = discovery_failure(d, query, by_work.get(d.work) if d.work is not None else None)
         out.append((rec.sort_key(2 * n + k), rec))
     for i, target in enumerate(query.targets):
         lacking = tuple(pc.id for pc in coverage.partitions if pc.is_leaf and pc.partition.target == i and pc.rows_without_geometry)
@@ -893,13 +905,21 @@ DISCOVERY_FAILURE_KINDS = {
 }
 
 
-def discovery_failure(discovery: Discovery, query: Query) -> FailureRecord:
+def discovery_failure(discovery: Discovery, query: Query, lookup: Optional[WorkRecord] = None) -> FailureRecord:
     """The failure record of a discovery still owed: stage ``discovery``,
     the kind :data:`DISCOVERY_FAILURE_KINDS` gives for its outcome (a
     listing the product cannot make is not retryable; the others are),
-    naming its target. It names no partition: a discovery is not one."""
+    naming its target. It names no partition: a discovery is not one. A
+    failed listing whose lookup is on record (``lookup``) is that lookup's
+    own failure (its request, attempts, cause and whether trying again can
+    help), named for the discovery's target."""
     if not discovery.owed:
         raise ValueError("only a discovery still owed is a failure")
+    if discovery.outcome == "failed" and lookup is not None and lookup.failure is not None:
+        import dataclasses
+
+        return dataclasses.replace(lookup.failure, stage="discovery", kind=DISCOVERY_FAILURE_KINDS["failed"],
+                                   target_index=discovery.target, partition_ids=())
     kind = DISCOVERY_FAILURE_KINDS[discovery.outcome]
     where = "/".join(discovery.prefix) if discovery.prefix else "the top"
     what = {
@@ -909,6 +929,9 @@ def discovery_failure(discovery: Discovery, query: Query) -> FailureRecord:
         "conflict": "were listed, but the data showed codes the listing left out",
     }[discovery.outcome]
     reason = f"The codes of {E.shown_text(discovery.listed)} under {E.shown_text(where)} {what}."
+    if discovery.evidence:
+        shown = ", ".join(f"{E.shown_text(code)} (rows of run {E.shown_text(run)})" for code, run in discovery.evidence[:5])
+        reason += f" Left out: {shown}."
     target = query.targets[discovery.target] if discovery.target < len(query.targets) else None
     return FailureRecord(stage="discovery", kind=kind, reason=reason, retryable=discovery.outcome != "unlistable",
                          product=None if target is None else target.product, level=None if target is None else target.level,

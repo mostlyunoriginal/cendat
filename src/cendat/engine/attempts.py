@@ -24,6 +24,7 @@ from typing import Any, Callable, Optional
 from cendat.contracts import FailureInfo, Reply, RetryScheduled
 from cendat.contracts.transport import CANCELLED_REASON, SendContext, SendTrace, encoded_length
 
+from . import budget as B
 from . import checks as C
 from .inflight import AttemptCancel
 from .work import SendDefect, SentRequest, _Cancelled, _Failure, _Internal
@@ -239,13 +240,14 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
     # What a failed attempt records: its reply's bytes, None when no body
     # arrived.
     nbytes = reply.bytes or None
-    if kind in ("data", "confirm", "geometry") and (
-            reply.bytes > ctx.settings.budgets.reply_bytes
-            or (reply.failure is not None and reply.failure.kind == "reply_too_large")):
+    ceiling = ctx.settings.budgets.reply_bytes
+    if reply.bytes > ceiling or (reply.failure is not None and reply.failure.kind == "reply_too_large"):
         # Apply the ceiling before checking, retrying or staging any part
-        # of the reply, even for a transport that did not enforce it.
+        # of the reply, even for a transport that did not enforce it, and
+        # for every kind of send: a metadata document or a listing over it
+        # stops resolving with the limit named, as data stops its work.
         ctx.attempt(ws, "fatal", status=reply.status, kind="reply_too_large", nbytes=nbytes, started=started)
-        return Outcome("limit", "reply_bytes", started)
+        return Outcome("limit", B.Refused("reply_bytes", max(reply.bytes, ceiling + 1), ceiling), started)
     if reply.outcome == "retryable":
         failure = _Failure.of(reply)
         if last:
