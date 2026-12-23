@@ -6,7 +6,8 @@ its cancel token, its events and the account of its counted limits
 (:class:`~cendat.engine.budget.Account`). It sends every request through
 :mod:`cendat.engine.attempts` (:meth:`_Context.send`), checking each reply
 for a key the engine holds, and records each attempt. It resolves a query (:meth:`_Context.resolve`):
-one metadata request per product the query names, then each target's
+one metadata request per product the query names (none for a source that
+reads the metadata itself: :func:`~cendat.engine.metadata.reads_metadata`), then each target's
 geography walked by :func:`cendat.contracts.scope_walk.walk`, its listings
 sent through the transport (a listing the facts say cannot be made is
 answered so, nothing sent). Each leaf of a walk is one root partition
@@ -52,7 +53,7 @@ from . import credential as K
 from . import planner as P
 from .credential import CancelToken, Credential
 from .run import redacted_plan
-from .metadata import IDENTIFIERS, QueryFacts
+from .metadata import IDENTIFIERS, QueryFacts, reads_metadata
 from .work import (
     _Cancelled,
     _CancelledBeforePlan,
@@ -102,21 +103,32 @@ def _not_listable() -> Issue:
                   field="within")
 
 
-def _unique_rows(products: Sequence, query: Any) -> tuple:
-    """Per target, whether its product's rows are one per place: what the
-    product's record says it is (aggregate data is; microdata is not). A
-    product the catalog holds no record of is taken as aggregate."""
+def _unique_rows(products: Any, query: Any, facts: Optional[QueryFacts] = None) -> tuple:
+    """Per target, whether its product's rows are one per place (aggregate
+    data is; microdata is not): what the facts say
+    (:attr:`~cendat.engine.metadata.TargetFacts.microdata`), read with them
+    from one generation of the catalog; for a target whose facts do not say,
+    what the product's record among ``products`` says (a sequence of
+    product records, or a metadata source whose ``products`` are read only
+    then). A product the catalog holds no record of is taken as
+    aggregate."""
+    told = [None if facts is None else facts.targets[t].microdata for t in range(len(query.targets))]
+    if all(m is not None for m in told):
+        return tuple(not m for m in told)
+    if not isinstance(products, (tuple, list)):
+        products = getattr(products, "products", ())
     kinds = {p.ref: p.kind for p in products}
-    return tuple(kinds.get(t.product, "aggregate") != "microdata" for t in query.targets)
+    return tuple(not m if m is not None else kinds.get(t.product, "aggregate") != "microdata"
+                 for m, t in zip(told, query.targets))
 
 
-def _evidence(facts: QueryFacts, *, finished: bool = True, products: Sequence = ()) -> Resolution:
+def _evidence(facts: QueryFacts, *, finished: bool = True, products: Any = ()) -> Resolution:
     """The resolution evidence of a query's facts: each target's wildcard parents
     (None when the resolution did not finish), whether its rows are one per
-    place (from the product records in ``products``, :func:`_unique_rows`),
-    whether boundaries are available, and the members, attributes and
-    identifiers resolved. The listings made are the coverage's
-    discoveries."""
+    place (:func:`_unique_rows`: from the facts, else from ``products``,
+    product records or the metadata source that has them), whether
+    boundaries are available, and the members, attributes and identifiers
+    resolved. The listings made are the coverage's discoveries."""
     query = facts.query
     n = len(query.targets)
     members, attributes, identifiers = [], [], []
@@ -133,7 +145,7 @@ def _evidence(facts: QueryFacts, *, finished: bool = True, products: Sequence = 
         identifiers.append(tuple(x for x in IDENTIFIERS if x in offered))
     return Resolution(
         wildcards=tuple(tuple(facts.targets[t].level.wildcard) for t in range(n)) if finished else None,
-        unique_rows=_unique_rows(products, query),
+        unique_rows=_unique_rows(products, query, facts),
         geometry=tuple(facts.targets[t].capability is not None for t in range(n)),
         members=tuple(members),
         attributes=tuple(attributes),
@@ -150,10 +162,13 @@ def _intents(query: Any) -> tuple:
 class _Context:
     """What one run (or planning call) sends, and how it records attempts."""
 
-    def __init__(self, engine: Any, run_id: str, facts: QueryFacts, settings: RunSettings,
+    def __init__(self, engine: Any, run_id: str, facts: Optional[QueryFacts], settings: RunSettings,
                  credential: Optional[Credential], cancel: CancelToken, emitter: Any, *, observe: Any = None,
                  account: Optional[B.Account] = None) -> None:
         self.engine = engine
+        #: The catalog generation the run's facts were read from (see
+        #: :meth:`use_facts`); None until they are read.
+        self.generation: Optional[int] = None
         #: The account of the run's counted limits: every send is counted
         #: against ``attempts`` before it takes a place.
         self.account = account if account is not None else B.Account.for_budgets(settings.budgets)
@@ -161,7 +176,11 @@ class _Context:
         #: counts against the plan's ceiling (``planned_sends``).
         self.executing = False
         self.run_id = run_id
-        self.facts = facts
+        #: What the metadata says about the query, read once per run (or
+        #: planning call): None until it is read.
+        self.facts: Optional[QueryFacts] = None
+        if facts is not None:
+            self.use_facts(facts)
         #: Told, just before each send, what the send is for in the engine's
         #: terms (see ``CoreEngine._send_observer``), or None.
         self.observe = observe
@@ -177,6 +196,15 @@ class _Context:
         #: counted once when it arrives, whatever its kind and outcome: the
         #: byte count of the run's progress.
         self.received_bytes = 0
+
+    def use_facts(self, facts: QueryFacts) -> None:
+        """Take ``facts`` as the run's, once: their generation
+        (:attr:`QueryFacts.generation`) is the catalog generation the
+        resolved query, the plan and the result record; a source that gives
+        none (it reads no catalog) is taken to describe the catalog's
+        generation of this moment, read here, once."""
+        self.facts = facts
+        self.generation = facts.generation if facts.generation is not None else self.engine.catalog.generation
 
     def planning_inputs(self, columns: tuple, policy: PlanPolicy) -> Any:
         """What the planner needs beyond the resolved query: the policy, the
@@ -270,10 +298,13 @@ class _Context:
         to those targets (a retry walks only what it owes)."""
         facts = self.facts
         query = facts.query
-        # The metadata is the facts'; one request for each product the query
-        # names stands for reading it, so a service that cannot answer one
-        # stops the run here.
-        products = list(dict.fromkeys(t.product for t in query.targets))
+        # The metadata is the facts'. A source that reads the service's
+        # metadata itself (``reads_metadata``) has read it: its failures
+        # reached the run from ``facts()``, and nothing is sent here. For any
+        # other source, one request for each product the query names stands
+        # for reading it, so a service that cannot answer one stops the run
+        # here.
+        products = [] if reads_metadata(self.engine._metadata) else list(dict.fromkeys(t.product for t in query.targets))
         for product in products:
             target = next(i for i, t in enumerate(query.targets) if t.product == product)
             request = Request(endpoint="geography", product=product)
@@ -356,9 +387,9 @@ class _Context:
         walks, lookups, n = self.walk_targets(intents, first_work, targets)
         partitions = leaf_partitions(walks)
         resolved = ResolvedQuery(
-            query=query, catalog_generation=self.engine.catalog.generation, capability_version=self.engine._metadata.capability_version,
+            query=query, catalog_generation=self.generation, capability_version=self.engine._metadata.capability_version,
             intents=intents, columns=tuple(tuple(c.name for c in cols) for cols in facts.columns), partitions=partitions,
-            lookups=tuple(ws.record() for ws in lookups), resolution=_evidence(facts, products=self.engine._metadata.products),
+            lookups=tuple(ws.record() for ws in lookups), resolution=_evidence(facts, products=self.engine._metadata),
             discoveries=tuple(d for w in walks for d in w.discoveries),
         )
         return _Resolution(facts, resolved, facts.columns, tuple(lookups), n, walks)
@@ -367,7 +398,10 @@ class _Context:
         """List the codes of ``level`` under ``path`` (explicit ``(name, code)``
         pairs). The work state carries ``found`` codes when answered."""
         target = self.facts.query.targets[target_index]
-        ws = _WorkState(P.lookup_work(n, target, path, level), target_index, self.run_id)
+        facts = self.facts.targets[target_index]
+        ws = _WorkState(P.lookup_work(n, target, path, level, facts.listing_column(level)), target_index, self.run_id)
+        # A product whose rows are records names a place once per record.
+        one_per_place = _unique_rows(self.engine._metadata, self.facts.query, self.facts)[target_index]
         if self.key_refused and ws.work.request.keyed:
             ws.state = "not_attempted"
             ws.failure = _failure(ws, "lookup_failed", "Not attempted: the API refused the key.", cause="invalid_key",
@@ -385,7 +419,7 @@ class _Context:
                 return (), reply
             if reply.outcome != "table":
                 return C.ReplyProblem("malformed_reply", "The lookup's reply is not a table.")
-            checked = C.check_lookup(reply.table.header, reply.table.rows, request)
+            checked = C.check_lookup(reply.table.header, reply.table.rows, request, one_per_place=one_per_place)
             return checked if isinstance(checked, C.ReplyProblem) else (checked, reply)
 
         try:
@@ -432,7 +466,7 @@ class _Context:
             columns=columns,
             partitions=resolution.partitions,
             inputs=self.planning_inputs(columns, self.settings.plan),
-            catalog_generation=self.engine.catalog.generation,
+            catalog_generation=self.generation,
             first_work=resolution.next_work,
             data=[p.id for p in resolution.partitions if p.state == "resolved"],
             geometry=geometry,

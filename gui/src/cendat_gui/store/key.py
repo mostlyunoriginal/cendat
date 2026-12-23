@@ -32,6 +32,7 @@ here.
 
 from __future__ import annotations
 
+import inspect
 import queue
 import threading
 from collections.abc import Callable
@@ -126,15 +127,29 @@ class _Tracked:
 _STOP = object()
 
 
+def _takes_cancel(check: Callable[..., Any]) -> bool:
+    """Whether ``check`` takes a ``cancel`` keyword, by its signature."""
+    try:
+        parameters = inspect.signature(check).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "cancel" and p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD) for p in parameters) or any(
+        p.kind == p.VAR_KEYWORD for p in parameters)
+
+
 class CredentialProvider:
     """See the module docstring. ``backend`` is the keyring backend (the
     system's when None; tests pass an in-memory one); ``check`` is the one
     request that checks a key (True accepted, False refused; an exception
-    means it could not be made)."""
+    means it could not be made). A ``check`` whose signature takes a
+    ``cancel`` keyword is given the dialog's cancel token, so that a
+    cancelled dialog ends the request at once; one that does not is called
+    with the key alone."""
 
     def __init__(self, check: Callable[[Credential], bool], *, backend: Any = None,
                  time_limit: float = TIME_LIMIT, check_time_limit: float = CHECK_TIME_LIMIT) -> None:
         self._check = check
+        self._check_takes_cancel = _takes_cancel(check)
         self._check_time_limit = check_time_limit
         self._backend = _Tracked(backend)
         self._keychain = Keychain(backend=self._backend, time_limit=time_limit)
@@ -288,7 +303,7 @@ class CredentialProvider:
             credential = Credential(text.strip() if isinstance(text, str) else text)
         except CredentialError:
             return KeyOutcome("invalid", "That is not a Census API key: a key is 40 letters and digits.", self.where)
-        refused = self._run_check(credential)
+        refused = self._run_check(credential, cancel)
         if self._cancelled(cancel):
             return self._cancel_outcome()
         if refused is not None:
@@ -340,7 +355,7 @@ class CredentialProvider:
             return KeyOutcome("stored", "The key was checked and stored in the system keychain.", KEYCHAIN)
         return KeyOutcome("session", "The key was checked and will be used until the app closes; it is not saved.", SESSION)
 
-    def _run_check(self, credential: Credential) -> KeyOutcome | None:
+    def _run_check(self, credential: Credential, cancel: Any = None) -> KeyOutcome | None:
         with self._lock:
             if self._checks_in_flight:
                 return KeyOutcome("check_failed", "An earlier check of a key has not finished. Try again in a moment.", self._where)
@@ -355,6 +370,8 @@ class CredentialProvider:
 
         def check() -> Any:
             try:
+                if self._check_takes_cancel:
+                    return self._check(credential, cancel=cancel)
                 return self._check(credential)
             finally:
                 release()

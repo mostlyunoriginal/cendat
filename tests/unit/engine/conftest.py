@@ -12,7 +12,7 @@ import time
 import pytest
 
 from cendat.engine import Credential
-from cendat.testing import TEST_KEY, ReferenceHarness
+from cendat.testing import TEST_KEY, ReferenceHarness, WorldHarness
 
 
 @pytest.fixture
@@ -28,6 +28,32 @@ def harness():
     h = ReferenceHarness()
     yield h
     h.close()
+
+
+@pytest.fixture
+def production_harness():
+    """The production assembly under test (``create_engine`` over the fake
+    services) for the acceptance exercise: every scenario but those that
+    need what no metadata document states
+    (:data:`cendat.testing.world_harness.SCRIPTED`), which run on
+    ``harness``."""
+    h = WorldHarness()
+    yield h
+    h.close()
+
+
+@pytest.fixture
+def scenario_harness(request):
+    """The harness one scenario of the acceptance exercise runs on, by its
+    name (without ``exercise_``): ``harness`` (the scripted reference
+    engine) for those :data:`cendat.testing.world_harness.SCRIPTED` names,
+    and why; ``production_harness`` for every other."""
+    from cendat.testing.world_harness import SCRIPTED
+
+    def pick(name):
+        return request.getfixturevalue("harness" if name in SCRIPTED else "production_harness")
+
+    return pick
 
 
 def _ours(thread):

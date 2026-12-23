@@ -68,6 +68,14 @@ def test_launch_to_home(harness, tmp_path):
     assert window.tabbar.count() == 1
 
 
+def test_the_footer_reads_the_engines_requests_in_flight_and_their_limit(harness, tmp_path):
+    ctx, window = harness.launch(tmp_path, Scenario(county_case()))
+    window.refresh_footer()
+    text = window.footer_requests.text()
+    assert f"0 of at most {ctx.engine.sends_limit:,} requests in flight" in text, text
+    assert ctx.requests_in_flight() == (ctx.engine.sends_in_flight, ctx.engine.sends_limit) == (0, ctx.engine_limit)
+
+
 def test_open_a_sample_and_run_to_a_complete_table(harness, tmp_path):
     case = county_case()
     ctx, window = harness.launch(tmp_path, Scenario(case))

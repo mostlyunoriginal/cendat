@@ -1196,11 +1196,12 @@ def exercise_preview_then_start(h, tmp_path) -> None:
 
 def exercise_complete_cases(h, tmp_path) -> None:
     """Cases with nothing scripted end complete with the expected answer:
-    repeated microdata rows count separately, and a lookup that finds
-    nothing settles its branch as empty."""
+    repeated microdata rows count separately, a product without names has
+    its parents listed by a column it has, and a lookup that finds nothing
+    settles its branch as empty."""
     s = Session(h)
     for name in ("counties", "counties_listed", "tracts_two_states", "tracts_open", "tracts_named", "asserted", "micro",
-                 "group", "many"):
+                 "many", "tracts_unnamed"):
         first, _ = run_case(s, name, final=True)
         second, _ = run_case(s, name, final=True)
         check_same_order(first, second)
@@ -1210,6 +1211,37 @@ def exercise_complete_cases(h, tmp_path) -> None:
     expect(not h.expected("tracts_nowhere").targets[0].places and result[0].n_rows == 0, "rows", "rows for no place")
     expect(any(x.kind == "lookup" and dict(x.path).get("state") == "99" for x in tracked.sends), "lookup",
            "the branch was settled without listing it")
+
+
+def exercise_group_with_boundaries(h, tmp_path) -> None:
+    """A whole group, with boundaries, ends complete with the expected
+    answer, twice in the same order."""
+    s = Session(h)
+    first, _ = run_case(s, "group", final=True)
+    second, _ = run_case(s, "group", final=True)
+    check_same_order(first, second)
+
+
+def exercise_refresh_during_a_run(h, tmp_path) -> None:
+    """A run records the catalog generation its metadata was read from,
+    on its plan and its result, whatever refresh comes while it runs; the
+    next run reads the new generation."""
+    s = Session(h)
+    before = h.engine.catalog.generation
+    held = h.barrier("submitted", "lookup", times=1)
+    tracked = s.start(h.query("tracts"))  # its counties are listed first
+    expect(held.wait_entered(WAIT), "generation", "the run never listed the counties")
+    after = h.engine.catalog.refresh()
+    held.lift()
+    result = s.finish(tracked)
+    check_result(result, h.expected("tracts"), final=True)
+    expect(after != before, "generation", "a refresh did not start a new generation")
+    expect(result.catalog_generation == before and tracked.run.plan().catalog_generation == before, "generation",
+           f"a run that read generation {before} records {result.catalog_generation} (its plan "
+           f"{tracked.run.plan().catalog_generation}) after a refresh to {after} while it ran")
+    second, _ = run_case(s, "tracts", final=True)
+    expect(second.catalog_generation == after, "generation",
+           f"a run started after a refresh to {after} records generation {second.catalog_generation}")
 
 
 def exercise_products_with_different_levels(h, tmp_path) -> None:
@@ -2019,7 +2051,9 @@ def exercise_long_lists_of_codes(h, tmp_path) -> None:
     """1,200 codes named under one path, at the default URL budget and at
     the largest one: no request lists more than 1,000 codes, the result is
     complete with no code recovered on its own, and the run makes exactly
-    the sends its plan states (the preview, those it made to resolve it)."""
+    the sends its plan states (the preview, those it made to resolve it:
+    the sends the trace gives the preview's own run; a catalog's reads of
+    the metadata, shared by every run, are its own)."""
     s = Session(h)
     product = ProductRef(dataset="test/large", vintage=2023)
     tracts = sorted(p[2] for p in h.places(product, "tract") if p[:2] == ("06", "001"))[:1200]
@@ -2032,8 +2066,10 @@ def exercise_long_lists_of_codes(h, tmp_path) -> None:
     for budget in (None, 7000):
         settings = RunSettings() if budget is None else RunSettings(plan=PlanPolicy(url_budget=budget))
         mark = len(h.sends())
-        plan = h.engine.plan(query, settings=settings)
-        resolving = h.sends()[mark:]
+        recorder = Recorder()
+        plan = h.engine.plan(query, settings=settings, on_event=recorder)
+        preview = recorder.snapshot()[0].run_id
+        resolving = [x for x in h.sends()[mark:] if x.run == preview]
         expect(len(resolving) == plan.summary().resolve_sends, "plan",
                f"the preview made {len(resolving)} sends and says {plan.summary().resolve_sends}")
         tracked = s.start(plan, settings=settings)

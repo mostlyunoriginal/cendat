@@ -65,6 +65,16 @@ class RecordingEngine:
         self._note("catalog")
         return self.engine.catalog
 
+    @property
+    def sends_in_flight(self) -> int:
+        self._note("sends_in_flight")
+        return self.engine.sends_in_flight
+
+    @property
+    def sends_limit(self) -> int:
+        self._note("sends_limit")
+        return self.engine.sends_limit
+
     def set_credential(self, credential: Any) -> None:
         self._note("set_credential")
         self.engine.set_credential(credential)

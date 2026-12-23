@@ -121,6 +121,19 @@ def reference_cases(cat):
             lambda: cat.codes(ACS5, COUNTY, pattern="(" + ARG),
             lambda: cat.codes(unknown, COUNTY),
         ],
+        "ScenarioCatalog.level_record": [
+            lambda: cat.level_record(ACS5, LevelRef(name=ARG)),
+            lambda: cat.level_record(ACS5, ARG),
+            lambda: cat.level_record(unknown, COUNTY),
+        ],
+        "ScenarioCatalog.parent_level": [
+            lambda: cat.parent_level(ACS5, COUNTY, ARG),
+            lambda: cat.parent_level(ACS5, LevelRef(name=ARG, requires=("state",)), "state"),
+        ],
+        "ScenarioCatalog.listing_column": [
+            lambda: cat.listing_column(ACS5, LevelRef(name=ARG)),
+            lambda: cat.listing_column(unknown, COUNTY),
+        ],
         "ScenarioCatalog.search": [
             lambda: cat.search(ARG),
             lambda: cat.search("variables", products=[ACS5], patterns=["(" + ARG]),

@@ -57,7 +57,8 @@ def test_every_level_rule_the_fake_enforces_is_its_record():
                 first = world.places(product, name)[0]
                 given = dict(zip(record.level.hierarchy, first))
                 inner = " ".join(f"{p}:{'*' if p == parent else given[p]}" for p in record.level.requires)
-                response = ask(api, product, f"get=NAME&for={name}:*&in={inner}")
+                column = world.identifiers(product)[0]  # NAME, or GEO_ID where the product has no names
+                response = ask(api, product, f"get={column}&for={name}:*&in={inner}")
                 allowed = parent in record.wildcard and parent == record.level.requires[-1]
                 assert (response.status in (200, 204)) == allowed, (product, name, parent, response.body[:80])
                 checked += 1

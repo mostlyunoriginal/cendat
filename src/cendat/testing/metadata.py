@@ -21,16 +21,23 @@ def case_facts(case: Any) -> QueryFacts:
     each target's columns, level record (with the parents the case lets stay
     a wildcard), identifier layout, boundary capability (the default layer
     unless the case gives one), the identifiers its universe holds, the
-    listings it says cannot be made, and whether its columns may be asked
-    for in chunks. Nothing of its universes, features or scripts."""
+    listings it says cannot be made, whether its columns may be asked for
+    in chunks, and, for a universe without ``NAME``, that its parents are
+    listed by ``GEO_ID`` (as the catalog chooses). Nothing of its
+    universes, features or scripts."""
     targets = []
     unlistable = set(case.unlistable)
     for t in range(len(case.query.targets)):
         universe = case.universes[t]
+        record = case.level_record(t)
+        listing: tuple = ()
+        if universe.position("NAME") is None and universe.position("GEO_ID") is not None:
+            listing = tuple((parent, "GEO_ID") for parent in record.level.requires)
         targets.append(
             TargetFacts(
                 columns=case.columns[t],
-                level=case.level_record(t),
+                level=record,
+                listing_columns=listing,
                 layout=case.layouts[t],
                 capability=case.capability(t),
                 identifiers=tuple(x for x in IDENTIFIERS if universe.position(x) is not None),

@@ -76,9 +76,13 @@ LARGE_2023 = ProductRef(dataset="test/large", vintage=2023)
 #: the real service): an engine lists the counties before it asks for
 #: their tracts.
 LISTED = ProductRef(dataset="test/listed", vintage=2023)
+#: An aggregate product without a ``NAME`` column (as 217 products of the
+#: real service have none), whose tracts need their county named: a listing
+#: of its counties must ask for a column it has (``GEO_ID``).
+UNNAMED = ProductRef(dataset="test/unnamed", vintage=2023)
 #: Every product of the world, and its kind.
 PRODUCTS = {ACS5_2022: "aggregate", ACS5_2023: "aggregate", MICRO: "microdata", LARGE_2022: "aggregate",
-            LARGE_2023: "aggregate", LISTED: "aggregate"}
+            LARGE_2023: "aggregate", LISTED: "aggregate", UNNAMED: "aggregate"}
 
 STATE = LevelRef(name="state", sumlev="040", requires=())
 COUNTY = LevelRef(name="county", sumlev="050", requires=("state",))
@@ -123,6 +127,7 @@ CASE_NAMES = (
     "two_products",
     "app",
     "large",
+    "tracts_unnamed",
 )
 
 #: Seventy measures of the ACS products: more than one request may carry.
@@ -154,16 +159,23 @@ class World:
     county under every state, a tract under every county of a named state).
     ``product_wildcard`` overrides it for one product's levels: the
     microdata product lets no parent of a county stay open, and the listed
-    product (:data:`LISTED`) no parent of a tract. Each product's level
+    product (:data:`LISTED`) and the product without names
+    (:data:`UNNAMED`) no parent of a tract. Each product's level
     records (:meth:`level_record`) are the one statement of these rules:
-    the fake services enforce them and the engines' catalog reads them."""
+    the fake services enforce them and the engines' catalog reads them.
+    ``repeated`` names the places of the microdata product that hold
+    ``repeat`` identical rows (records) each; a microdata world whose every
+    state is repeated answers a listing of its states with each state
+    ``repeat`` times, as the real service names a place once per record."""
 
     geography: dict = field(default_factory=lambda: GEOGRAPHY)
     large_tracts: int = 1875
     repeated: frozenset = REPEATED
+    repeat: int = 2
     no_boundary: frozenset = NO_BOUNDARY
     wildcard: dict = field(default_factory=lambda: {"state": (), "county": ("state",), "tract": ("county",)})
-    product_wildcard: dict = field(default_factory=lambda: {MICRO: {"county": ()}, LISTED: {"tract": ()}})
+    product_wildcard: dict = field(default_factory=lambda: {MICRO: {"county": ()}, LISTED: {"tract": ()},
+                                                            UNNAMED: {"tract": ()}})
     _cache: dict = field(default_factory=dict, compare=False, repr=False)
 
     def _cached(self, key: tuple, make: Any) -> Any:
@@ -204,13 +216,16 @@ class World:
             return SERIES[:8]
         if product.dataset == "test/micro":
             return MICRO_MEASURES
-        if product == LISTED:
+        if product in (LISTED, UNNAMED):
             return POPULATION
         return ()
 
     @staticmethod
     def identifiers(product: ProductRef) -> tuple:
-        """The identifier columns a product offers."""
+        """The identifier columns a product offers (the product without
+        names only ``GEO_ID``)."""
+        if product == UNNAMED:
+            return ("GEO_ID",)
         return ("NAME", "GEO_ID") if product in PRODUCTS else ()
 
     def groups(self, product: ProductRef) -> dict:
@@ -301,9 +316,9 @@ class World:
         return _cell(product, place, measure)
 
     def copies(self, product: ProductRef, place: tuple) -> int:
-        """How many identical rows the place holds (two for a repeated place
-        of the microdata product)."""
-        return 2 if self.kind(product) == "microdata" and place in self.repeated else 1
+        """How many identical rows the place holds (``repeat`` for a
+        repeated place of the microdata product)."""
+        return self.repeat if self.kind(product) == "microdata" and place in self.repeated else 1
 
     def row(self, product: ProductRef, level: LevelRef, place: tuple, columns: tuple) -> tuple:
         """One row of the place, with ``columns`` (any measure name, ``NAME``,
@@ -542,7 +557,10 @@ def case_query(name: str) -> Query:
       states are listed first);
     * ``app``: counties and tracts of states 10 and 44, in 2022 and 2023,
       2023 with a measure 2022 lacks, with boundaries;
-    * ``large``: two vintages of the large product's tracts.
+    * ``large``: two vintages of the large product's tracts;
+    * ``tracts_unnamed``: every tract of state 44 in the product without
+      names (its counties are listed first, by a column it has), with
+      identifiers.
     """
     names = Options(names=True, geoids=True)
     if name == "counties":
@@ -604,4 +622,7 @@ def case_query(name: str) -> Query:
         counties = [f"{k:03d}" for k in range(1, 9)]
         targets = tuple(_target(p, TRACT, measures) for p in (LARGE_2022, LARGE_2023))
         return Query(targets=targets, scope=(Clause(where={"state": "06", "county": counties}),), options=names)
+    if name == "tracts_unnamed":
+        return Query(targets=(_target(UNNAMED, TRACT, ("B01001_001E",)),), scope=(Clause(where={"state": "44"}),),
+                     options=Options(geoids=True))
     raise KeyError(f"no case called {name!r}")

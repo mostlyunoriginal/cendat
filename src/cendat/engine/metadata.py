@@ -31,7 +31,7 @@ from cendat.contracts.planning import GeometryCapability
 
 from .checks import IdentifierLayout
 
-__all__ = ["IDENTIFIERS", "MetadataSource", "QueryFacts", "TargetFacts", "unknown_query"]
+__all__ = ["IDENTIFIERS", "MetadataSource", "QueryFacts", "TargetFacts", "reads_metadata", "unknown_query"]
 
 #: The identifier columns a target may offer, in the order the engine
 #: records them.
@@ -62,6 +62,16 @@ class TargetFacts:
       catalog's rule, which depends only on names.
     * ``chunking``: whether its product is qualified for asking its columns
       in chunks.
+    * ``listing_columns``: ``(level name, column)`` pairs: the column a
+      listing of the codes of each parent level asks the service for (the
+      first column the product names its places in, else one it has: see
+      :meth:`~cendat.engine.catalog.MetadataCatalog.listing_column`). A
+      parent level not named here is listed by asking for ``NAME``
+      (:meth:`listing_column`).
+    * ``microdata``: whether its product's rows are records rather than
+      places (microdata: many rows may share a place), as the catalog the
+      facts were read from says; None when the source does not say, and
+      the engine reads the source's product records instead.
     """
 
     columns: tuple
@@ -72,6 +82,8 @@ class TargetFacts:
     unlistable: frozenset = frozenset()
     chunking: bool = True
     unlistable_levels: frozenset = frozenset()
+    microdata: Optional[bool] = None
+    listing_columns: tuple = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "columns", tuple(self.columns))
@@ -88,8 +100,19 @@ class TargetFacts:
             raise TypeError("TargetFacts.level is a LevelRecord")
         if self.capability is not None and not isinstance(self.capability, GeometryCapability):
             raise TypeError("TargetFacts.capability is a GeometryCapability or None")
+        pairs = self.listing_columns.items() if isinstance(self.listing_columns, dict) else self.listing_columns
+        object.__setattr__(self, "listing_columns", tuple((level, column) for level, column in pairs))
+        if not all(isinstance(level, str) and isinstance(column, str) and column for level, column in self.listing_columns):
+            raise TypeError("TargetFacts.listing_columns holds (level name, column) pairs of text")
+        if self.microdata is not None and not isinstance(self.microdata, bool):
+            raise TypeError("TargetFacts.microdata is True, False or None")
         if any(x not in IDENTIFIERS for x in self.identifiers):
             raise ValueError(f"TargetFacts.identifiers names only {IDENTIFIERS}")
+
+    def listing_column(self, level: str) -> str:
+        """The column a listing of ``level``'s codes asks for: the one
+        ``listing_columns`` names, else ``NAME``."""
+        return dict(self.listing_columns).get(level, "NAME")
 
     def cannot_list(self, level: str, path: Any) -> bool:
         """Whether the metadata says the codes of ``level`` under ``path``
@@ -136,6 +159,13 @@ class MetadataSource(Protocol):
     * ``products``: the :class:`~cendat.contracts.ProductRecord` values it
       knows (whether a product's rows are one per place comes from its
       ``kind``; a product not among them is taken as aggregate).
+    * ``reads_metadata`` (optional; False when absent): whether the source
+      reads the service's metadata documents itself, through the transport
+      (a catalog does). For such a source the engine sends no metadata
+      request of its own: a failure to read the metadata reaches a run
+      from :meth:`facts`. A source that does not (a scripted one) has the
+      engine send one ``geography.json`` request per product of a query,
+      which stands for reading it.
     * :meth:`facts`: the facts of a query, or ``SelectionError`` when it
       has none for that query (a scripted source:
       ``selection.unknown_product``, one issue per target,
@@ -155,6 +185,12 @@ class MetadataSource(Protocol):
     def products(self) -> tuple: ...
 
     def facts(self, query: Query, *, cancel: Any = None) -> QueryFacts: ...
+
+
+def reads_metadata(source: Any) -> bool:
+    """Whether ``source`` reads the service's metadata itself (its
+    ``reads_metadata``, False when it has none)."""
+    return getattr(source, "reads_metadata", False) is True
 
 
 def unknown_query(query: Query) -> SelectionError:

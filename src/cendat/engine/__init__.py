@@ -11,6 +11,11 @@ What a front end needs, and nothing else:
 * :class:`MetadataCatalog`: the catalog that reads the Census metadata
   through a transport, shares each fetch among everyone who asks, and lists
   and searches it (:mod:`cendat.engine.catalog`).
+* :func:`create_engine`: an engine over the Census services in one call
+  (:mod:`cendat.engine.factory`): the HTTP transport, a real clock, the
+  catalog, and :class:`CatalogMetadata` (the engine's metadata, read from
+  the catalog), sharing one limit on requests in flight; and
+  :class:`KeyCheck`, the answer of ``check_credential``.
 * :func:`load_result` and :func:`archive_info` for saved results;
   :func:`read_app_files` for a front end's own files kept in one, and
   :func:`app_name_problem`, the rule their names follow.
@@ -38,9 +43,8 @@ flight (:mod:`cendat.engine.inflight`), the run control
 the ledger operations (:mod:`cendat.engine.ledger`), the reply checks
 (:mod:`cendat.engine.checks`), the replies (:mod:`cendat.engine.replies`),
 the storage (:mod:`cendat.engine.store`) and the archive's writer
-(:mod:`cendat.engine.archive`). The engine is not offered from this
-package yet: it has a real transport (:class:`HttpTransport`) and a real
-catalog (:class:`MetadataCatalog`), and is not yet made with the catalog.
+(:mod:`cendat.engine.archive`). The engine itself is offered only through
+:func:`create_engine`.
 
 This package imports only the standard library and :mod:`cendat.contracts`,
 and, in :mod:`cendat.engine.http` alone, ``requests``.
@@ -76,9 +80,11 @@ from cendat.contracts import (
 )
 
 from .archive import app_name_problem, archive_info, load_result, read_app_files
-from .base import Engine, EventCallback
+from .base import Engine, EventCallback, KeyCheck
 from .catalog import MetadataCatalog
+from .catalog_source import CatalogMetadata
 from .credential import CancelToken, Credential
+from .factory import create_engine
 from .http import HttpTransport
 from .run import Run
 
@@ -86,6 +92,7 @@ __all__ = [
     "ArchiveInfo",
     "Budgets",
     "CancelToken",
+    "CatalogMetadata",
     "Column",
     "Credential",
     "Engine",
@@ -97,6 +104,7 @@ __all__ = [
     "Fragment",
     "GeometrySet",
     "HttpTransport",
+    "KeyCheck",
     "MetadataCatalog",
     "OrderKey",
     "Page",
@@ -114,6 +122,7 @@ __all__ = [
     "Tabulation",
     "app_name_problem",
     "archive_info",
+    "create_engine",
     "load_query",
     "load_result",
     "read_app_files",

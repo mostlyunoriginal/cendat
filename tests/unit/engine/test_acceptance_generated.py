@@ -21,6 +21,11 @@ be one that a faulted request of that run asked about; every retry asks
 only for what was outstanding and, unless cancelled, for all of it; the
 final result is the expected answer.
 
+Every case runs on the production assembly (``create_engine`` over the
+fake services: the catalog reads the metadata through the transport), but a
+case that asks for boundaries, which runs on the scripted reference engine:
+no boundary service is part of the production assembly here.
+
 Run with other seeds by setting ``CENDAT_ACCEPTANCE_SEED`` (an integer, the
 first seed of the batch); ``CENDAT_ACCEPTANCE_CASES`` sets how many cases.
 The run prints how many cases made at least one lookup and how many
@@ -208,11 +213,15 @@ def check_implied(result, ex, sends, cancelled):
     A.expect(not lacking, "missing", f"rows lacking boundaries without a fault: {sorted(lacking)[:3]}")
 
 
-def one_case(h, rng, name, folder):
+def one_case(h, rng, name, folder, scripted=None):
     """Run one generated case to its end; the number of lookups its runs
-    sent."""
-    s = A.Session(h)
+    sent. ``scripted``, when given, is the harness a case that asks for
+    boundaries runs on (the production assembly has no boundary service);
+    every other case runs on ``h``."""
     q = random_query(rng, h)
+    if scripted is not None and q.options.geometry:
+        h = scripted
+    s = A.Session(h)
     h.add_case(name, q)
     ex = h.expected(name)
     handles = [h.inject(f) for f in random_faults(rng, h, ex)]
@@ -247,12 +256,15 @@ def one_case(h, rng, name, folder):
     return sum(1 for x in s.sends() if x.kind == "lookup")
 
 
-def test_generated_cases_end_at_the_expected_answer(harness, tmp_path):
+def test_generated_cases_end_at_the_expected_answer(production_harness, harness, tmp_path):
+    """Every generated case runs on the production assembly, but a case
+    that asks for boundaries, which runs on the scripted reference engine
+    (``harness``)."""
     with_lookups = lookups = 0
     for case in range(CASES):
         rng = random.Random(SEED * 1_000_003 + case)
         try:
-            n = one_case(harness, rng, f"generated-{SEED}-{case}", tmp_path / f"c{case}")
+            n = one_case(production_harness, rng, f"generated-{SEED}-{case}", tmp_path / f"c{case}", scripted=harness)
         except A.AcceptanceFailure as failure:
             raise A.AcceptanceFailure(failure.check, f"seed {SEED} case {case}: {failure}") from failure
         finally:
@@ -263,18 +275,20 @@ def test_generated_cases_end_at_the_expected_answer(harness, tmp_path):
 
 
 @pytest.mark.parametrize("seed,case", REGRESSIONS, ids=lambda v: str(v))
-def test_generated_cases_that_once_met_an_engine_defect(seed, case, harness, tmp_path):
+def test_generated_cases_that_once_met_an_engine_defect(seed, case, production_harness, harness, tmp_path):
     try:
-        one_case(harness, random.Random(seed * 1_000_003 + case), f"generated-{seed}-{case}", tmp_path / f"c{case}")
+        one_case(production_harness, random.Random(seed * 1_000_003 + case), f"generated-{seed}-{case}", tmp_path / f"c{case}",
+                 scripted=harness)
     finally:
         A.close_sessions()
 
 
-def test_the_smallest_case_of_the_join_once_left_empty(harness, tmp_path):
+def test_the_smallest_case_of_the_join_once_left_empty(production_harness, tmp_path):
     """Every tract of ACS 5-year 2023, the tracts of counties 001 and 009,
     and tract 000100, everywhere; two measures and the identifier, two
     columns to a request; one listing answered with an HTML page and no
     retries; then a retry."""
+    harness = production_harness
     s = A.Session(harness)
     target = harness.query("tracts_open").targets[0]
     query = Query(targets=(Target(product=target.product, level=target.level,

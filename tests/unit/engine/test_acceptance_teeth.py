@@ -1,7 +1,11 @@
 """The acceptance exercise has teeth: deliberately wrong engines fail it.
 
-Each wrong engine is the reference engine with one behavior broken by
-patching it for the length of one test. Each must fail a named scenario of
+Each wrong engine is the engine with one behavior broken by patching it
+for the length of one test, on the harness its scenario runs on in the
+exercise: the production assembly, or the scripted reference engine for the
+scenarios :data:`cendat.testing.world_harness.SCRIPTED` names and for the
+wrong engines that bend the metadata request only a scripted source has the
+engine send (:data:`SCRIPTED_TEETH`). Each must fail a named scenario of
 the exercise, and the test says which check caught it. The scenarios
 themselves pass against the correct engine (``test_acceptance.py``).
 
@@ -30,11 +34,14 @@ from cendat.engine import credential as credential_module
 from cendat.engine import ledger as ledger_module
 from cendat.engine import run as run_module
 from cendat.engine import store as store_module
-from cendat.testing import ReferenceEngine, ReferenceHarness
+from cendat.engine.core import CoreEngine
+from cendat.testing import ReferenceHarness, WorldHarness
+from cendat.testing.world_harness import SCRIPTED
 from cendat.engine import driver as driver_module
 from cendat.engine import execute as execute_module
 from cendat.engine import supervisor as supervisor_module
 from cendat.engine import resolve as resolve_module
+from cendat.engine import planner as planner_module
 from cendat.testing import harness as harness_interface
 
 from . import acceptance as A
@@ -124,13 +131,13 @@ def ignores_cancel(mp):
 
 
 def exceeds_the_shared_limit(mp):
-    init = ReferenceEngine.__init__
+    init = CoreEngine.__init__
 
     def wrong(self, *args, **kwargs):
         init(self, *args, **kwargs)
         self._supervisor._send_limit = 1_000
 
-    mp.setattr(ReferenceEngine, "__init__", wrong)
+    mp.setattr(CoreEngine, "__init__", wrong)
 
 
 def frees_a_cancelled_sends_place_at_once(mp):
@@ -140,7 +147,7 @@ def frees_a_cancelled_sends_place_at_once(mp):
 
 
 def _wrap_callbacks(mp, wrap):
-    start, retry = ReferenceEngine.start, ReferenceEngine.retry
+    start, retry = CoreEngine.start, CoreEngine.retry
 
     def wrong_start(self, what, *, settings=RunSettings(), on_event=None):
         return start(self, what, settings=settings, on_event=wrap(on_event) if on_event else None)
@@ -148,8 +155,8 @@ def _wrap_callbacks(mp, wrap):
     def wrong_retry(self, result, *, on_event=None, **kwargs):
         return retry(self, result, on_event=wrap(on_event) if on_event else None, **kwargs)
 
-    mp.setattr(ReferenceEngine, "start", wrong_start)
-    mp.setattr(ReferenceEngine, "retry", wrong_retry)
+    mp.setattr(CoreEngine, "start", wrong_start)
+    mp.setattr(CoreEngine, "retry", wrong_retry)
 
 
 def emits_an_event_after_run_finished(mp):
@@ -235,10 +242,10 @@ def settles_a_header_only_table_unchecked(mp):
             return checks_module.Checked(tuple(header), ())
         return table(header, rows, expected)
 
-    def wrong_lookup(header, rows, request):
+    def wrong_lookup(header, rows, request, **kwargs):
         if isinstance(rows, (list, tuple)) and not rows:
             return ()
-        return lookup(header, rows, request)
+        return lookup(header, rows, request, **kwargs)
 
     mp.setattr(checks_module, "check_table", wrong_table)
     mp.setattr(checks_module, "check_lookup", wrong_lookup)
@@ -608,6 +615,33 @@ def merges_identical_microdata_rows(mp):
     _changes_the_rows_that_settle(mp, lambda self, p, header, rows: list(dict.fromkeys(tuple(r) for r in rows)))
 
 
+def lists_by_name_whatever_the_product(mp):
+    """Every listing asks for ``NAME``, whether or not the product has it
+    (the product without names refuses it)."""
+    real = planner_module.lookup_work
+    mp.setattr(planner_module, "lookup_work", lambda n, target, path, level, column="NAME": real(n, target, path, level))
+
+
+def reads_its_facts_again_when_it_plans(mp):
+    """A run reads its metadata again when it plans, from whatever
+    generation the catalog is at then: its facts come from two
+    generations."""
+    real = resolve_module._Context.initial_plan
+
+    def wrong(self, resolution):
+        self.use_facts(self.engine._facts(self.facts.query))
+        return real(self, resolution)
+
+    mp.setattr(resolve_module._Context, "initial_plan", wrong)
+
+
+#: The wrong engines that bend the scripted metadata: the metadata request
+#: the engine sends only for a scripted source (one that reads no metadata
+#: itself), or the scripted source's own facts. They run on the scripted
+#: reference engine.
+SCRIPTED_TEETH = ("sends_a_data_request_for_every_metadata_request", "asks_for_the_metadata_of_another_product",
+                  "plans_every_product_by_the_first_targets_levels")
+
 #: The checks of the trace, which a wrong engine may be run without, to
 #: show that the checks of the result catch it too.
 TRACE_CHECKS = ("check_trace", "check_requests")
@@ -677,6 +711,10 @@ WRONG_ENGINES = [
     (records_a_request_it_did_not_send, A.exercise_complete_cases, "trace"),
     (merges_identical_microdata_rows, A.exercise_complete_cases, "trace"),
     (merges_identical_microdata_rows, A.exercise_complete_cases, "rows", TRACE_CHECKS),
+    # The metadata a run is told: listings ask for a column the product
+    # has, and one run's facts are of one generation.
+    (lists_by_name_whatever_the_product, A.exercise_complete_cases, "complete"),
+    (reads_its_facts_again_when_it_plans, A.exercise_refresh_during_a_run, "generation"),
 ]
 
 
@@ -695,7 +733,8 @@ def test_a_wrong_engine_fails_the_exercise(entry, monkeypatch, tmp_path):
     for name in entry[3] if len(entry) > 3 else ():
         monkeypatch.setattr(A, name, lambda *args, **kwargs: None)
     wrong(monkeypatch)
-    harness = ReferenceHarness()
+    scripted = scenario.__name__.removeprefix("exercise_") in SCRIPTED or wrong.__name__ in SCRIPTED_TEETH
+    harness = ReferenceHarness() if scripted else WorldHarness()
     try:
         with pytest.raises(A.AcceptanceFailure) as info:
             scenario(harness, tmp_path)
@@ -705,6 +744,13 @@ def test_a_wrong_engine_fails_the_exercise(entry, monkeypatch, tmp_path):
         harness.close()
     print(f"{wrong.__name__}: caught by '{info.value.check}' in {scenario.__name__}: {info.value}")
     assert info.value.check == check, str(info.value)
+
+
+def test_every_scenario_kept_on_the_scripted_source_is_one_of_the_exercise():
+    from . import test_acceptance
+
+    assert set(SCRIPTED) <= {s.__name__.removeprefix("exercise_") for s in test_acceptance.SCENARIOS}
+    assert set(SCRIPTED_TEETH) <= {entry[0].__name__ for entry in WRONG_ENGINES}
 
 
 # --------------------------------------------------------------------------

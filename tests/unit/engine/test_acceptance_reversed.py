@@ -13,6 +13,7 @@ from . import acceptance as A
 #: the reverse of their usual order: the answer depends on no order of rows.
 REVERSED = [
     A.exercise_complete_cases,
+    A.exercise_group_with_boundaries,
     A.exercise_boundaries,
     A.exercise_cancel_after_first_batch_twice,
     A.exercise_missing_code_recovered,

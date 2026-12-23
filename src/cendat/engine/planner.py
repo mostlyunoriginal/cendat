@@ -279,15 +279,16 @@ def geometry_work(next_id: int, partition: Partition, target: Target, page_size:
     )
 
 
-def lookup_work(next_id: int, target: Target, path: tuple, parent_level: str) -> Work:
-    """The listing of ``parent_level`` under the explicit ``path``: it serves
-    a discovery of a walk, no partition."""
+def lookup_work(next_id: int, target: Target, path: tuple, parent_level: str, column: str = "NAME") -> Work:
+    """The listing of ``parent_level`` under the explicit ``path``, asking
+    for ``column`` (one the product has: ``NAME`` where it has it): it
+    serves a discovery of a walk, no partition."""
     return Work(
         id=work_id(next_id),
         kind="lookup",
         partitions=(),
-        request=Request(endpoint="data", product=target.product, get=("NAME",), for_=(parent_level, ALL), in_=_predicates(path)),
-        expects=Expectation(columns=("NAME",) + tuple(n for n, _ in path) + (parent_level,), path=path),
+        request=Request(endpoint="data", product=target.product, get=(column,), for_=(parent_level, ALL), in_=_predicates(path)),
+        expects=Expectation(columns=(column,) + tuple(n for n, _ in path) + (parent_level,), path=path),
     )
 
 

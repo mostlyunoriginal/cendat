@@ -83,7 +83,7 @@ def admission_problems(facts: QueryFacts, parent: Any, lease: ResultLease, metad
     if getattr(parent, "capability_version", metadata.capability_version) != metadata.capability_version:
         out.append(f"the boundary capability map changed (version {parent.capability_version} then, "
                    f"{metadata.capability_version} now)")
-    now = _evidence(facts, products=metadata.products)
+    now = _evidence(facts, products=metadata)
     for t, target in enumerate(facts.query.targets):
         record = facts.targets[t].level
         if tuple(record.level.requires) != tuple(target.level.requires):
@@ -158,13 +158,16 @@ class _Driver:
         control = self.control
         try:
             control.begin(self.query.digest())
-            facts = self.engine._facts(self.query)
-            self.ctx = _Context(self.engine, control.run_id, facts, self.settings, self.credential, control.cancel_token, control,
+            self.ctx = _Context(self.engine, control.run_id, None, self.settings, self.credential, control.cancel_token, control,
                                 observe=self.engine._send_observer(self.query))
             if self.parent is not None and self.needs is not None:
-                self._run_retry(facts)
+                self._run_retry()
             else:
-                self._run_fresh(facts)
+                if self.plan is None:
+                    # Reading the metadata is resolving: a front end sees the
+                    # phase while a catalog fetches its documents.
+                    self._enter_resolving()
+                self._run_fresh(self._read_facts())
         except _CancelledBeforePlan as stop:
             self._finish_cancelled_before_plan(stop)
         except CendatError as error:
@@ -176,6 +179,30 @@ class _Driver:
                 raise
             self.engine._log_internal(f"cendat: run {control.run_id} stopped by an internal error", exc)
             control.finish(RunState.FAILED, error=_internal_error(exc))
+
+    def _enter_resolving(self) -> None:
+        """The run is resolving from here, its metadata read included: its
+        state and its ``PhaseChanged`` say so before the source is asked."""
+        self.control.advance(RunState.RESOLVING)
+        self.control.phase("resolving")
+
+    def _read_facts(self) -> QueryFacts:
+        """The run's facts, read once, with the run's cancel token: a cancel
+        while the metadata source reads (a catalog fetching a document) ends
+        the run as a cancel before its plan does. A run started from a plan
+        keeps the facts that plan was made from."""
+        if self.resolution is not None:
+            facts = self.resolution.facts
+        else:
+            token = self.control.cancel_token
+            try:
+                facts = self.engine._facts(self.query, cancel=token)
+            except OperationCancelled:
+                if token.cancelled:
+                    raise _CancelledBeforePlan(False, []) from None
+                raise
+        self.ctx.use_facts(facts)
+        return facts
 
     def _last_resort(self, exc: BaseException) -> None:
         """End the run, whatever state it is in and whatever else fails."""
@@ -254,8 +281,6 @@ class _Driver:
     def _run_fresh(self, facts: QueryFacts) -> None:
         control = self.control
         if self.plan is None:
-            control.advance(RunState.RESOLVING)
-            control.phase("resolving")
             resolution = self.ctx.resolve()
             control.phase("planning")
             plan = self.ctx.initial_plan(resolution)
@@ -283,24 +308,37 @@ class _Driver:
 
     # -- retries -------------------------------------------------------------
 
-    def _run_retry(self, facts: QueryFacts) -> None:
+    def _run_retry(self) -> None:
         control = self.control
         parent, lease = self.parent, self.lease
         query = self.query
         # A saved result is evidence, not authority. What is owed comes from
         # the query and the parent's evidence, and the plan is re-made from
-        # the query with the live catalog: the intents are the query's, the
-        # columns the catalog's, every target with data owed is listed and
+        # the query with the retry's own facts: the intents are the query's,
+        # the columns the facts', every target with data owed is listed and
         # walked afresh, and the parent's claims are reused only for roots
         # identical to fresh ones. A parent whose ledger is not that
-        # computation, or whose claims the live catalog no longer matches, is
+        # computation, or whose claims the facts no longer match, is
         # not narrowed into a different retrieval: the retry ends
         # ``retry.incompatible``, nothing sent.
         problems = L.ledger_problems(parent)
         intents = self._retry_intents(parent)
         n = len(query.targets)
-        columns = tuple(facts.targets[i].columns for i in range(n))
-        if not problems:
+        # Reading the metadata is resolving: the phase is seen while the
+        # catalog fetches.
+        self._enter_resolving()
+        try:
+            facts: Optional[QueryFacts] = self._read_facts()
+        except _CancelledBeforePlan:
+            # Cancelled while the metadata was read: the parent's ledger,
+            # rows and columns are kept as they are (below), nothing more
+            # is read.
+            facts = None
+        if facts is None:
+            columns = tuple(lease.columns(i) for i in range(n))
+        else:
+            columns = tuple(facts.targets[i].columns for i in range(n))
+        if not problems and facts is not None:
             unaccepted = L.unaccepted_claims(parent.coverage, query, tuple(lease.columns(i) for i in range(n)), columns)
             problems = tuple(f"partition {pid}: {why}" for pid, why in sorted(unaccepted.items()))
         if problems:
@@ -344,13 +382,13 @@ class _Driver:
                                 tuple(parent.coverage.discoveries))
             return stop
 
+        if facts is None:
+            raise stopped()
         # Everything that reads the catalog or the result's columns in bulk
         # happens here, on the run's own thread: retry() has returned.
-        control.advance(RunState.RESOLVING)
-        control.phase("resolving")
         try:
             self.ctx.checkpoint()
-            self.engine._check_retry_scope(parent, needs, lease, cancel=control.cancel_token)
+            self.engine._check_retry_scope(parent, needs, lease, facts)
         except (_Cancelled, OperationCancelled):
             raise stopped() from None
         # The columns it plans with are checked like a metadata reply: a key
@@ -459,7 +497,7 @@ class _Driver:
             columns=names,
             partitions=tuple(partitions),
             inputs=self.ctx.planning_inputs(names, self.settings.plan),
-            catalog_generation=self.engine.catalog.generation,
+            catalog_generation=self.ctx.generation,
             first_work=next_work,
             data=[p.id for p in partitions if p.id in data],
             geometry=geometry,
@@ -482,7 +520,7 @@ class _Driver:
             features=features,
             notices=notices,
             holders=lease.holders,
-            resolution=_evidence(facts, products=self.engine._metadata.products),
+            resolution=_evidence(facts, products=self.engine._metadata),
             discoveries=discoveries,
         )
         self._execute(execution)
@@ -638,7 +676,7 @@ class _Driver:
         target (columns unknown until metadata was read), no rows, and every
         intent unresolved with ``cancelled``."""
         control = self.control
-        facts = self.ctx.facts
+        facts = self.ctx.facts if self.ctx is not None else None
         query = self.query
         retry_state = getattr(stop, "retry_state", None)
         if retry_state is not None:
@@ -665,10 +703,16 @@ class _Driver:
             if ws.state in UNRESOLVED_WORK_STATES and ws.failure is None:
                 ws.failure = _failure(ws, ws.state, "The run was cancelled.", redact=self.ctx.redact)
             prior.append(ws.record())
-        columns = tuple(facts.targets[i].columns if stop.columns_known else None for i in range(len(query.targets)))
+        if facts is None:
+            # Cancelled while the metadata was read: nothing of it is known,
+            # and nothing more is read for the evidence.
+            columns: tuple = tuple(None for _ in query.targets)
+            evidence = Resolution()
+        else:
+            columns = tuple(facts.targets[i].columns if stop.columns_known else None for i in range(len(query.targets)))
+            evidence = _evidence(facts, finished=False, products=self.engine._metadata)
         execution = _Execution(self, plan=None, intents=intents, columns=columns, partitions=partitions, prior=prior,
-                               segments={}, fragments={}, features={}, notices=[],
-                               resolution=_evidence(facts, finished=False, products=self.engine._metadata.products))
+                               segments={}, fragments={}, features={}, notices=[], resolution=evidence)
         result, _ = execution.assemble(self.started_at, self.engine.clock.now(), digest=None, cancelled_lookups=True)
         self._publish(RunState.CANCELLED, result)
 

@@ -1,8 +1,13 @@
-"""The acceptance exercise, run against the ``harness`` fixture.
+"""The acceptance exercise, run against the production assembly.
 
-Every scenario is in ``acceptance.py``; this file only runs them. The same
-tests run against another engine by overriding the ``harness`` fixture with
-that engine's :class:`~cendat.testing.harness.AcceptanceHarness`.
+Every scenario is in ``acceptance.py``; this file only runs them. Each runs
+on the ``production_harness`` fixture (``create_engine`` over the fake
+services), except the scenarios that need what no metadata document states
+(boundaries), which run on the ``harness`` fixture, the scripted reference
+engine: the ``scenario_harness`` fixture chooses, by the list in
+:data:`cendat.testing.world_harness.SCRIPTED`, which says why. The same
+tests run against another engine by overriding the fixtures with that
+engine's :class:`~cendat.testing.harness.AcceptanceHarness`.
 """
 
 import pytest
@@ -14,6 +19,8 @@ from . import acceptance as A
 SCENARIOS = [
     A.exercise_preview_then_start,
     A.exercise_complete_cases,
+    A.exercise_group_with_boundaries,
+    A.exercise_refresh_during_a_run,
     A.exercise_products_with_different_levels,
     A.exercise_paging_and_view,
     A.exercise_boundaries,
@@ -68,8 +75,13 @@ SCENARIOS = [
 ]
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda f: f.__name__.removeprefix("exercise_"))
-def test_acceptance(scenario, harness, tmp_path):
+def name_of(scenario) -> str:
+    return scenario.__name__.removeprefix("exercise_")
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=name_of)
+def test_acceptance(scenario, scenario_harness, tmp_path):
+    harness = scenario_harness(name_of(scenario))
     try:
         scenario(harness, tmp_path)
     finally:

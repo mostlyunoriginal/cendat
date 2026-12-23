@@ -756,10 +756,10 @@ def test_a_preview_reading_its_metadata_is_on_the_register(make, monkeypatch):
     entered, go = threading.Event(), threading.Event()
     real_facts = ReferenceEngine._facts
 
-    def held(self, query):
+    def held(self, query, **kwargs):
         entered.set()
         go.wait(WAIT)
-        return real_facts(self, query)
+        return real_facts(self, query, **kwargs)
 
     monkeypatch.setattr(ReferenceEngine, "_facts", held)
     out = []

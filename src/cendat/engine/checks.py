@@ -473,11 +473,16 @@ def lookup_columns(request: Request) -> tuple:
     return tuple(request.get) + tuple(n for n, _ in request.in_) + (request.for_[0],)
 
 
-def check_lookup(header: Any, rows: Any, request: Request) -> Any:
+def check_lookup(header: Any, rows: Any, request: Request, *, one_per_place: bool = True) -> Any:
     """The codes a lookup returned, sorted, or a :class:`ReplyProblem` with
     kind ``malformed_reply``. The reply is checked against ``request``, the
     lookup's own data request (see the module docstring): a header with no
-    rows is checked like any other before it is an empty list."""
+    rows is checked like any other before it is an empty list, whatever
+    column the request asks for. ``one_per_place`` False is a listing of a
+    product whose rows are records (microdata): a place is named once for
+    every record it holds, so a code repeated under the same parents is
+    one code, not a malformed reply; every row is checked all the same, and
+    the codes are the distinct ones."""
     wanted = lookup_columns(request)
     level = request.for_[0]
     shaped = _shape(header, rows)
@@ -511,7 +516,7 @@ def check_lookup(header: Any, rows: Any, request: Request) -> Any:
     # under the same ones.
     places = [n for n, _ in request.in_] + [level]
     keys = [tuple(r[header.index(n)] for n in places) for r in rows]
-    if len(set(keys)) != len(keys):
+    if one_per_place and len(set(keys)) != len(keys):
         return ReplyProblem("malformed_reply", f"The lookup's reply names a {level} more than once under the same parents.")
     return tuple(sorted(set(codes)))
 

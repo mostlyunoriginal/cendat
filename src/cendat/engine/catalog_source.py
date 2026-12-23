@@ -46,7 +46,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from cendat.contracts import Column, Group, Issue, Query, SelectionError, Variables
+from cendat.contracts import ALL, CendatError, Column, Group, Issue, Query, SelectionError, Variables, intents_for
 from cendat.contracts.catalog import check_cancel
 from cendat.contracts.errors import (
     OPTIONS_UNSUPPORTED,
@@ -78,6 +78,8 @@ class CatalogMetadata:
       or one ``SelectionError`` with every problem of the query.
     * :attr:`products`: the catalog's product records (reading the product
       list on first use).
+    * :attr:`reads_metadata`: True (the engine sends no metadata request of
+      its own).
     * :attr:`requires_key` and :attr:`capability_version`: the values given
       here. No metadata document states either: whether data requests need
       a key is the constructor's choice, and the version of the boundary
@@ -114,7 +116,16 @@ class CatalogMetadata:
     * ``unlistable_levels``: the parents of the level the catalog cannot
       list (the product has no level of that name whose own parents are the
       ones above it), whether or not the level lets them stay a wildcard.
+    * ``listing_columns``: for each parent of the level that can be listed
+      and that a clause of the query leaves open, the column the catalog
+      lists its codes by (:meth:`~cendat.engine.catalog.MetadataCatalog.listing_column`:
+      ``NAME`` where the product has it; else ``GEO_TTL``, ``GEONAME``,
+      ``GEO_ID``, a microdata product's geography variable, or a variable
+      it has). Reading it costs what the catalog's listing reads to choose
+      the column (the product's groups and its first group's document, or
+      its variable list), once per generation.
     * ``chunking``: True for an aggregate product, False for microdata.
+    * ``microdata``: whether the product's record says it is microdata.
     * ``layout`` and ``capability``: None. No metadata document states how
       a level's ``GEO_ID`` is laid out (only the summary level it begins
       with, which the engine reads from the level itself), and boundary
@@ -151,6 +162,14 @@ class CatalogMetadata:
         return self._requires_key
 
     @property
+    def reads_metadata(self) -> bool:
+        """True: the catalog reads the service's metadata documents through
+        the transport, so the engine sends no metadata request of its own,
+        and a failure to read them reaches a run from :meth:`facts` as the
+        catalog raised it."""
+        return True
+
+    @property
     def capability_version(self) -> int:
         return self._capability_version
 
@@ -171,6 +190,21 @@ class CatalogMetadata:
         reading.check(query)
         return QueryFacts(query=query, targets=tuple(reading.target_facts(query, t) for t in range(len(query.targets))),
                           generation=reading.snapshot.generation)
+
+
+def _left_open(query: Query, t: int) -> frozenset:
+    """The parents of target ``t``'s level that some clause applying to it
+    leaves open (names no codes of, or ``*``): the only parents a run of
+    the query can list. Every parent when the scope does not fit (the
+    engine refuses the query later, with the reason)."""
+    target = query.targets[t]
+    parents = frozenset(target.level.requires)
+    try:
+        clauses = intents_for(query)[t].clauses
+    except CendatError:
+        return parents
+    return frozenset(name for name in parents
+                     if any(query.scope[i].where_map.get(name, ALL) is ALL for i in clauses) or not clauses)
 
 
 class _Reading:
@@ -355,16 +389,27 @@ class _Reading:
         product = target.product
         record = self.level_records[t]
         level = record.level
-        unlistable = frozenset(name for name in level.requires
-                               if self._read(self.snapshot.parent_level, product, level, name) is None)
+        open_ = _left_open(query, t)
+        unlistable = set()
+        listing: list = []
+        for name in level.requires:
+            parent = self._read(self.snapshot.parent_level, product, level, name)
+            if parent is None:
+                unlistable.add(name)
+            elif name in open_:
+                # Only a parent some clause leaves open can be listed by a
+                # run; the column is read for those alone.
+                listing.append((name, self._read(self.snapshot.listing_column, product, parent)))
         return TargetFacts(
+            listing_columns=tuple(listing),
             columns=self._columns(query, t),
             level=record,
             layout=None,
             capability=None,
             identifiers=tuple(x for x in IDENTIFIERS if x in self.identifiers_of(product, level)),
-            unlistable_levels=unlistable,
+            unlistable_levels=frozenset(unlistable),
             chunking=self.records[product].kind != "microdata",
+            microdata=self.records[product].kind == "microdata",
         )
 
     def _columns(self, query: Query, t: int) -> tuple:

@@ -44,7 +44,7 @@ class Metadata:
     requires_key = False
     products = ()  # a product it holds no record of is taken as aggregate
 
-    def facts(self, query):
+    def facts(self, query, *, cancel=None):
         if query.digest() != QUERY.digest():
             raise unknown_query(query)
         target = TargetFacts(columns=COLUMNS, level=LevelRecord(product=PRODUCT, level=STATE))

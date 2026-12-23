@@ -738,38 +738,72 @@ def _group_engine(key):
     return e, case, first
 
 
+def _catalog_engine():
+    """An engine made by ``create_engine`` over the fake services, and the
+    fake transport: its metadata is read by its catalog, through the
+    transport, where a fault can hold it."""
+    from cendat.engine import create_engine
+    from cendat.engine.clock import VirtualClock
+    from cendat.testing.fake_api import FakeCensusAPI
+    from cendat.testing.transport import FakeTransport
+    from cendat.testing.world import World
+
+    clock = VirtualClock()
+    transport = FakeTransport(FakeCensusAPI(World()), clock=clock)
+    return create_engine(Credential(TEST_KEY), transport=transport, clock=clock), transport
+
+
 @pytest.mark.parametrize("ending", ["release", "cancel", "close"])
-def test_retry_returns_before_a_slow_catalog_answers(key, ending):
-    e, case, first = _group_engine(key)
+def test_retry_returns_before_a_slow_catalog_answers(ending):
+    from cendat.testing.harness import Fault
+    from cendat.testing.world import case_query
+
+    e, transport = _catalog_engine()
     try:
-        gate = Gate("catalog")
-        e.catalog.gate = gate
+        failing = transport.inject(Fault("data", "fail", path={"state": "44"}))
+        first = e.start(case_query("counties")).result(timeout=10)
+        failing.lift()
+        assert not first.complete and first[0].n_rows == 3
+        # A new generation: the retry's facts are read again, and the read
+        # is held at the transport.
+        e.catalog.refresh()
+        held = transport.inject(Fault("metadata", "stall"))
         run = e.retry(first)  # returns while the catalog is still to answer
-        assert gate.wait_entered(5) and not run.state.terminal and not sent_by(e, run.id)
+        assert held.wait_entered(5) and not run.state.terminal
+        assert not [s for s in transport.sends() if s.run == run.id]
         if ending == "release":
-            gate.release()
+            held.lift()
             r = conserved(run.result(timeout=10), first)
-            assert run.state == RunState.COMPLETED and r[0].n_rows == 3
+            assert run.state == RunState.COMPLETED and r[0].n_rows == 7 and r.catalog_generation == 2
+            r.close()
+            first.close()
             return
         if ending == "cancel":
             run.cancel()
         else:
-            assert e.close(5) == ()
+            # The run ends at once; the catalog's fetch it waited for is
+            # still on the wire, and close() names it.
+            assert e.close(0.2) == ("cendat-fetch-products-g2", "cendat-send-fetch-products-g2-1")
+            held.lift()
         r = conserved(run.result(timeout=10), first)
-        assert run.state == RunState.CANCELLED and not sent_by(e, run.id)
-        assert r.plan_digest == first.plan_digest and r[0].n_rows == 2
-        assert first._leases == 0 and first[0].n_rows == 2
+        assert run.state == RunState.CANCELLED and not [s for s in transport.sends() if s.run == run.id]
+        assert r.plan_digest == first.plan_digest and r[0].n_rows == 3
+        assert first._leases == 0 and first[0].n_rows == 3
+        r.close()
+        first.close()
     finally:
-        e.close()
+        transport.lift_all()
+        assert e.close(5) == ()
 
 
-def test_a_group_retry_is_checked_against_the_catalogs_members(key):
+def test_a_group_retry_is_checked_against_the_members_its_facts_give(key):
+    import dataclasses
+
     e, case, first = _group_engine(key)
     try:
-        from cendat.contracts import VariableRecord
-        from cendat.testing import ACS5_2023
-
-        e.scenario.variables = (VariableRecord(product=ACS5_2023, name="B01001_001E", label="x", groups=("B01001",)),)
+        # What the metadata now says of the group: one member fewer.
+        kept = [c for c in case.columns[0] if c.name != "B01001_002E"]
+        case.columns = (tuple(dataclasses.replace(c, index=i) for i, c in enumerate(kept)),)
         run = e.retry(first)
         with pytest.raises(RunStateError) as info:
             run.result(timeout=10)

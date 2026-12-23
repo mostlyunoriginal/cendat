@@ -387,7 +387,8 @@ class MainWindow(QMainWindow):
             parts.append("This tab: starting")
         if running:
             parts.append(f"{len(running)} tab{'s' if len(running) != 1 else ''} running")
-        parts.append(f"All tabs share at most {self.ctx.engine_limit} requests in flight")
+        in_flight, limit = self.ctx.requests_in_flight()
+        parts.append(f"{in_flight:,} of at most {limit:,} requests in flight, shared by all tabs")
         self.footer_requests.setText(" · ".join(parts))
         self.footer_where.setText(f"Data: {self.ctx.root}")
 

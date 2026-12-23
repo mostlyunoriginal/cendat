@@ -464,7 +464,7 @@ class _Execution:
         self.discoveries = tuple(discoveries)
         #: The resolution evidence the result keeps.
         self.resolution = resolution if resolution is not None else _evidence(driver.ctx.facts, finished=False,
-                                                                                         products=driver.engine._metadata.products)
+                                                                                         products=driver.engine._metadata)
         self.ctx = driver.ctx
         self.control = driver.control
         self.lease = driver.lease
@@ -478,8 +478,9 @@ class _Execution:
             if plan is not None:
                 provenance = _Provenance.of_plan(plan)
             else:
+                generation = driver.ctx.generation if driver.ctx is not None else None
                 provenance = _Provenance(None, driver.settings.plan, driver.engine._metadata.capability_version,
-                                         driver.engine.catalog.generation)
+                                         generation if generation is not None else driver.engine.catalog.generation)
         self.provenance = provenance
         #: How requests are shaped: the plan's policy, not the run settings'.
         self.policy = provenance.policy

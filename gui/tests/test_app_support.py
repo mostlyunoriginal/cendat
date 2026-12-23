@@ -12,7 +12,7 @@ from cendat.engine import Credential
 from cendat.testing import TEST_KEY
 
 from cendat_gui import applog, handover
-from cendat_gui.context import EngineUnavailable, UnavailableEngine, for_demo
+from cendat_gui.context import KeyNotChecked, MemoryKeychain, engine_check, for_app, for_demo
 from cendat_gui.controller import Update
 from cendat_gui.errors import describe, needs_key, unexpected
 from cendat_gui.runlog import RunLog
@@ -117,12 +117,57 @@ def test_the_samples_are_queries_and_say_their_fields():
         assert all(fields.values()), sample.title
 
 
-def test_the_unavailable_engine_refuses_with_a_message():
-    engine = UnavailableEngine()
-    with pytest.raises(EngineUnavailable) as caught:
-        engine.start(samples()[0].query)
-    assert "--demo" in describe(caught.value)
-    assert engine.close() == ()
+def _fake_transport():
+    from cendat.testing.fake_api import FakeCensusAPI
+    from cendat.testing.transport import FakeTransport
+    from cendat.testing.world import World
+
+    return FakeTransport(FakeCensusAPI(World()))
+
+
+def test_the_apps_engine_is_the_production_assembly_over_the_api(tmp_path):
+    from cendat.engine import MetadataCatalog
+    from cendat.testing.world import case_query
+
+    transport = _fake_transport()
+    ctx = for_app(tmp_path / "data", transport=transport, keychain_backend=MemoryKeychain())
+    try:
+        engine = ctx.engine
+        assert isinstance(engine.catalog, MetadataCatalog) and engine.transport is transport
+        # Made without a key: the provider's key is given to it when loaded.
+        assert engine.sends_limit == ctx.settings.requests_in_flight
+        assert ctx.requests_in_flight() == (0, ctx.settings.requests_in_flight)
+        engine.set_credential(Credential(TEST_KEY))
+        result = engine.start(case_query("counties")).result(timeout=30)
+        try:
+            assert result.complete
+        finally:
+            result.close()
+    finally:
+        assert ctx.close() == ()
+
+
+def test_the_key_dialogs_check_is_the_engines(tmp_path):
+    from cendat.testing.harness import Fault
+
+    transport = _fake_transport()
+    transport.api.accepted_keys = {TEST_KEY}
+    ctx = for_app(tmp_path / "data", transport=transport, keychain_backend=MemoryKeychain())
+    try:
+        check = engine_check([ctx.engine])
+        other = "Zx9" * 10 + "Q1"
+        assert check(Credential(TEST_KEY)) is True
+        assert check(Credential(other)) is False
+        transport.inject(Fault("data", "fail_final"))
+        with pytest.raises(KeyNotChecked) as caught:
+            check(Credential(other))
+        assert other not in str(caught.value) and TEST_KEY not in str(caught.value)
+        # The key checked was not kept: the engine still has none.
+        assert ctx.engine._credential_now() is None
+        sent = [s for s in transport.sends() if s.run == "key-check"]
+        assert len(sent) == 3 and all(s.endpoint == "data" for s in sent)
+    finally:
+        assert ctx.close() == ()
 
 
 def test_the_demo_context_uses_a_throwaway_folder(tmp_path):
@@ -132,3 +177,76 @@ def test_the_demo_context_uses_a_throwaway_folder(tmp_path):
     assert ctx.demo.check_key(Credential(TEST_KEY)) and not ctx.demo.check_key(Credential("Zx9" * 10 + "Q1"))
     ctx.close()
     assert not root.exists()
+
+
+def test_the_app_gives_the_engine_its_own_limit_on_a_key_check(tmp_path):
+    from cendat_gui.store.key import CHECK_TIME_LIMIT
+
+    ctx = for_app(tmp_path / "data", transport=_fake_transport(), keychain_backend=MemoryKeychain())
+    try:
+        given = []
+        real = ctx.engine.check_credential
+
+        def spy(credential, **kwargs):
+            given.append(kwargs.get("timeout"))
+            return real(credential, **kwargs)
+
+        ctx.engine.check_credential = spy
+        assert ctx.keys._check(Credential(TEST_KEY)) is True  # the provider's check: the dialog's one call
+        assert given == [CHECK_TIME_LIMIT] and engine_check([ctx.engine], timeout=2.5)(Credential(TEST_KEY))
+        assert given == [CHECK_TIME_LIMIT, 2.5]
+    finally:
+        assert ctx.close() == ()
+
+
+def test_a_cancelled_key_dialog_ends_the_engines_check_at_once_and_keeps_nothing(tmp_path):
+    from cendat.engine import CancelToken
+    from cendat.engine.inflight import hold
+    from cendat.testing.fake_api import FakeCensusAPI
+    from cendat.testing.harness import Fault
+    from cendat.testing.transport import FakeTransport
+    from cendat.testing.world import World
+
+    class Stopping(FakeTransport):
+        """Stops a held send when its cancel is set, as the HTTP transport
+        notices a cancel between the steps of a send."""
+
+        def _hold(self, gate, context, started):
+            return hold(gate, context, self.clock, started, drop_on_cancel=True) == "released"
+
+    transport = Stopping(FakeCensusAPI(World()))
+    keychain = MemoryKeychain()
+    ctx = for_app(tmp_path / "data", transport=transport, keychain_backend=keychain)
+    held = transport.inject(Fault("data", "stall"))
+    try:
+        token = CancelToken()
+        future = ctx.keys.set_key(TEST_KEY, remember=True, cancel=token)
+        assert held.wait_entered(30) and ctx.engine.sends_in_flight == 1
+        token.cancel()  # the dialog is cancelled while the check is on the wire
+        outcome = future.result(timeout=30)
+        assert outcome.kind == "cancelled"
+        # The engine's send ended with the cancel, the hold never lifted.
+        assert ctx.engine.supervisor.wait_until(lambda state, acts: not any(a.kind == "send" for a in acts), 30)
+        assert ctx.engine.sends_in_flight == 0
+        # Nothing kept: no key held, none stored, none given to the engine.
+        assert ctx.keys.credential is None and ctx.engine._credential_now() is None and keychain._store == {}
+    finally:
+        held.lift()
+        assert ctx.close() == ()
+
+
+def test_a_check_that_takes_no_cancel_is_called_with_the_key_alone():
+    from cendat_gui.store.key import CredentialProvider, _takes_cancel
+
+    def simple(credential):
+        return True
+
+    def keyed(credential, *, cancel=None):
+        return True
+
+    assert not _takes_cancel(simple) and _takes_cancel(keyed) and _takes_cancel(lambda c, **kw: True)
+    provider = CredentialProvider(simple, backend=MemoryKeychain())
+    try:
+        assert provider._run_check(Credential(TEST_KEY), cancel=object()) is None  # accepted, cancel not passed
+    finally:
+        provider.close()

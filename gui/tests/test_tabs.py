@@ -214,6 +214,9 @@ def test_a_run_that_ends_while_its_tab_is_being_closed(tmp_path, contexts):
     case.on("data", Stall(gate), where={"state": "44"})
     ctx.tabs.run(tab)
     assert gate.wait_entered(BOUND)
+    # The engine's send can reach the gate before the controller has the
+    # run's handle (it is handed over from the executor): wait for it.
+    pump(ctx, lambda: tab.controller.run is not None)
     run = tab.controller.run
     try:
         job = ctx.tabs.close(tab)

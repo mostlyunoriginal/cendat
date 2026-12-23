@@ -9,6 +9,12 @@ query is the engine's metadata source,
 Two test hooks: :attr:`ScenarioCatalog.gate` makes every call wait (a slow
 catalog), and :attr:`ScenarioCatalog.unavailable` names products whose
 metadata cannot be read (``MetadataUnavailableError``, retryable).
+
+Besides the protocol, it answers what the engine's catalog answers before a
+run: :meth:`ScenarioCatalog.level_record`, :meth:`ScenarioCatalog.parent_level`
+and :meth:`ScenarioCatalog.listing_column`, from the scenario's records, so
+that :class:`~cendat.engine.catalog_source.CatalogMetadata` can read a
+scenario as it reads the real catalog.
 """
 
 from __future__ import annotations
@@ -22,6 +28,8 @@ from cendat.contracts import (
     CodeRecord,
     GroupSchema,
     Issue,
+    LevelRecord,
+    LevelRef,
     Listing,
     MetadataUnavailableError,
     ProductRef,
@@ -131,6 +139,61 @@ class ScenarioCatalog:
         for case in self._scenario.cases:
             found += [t.level for t in case.query.targets if t.product == product]
         return tuple(dict.fromkeys(found))
+
+    def _level_records(self, product: ProductRef) -> tuple:
+        """The product's level records: the scenario's, then those of the
+        levels its cases ask for (with the parents each case lets stay a
+        wildcard), the first of each level kept."""
+        found = {r.level: r for r in reversed(self._scenario.levels) if r.product == product}
+        for case in self._scenario.cases:
+            for t, target in enumerate(case.query.targets):
+                if target.product == product and target.level not in found:
+                    found[target.level] = case.level_record(t)
+        return tuple(found.values())
+
+    def level_record(self, product: ProductRef, level: Any, *, cancel: Any = None) -> LevelRecord:
+        """The record of ``level`` among the product's (see
+        :meth:`cendat.engine.catalog.MetadataCatalog.level_record`):
+        ``selection.unknown_level`` when it has none."""
+        self._read(product, cancel)
+        if not isinstance(level, LevelRef):
+            raise QueryError(Issue(code="query.bad_value", message="A level is a LevelRef.", field="levels",
+                                   value=describe_value(level)))
+        record = next((r for r in self._level_records(product) if r.level == level), None)
+        if record is None:
+            raise SelectionError(Issue(code="selection.unknown_level", message="The product has no such level.",
+                                       field="levels", product=product, value=describe_value(level.name)))
+        return record
+
+    def parent_level(self, product: ProductRef, level: Any, parent: str, *, cancel: Any = None) -> Optional[LevelRef]:
+        """The product's level whose codes name ``level``'s parent
+        ``parent``: of that name, its own parents exactly those above it;
+        None when it has none (see
+        :meth:`cendat.engine.catalog.MetadataCatalog.parent_level`)."""
+        record = self.level_record(product, level, cancel=cancel)
+        requires = record.level.requires
+        if not isinstance(parent, str) or parent not in requires:
+            raise QueryError(Issue(code="query.bad_value", message="The parent is one of the level's parents, by name.",
+                                   field="levels", value=describe_value(parent)))
+        above = requires[:requires.index(parent)]
+        return next((r.level for r in self._level_records(product) if r.level.name == parent and r.level.requires == above),
+                    None)
+
+    def listing_column(self, product: ProductRef, level: Any, *, cancel: Any = None) -> str:
+        """The column a listing of ``level``'s codes asks for, by the
+        catalog's rule (:meth:`cendat.engine.catalog.MetadataCatalog.listing_column`)
+        over the scenario's variable records: ``NAME`` when the product has
+        it, else ``GEO_TTL``, ``GEONAME``, ``GEO_ID``, else its first
+        variable by name that can be asked for."""
+        self.level_record(product, level, cancel=cancel)
+        names = [r.name for r in self.variables(product, cancel=cancel) if not r.predicate_only]
+        for column in ("NAME", "GEO_TTL", "GEONAME", "GEO_ID"):
+            if column in names:
+                return column
+        if not names:
+            raise MetadataUnavailableError(Issue(code="metadata.unavailable", product=product,
+                                                 message="The codes of this product cannot be listed: it has no variable to ask for."))
+        return sorted(names)[0]
 
     def codes(self, product: ProductRef, level: Any, *, within: Any = None, pattern: Optional[str] = None,
               cancel: Any = None) -> Listing:

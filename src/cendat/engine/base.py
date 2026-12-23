@@ -8,6 +8,7 @@ source, catalog and transport it was built with.
 from __future__ import annotations
 
 import abc
+from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from cendat.contracts import (
@@ -26,6 +27,37 @@ from .credential import CancelToken, Credential
 from .run import Run
 
 EventCallback = Callable[[Event], None]
+
+#: The outcomes of :meth:`Engine.check_credential`.
+KEY_CHECK_OUTCOMES = ("accepted", "refused", "unchecked")
+
+
+@dataclass(frozen=True)
+class KeyCheck:
+    """What :meth:`Engine.check_credential` learned of a key.
+
+    ``outcome`` is ``accepted`` (the service answered the request with
+    data), ``refused`` (the service refused the key) or ``unchecked`` (no
+    answer that says either: no reply, a timeout, an error of the service,
+    the check cancelled). ``reason`` says why in plain words for
+    ``refused`` and ``unchecked`` (never the key); ``status`` is the HTTP
+    status of the reply, when there was one."""
+
+    outcome: str
+    reason: Optional[str] = None
+    status: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        if self.outcome not in KEY_CHECK_OUTCOMES:
+            raise ValueError(f"KeyCheck.outcome is one of {KEY_CHECK_OUTCOMES}")
+
+    @property
+    def accepted(self) -> bool:
+        return self.outcome == "accepted"
+
+    @property
+    def refused(self) -> bool:
+        return self.outcome == "refused"
 
 
 class Engine(abc.ABC):
@@ -75,7 +107,40 @@ class Engine(abc.ABC):
 
     @abc.abstractmethod
     def set_credential(self, credential: Optional[Credential]) -> None:
-        """Replace or clear the key. Affects later runs only."""
+        """Replace or clear the key. Affects later runs only (and the
+        catalog's next listing of codes)."""
+
+    @property
+    @abc.abstractmethod
+    def sends_in_flight(self) -> int:
+        """How many requests are in flight now, across every run, preview,
+        key check and the catalog's fetches (sends a cancelled run stopped
+        waiting for included, until they return). A cheap read, safe from
+        any thread."""
+
+    @property
+    @abc.abstractmethod
+    def sends_limit(self) -> int:
+        """The most requests that may be in flight at once: the limit
+        everything :attr:`sends_in_flight` counts shares
+        (``EngineSettings.max_in_flight``)."""
+
+    @abc.abstractmethod
+    def check_credential(self, credential: Optional[Credential] = None, *,
+                         cancel: Optional[CancelToken] = None, timeout: float = 15.0) -> KeyCheck:
+        """Whether the service accepts ``credential`` (the engine's own key
+        when None), by one small keyed request: a :class:`KeyCheck`. A
+        refused key is an outcome, never an exception; nothing that says
+        why ever holds the key; the key given is held only while the request
+        is on the wire (for redaction) and never kept. The request takes a
+        place under the engine's limit on sends in flight like any other,
+        and ``close()`` names it while it is out. ``cancel`` ends the check
+        (``unchecked``); so does ``timeout`` (seconds) passing, the send
+        given up as a cancelled one is and held by the transport to the
+        same deadline, so that nothing of the check stays in flight longer
+        than a cancelled send does. Raises ``CredentialError`` (``credential.missing``)
+        when there is no key to check, and ``RunStateError``
+        (``run.bad_state``) once the engine is closing."""
 
     @abc.abstractmethod
     def plan(

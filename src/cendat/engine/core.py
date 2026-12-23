@@ -18,18 +18,26 @@ budget per work item; boundaries are fetched and reconciled after the data
 :class:`~cendat.engine.clock.VirtualClock` by default, so retries never
 sleep), never on a timer.
 
-**Still simulated.** What the metadata says about a query (its columns,
-wildcard parents, identifier layout, boundary capability, identifiers and
-the listings that cannot be made) comes from whoever constructs the engine,
-through the metadata source; nothing validates those facts against a
-catalog, and no metadata is read beyond one request per product that
-stands for reading it. Group members, attributes and identifier
-availability are therefore what the source says, not what a catalog
-confirmed. The resolver that reads the real catalog replaces this.
+**The metadata.** What the metadata says about a query (its columns,
+wildcard parents, identifier layout, boundary capability, identifiers, the
+listings that cannot be made and the column each listing asks for) comes
+from the metadata source, read once by each run, retry and preview, with
+its own cancel token: a cancel while the source reads ends it as a cancel
+before its plan does. The engine
+:func:`~cendat.engine.factory.create_engine` makes reads it from the real
+catalog (:class:`~cendat.engine.catalog_source.CatalogMetadata`, which
+checks every name of the query against one generation of the catalog);
+the test kit's scripted source says what a scenario says. The catalog
+generation the facts were read from (or, for a source that reads none, the
+catalog's generation when they were read) is the generation the resolved
+query, the plan, the result and a retry record, whatever refresh comes
+while the run goes on.
 
-Resolution reads the metadata (a ``geography.json`` request through the
-transport stands for that read: a service that cannot answer it stops the
-run), then walks each target's geography (:func:`cendat.contracts.scope_walk.walk`),
+Resolution has the metadata (for a source that reads the service's
+metadata itself, nothing more is sent; for a scripted one, a
+``geography.json`` request per product through the transport stands for
+that read: a service that cannot answer it stops the run), then walks each
+target's geography (:func:`cendat.contracts.scope_walk.walk`),
 its listings sent through the transport; the evidence of what was resolved is kept on the result. The
 coverage it publishes is built only by
 :func:`cendat.engine.ledger.derive_coverage`, from what the query owes
@@ -118,10 +126,11 @@ capability versions). On the run's own thread, while it resolves, the
 plan is re-made from the query: what the query owes is computed from the
 query and the parent's resolution evidence
 (:func:`cendat.contracts.obligations`), the intents are the query's (never
-the parent's own account), and the columns are the live catalog's. The
+the parent's own account), and the columns are the retry's own facts' (read
+once, from the catalog's present generation). The
 parent's claims are reused only where they match exactly; a parent whose
-ledger is not that computation, or whose claims the live catalog no longer
-matches, is not narrowed into a different retrieval: the run ends
+ledger is not that computation, or whose claims those facts no longer
+match, is not narrowed into a different retrieval: the run ends
 ``FAILED`` with ``retry.incompatible`` ("run its query again"), nothing
 sent. Every partition it would request must also lie inside a clause of
 the query and every column be one the query asks for, in order. A parent
@@ -242,7 +251,9 @@ from cendat.contracts import (
     Group,
     Plan,
     PlanPolicy,
+    ProductRef,
     QueryError,
+    Request,
     RetrySelector,
     RunSettings,
     RunStateError,
@@ -251,10 +262,11 @@ from cendat.contracts import (
 )
 from cendat.contracts.errors import clipped, quoted
 from cendat.contracts.query import planned_columns
+from cendat.contracts.transport import SendContext, SendTrace
 
 from . import credential as K
 from . import ledger as L
-from .base import Engine, check_settings, check_what
+from .base import Engine, KeyCheck, check_settings, check_what
 from .clock import Clock, VirtualClock
 from .credential import CancelToken, Credential, Redactor
 from .dispatch import EventDispatcher
@@ -265,9 +277,9 @@ from .store import (
     lease_result,
 )
 from .driver import _Driver
-from .inflight import SendNotHandedOver, Watch, carry
+from .inflight import AttemptCancel, SendNotHandedOver, Watch, carry
 from .metadata import MetadataSource, QueryFacts
-from .resolve import _Context, _Resolution
+from .resolve import _Context, _evidence, _Resolution
 from .supervisor import Activity, Handoff, Supervisor, SupervisorClosing
 from .work import SentRequest, _Cancelled, _CancelledBeforePlan, _internal_error, _issue
 
@@ -283,6 +295,17 @@ PREVIEW_DELIVERY_WAIT = 5.0
 #: The name of the activity (and thread) that runs cancel callbacks for
 #: close().
 HELPER_NAME = "cendat-cancel-callbacks"
+#: The one request a key check sends (:meth:`CoreEngine.check_credential`):
+#: the name of one state in a product the service keeps.
+KEY_CHECK_REQUEST = Request(endpoint="data", product=ProductRef(dataset="acs/acs5", vintage=2022), get=("NAME",),
+                            for_=("state", ("44",)))
+#: Its name on the engine's register, and the run its trace names.
+KEY_CHECK_NAME = "cendat-send-key-check-1"
+KEY_CHECK_RUN = "key-check"
+#: How long, in seconds, a key check waits for its answer by default.
+KEY_CHECK_TIMEOUT = 15.0
+#: The most bytes its reply may hold (the answer is one row).
+KEY_CHECK_BYTES = 64 * 1024
 
 
 class _Emitter:
@@ -306,26 +329,36 @@ class CoreEngine(Engine):
     catalog and a transport.
 
     ``metadata`` says what the metadata holds for each query
-    (:class:`~cendat.engine.metadata.MetadataSource`; provisional);
-    ``catalog`` is the :class:`~cendat.contracts.catalog.Catalog` the engine
-    offers and reads group members, attributes and the catalog generation
-    from; ``transport`` is the :class:`~cendat.contracts.transport.Transport`
+    (:class:`~cendat.engine.metadata.MetadataSource`); ``catalog`` is the
+    :class:`~cendat.contracts.catalog.Catalog` the engine offers (its
+    generation is read only for a source that gives none with its facts);
+    ``transport`` is the :class:`~cendat.contracts.transport.Transport`
     every request goes through. ``clock`` defaults to a
     :class:`~cendat.engine.clock.VirtualClock`; ``dispatcher_options`` are
     passed to every run's :class:`~cendat.engine.dispatch.EventDispatcher`
     (capacity, pacing); ``run_ids`` makes each new run identifier (random by default; a fixed
     sequence makes a result byte-stable, for golden archives).
+    ``supervisor``: the register to use, shared with the catalog (its own
+    when None, with the limit ``settings.max_in_flight``); ``closes``:
+    functions the engine calls once, when a ``close()`` finds nothing of it
+    outstanding (what it was given to own). An engine over the real
+    services is made by :func:`~cendat.engine.factory.create_engine`.
     """
 
     def __init__(self, metadata: MetadataSource, catalog: Any, transport: Any, credential: Optional[Credential] = None, *,
                  settings: EngineSettings = EngineSettings(), clock: Optional[Clock] = None,
-                 dispatcher_options: Optional[dict] = None, run_ids: Optional[Any] = None) -> None:
+                 dispatcher_options: Optional[dict] = None, run_ids: Optional[Any] = None,
+                 supervisor: Optional[Supervisor] = None, closes: tuple = ()) -> None:
         if credential is not None and not isinstance(credential, Credential):
             raise TypeError("credential is a Credential or None")
         if not isinstance(settings, EngineSettings):
             raise TypeError("settings is an EngineSettings")
         if transport is None:
             raise TypeError("transport is a Transport")
+        if supervisor is not None and not isinstance(supervisor, Supervisor):
+            raise TypeError("supervisor is a Supervisor or None")
+        if not all(callable(c) for c in closes):
+            raise TypeError("closes holds functions of no arguments")
         self._metadata = metadata
         self._credential = credential
         self._settings = settings
@@ -333,8 +366,13 @@ class CoreEngine(Engine):
         clock = self._clock
         self._catalog = catalog
         self._lock = threading.Lock()  # credentials, plans, fingerprints, the runs listed
-        #: Everything the engine owns while it works, and admission.
-        self._supervisor = Supervisor(settings.max_in_flight)
+        #: Everything the engine owns while it works, and admission: its
+        #: own, or one it shares (with its catalog, whose fetches and sends
+        #: then count against the same limit on sends in flight).
+        self._supervisor = supervisor if supervisor is not None else Supervisor(settings.max_in_flight)
+        #: What the engine was given to own and closes once nothing of it is
+        #: outstanding (the transport ``create_engine`` made), each once.
+        self._closes = list(closes)
         #: Notices a send's deadline on the engine's clock.
         self._watch = Watch(clock, self._supervisor)
         self._runs: dict = {}  # run id -> (control, its run activity)
@@ -375,6 +413,27 @@ class CoreEngine(Engine):
         included: the count its limit is checked against."""
         return self._supervisor.count("send")
 
+    @property
+    def sends_in_flight(self) -> int:
+        """How many requests are in flight now, across every run, preview,
+        key check and catalog fetch sharing the engine's register (lingering
+        sends included). A cheap read, safe from any thread."""
+        return self._supervisor.count("send")
+
+    @property
+    def sends_limit(self) -> int:
+        """The most requests that may be in flight at once, shared by
+        everything :attr:`sends_in_flight` counts."""
+        return self._supervisor.send_limit
+
+    def _credential_now(self) -> Optional[Credential]:
+        """The engine's key now (None when none is set, and after
+        ``close()``): what a catalog made by
+        :func:`~cendat.engine.factory.create_engine` sends when it lists
+        codes."""
+        with self._lock:
+            return self._credential
+
     def set_credential(self, credential: Optional[Credential]) -> None:
         if credential is not None and not isinstance(credential, Credential):
             raise TypeError("credential is a Credential or None")
@@ -391,6 +450,67 @@ class CoreEngine(Engine):
     def redactor(self) -> Redactor:
         """The credentials in use, for redacting text."""
         return self._redactor
+
+    def check_credential(self, credential: Optional[Credential] = None, *, cancel: Optional[CancelToken] = None,
+                         timeout: float = KEY_CHECK_TIMEOUT) -> KeyCheck:
+        """Whether the service accepts ``credential`` (the engine's own key
+        when None): see :meth:`cendat.engine.Engine.check_credential`.
+
+        The request is :data:`KEY_CHECK_REQUEST`: the name of one state in
+        the American Community Survey 5-year estimates of 2022, a product
+        the service keeps, answered in one row of about fifty bytes. The
+        service checks the key before it answers a data request, so a
+        reply with data (or a table without rows) means the key was
+        accepted, a key refusal that it was refused, and anything else (no
+        reply, a timeout, an error page) that it could not be checked. The
+        send is ``cendat-send-key-check-1`` on the engine's register, under
+        its limit on sends in flight. ``timeout`` (seconds,
+        :data:`KEY_CHECK_TIMEOUT` by default) is its deadline on the
+        engine's clock, and the transport's hard deadline for the send: when
+        it passes, the check is given up as a cancelled one is
+        (``unchecked``, "timed out"), and the send leaves the register when
+        the transport, held to the same deadline, returns. A cancel (the
+        caller's, or ``close()``'s) stops the wait at once, and the send
+        lingers on the register until it returns."""
+        self._check_open()
+        if credential is not None and not isinstance(credential, Credential):
+            raise TypeError("credential is a Credential or None")
+        if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout != timeout or timeout <= 0
+                or timeout == float("inf")):
+            raise TypeError("timeout is a positive, finite number of seconds")
+        timeout = float(timeout)
+        key = credential if credential is not None else self._credential_now()
+        if key is None:
+            raise CredentialError(_issue("credential.missing", "There is no API key to check.", field="key"))
+        token = CancelToken()
+        unlink: Any = lambda: None  # noqa: E731
+        release: Any = lambda: None  # noqa: E731
+        try:
+            if cancel is not None:
+                unlink = cancel.on_cancel(token.cancel)
+            # Held while the request is out: a reply or a log line that
+            # repeats it is refused or redacted, as for a run's key.
+            release = self._redactor.hold(key)
+            settings = RunSettings()
+            attempt = AttemptCancel(token)
+            try:
+                activity = self._take_place(KEY_CHECK_NAME, None, attempt)
+            except _Cancelled:
+                return KeyCheck("unchecked", "The check was cancelled before it was sent.")
+            started = self._clock.monotonic()
+            context = SendContext(credential=key, timeout=min(settings.timeout, timeout), deadline=timeout,
+                                  max_reply_bytes=KEY_CHECK_BYTES, cancel=attempt, held=self._redactor.credentials,
+                                  trace=SendTrace(run=KEY_CHECK_RUN, attempt=1, kind="data"))
+            transport = self._transport
+            try:
+                verdict, value = self._carry(activity, lambda: transport.send(KEY_CHECK_REQUEST, context), token,
+                                             started + timeout, key, token=attempt)
+            except RuntimeError:
+                return KeyCheck("unchecked", "The check could not be sent.")
+        finally:
+            _quietly(release)
+            _quietly(unlink)
+        return _key_check(verdict, value)
 
     def _check_open(self) -> None:
         """A first, early refusal; admission itself is the supervisor's one
@@ -452,10 +572,13 @@ class CoreEngine(Engine):
             raise CredentialError(_issue("credential.missing", "Data requests need an API key and none is loaded.", field="key"))
         return credential
 
-    def _facts(self, query: Any) -> QueryFacts:
-        """What the metadata says about ``query``; ``SelectionError`` when
-        the metadata source has nothing for it."""
-        return self._metadata.facts(query)
+    def _facts(self, query: Any, *, cancel: Optional[CancelToken] = None) -> QueryFacts:
+        """What the metadata says about ``query``, read once by each run,
+        retry or preview with its own cancel token; ``SelectionError`` when
+        the metadata source has nothing for it, the source's own error when
+        it cannot read the metadata, ``OperationCancelled`` when ``cancel``
+        is cancelled meanwhile."""
+        return self._metadata.facts(query, cancel=cancel)
 
     def _send_observer(self, query: Any) -> Any:
         """A callable told, just before each send of a run or planning call
@@ -495,7 +618,14 @@ class CoreEngine(Engine):
             unlink = cancel.on_cancel(token.cancel) if cancel is not None else unlink
             self._refuse_keyed_query(query)
             credential = self._snapshot_credential()
-            facts = self._facts(query)
+            try:
+                facts = self._facts(query, cancel=token)
+            except OperationCancelled:
+                if not token.cancelled:
+                    raise
+                if not self._supervisor.is_open:  # cancelled by close()
+                    raise _closed_engine() from None
+                raise OperationCancelled(_issue("operation.cancelled", "Planning was cancelled.")) from None
             options = dict(self._dispatcher_options)
             options.setdefault("redact", self._redactor.redact)
             try:
@@ -682,37 +812,28 @@ class CoreEngine(Engine):
             self._plans.append((plan, resolution))
             del self._plans[:-PLANS_KEPT]
 
-    def _check_retry_scope(self, result: Any, needs: Any, lease: ResultLease, cancel: Optional[CancelToken] = None) -> None:
+    def _check_retry_scope(self, result: Any, needs: Any, lease: ResultLease, facts: QueryFacts) -> None:
         """Refuse a retry that would request something the result's own
         query does not ask for: a partition outside every clause that
         applies to its target, or columns other than the query's. Neither the
-        ledger nor the stored columns are trusted to say so. Called on the
-        run's own thread while it resolves (it reads the catalog); a cancel
-        while the catalog answers raises ``OperationCancelled``."""
+        ledger nor the stored columns are trusted to say so. The columns the
+        retry plans with, and the group members and attribute columns the
+        query's columns are computed from, are the retry's ``facts``: read
+        once, from one generation of the catalog."""
         query = result.query
         by_id = {pc.id: pc.partition for pc in result.coverage.partitions}
         wanted = [by_id[pid] for pid in tuple(needs.data) + tuple(needs.geometry)]
         targets = sorted({by_id[pid].target for pid in needs.data})
+        evidence = _evidence(facts)
         columns, allowed = {}, {}
         for t in targets:
             if not 0 <= t < len(query.targets):
                 continue
-            # The columns the retry plans with are the live catalog's.
-            columns[t] = [c.name for c in self._facts(query).targets[t].columns]
+            columns[t] = [c.name for c in facts.targets[t].columns]
             target = query.targets[t]
-            try:
-                members = None
-                if isinstance(target.measures, Group):
-                    members = self._catalog.group_schema(target.product, target.measures.name, cancel=cancel).names
-                attributes = ()
-                if query.options.attributes and not isinstance(target.measures, Group):
-                    records = {r.name: r for r in self._catalog.variables(target.product, cancel=cancel)}
-                    attributes = [a for n in target.measures.names if n in records for a in records[n].attributes]
-                allowed[t] = tuple(name for name, _ in planned_columns(query, t, members=members, attributes=tuple(attributes)))
-            except OperationCancelled:
-                raise
-            except CendatError:
-                pass
+            members = evidence.members[t] if isinstance(target.measures, Group) else None
+            attributes = () if isinstance(target.measures, Group) else evidence.attributes[t]
+            allowed[t] = tuple(name for name, _ in planned_columns(query, t, members=members, attributes=attributes))
         problems = retry_scope_problems(query, wanted, columns, allowed=allowed)
         if problems:
             raise RunStateError(
@@ -943,6 +1064,8 @@ class CoreEngine(Engine):
         me = threading.current_thread()
         with self._supervisor.closer(me):
             left = self._close(deadline, clock, me)
+        if not left:
+            self._close_owned()
         if left:
             try:
                 logger.warning("cendat: close() gave up waiting for %d of the engine's activities: %s", len(left),
@@ -950,6 +1073,18 @@ class CoreEngine(Engine):
             except BaseException:  # noqa: BLE001 - logging never replaces the report
                 pass
         return left
+
+    def _close_owned(self) -> None:
+        """Close what the engine was given to own (``closes``), once each,
+        when nothing of the engine is outstanding: a send still on the wire
+        keeps its transport open until a later ``close()`` finds it ended."""
+        with self._lock:
+            closes, self._closes = self._closes, []
+        for close in closes:
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001 - closing never replaces the report
+                self._log_internal("cendat: closing what the engine owned failed", exc)
 
     def _close(self, deadline: float, clock: Clock, me: threading.Thread) -> tuple:
         # Admission stops first: from here no run, preview or send is
@@ -1069,6 +1204,28 @@ class CoreEngine(Engine):
     def _log(self, entry: SentRequest) -> None:
         """Called with every send the engine makes, before it is sent.
         Nothing here: a subclass may record its sends."""
+
+
+def _key_check(verdict: str, value: Any) -> KeyCheck:
+    """What one key check's send came to, as a :class:`KeyCheck`. Nothing
+    in it comes from the reply's text: only its outcome, its failure's
+    kind and its status."""
+    if verdict == "cancelled":
+        return KeyCheck("unchecked", "The check was cancelled.")
+    if verdict == "deadline":
+        return KeyCheck("unchecked", "The check timed out: the Census API did not answer in time.")
+    if verdict != "reply":
+        return KeyCheck("unchecked", f"The check failed ({type(value).__name__}).")
+    status = getattr(value, "status", None)
+    outcome = getattr(value, "outcome", None)
+    if outcome in ("table", "empty"):
+        return KeyCheck("accepted", status=status)
+    if outcome == "key_refused":
+        return KeyCheck("refused", "The Census API refused the key.", status=status)
+    failure = getattr(value, "failure", None)
+    kind = getattr(failure, "kind", None) or outcome or "no reply"
+    return KeyCheck("unchecked", f"The Census API gave no answer that says whether it accepts the key ({kind}).",
+                    status=status)
 
 
 def _closed_engine() -> RunStateError:

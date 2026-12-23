@@ -284,8 +284,10 @@ def test_the_world_harness_offers_two_moments_to_hold_at():
             h.barrier("settled", "data")
         with pytest.raises(ValueError):
             h.barrier("later", "data")
-        with pytest.raises(NotImplementedError):
-            h.hold_catalog()
+        # A catalog that reads through the transport is held there.
+        hold = h.hold_catalog()
+        assert (hold.fault.kind, hold.fault.behavior) == ("metadata", "stall")
+        hold.lift()
         with pytest.raises(KeyError):
             h.query("nothing")
         h.add_case("mine", h.query("counties"))

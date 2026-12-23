@@ -603,7 +603,8 @@ class FakeCensusAPI:
             for name in world.variables(product):
                 out[name] = {"label": f"Estimate!!{name}", "concept": "Test", "predicateType": "int",
                              "group": member_of.get(name, "N/A"), "limit": 0}
-            out["NAME"] = {"label": "Geographic Area Name", "predicateType": "string", "group": "N/A", "limit": 0}
+            if "NAME" in world.identifiers(product):
+                out["NAME"] = {"label": "Geographic Area Name", "predicateType": "string", "group": "N/A", "limit": 0}
             out["GEO_ID"] = {"label": "Geography", "predicateType": "string", "group": "N/A", "limit": 0}
             return _ok({"variables": out})
         if tail == "groups.json":

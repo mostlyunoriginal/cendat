@@ -5,7 +5,9 @@ the window, its tabs and its dialogs share, and nothing reaches for a
 global instead:
 
 * the **engine** (one for the app: every tab's run shares its limit on
-  requests in flight) and the run settings taken from the app's settings;
+  requests in flight, which the footer shows with the count in flight now:
+  :meth:`Context.requests_in_flight`) and the run settings taken from the
+  app's settings;
 * the **store**: the data directory's layout, the settings, the session
   and its writer, the library, the recent queries, and the key guard;
 * the **key provider**, the only code that touches the stored key;
@@ -20,8 +22,11 @@ safe to call twice.
 
 :func:`create` makes a context from its parts (tests give a test engine, an
 in-memory keychain and a temporary folder); :func:`for_app` makes the app's
-own; :func:`for_demo` the demo's (the test kit's engine over the fake API,
-a fabricated key, a keychain held in memory and a throwaway folder).
+own (the engine over the Census API, :func:`cendat.engine.create_engine`,
+given the key the provider holds once it is loaded; the key dialog's check
+is the engine's :meth:`~cendat.engine.Engine.check_credential`);
+:func:`for_demo` the demo's (the test kit's engine over the fake API, a
+fabricated key, a keychain held in memory and a throwaway folder).
 """
 
 from __future__ import annotations
@@ -32,13 +37,13 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from cendat.contracts import EngineSettings, Issue, RunSettings, RunStateError
-from cendat.engine import Credential, Engine
+from cendat.contracts import EngineSettings, RunSettings
+from cendat.engine import Credential, create_engine
 
 from . import applog
 from .jobs import JobRunner, Outcome, Owner
 from .store.guard import KeyGuard
-from .store.key import CredentialProvider
+from .store.key import CHECK_TIME_LIMIT, CredentialProvider
 from .store.library import Library, open_library
 from .store.paths import Layout, data_dir
 from .store.session import SessionStore, SessionWriter
@@ -55,47 +60,31 @@ ENGINE_CLOSE_LIMIT = 5.0
 SESSION_CLOSE_LIMIT = 5.0
 
 
-class EngineUnavailable(RunStateError):
-    """This build has no engine for the real Census API (see
-    :class:`UnavailableEngine`)."""
+class KeyNotChecked(Exception):
+    """The Census API gave no answer that says whether it accepts a key (no
+    reply, a timeout, an error page, the check cancelled). Its message is
+    the engine's reason, which never holds the key."""
 
 
-class UnavailableEngine(Engine):
-    """Stands in for the engine over the real Census API, which the engine's
-    public surface does not offer yet: every run is refused with a message
-    that says so, and ``--demo`` shows the app over the fake API."""
+def engine_check(engines: list, timeout: float = CHECK_TIME_LIMIT) -> Callable[[Credential], bool]:
+    """The key dialog's check over the app's engine (``engines[0]``, once
+    made): True when the service accepts the key, False when it refuses
+    it, :class:`KeyNotChecked` when it could not say
+    (:meth:`cendat.engine.Engine.check_credential`). ``timeout`` is the
+    app's own limit on a check (the key provider's), given to the engine,
+    so that the engine gives the request up when the app stops waiting and
+    nothing of it stays in flight. ``cancel`` is the key dialog's token: a
+    cancelled dialog ends the engine's request at once."""
 
-    MESSAGE = ("This build cannot fetch from the Census API yet. Start the app with --demo to try it on sample data.")
+    def check(credential: Credential, *, cancel: Any = None) -> bool:
+        outcome = engines[0].check_credential(credential, cancel=cancel, timeout=timeout)
+        if outcome.accepted:
+            return True
+        if outcome.refused:
+            return False
+        raise KeyNotChecked(outcome.reason)
 
-    def __init__(self) -> None:
-        self._closed = False
-
-    def _refuse(self) -> EngineUnavailable:
-        return EngineUnavailable(Issue(code="run.bad_state", message=self.MESSAGE))
-
-    @property
-    def catalog(self) -> Any:
-        raise self._refuse()
-
-    def set_credential(self, credential: Optional[Credential]) -> None:
-        return None
-
-    def plan(self, query: Any, **_: Any) -> Any:
-        raise self._refuse()
-
-    def start(self, what: Any, **_: Any) -> Any:
-        raise self._refuse()
-
-    def retry(self, result: Any, **_: Any) -> Any:
-        raise self._refuse()
-
-    def close(self, timeout: float = 5.0) -> tuple:
-        self._closed = True
-        return ()
-
-
-def _cannot_check(credential: Credential) -> bool:
-    raise EngineUnavailable(Issue(code="run.bad_state", message=UnavailableEngine.MESSAGE))
+    return check
 
 
 class Context:
@@ -139,6 +128,16 @@ class Context:
         #: Counts the keys given to the engine: a failure a new key could fix
         #: is fixable once this has moved past the count it was seen at.
         self.key_epoch = 0
+
+    def requests_in_flight(self) -> tuple:
+        """``(in flight now, the limit)``: the requests every tab's runs, the
+        key check and the catalog have on the wire, and the limit they share
+        (two cheap reads of the engine, safe on the window's thread)."""
+        engine = self.engine
+        try:
+            return int(engine.sends_in_flight), int(engine.sends_limit)
+        except Exception:  # noqa: BLE001 - the footer never fails: the limit the app set
+            return 0, self.engine_limit
 
     # -- the key -------------------------------------------------------------------
 
@@ -241,13 +240,26 @@ def create(root: Any, *, engine_factory: Callable[[EngineSettings], Any], check_
                    session_ops=session_ops)
 
 
-def for_app(override: Any = None) -> Context:
+def for_app(override: Any = None, *, transport: Any = None, keychain_backend: Any = None) -> Context:
     """The app's context: its data directory, the system keychain, and the
-    engine over the real API (not offered yet: see :class:`UnavailableEngine`)."""
+    engine over the Census API (:func:`cendat.engine.create_engine`, with
+    the app's limit on requests in flight). The engine is made without a
+    key; the provider's key is given to it once loaded
+    (:meth:`Context.load_key`), and a key entered later when it is kept.
+    The key dialog's check is the engine's (:func:`engine_check`).
+    ``transport`` and ``keychain_backend`` are for tests: the test kit's
+    fake services at the transport, a keychain held in memory."""
     from .samples import samples
 
-    return create(data_dir(override), engine_factory=lambda settings: UnavailableEngine(), check_key=_cannot_check,
-                  samples=samples())
+    engines: list = []
+
+    def make(settings: EngineSettings) -> Any:
+        engine = create_engine(None, settings=settings, transport=transport)
+        engines.append(engine)
+        return engine
+
+    return create(data_dir(override), engine_factory=make, check_key=engine_check(engines, timeout=CHECK_TIME_LIMIT),
+                  keychain_backend=keychain_backend, samples=samples())
 
 
 class MemoryKeychain:
