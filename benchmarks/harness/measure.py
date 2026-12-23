@@ -8,8 +8,10 @@ case alone. Within the worker:
 2. Optionally one warm-up run (fills the fake transport's response cache and pays
    one-time import costs), not recorded.
 3. ``repeats`` timed runs. Each run calls ``setup()`` (not timed; requests made
-   there are reported as ``setup_requests``) and then ``run()``, timed with
-   ``time.perf_counter``. Live threads are sampled every millisecond.
+   there are reported as ``setup_requests``), then ``run()``, timed with
+   ``time.perf_counter``, then the case's ``teardown`` if it has one (not timed:
+   it closes the helpers and results a 1.0 run made). Live threads are sampled
+   every millisecond.
 4. One more run under ``tracemalloc`` for the peak of Python-level allocations.
    It is separate because tracemalloc slows allocation-heavy Python code by a
    large and implementation-dependent factor; timing it would favour code that
@@ -29,14 +31,22 @@ Metrics:
   during any timed run, including the main thread and excluding the sampler.
 * ``threads_started``: exact number of ``Thread.start()`` calls during one timed
   run (counts the short-lived threads that sampling can miss).
-* ``status`` / ``error``: a run that raises, makes a request the fake transport
-  cannot answer, or prints a line starting with "❌" (0.8.1 reports many failures
-  only by printing) is an error; ``error`` holds the phase, the exception type
-  (``PrintedError`` for a printed one) and the first line of the message.
+* ``loadavg``: ``os.getloadavg()`` (1, 5 and 15 minutes) when the case started
+  and when it ended, so that a number measured on a busy machine is
+  recognisable as such (``null`` where unavailable).
+* ``status`` / ``error``: a run that raises (1.0's ``IncompleteResultError``
+  included: its ``get_data`` is called with ``strict="all"``), or makes a request
+  the fake transport cannot answer, is an error; so, for a package that reports
+  failures only by printing (0.x, ``case.printed_errors``), is a printed line
+  starting with "❌". ``error`` holds the phase, the exception type
+  (``UnexpectedRequest`` when the fake refused a request, whatever the client
+  then raised; ``PrintedError`` for a printed one) and the first line of the
+  message.
 """
 
 import contextlib
 import io
+import os
 import statistics
 import sys
 import threading
@@ -48,6 +58,14 @@ try:
     import resource
 except ImportError:  # Windows
     resource = None
+
+
+def load_average() -> Optional[List[float]]:
+    """``os.getloadavg()`` rounded, or ``None`` where it is unavailable."""
+    try:
+        return [round(v, 2) for v in os.getloadavg()]
+    except (AttributeError, OSError):
+        return None
 
 
 def max_rss_mb() -> Optional[float]:
@@ -145,6 +163,7 @@ def measure_case(case, transport=None, repeats: int = 3, warmup: bool = False) -
         "status": "ok",
         "repeats": repeats,
         "warmup": warmup,
+        "loadavg": {"start": load_average(), "end": None},
     }
     phase = "prepare"
     runs: List[float] = []
@@ -163,29 +182,37 @@ def measure_case(case, transport=None, repeats: int = 3, warmup: bool = False) -
                     transport.reset()
                 with captured_output() as out:
                     ctx = case.setup(prepared)
-                setup_errors = printed_errors(out.getvalue())
+                setup_errors = printed_errors(out.getvalue()) if case.printed_errors else []
                 if setup_errors:
                     raise CaseError(phase + "/setup", "PrintedError", setup_errors[0])
                 setup_requests = transport.snapshot() if transport is not None else {}
                 if transport is not None:
                     transport.reset()
                 sampler = ThreadSampler() if timed else contextlib.nullcontext()
-                with captured_output() as out:
-                    if traced:
-                        tracemalloc.start()
-                        tracemalloc.reset_peak()
-                    with sampler:
-                        start = time.perf_counter()
-                        value = case.run(ctx)
-                        elapsed = time.perf_counter() - start
-                    traced_peak = tracemalloc.get_traced_memory()[1] if traced else None
-                    if traced:
-                        tracemalloc.stop()
+                value = None
+                try:
+                    with captured_output() as out:
+                        if traced:
+                            tracemalloc.start()
+                            tracemalloc.reset_peak()
+                        with sampler:
+                            start = time.perf_counter()
+                            value = case.run(ctx)
+                            elapsed = time.perf_counter() - start
+                        traced_peak = tracemalloc.get_traced_memory()[1] if traced else None
+                        if traced:
+                            tracemalloc.stop()
+                finally:
+                    # Release what the run made even when it raised: a 1.0
+                    # helper left open keeps its engine's threads.
+                    if case.teardown is not None:
+                        with captured_output():
+                            case.teardown(ctx, value)
                 if timed:
                     peak_threads = max(peak_threads, sampler.peak)
                     threads_started = max(threads_started, sampler.started)
                 text = out.getvalue()
-                errors = printed_errors(text)
+                errors = printed_errors(text) if case.printed_errors else []
                 if transport is not None and transport.unexpected:
                     raise CaseError(phase, "UnexpectedRequest", transport.unexpected[0])
                 if errors:
@@ -227,13 +254,24 @@ def measure_case(case, transport=None, repeats: int = 3, warmup: bool = False) -
         if tracemalloc.is_tracing():
             tracemalloc.stop()
         result["status"] = "error"
-        result["error"] = {
-            "phase": phase,
-            "type": type(exc).__name__,
-            "message": first_line(exc),
-        }
+        if transport is not None and getattr(transport, "unexpected", None):
+            # The request the fake refused is the cause, whatever the client
+            # made of the refusal (1.0: an incomplete result).
+            result["error"] = {
+                "phase": phase,
+                "type": "UnexpectedRequest",
+                "message": transport.unexpected[0][:300],
+                "raised": f"{type(exc).__name__}: {first_line(exc)}",
+            }
+        else:
+            result["error"] = {
+                "phase": phase,
+                "type": type(exc).__name__,
+                "message": first_line(exc),
+            }
     if runs and "wall_s" not in result:
         result["wall_s"] = {"best": min(runs), "median": statistics.median(runs), "runs": runs}
     result.setdefault("rss_mb", {"after_prepare": None, "peak": None})
     result["rss_mb"]["peak"] = max_rss_mb()
+    result["loadavg"]["end"] = load_average()
     return result

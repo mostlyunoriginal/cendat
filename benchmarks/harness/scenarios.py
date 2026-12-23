@@ -3,29 +3,27 @@
 Each scenario expands into one or more cases. A case has:
 
 * ``prepare()``: build inputs once per worker (not measured);
-* ``setup(prepared)``: per-run preparation, for example a fresh ``CenDatHelper``
-  with products, geographies and variables set (not timed; its HTTP requests are
+* ``setup(prepared)``: per-run preparation, for example a fresh helper with
+  products, geographies and variables set (not timed; its HTTP requests are
   reported separately as ``setup_requests``);
 * ``run(ctx)``: the measured work;
+* ``teardown(ctx, value)``: release what the run made (not timed);
 * ``headline(result, value)``: the few numbers that matter for this scenario.
 
-The scenarios use the public ``CenDatHelper`` / ``CenDatResponse`` API as it is
-today. When the 1.0 engine changes that API, a case that can no longer run is
-recorded with ``"status": "error"`` rather than dropped, and the scenario code is
-the one place to adapt.
+The scenarios are written once, against an adapter (``api.load()``: ``api_0x``
+for cendat 0.x, ``api_1x`` for 1.0) that knows how one generation of the package
+builds a client, plans, fetches, converts and tabulates. Where the two
+generations do the same work the case has the same name on both; where they
+cannot, the 1.0 case has its own name and ``pairs.PAIRS`` says which 0.x case it
+stands beside and why the work differs.
 """
 
-import inspect
-import sys
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, Optional
 
+from . import api as api_module
 from . import generate
 from .fake_http import FakeCensus, load_recorded_metadata
-
-#: Title patterns that pick one product from the catalog. They match the title
-#: suffix whether a release strips the access URL down to the API path or not.
-ACS5_2023 = r"2023/acs/acs5\)$"
 
 
 @dataclass
@@ -41,61 +39,52 @@ class Case:
     transport: Optional[Callable[[], object]] = None  # factory, None = no HTTP
     warmup: bool = False
     default_repeats: int = 3
+    teardown: Optional[Callable[[object, object], None]] = None
+    printed_errors: bool = True  # a printed "❌" line fails the case (0.x)
 
 
 # --- Shared helpers -----------------------------------------------------------
 
 
+def adapter():
+    return api_module.load()
+
+
+#: Endpoint kinds the fake refuses every request of (``run.py --fake-refuse``).
+REFUSE_KINDS: tuple = ()
+
+
 def fake_census() -> FakeCensus:
-    """Recorded metadata plus generated discovery and data responses."""
+    """Recorded metadata plus generated discovery and data responses, refusing
+    unknown requests in the way the adapter's package needs."""
     return FakeCensus(
         load_recorded_metadata(),
         handlers={
             "discovery": generate.discovery_response,
             "data": generate.data_response,
         },
+        fatal=adapter().FATAL_FAKE,
+        refuse=REFUSE_KINDS,
     )
-
-
-def acs5_helper(sumlev: str, variables: List[str]):
-    """A helper with ACS 5-year 2023, one summary level and ``variables`` set."""
-    from cendat import CenDatHelper
-
-    helper = CenDatHelper(years=2023)
-    helper.list_products(patterns=ACS5_2023)
-    helper.set_products()
-    helper.set_geos(sumlev)
-    helper.set_variables(variables)
-    return helper
 
 
 def nothing(_=None):
     return None
 
 
-def response_rows(response) -> Optional[int]:
-    """Total data rows in a ``CenDatResponse`` (0.8-style), else ``None``."""
-    try:
-        return sum(len(item.get("data") or []) for item in response._data)
-    except Exception:
-        return None
+def _case(api, **kwargs) -> Case:
+    """A ``Case`` whose teardown releases what a run made and which treats a
+    printed error mark as a failure only for a package that reports so."""
+    kwargs.setdefault("teardown", lambda ctx, value: (api.close(value), api.close(ctx)))
+    kwargs.setdefault("printed_errors", api.PRINTS_ERRORS)
+    return Case(**kwargs)
+
+
+def _size_label(size: int) -> str:
+    return f"{size // 1000}k" if size % 1000 == 0 else str(size)
 
 
 # --- metadata_workflow ------------------------------------------------------------
-
-
-def _metadata_workflow(_ctx):
-    from cendat import CenDatHelper
-
-    helper = CenDatHelper(years=2023)
-    products = helper.list_products(patterns=ACS5_2023)
-    helper.set_products(products[0]["title"])
-    helper.list_groups()
-    helper.set_groups("B01001")
-    helper.describe_groups()
-    helper.list_variables()
-    helper.set_variables(["B01001_001E", "B01001_002E", "B01001_026E"])
-    return helper
 
 
 def _metadata_headline(result, _value):
@@ -107,20 +96,27 @@ def metadata_workflow_cases(**_):
     """``metadata_workflow``: the discovery chain a user walks through for one
     product: ``list_products`` -> ``set_products`` -> ``list_groups`` ->
     ``set_groups`` -> ``describe_groups`` -> ``list_variables`` ->
-    ``set_variables`` (ACS 5-year 2023, group B01001).
+    ``set_variables`` (ACS 5-year 2023, group B01001). The client is made inside
+    the timed part, so every run starts with nothing read.
 
-    Headline: how many times each metadata endpoint (catalog, groups.json,
-    variables.json) is fetched. One fetch each is the floor; today
-    ``variables.json`` and ``groups.json`` are re-downloaded by most steps (F06b).
+    0.x sets the product from the listing's title and prints the description;
+    1.0 sets it from the listing itself and ``describe_groups`` returns the
+    description. The work asked of the service is the same.
+
+    Headline: how many times each metadata endpoint (catalog, groups.json and
+    groups/<name>.json, variables.json) is fetched. One fetch each is the floor;
+    0.8.1 re-downloads ``variables.json`` and ``groups.json`` in most steps.
     """
+    api = adapter()
     return [
-        Case(
+        _case(
+            api,
             scenario="metadata_workflow",
             name="acs5_2023_b01001",
             description="list/set products, groups, variables for one product",
             prepare=nothing,
             setup=nothing,
-            run=_metadata_workflow,
+            run=lambda _ctx: api.metadata_workflow(),
             headline=_metadata_headline,
             transport=fake_census,
             warmup=True,
@@ -132,59 +128,61 @@ def metadata_workflow_cases(**_):
 # --- plan_discovery ---------------------------------------------------------------
 
 
-def _planned_calls(helper):
-    return getattr(helper, "n_calls", None)
+def _discovery_headline(api):
+    def headline(result, planned):
+        return {
+            "discovery_requests": result["requests"].get("discovery", 0),
+            "peak_threads": result["peak_threads"],
+            "threads_started": result["threads_started"],
+            "median_ms": round(result["wall_s"]["median"] * 1000, 2),
+            **api.plan_numbers(planned),
+        }
 
-
-def _discovery_headline(result, helper):
-    return {
-        "discovery_requests": result["requests"].get("discovery", 0),
-        "peak_threads": result["peak_threads"],
-        "threads_started": result["threads_started"],
-        "median_ms": round(result["wall_s"]["median"] * 1000, 2),
-        "planned_data_calls": _planned_calls(helper),
-    }
+    return headline
 
 
 def plan_discovery_cases(**_):
-    """``plan_discovery``: ``get_data(preview_only=True)`` for one state whose
-    discovery responses list 60 counties (8 county subdivisions per county).
+    """``plan_discovery``: plan, without fetching, for one state whose generated
+    lookup replies list 60 counties (8 county subdivisions per county). 0.x:
+    ``get_data(preview_only=True)``; 1.0: ``helper.plan(...)``.
 
     Cases:
 
-    * ``block_groups_state``: block groups in one state. Today the wildcard rules
-      plan this without discovery; kept as the reference point.
-    * ``block_groups_state_geometry``: the same with ``include_geometry=True``,
-      which drops the county wildcard and discovers counties (plus two TIGERweb
-      metadata requests).
+    * ``block_groups_state``: block groups in one state, planned without lookups;
+      the reference point.
+    * ``block_groups_state_geometry``: the same with ``include_geometry=True``.
+      0.8.1 drops the county wildcard and looks counties up (plus two TIGERweb
+      metadata requests). 1.0's engine has no boundary service wired in yet: it
+      plans the data alone and says so in a ``geometry.unsupported`` warning (in
+      the headline's ``plan_warnings``). Not comparable until it has one.
     * ``place_remainder_state``: summary level 070 (place/remainder within county
-      subdivision) in one state: two levels of discovery, counties then county
-      subdivisions in each, through nested thread pools (F06c).
+      subdivision) in one state: two levels of lookups, counties then the county
+      subdivisions of each.
 
-    Headline: discovery request count, peak live threads, preview time and the
-    number of data calls planned.
+    Headline: lookups sent (``discovery_requests``, the requests that ask for
+    names only; 1.0 also reports its own count, ``lookups_sent``), peak live
+    threads, planning time and the data requests planned. The counts differ
+    between 0.x and 1.0 by design (1.0 plans requests of a different shape): a
+    comparison shows both and calls neither a regression nor a gain.
     """
+    api = adapter()
     cases = []
     for name, sumlev, geometry, desc in (
         ("block_groups_state", "150", False, "block groups in a 60-county state"),
         ("block_groups_state_geometry", "150", True, "block groups + geometry, 60 counties"),
         ("place_remainder_state", "070", False, "sumlev 070: counties x county subdivisions"),
     ):
-
-        def run(helper, geometry=geometry):
-            kwargs = {"include_geometry": True} if geometry else {}
-            helper.get_data(within={"state": "06"}, preview_only=True, **kwargs)
-            return helper
-
         cases.append(
-            Case(
+            _case(
+                api,
                 scenario="plan_discovery",
                 name=name,
                 description=desc,
                 prepare=nothing,
-                setup=lambda _, sumlev=sumlev: acs5_helper(sumlev, ["B01001_001E"]),
-                run=run,
-                headline=_discovery_headline,
+                setup=lambda _, sumlev=sumlev: api.helper(2023, api.ACS5_2023, sumlev,
+                                                          ["B01001_001E"]),
+                run=lambda h, geometry=geometry: api.plan(h, {"state": "06"}, geometry),
+                headline=_discovery_headline(api),
                 params={"sumlev": sumlev, "state": "06", "include_geometry": geometry,
                         "counties": generate.CHILDREN_PER_LEVEL["county"]},
                 transport=fake_census,
@@ -201,54 +199,62 @@ EXEC_STATES = 25
 EXEC_COUNTIES = 80
 
 
-def _execute_within():
-    return [
-        {"state": state, "county": county}
-        for state in generate.state_codes(EXEC_STATES)
-        for county in generate.child_codes("county", EXEC_COUNTIES)
-    ]
+def _execute_headline(api):
+    def headline(result, response):
+        calls = result["requests"].get("data", 0)
+        median = result["wall_s"]["median"]
+        n_rows = api.rows(response)
+        return {
+            "data_requests": calls,
+            "rows": n_rows,
+            "median_ms": round(median * 1000, 2),
+            "per_call_us": round(median / calls * 1e6, 1) if calls else None,
+            "per_1000_rows_ms": round(median / n_rows * 1e6, 3) if n_rows else None,
+            "peak_threads": result["peak_threads"],
+            "threads_started": result["threads_started"],
+            "tracemalloc_peak_mb": result["tracemalloc_peak_mb"],
+        }
 
-
-def _execute_run(ctx):
-    helper, within = ctx
-    return helper.get_data(within=within)
-
-
-def _execute_headline(result, response):
-    calls = result["requests"].get("data", 0)
-    median = result["wall_s"]["median"]
-    return {
-        "data_requests": calls,
-        "per_call_us": round(median / calls * 1e6, 1) if calls else None,
-        "peak_threads": result["peak_threads"],
-        "threads_started": result["threads_started"],
-        "tracemalloc_peak_mb": result["tracemalloc_peak_mb"],
-        "rows": response_rows(response),
-    }
+    return headline
 
 
 def execute_many_cases(**_):
-    """``execute_many``: a full ``get_data`` of 2,000 planned data calls (block
-    groups for each of 80 counties in 25 states, three variables) answered
-    instantly by the fake transport with 10 rows each.
+    """``execute_many``: a full fetch of block groups in 2,000 counties (80
+    counties in each of 25 states, three variables), every data request
+    answered at once by the fake service with 10 rows.
 
-    Headline: wall time per data call (the client's own overhead: planning,
-    threads, request building, JSON parsing, aggregation), peak live threads and
-    peak memory.
+    0.x is asked for 2,000 one-county clauses (one data call each). 1.0 takes at
+    most 1,000 clauses in a scope, so it is asked for the same 2,000 counties as
+    25 clauses of 80 (case ``block_groups_2000_counties``); it may send a
+    different number of requests.
+
+    Headline: data requests sent, rows, total time, time per request and time per
+    1,000 rows (the figure that compares across a different number of requests),
+    peak live threads and peak memory.
     """
+    api = adapter()
+    states = generate.state_codes(EXEC_STATES)
+    counties = generate.child_codes("county", EXEC_COUNTIES)
+    name = "block_groups_2000_calls" if api.NAME == "0.x" else "block_groups_2000_counties"
+    shape = (f"{EXEC_STATES * EXEC_COUNTIES} one-county clauses" if api.NAME == "0.x"
+             else f"{EXEC_STATES} clauses of {EXEC_COUNTIES} counties")
     return [
-        Case(
+        _case(
+            api,
             scenario="execute_many",
-            name="block_groups_2000_calls",
-            description=f"{EXEC_STATES} states x {EXEC_COUNTIES} counties, 3 variables",
-            prepare=_execute_within,
+            name=name,
+            description=f"{EXEC_STATES} states x {EXEC_COUNTIES} counties, 3 variables "
+                        f"({shape})",
+            prepare=lambda: api.execute_within(states, counties),
             setup=lambda within: (
-                acs5_helper("150", ["B01001_001E", "B01001_002E", "B01001_026E"]),
+                api.helper(2023, api.ACS5_2023, "150",
+                           ["B01001_001E", "B01001_002E", "B01001_026E"]),
                 within,
             ),
-            run=_execute_run,
-            headline=_execute_headline,
-            params={"planned_calls": EXEC_STATES * EXEC_COUNTIES,
+            run=lambda ctx: api.fetch(ctx[0], ctx[1]),
+            headline=_execute_headline(api),
+            params={"counties": EXEC_STATES * EXEC_COUNTIES,
+                    "clauses": len(api.execute_within(states, counties)),
                     "rows_per_call": generate.ROWS_PER_DATA_CALL},
             transport=fake_census,
             warmup=True,
@@ -260,16 +266,6 @@ def execute_many_cases(**_):
 # --- convert_destring -------------------------------------------------------------
 
 DEFAULT_SIZES = (10_000, 100_000, 500_000)
-
-
-def _fresh_response(item):
-    """A new ``CenDatResponse`` over copies of the rows (conversion may mutate)."""
-    from cendat import CenDatResponse
-
-    copy = dict(item)
-    copy["schema"] = list(item["schema"])
-    copy["data"] = [list(row) for row in item["data"]]
-    return CenDatResponse([copy])
 
 
 def _numeric_columns(frame) -> Optional[int]:
@@ -293,55 +289,59 @@ def _convert_headline(result, frame):
     }
 
 
-def _import_backend(backend):
-    __import__(backend)
-
-
 def convert_destring_cases(sizes=DEFAULT_SIZES, **_):
-    """``convert_destring``: ``CenDatResponse`` built directly from generated
-    API-shaped rows (block groups, 12 estimate variables with attribute
-    metadata, string values incl. sentinels and nulls), then converted with
-    ``to_polars(concat=True)`` / ``to_pandas(concat=True)``, each with
-    ``destring=True`` and ``destring=False``, at each size.
+    """``convert_destring``: block-group rows x 12 estimate variables (string
+    values as the API sends them, with the ACS ``-666666666`` sentinel and
+    nulls) converted to one frame, ``to_polars(concat=True)`` /
+    ``to_pandas(concat=True)``, with and without typing, at each size.
 
-    Headline: time and peak memory per size. ``destring=False`` is the cost of the
-    conversion itself; the difference to ``destring=True`` is the cost of turning
-    strings into numbers (F06d). ``numeric_columns`` confirms destring worked.
+    The input is built untimed. 0.x: a ``CenDatResponse`` built directly from the
+    generated item (fresh copies per run, as conversion may change it); cases
+    ``<method>_destring_<size>`` (``destring=True``) and ``<method>_raw_<size>``.
+    1.0: a ``Result`` made by running the 1.0 client over the fake service, which
+    serves the same values (one reply per state of up to 10,000 rows); cases
+    ``<method>_typed_<size>`` (``typed=True``) and ``<method>_text_<size>``
+    (``typed=False``).
+
+    How the two differ: 0.x destrings cell by cell in Python and turns each value
+    that looks numeric into a number. 1.0 types a column as a whole, from the
+    variable's metadata and what the column holds; a code with leading zeros (the
+    geography columns) stays text, and 1.0 adds its context columns. So
+    ``numeric_columns`` and the frame's width may differ; the time is the cost of
+    getting a typed (or untyped) frame of the same rows.
+
+    Headline: time and peak memory per size; ``numeric_columns`` confirms typing
+    happened.
     """
+    api = adapter()
     cases = []
     for size in sizes:
-        label = f"{size // 1000}k" if size % 1000 == 0 else str(size)
-        for backend, method in (("polars", "to_polars"), ("pandas", "to_pandas")):
-            for destring in (True, False):
-
-                def prepare(size=size, backend=backend):
-                    _import_backend(backend)
-                    return generate.aggregate_item(size)
-
-                def run(response, method=method, destring=destring):
-                    return getattr(response, method)(concat=True, destring=destring)
-
+        label = _size_label(size)
+        for backend in ("polars", "pandas"):
+            method = "to_polars" if backend == "polars" else "to_pandas"
+            for mode, typed in api.CONVERT_MODES:
                 cases.append(
-                    Case(
+                    _case(
+                        api,
                         scenario="convert_destring",
-                        name=f"{method}_{'destring' if destring else 'raw'}_{label}",
-                        description=f"{method}(concat=True, destring={destring}), "
-                        f"{size:,} rows x 12 variables",
-                        prepare=prepare,
-                        setup=_fresh_response,
-                        run=run,
+                        name=f"{method}_{mode}_{label}",
+                        description=f"{api.convert_call(backend, typed)}, "
+                                    f"{size:,} rows x 12 variables",
+                        prepare=lambda size=size, backend=backend: api.convert_input(size, backend),
+                        setup=api.convert_setup,
+                        run=lambda ctx, backend=backend, typed=typed: api.convert(ctx, backend, typed),
                         headline=_convert_headline,
                         params={"rows": size, "variables": len(generate.AGG_VARS),
-                                "backend": backend, "destring": destring},
+                                "backend": backend,
+                                ("destring" if api.NAME == "0.x" else "typed"): typed},
                         default_repeats=3 if size <= 100_000 else 1,
+                        teardown=None,
                     )
                 )
     return cases
 
 
 # --- tabulate ---------------------------------------------------------------------
-
-TABULATE_ROWS = 500_000
 
 TABULATIONS = {
     "unweighted": (("SEX", "RAC1P"), {}),
@@ -351,65 +351,83 @@ TABULATIONS = {
 }
 
 
-class _HidePolars:
-    """Make ``import polars`` fail, so 0.8.1 ``tabulate`` falls back to pandas."""
-
-    def __enter__(self):
-        self.saved = {k: v for k, v in sys.modules.items()
-                      if k == "polars" or k.startswith("polars.")}
-        for name in self.saved:
-            del sys.modules[name]
-        sys.modules["polars"] = None
-        return self
-
-    def __exit__(self, *exc):
-        del sys.modules["polars"]
-        sys.modules.update(self.saved)
-        return False
+def tabulate_rows(sizes) -> int:
+    """Records tabulated: the largest of ``--sizes`` (500,000 by default)."""
+    return max(sizes)
 
 
-def _tabulate(response, variables, kwargs, backend):
-    if "backend" in inspect.signature(response.tabulate).parameters:
-        return response.tabulate(*variables, backend=backend, **kwargs)
-    if backend == "pandas":
-        with _HidePolars():
-            return response.tabulate(*variables, **kwargs)
-    return response.tabulate(*variables, **kwargs)
+def _tabulation_call(variables, kwargs) -> str:
+    return (f"tabulate({', '.join(variables)}"
+            + "".join(f", {k}={v!r}" for k, v in kwargs.items()) + ")")
 
 
-def tabulate_cases(**_):
-    """``tabulate``: ``CenDatResponse.tabulate`` on a generated PUMS-shaped response
-    of 500,000 person records (SEX, RAC1P, MAR, AGEP, PWGTP): unweighted,
-    weighted, stratified, and weighted with a ``where`` filter, each on the
-    Polars and the pandas backend. The printed table is captured and discarded.
+def tabulate_cases(sizes=DEFAULT_SIZES, **_):
+    """``tabulate``: unweighted, weighted, stratified, and weighted with a
+    ``where`` filter, on a PUMS-shaped set of person records (SEX, RAC1P, MAR,
+    AGEP, PWGTP); as many records as the largest of ``--sizes`` (500,000 by
+    default).
 
-    Headline: time per tabulation. In 0.8.1 every tabulation destrings all
-    variable cells in Python first, and ``where`` filters row by row (F06d, F06e).
+    0.x: ``CenDatResponse.tabulate`` on a response built from the generated item,
+    on the Polars and on the pandas backend (cases ``<backend>_<kind>``); it
+    prints the table, which is captured and discarded, so its time includes
+    formatting. In 0.8.1 every tabulation destrings all variable cells in Python
+    first, and ``where`` filters row by row.
+
+    1.0: ``result.tabulate`` on a result made by running the 1.0 client over the
+    fake service (the same values; one reply per state of up to 25,000 records).
+    It uses no data-frame library and returns a ``Tabulation`` (cases
+    ``<kind>``); formatting the table as text, ``str(tabulation)``, is its own
+    case (``format_<kind>``), so a comparison with a version that printed can add
+    the two. ``pairs.PAIRS`` sets each 1.0 case beside both 0.x backends.
+
+    Headline: time per tabulation; on 1.0 also the table's rows and the records
+    it counted, or their weights (``table_rows``, ``n_total``), which show the work
+    was done.
     """
+    api = adapter()
+    n_rows = tabulate_rows(sizes)
     cases = []
-    for backend in ("polars", "pandas"):
-        for name, (variables, kwargs) in TABULATIONS.items():
-
-            def prepare(backend=backend):
-                _import_backend(backend)
-                return generate.microdata_item(TABULATE_ROWS)
-
-            def run(response, variables=variables, kwargs=kwargs, backend=backend):
-                return _tabulate(response, variables, kwargs, backend)
-
+    for backend in api.TABULATE_BACKENDS:
+        for kind, (variables, kwargs) in TABULATIONS.items():
+            name = f"{backend}_{kind}" if backend else kind
             cases.append(
-                Case(
+                _case(
+                    api,
                     scenario="tabulate",
-                    name=f"{backend}_{name}",
-                    description=f"tabulate({', '.join(variables)}"
-                    + "".join(f", {k}={v!r}" for k, v in kwargs.items())
-                    + f") on {backend}",
-                    prepare=prepare,
-                    setup=_fresh_response,
-                    run=run,
-                    params={"rows": TABULATE_ROWS, "backend": backend,
+                    name=name,
+                    description=_tabulation_call(variables, kwargs)
+                    + (f" on {backend}" if backend else "") + f", {n_rows:,} records",
+                    prepare=lambda backend=backend: api.tabulate_input(n_rows, backend),
+                    setup=api.tabulate_setup,
+                    run=lambda ctx, variables=variables, kwargs=kwargs, backend=backend:
+                        api.tabulate(ctx, variables, kwargs, backend),
+                    headline=lambda _result, value: api.tabulation_numbers(value),
+                    params={"rows": n_rows, "backend": backend,
                             "variables": list(variables), **kwargs},
                     default_repeats=1,
+                    teardown=None,
+                )
+            )
+    if api.FORMATS_TABULATION:
+        for kind, (variables, kwargs) in TABULATIONS.items():
+
+            def prepare(variables=variables, kwargs=kwargs):
+                result = api.tabulate_input(n_rows, None)
+                return api.tabulate(result, variables, kwargs, None)
+
+            cases.append(
+                _case(
+                    api,
+                    scenario="tabulate",
+                    name=f"format_{kind}",
+                    description=f"str() of {_tabulation_call(variables, kwargs)}, "
+                                f"{n_rows:,} records",
+                    prepare=prepare,
+                    setup=lambda tabulation: tabulation,
+                    run=api.format_tabulation,
+                    params={"rows": n_rows, "variables": list(variables), **kwargs},
+                    default_repeats=3,
+                    teardown=None,
                 )
             )
     return cases

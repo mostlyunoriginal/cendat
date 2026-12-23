@@ -2,21 +2,27 @@
 
 The interception point is ``requests.adapters.HTTPAdapter.send``: every request made
 through ``requests`` (module-level ``requests.get``, a ``Session``, a pooled session
-with mounted adapters) ends there. Patching it rather than ``requests.get`` inside a
-cendat module keeps the harness working when the package changes its module layout
-or moves to pooled sessions.
+with mounted adapters, an adapter's own ``send`` called directly) ends there.
+Patching it rather than ``requests.get`` inside a cendat module keeps the harness
+working across the package's module layouts: 0.x calls ``requests.get``; 1.0 sends
+through a session's adapter with ``stream=True`` and reads ``response.raw``.
 
 Two transports are provided:
 
-* ``FakeCensus`` (offline): answers from canned or generated responses. A request it
-  cannot answer raises ``UnexpectedRequest`` and is logged; sockets are blocked for
-  the duration, so nothing can reach the network even by another route.
+* ``FakeCensus`` (offline): answers from canned or generated responses. Every reply
+  is a real ``requests.Response`` whose body is still to be read (``raw`` is a
+  stream with ``read`` and ``read1``, ``Content-Length`` is set), so a client that
+  streams and one that calls ``.json()`` both read it. A request it cannot answer
+  is logged in ``unexpected`` and fails the case by name; sockets are blocked for
+  the duration, so nothing can reach the network even by another route. How the
+  failure reaches the client depends on ``fatal``: see ``FakeCensus``.
 * ``CountingTransport`` (live): passes requests to the real adapter, counting them,
   and refuses any host other than the Census Data API and TIGERweb.
 
 Both count requests by endpoint kind; see ``classify``.
 """
 
+import io
 import json
 import re
 import socket
@@ -57,6 +63,7 @@ METADATA_GLOBS = (
     "api_data_json_*.json",
     "api_data_*_geography_json_*.json",
     "api_data_*_groups_json_*.json",
+    "api_data_*_groups_*_json_*.json",
     "api_data_*_variables_json_*.json",
     "tigerweb_arcgis_rest_services_TIGERweb_*.json",
 )
@@ -65,12 +72,16 @@ METADATA_GLOBS = (
 class UnexpectedRequest(BaseException):
     """A request the fake transport has no answer for, or a blocked socket.
 
-    It derives from ``BaseException`` on purpose: cendat catches
+    It derives from ``BaseException`` on purpose: cendat 0.x catches
     ``RequestException``, ``OSError`` and, in places, ``Exception`` and only prints
     them. A ``BaseException`` passes through those handlers (and through
     ``Future.result()``) so the benchmark fails loudly instead of measuring a run
     that silently skipped work.
     """
+
+
+class _Refused(Exception):
+    """Internal: a request the fake does not answer, when ``fatal`` is off."""
 
 
 def query_params(request_url: str) -> Dict[str, List[str]]:
@@ -131,15 +142,20 @@ def build_response(
     content: bytes,
     content_type: str = "application/json;charset=utf-8",
 ) -> requests.Response:
-    """A real ``requests.Response``, as ``HTTPAdapter.build_response`` would make."""
+    """A real ``requests.Response``, as ``HTTPAdapter.build_response`` would make,
+    whose body is still to be read: ``raw`` is a stream over ``content`` (with
+    ``read`` and ``read1``, as a socket file has) and ``Content-Length`` says how
+    long it is. A client that streams (``stream=True``, reading ``raw``) and one
+    that reads ``response.content`` / ``response.json()`` both get the bytes."""
     response = requests.Response()
     response.status_code = status
     response.reason = "OK" if status == 200 else "Error"
-    response.headers = CaseInsensitiveDict({"Content-Type": content_type})
+    response.headers = CaseInsensitiveDict(
+        {"Content-Type": content_type, "Content-Length": str(len(content))})
     response.encoding = "utf-8"
     response.url = request.url
     response.request = request
-    response._content = content
+    response.raw = io.BytesIO(content)
     return response
 
 
@@ -165,10 +181,15 @@ class _Counting:
         with self._lock:
             self.counts[kind] += 1
 
+    #: Whether a refused request raises ``UnexpectedRequest`` (see ``FakeCensus``).
+    fatal = True
+
     def _fail(self, message: str) -> None:
         with self._lock:
             self.unexpected.append(message)
-        raise UnexpectedRequest(message)
+        if self.fatal:
+            raise UnexpectedRequest(message)
+        raise _Refused(message)
 
     def _send(self, adapter, request, *args, **kwargs):  # pragma: no cover - abstract
         raise NotImplementedError
@@ -199,20 +220,47 @@ class FakeCensus(_Counting):
 
     Serialized responses are cached by request identity (the ``key`` parameter is
     ignored), so repeats measure the client, not the generator.
+
+    A request it cannot answer is always recorded in ``unexpected`` (which fails
+    the case, by name, whatever the client did with it). ``fatal`` says how the
+    client sees it:
+
+    * ``fatal=True`` (for 0.x): ``UnexpectedRequest``, a ``BaseException``, is
+      raised from ``send`` and from a blocked socket, through 0.x's handlers.
+    * ``fatal=False`` (for 1.0): the request is answered with HTTP 404 and a short
+      text body, and a blocked socket raises ``ConnectionRefusedError``. 1.0 runs
+      requests on its own threads and turns every failed request into a recorded
+      failure (and ``strict="all"`` into ``IncompleteResultError``); an exception
+      that is not an ``Exception`` must not be thrown into those threads.
+
+    ``refuse`` names endpoint kinds the fake answers no request of, as though it
+    had no canned response (``run.py --fake-refuse KIND``): a way to see a case
+    fail on purpose.
     """
 
     def __init__(
         self,
         metadata: Dict[str, object],
         handlers: Optional[Dict[str, Callable]] = None,
+        fatal: bool = True,
+        refuse: Tuple[str, ...] = (),
     ):
         super().__init__()
         self.metadata = metadata
         self.handlers = handlers or {}
+        self.fatal = fatal
+        self.refuse = frozenset(refuse)
         self._cache: Dict[Tuple, bytes] = {}
         self._socket_originals = None
 
     def _send(self, adapter, request, *args, **kwargs):
+        try:
+            return self._answer(request)
+        except _Refused as refused:
+            return build_response(request, 404, f"benchmark fake: {refused}".encode("utf-8"),
+                                  "text/plain;charset=utf-8")
+
+    def _answer(self, request):
         if request.method != "GET":
             self._fail(f"unexpected {request.method} {base_url(request.url)}")
         kind = classify(request.url)
@@ -225,6 +273,9 @@ class FakeCensus(_Counting):
         cache_key = (url, tuple(sorted((k, tuple(v)) for k, v in params.items())))
         content = self._cache.get(cache_key)
         if content is None:
+            if kind in self.refuse:
+                self._fail(f"no canned response for {kind} request GET {url} "
+                           f"(refused on purpose: --fake-refuse {kind})")
             if url in self.metadata:
                 body = self.metadata[url]
             elif kind in self.handlers:
@@ -242,7 +293,10 @@ class FakeCensus(_Counting):
         transport = self
 
         def blocked_connect(sock, address, *args, **kwargs):
-            transport._fail(f"socket connection attempted during an offline run: {address}")
+            try:
+                transport._fail(f"socket connection attempted during an offline run: {address}")
+            except _Refused as refused:
+                raise ConnectionRefusedError(str(refused)) from None
 
         self._socket_originals = (socket.socket.connect, socket.socket.connect_ex)
         socket.socket.connect = blocked_connect
