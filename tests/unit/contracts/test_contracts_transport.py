@@ -59,6 +59,9 @@ def request_of(recording):
         segments = path.split("/")[2:]
         if segments[-1].endswith(".html"):
             return None
+        if len(segments) > 2 and segments[-2] == "groups" and segments[-1].endswith(".json"):
+            product = ProductRef(dataset="/".join(segments[1:-2]), vintage=int(segments[0]))
+            return Request(endpoint="group", product=product, group=segments[-1][:-5])
         if segments[-1] in ("geography.json", "groups.json", "variables.json"):
             product = ProductRef(dataset="/".join(segments[1:-1]), vintage=int(segments[0]))
             return Request(endpoint=segments[-1][:-5], product=product)
@@ -108,7 +111,7 @@ def test_the_url_of_a_request_is_the_url_recorded_live(recording):
 
 def test_enough_recordings_are_compared():
     kinds = {request_of(r.values[0]).endpoint for r in recordings()}
-    assert {"catalog", "geography", "groups", "variables", "data", "tiger_services", "tiger_layers", "tiger_count", "tiger_query"} <= kinds
+    assert {"catalog", "geography", "groups", "variables", "group", "data", "tiger_services", "tiger_layers", "tiger_count", "tiger_query"} <= kinds
 
 
 def test_the_encoding_is_fixed():

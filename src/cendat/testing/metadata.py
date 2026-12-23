@@ -63,7 +63,9 @@ class ScenarioMetadata:
     def products(self) -> tuple:
         return self._scenario.products
 
-    def facts(self, query: Any) -> QueryFacts:
+    def facts(self, query: Any, *, cancel: Any = None) -> QueryFacts:
+        """The facts of ``query``'s case. ``cancel`` is accepted and
+        ignored: a scenario is read from memory and never blocks."""
         case = self._scenario.case_for(query)
         if case is None:
             raise unknown_query(query)

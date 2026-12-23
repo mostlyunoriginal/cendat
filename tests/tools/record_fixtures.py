@@ -11,7 +11,8 @@ Keyed queries need ``CENSUS_API_KEY``; pass it without displaying it, e.g.
 What it writes (see ``tests/unit/replay.py`` for the file format):
 
 * ``tests/unit/fixtures/recorded/``: live responses. Metadata endpoints
-  (``data.json``, ``geography.json``, ``groups.json``, ``variables.json``) and
+  (``data.json``, ``geography.json``, ``groups.json``, ``variables.json``, and
+  the own documents of the groups in ``GROUP_DOCUMENTS``) and
   TIGERweb work without a key and are always recorded. Data and
   parent-discovery queries are refused without a key (the API answers 302 to
   ``missing_key.html``), so they are recorded only when ``CENSUS_API_KEY`` is
@@ -30,7 +31,7 @@ Rules this script keeps:
   string, and the original exception (whose message holds the keyed URL) is
   not chained.
 * Recording is cached: a request whose file already exists is not refetched
-  (use ``--force`` to refetch). A full keyless recording makes about 20
+  (use ``--force`` to refetch). A full keyless recording makes about 22
   requests; the keyed queries add 10. Keyless clients get roughly 500 a day.
 * Requests are sequential with a timeout and a short pause between them.
 * Large payloads are trimmed to the products, groups and variables the tests
@@ -75,6 +76,9 @@ KEEP_GROUPS = {
 KEEP_VARIABLES = {
     PUMS_2022: {"AGEP", "SEX", "PWGTP", "ST", "PUMA", "PUMA20"},
 }
+#: Groups whose own documents (``groups/{NAME}.json``) are recorded: the
+#: exact columns a ``group(NAME)`` request returns, with their types.
+GROUP_DOCUMENTS = [(ACS5_2023, "B01001"), (DHC_2020, "P1")]
 
 # --------------------------------------------------------------------------
 # Trimming
@@ -107,6 +111,24 @@ def trim_variables(product):
             name: entry
             for name, entry in body["variables"].items()
             if name in names or entry.get("group") in groups
+        }
+        return {"variables": kept}
+
+    return trim
+
+
+def trim_group_document(group):
+    """Keep the group's own members and the reserved entries, untouched.
+
+    A group's document lists only its own members (``NAME`` and ``GEO_ID``
+    among them), so nothing is dropped when it was read as served; the rule
+    is the one ``trim_variables`` follows, applied to one group."""
+
+    def trim(body):
+        kept = {
+            name: entry
+            for name, entry in body["variables"].items()
+            if name in RESERVED_VARIABLES or entry.get("group") == group
         }
         return {"variables": kept}
 
@@ -159,6 +181,11 @@ def keyless_specs():
         )
         specs.append(
             (f"{product}/variables.json", None, trim_variables(product), "trimmed")
+        )
+    for product, group in GROUP_DOCUMENTS:
+        specs.append(
+            (f"{product}/groups/{group}.json", None, trim_group_document(group),
+             "the group's own members and the reserved entries, each kept byte for byte")
         )
     specs.append((f"{TIGER}/TIGERweb?f=pjson", None, None, None))
     for server in ("tigerWMS_ACS2023", "tigerWMS_Census2020"):

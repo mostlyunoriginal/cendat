@@ -586,6 +586,62 @@ def test_a_parent_the_product_cannot_list_is_scope_parent_not_listable():
     assert caught.value.issues[0].code == "scope.parent_not_listable"
 
 
+def test_a_levels_record_is_public_and_an_unknown_level_is_a_selection_error():
+    cat, service, _ = catalog(serve_recorded(MetadataService()))
+    tract = LevelRef(name="tract", sumlev="140", requires=("state", "county"))
+    for reader in (cat, cat.snapshot()):
+        record = reader.level_record(ACS5_2023, tract)
+        assert record.level == tract and record.wildcard == ("county",) and record.product == ACS5_2023
+        with pytest.raises(SelectionError) as caught:
+            reader.level_record(ACS5_2023, LevelRef(name="tract", sumlev="140", requires=("state",)))
+        assert [i.code for i in caught.value.issues] == ["selection.unknown_level"]
+    with pytest.raises(QueryError):
+        cat.level_record(ACS5_2023, "tract")
+    with pytest.raises(SelectionError) as caught:
+        cat.level_record(ProductRef(dataset="no/such", vintage=2023), tract)
+    assert [i.code for i in caught.value.issues] == ["selection.unknown_product"]
+
+
+def test_the_level_that_lists_a_parent_is_the_one_whose_own_parents_are_those_above_it():
+    cat, service, _ = catalog(serve_recorded(MetadataService()))
+    tract = LevelRef(name="tract", sumlev="140", requires=("state", "county"))
+    for reader in (cat, cat.snapshot()):
+        assert reader.parent_level(ACS5_2023, tract, "state") == LevelRef(name="state", sumlev="040")
+        assert reader.parent_level(ACS5_2023, tract, "county") == LevelRef(name="county", sumlev="050",
+                                                                           requires=("state",))
+    for bad in ("tract", "place", 3):
+        with pytest.raises(QueryError):
+            cat.parent_level(ACS5_2023, tract, bad)
+    # The geography of pdb/tract 2015 as the service wrote it: neither parent
+    # has a level of its own, so neither can be listed, and codes() says so.
+    service = MetadataService()
+    service.serve(path_of(LISTED, "geography.json"),
+                  document({"fips": [{"name": "tract", "geoLevelId": "140", "requires": ["state", "county"]}]}))
+    cat, _, _ = catalog(service)
+    level = LevelRef(name="tract", requires=("state", "county"))
+    assert cat.parent_level(LISTED, level, "state") is None and cat.parent_level(LISTED, level, "county") is None
+    with pytest.raises(ScopeError):
+        cat.codes(LISTED, level, within={"state": "44"})
+
+
+def test_the_listing_column_is_the_column_codes_asks_for_and_sends_no_data_request():
+    entries = {"B01001_001E": {"label": "Total"}, "for": {"label": "f", "predicateOnly": True}}
+    for extra, column in ((("GEO_TTL", "GEO_ID"), "GEO_TTL"), (("GEONAME",), "GEONAME"), (("GEO_ID",), "GEO_ID"),
+                          ((), "B01001_001E"), (("NAME", "GEO_TTL"), "NAME")):
+        service = MetadataService()
+        service.serve(path_of(LISTED, "variables.json"),
+                      document({"variables": {**entries, **{n: {"label": n} for n in extra}}}))
+        cat, _, _ = catalog(service)
+        assert cat.listing_column(LISTED, COUNTY) == column and cat.snapshot().listing_column(LISTED, COUNTY) == column
+        assert service.count(path_of(LISTED)) == 0
+    cat, _, _ = catalog(serve_recorded(MetadataService()))
+    state, puma = (next(r.level for r in cat.levels(PUMS_2022) if r.level.name == name)
+                   for name in ("state", "public use microdata area"))
+    assert cat.listing_column(PUMS_2022, state) == "ST" and cat.listing_column(PUMS_2022, puma) == "AGEP"
+    with pytest.raises(SelectionError):
+        cat.listing_column(PUMS_2022, COUNTY)
+
+
 # --------------------------------------------------------------------------
 # What the app can learn before running
 # --------------------------------------------------------------------------

@@ -1,9 +1,13 @@
 """What the engine is told about a query's metadata. Internal to engines.
 
-**Provisional.** This is the seam where the resolver that reads the real
-catalog will plug in; until then whoever constructs the engine supplies
-the facts, and nothing checks them against a catalog. It is kept small on
-purpose and may change when that resolver is written.
+This is the seam between the engine and the metadata. Two sources
+implement it: :class:`cendat.engine.catalog_source.CatalogMetadata`, which
+reads the real catalog and checks every name of a query against it, and
+the test kit's scripted source, which reads a scenario. Whoever constructs
+the engine still chooses the source and supplies what no metadata document
+states: the boundary capability map's version (``capability_version``),
+whether data requests need a key (``requires_key``), and, for a scripted
+source only, a level's identifier layout and boundary capability.
 
 The engine is constructed with a :class:`MetadataSource`. For each query it
 plans or runs, it asks the source once for a :class:`QueryFacts`: per
@@ -12,7 +16,8 @@ parents the API lets stay a wildcard, the identifier layout of its
 ``GEO_ID`` values, its boundary capability, which identifiers it offers,
 which listings cannot be made, and whether its columns may be asked for
 in chunks. Everything in it is something a catalog can say; nothing in it
-says what a service will answer.
+says what a service will answer. A source that reads a catalog records the
+catalog generation the facts were read from (:attr:`QueryFacts.generation`).
 """
 
 from __future__ import annotations
@@ -50,7 +55,11 @@ class TargetFacts:
     * ``identifiers``: which of :data:`IDENTIFIERS` it offers.
     * ``unlistable``: the listings the metadata says cannot be made, as
       ``(level name, path)`` pairs (``path`` explicit ``(name, code)`` pairs,
-      outermost first).
+      outermost first). A scripted source names them one path at a time.
+    * ``unlistable_levels``: the names of the parent levels whose codes
+      cannot be listed at all, under any path: the product has no level of
+      that name whose own parents are the ones above it. This is the
+      catalog's rule, which depends only on names.
     * ``chunking``: whether its product is qualified for asking its columns
       in chunks.
     """
@@ -62,11 +71,17 @@ class TargetFacts:
     identifiers: tuple = ()
     unlistable: frozenset = frozenset()
     chunking: bool = True
+    unlistable_levels: frozenset = frozenset()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "columns", tuple(self.columns))
         object.__setattr__(self, "identifiers", tuple(self.identifiers))
         object.__setattr__(self, "unlistable", frozenset((level, tuple(path)) for level, path in self.unlistable))
+        if isinstance(self.unlistable_levels, str):
+            raise TypeError("TargetFacts.unlistable_levels is a set of level names, not one text")
+        object.__setattr__(self, "unlistable_levels", frozenset(self.unlistable_levels))
+        if not all(isinstance(n, str) for n in self.unlistable_levels):
+            raise TypeError("TargetFacts.unlistable_levels holds level names")
         if not all(isinstance(c, Column) for c in self.columns):
             raise TypeError("TargetFacts.columns holds Column values")
         if not isinstance(self.level, LevelRecord):
@@ -78,20 +93,28 @@ class TargetFacts:
 
     def cannot_list(self, level: str, path: Any) -> bool:
         """Whether the metadata says the codes of ``level`` under ``path``
-        cannot be listed."""
-        return (level, tuple(path)) in self.unlistable
+        cannot be listed: the level is one whose codes cannot be listed
+        under any path (``unlistable_levels``), or this listing is one of
+        ``unlistable``."""
+        return level in self.unlistable_levels or (level, tuple(path)) in self.unlistable
 
 
 @dataclass(frozen=True)
 class QueryFacts:
     """What the metadata says about one query: the query the facts describe
-    and one :class:`TargetFacts` per target, in the query's order."""
+    and one :class:`TargetFacts` per target, in the query's order.
+    ``generation`` is the catalog generation every fact was read from, or
+    None for a source that reads no catalog."""
 
     query: Query
     targets: tuple
+    generation: Optional[int] = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "targets", tuple(self.targets))
+        if self.generation is not None and (not isinstance(self.generation, int) or isinstance(self.generation, bool)
+                                            or self.generation < 1):
+            raise ValueError("QueryFacts.generation is a whole number of 1 or more, or None")
         if not all(isinstance(t, TargetFacts) for t in self.targets):
             raise TypeError("QueryFacts.targets holds TargetFacts values")
         if len(self.targets) != len(self.query.targets):
@@ -104,8 +127,8 @@ class QueryFacts:
 
 
 class MetadataSource(Protocol):
-    """Where the engine learns what the metadata says (provisional; see the
-    module docstring).
+    """Where the engine learns what the metadata says (see the module
+    docstring).
 
     * ``capability_version``: the version of the boundary capability map
       the facts follow; a result made under another cannot be retried.
@@ -113,9 +136,13 @@ class MetadataSource(Protocol):
     * ``products``: the :class:`~cendat.contracts.ProductRecord` values it
       knows (whether a product's rows are one per place comes from its
       ``kind``; a product not among them is taken as aggregate).
-    * :meth:`facts`: the facts of a query, or ``SelectionError``
-      (``selection.unknown_product``, one issue per target:
-      :func:`unknown_query`) when it has none for that query.
+    * :meth:`facts`: the facts of a query, or ``SelectionError`` when it
+      has none for that query (a scripted source:
+      ``selection.unknown_product``, one issue per target,
+      :func:`unknown_query`; a catalog: every name of the query the catalog
+      does not have, at once). ``cancel``, when given, is a token whose
+      cancel ends the call with ``OperationCancelled``; a source that never
+      blocks may ignore it.
     """
 
     @property
@@ -127,7 +154,7 @@ class MetadataSource(Protocol):
     @property
     def products(self) -> tuple: ...
 
-    def facts(self, query: Query) -> QueryFacts: ...
+    def facts(self, query: Query, *, cancel: Any = None) -> QueryFacts: ...
 
 
 def unknown_query(query: Query) -> SelectionError:

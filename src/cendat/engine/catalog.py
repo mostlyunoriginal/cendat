@@ -105,6 +105,11 @@ snapshot of it is alive.
 **Before running.** :meth:`~MetadataCatalog.identifiers` says which
 identifier columns (``NAME``, ``GEO_ID``) a product offers at a level, read
 from metadata already in memory where it can be.
+:meth:`~MetadataCatalog.level_record` gives a level's record,
+:meth:`~MetadataCatalog.parent_level` the level that lists a parent's codes
+(None when none can), and :meth:`~MetadataCatalog.listing_column` the
+column a listing of a level asks for: the rules :meth:`~MetadataCatalog.codes`
+follows, offered to whoever plans listings of its own.
 """
 
 from __future__ import annotations
@@ -556,6 +561,22 @@ def _value_labels(values: Any, what: str, product: ProductRef) -> tuple:
     return labels, value_range
 
 
+#: The ``predicateType`` values that name one of the library's declared
+#: types under another name. When measured, 90 variables of old ``sipp``,
+#: ``cps`` and ``pep`` products were typed ``long`` (state and county codes,
+#: month numbers), a whole number.
+_TYPE_ALIASES = {"long": "int"}
+
+
+def _declared_type(declared: Optional[str]) -> Optional[str]:
+    """The declared type of a ``predicateType``: ``int``, ``float`` and
+    ``string`` as written, ``long`` as ``int``, anything else (the
+    predicate types ``fips-for``, ``fips-in`` and ``ucgid``) None."""
+    if declared in DECLARED_TYPES:
+        return declared
+    return _TYPE_ALIASES.get(declared)
+
+
 def _variable(product: ProductRef, name: Any, details: Any, what: str, *, group: Optional[str]) -> VariableRecord:
     """One variable. ``group`` None: an entry of the full list (its groups,
     attribute columns and ``predicateOnly`` are read); a name: a member of
@@ -583,7 +604,7 @@ def _variable(product: ProductRef, name: Any, details: Any, what: str, *, group:
         groups, attributes, only = (group,), (), False
     try:
         return VariableRecord(product=product, name=name, label=label, concept=concept, groups=groups,
-                              declared_type=declared if declared in DECLARED_TYPES else None, attributes=attributes,
+                              declared_type=_declared_type(declared), attributes=attributes,
                               predicate_only=only, value_labels=labels, value_range=value_range,
                               suggested_weight=weight, is_weight=is_weight)
     except ValueError:
@@ -607,7 +628,8 @@ def parse_variables(product: ProductRef, document: Any) -> tuple:
     (comma-separated; ``N/A`` for none); ``attributes`` names its attribute
     columns, and a listed variable named there gets ``attribute_of`` (the
     first variable by name that names it); ``predicateType`` is kept when it
-    is ``int``, ``float`` or ``string``; ``values`` gives value labels and a
+    is ``int``, ``float`` or ``string``, ``long`` is read as ``int``, and any
+    other is no declared type; ``values`` gives value labels and a
     range; ``suggested-weight`` and ``is-weight`` are read."""
     what = "variable list"
     variables = _variables_of(document, what, product)
@@ -763,6 +785,42 @@ class _Reader:
     def search(self, kind: str, *, products: Any = None, patterns: Any = None, logic: Any = "all", match_in: Optional[str] = None,
                years: Any = None, groups: Any = None, cancel: Any = None) -> Listing:
         return self._owner._search(self._generation(), kind, products, patterns, logic, match_in, years, groups, cancel)
+
+    def level_record(self, product: ProductRef, level: Any, *, cancel: Any = None) -> LevelRecord:
+        """The record of ``level`` (a :class:`~cendat.contracts.LevelRef`)
+        among the product's levels, with the parents it lets stay a
+        wildcard. ``selection.unknown_level`` when the product has no level
+        with that name, summary level and parents. Reads the product list
+        and the product's levels."""
+        return self._owner._level_record(self._generation(), product, level, cancel)
+
+    def parent_level(self, product: ProductRef, level: Any, parent: str, *, cancel: Any = None) -> Optional[LevelRef]:
+        """The level whose codes are listed to name ``level``'s parent
+        ``parent`` (one of ``level.requires``): the product's level of that
+        name whose own parents are exactly the parents above it. None when
+        the product has none: that parent cannot be listed and must be
+        named in ``within`` (when measured, 493 of 12,174 parent references
+        of the listed products had no such level). The level must be the
+        product's (``selection.unknown_level``), and ``parent`` one of its
+        parents (``query.bad_value``). Reads the product list and the
+        product's levels."""
+        record = self._owner._level_record(self._generation(), product, level, cancel)
+        if not isinstance(parent, str) or parent not in record.level.requires:
+            raise _bad_value("The parent is one of the level's parents, by name.", "levels", parent)
+        return self._owner._listing_level(self._generation(), record, record.level.requires.index(parent), cancel)
+
+    def listing_column(self, product: ProductRef, level: Any, *, cancel: Any = None) -> str:
+        """The column a listing of ``level``'s codes asks the service for:
+        the rule :meth:`codes` follows (an aggregate product's first name
+        column of :data:`NAME_COLUMNS`, else ``GEO_ID``, else its first
+        variable that can be asked for; a microdata product's ``NAME``, else
+        the level's :data:`MICRODATA_GEOGRAPHY` variable, else its first
+        variable that can be asked for). It reads what :meth:`codes` reads
+        to choose the column, and sends no data request."""
+        generation = self._generation()
+        level = self._owner._level_record(generation, product, level, cancel).level
+        record = self._owner._record(generation, product, cancel)
+        return self._owner._naming(generation, record, level, cancel)[0]
 
     def identifiers(self, product: ProductRef, level: Any, *, cancel: Any = None) -> tuple:
         """The identifier columns (:data:`IDENTIFIER_COLUMNS`: ``NAME``,
@@ -1446,15 +1504,26 @@ class MetadataCatalog(_Reader):
                 paths = _grow(paths, parent, listed, budget)
         return [p + tuple((n, ALL) for n in requires[tail:]) for p in paths]
 
-    def _parent_level(self, generation: _Generation, record: LevelRecord, index: int, cancel: Any) -> LevelRef:
+    def _listing_level(self, generation: _Generation, record: LevelRecord, index: int, cancel: Any) -> Optional[LevelRef]:
         """The level of the ``index``-th parent of ``record``'s level: the
         product's level of that name whose own parents are the ones above
-        it. ``scope.parent_not_listable`` when the product has none."""
+        it (the first in the document's order), or None when it has none."""
         level = record.level
         name, above = level.requires[index], level.requires[:index]
         for r in self._levels(generation, record.product, cancel):
             if r.level.name == name and r.level.requires == above:
                 return r.level
+        return None
+
+    def _parent_level(self, generation: _Generation, record: LevelRecord, index: int, cancel: Any) -> LevelRef:
+        """The level of the ``index``-th parent of ``record``'s level
+        (:meth:`_listing_level`); ``scope.parent_not_listable`` when the
+        product has none."""
+        found = self._listing_level(generation, record, index, cancel)
+        if found is not None:
+            return found
+        level = record.level
+        name = level.requires[index]
         raise ScopeError(Issue(code="scope.parent_not_listable", field="within", product=record.product, level=level,
                                message="A parent of this level must be named in within: the product cannot list its codes.",
                                value=describe_value(name)))

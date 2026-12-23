@@ -204,6 +204,7 @@ def test_every_generated_body_with_every_status_and_expectation_decodes_to_a_rep
 #: test key held.
 RECORDED_DIGESTS = {
     "api_data_2020_dec_dhc_geography_json_dbbc64b057.json": ("5229a7b03b7d372b", "5229a7b03b7d372b"),
+    "api_data_2020_dec_dhc_groups_P1_json_951e89b1a0.json": ("c42b1bbff04f27d6", "c42b1bbff04f27d6"),
     "api_data_2020_dec_dhc_groups_json_b4acf26239.json": ("04b96a7992b200b1", "04b96a7992b200b1"),
     "api_data_2020_dec_dhc_variables_json_5f6a7d3314.json": ("c5500d5e04d98ec1", "c5500d5e04d98ec1"),
     "api_data_2022_acs_acs1_pums_geography_json_a23a9d8c3a.json": ("b9e1606e5ec49445", "b9e1606e5ec49445"),
@@ -224,6 +225,7 @@ RECORDED_DIGESTS = {
     "api_data_2023_acs_acs5_f3ceda166d.json": ("3ce5d2b3e42b5d7d", "3ce5d2b3e42b5d7d"),
     "api_data_2023_acs_acs5_fddf6f49c5.json": ("9d620b9953c68ae0", "9d620b9953c68ae0"),
     "api_data_2023_acs_acs5_geography_json_525bb63284.json": ("5c9dfe75657c48a8", "5c9dfe75657c48a8"),
+    "api_data_2023_acs_acs5_groups_B01001_json_323e4f53ca.json": ("061c1f78fe8a54e2", "061c1f78fe8a54e2"),
     "api_data_2023_acs_acs5_groups_json_dfbc94fc35.json": ("53afd91121680a8a", "53afd91121680a8a"),
     "api_data_2023_acs_acs5_variables_json_9092479be1.json": ("1b2981db74c964ae", "1b2981db74c964ae"),
     "api_data_json_dada9df17c.json": ("c1fdcae2d9e37797", "c1fdcae2d9e37797"),
@@ -247,7 +249,7 @@ def test_every_recorded_reply_decodes_to_what_it_decoded_to_before():
         expects = "table" if raw.startswith(b"[") else "document"
         got[name] = (_digest(R.decode_reply(status=status, headers=headers, body=raw, expects=expects)),
                      _digest(R.decode_reply(status=status, headers=headers, body=raw, expects=expects, credentials=key)))
-    assert len(got) == 30
+    assert len(got) == 32
     assert got == RECORDED_DIGESTS
 
 

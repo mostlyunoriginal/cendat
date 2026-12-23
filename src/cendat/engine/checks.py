@@ -13,9 +13,12 @@ and the reason; a reply that fails a check is not used.
   grammar (:func:`cendat.contracts.is_code`), never null, empty or blank
   (``malformed_reply``); every returned code asked for, at the target and at
   each explicit parent, compared exactly (``schema_mismatch``); and where the
-  level has a summary level, each ``GEO_ID`` begins with it, and where an
-  identifier layout is supplied, the rest of it agrees with the row's own
-  codes (``level_mismatch``); and, for a product whose rows are one per
+  level's summary level is three digits, each ``GEO_ID``, its trailing
+  spaces left out, begins with it (a summary level of any other form, or
+  none, says nothing about the identifier and is not checked), and where an
+  identifier layout is supplied, the ``GEO_ID`` without its trailing spaces
+  is the one the row's own codes make (``level_mismatch``); and, for a
+  product whose rows are one per
   place (``ReplyExpectation.one_per_place``), no place twice
   (``malformed_reply``). A table with a header and no rows (an HTTP
   200 table without data) passes the same checks and only then is an empty
@@ -355,6 +358,20 @@ class TableCheck:
                     break
 
     def _geoid_problem(self, r: Any) -> Optional[ReplyProblem]:
+        """The problem of one row's ``GEO_ID``, or None.
+
+        What is required is only what the service's own identifiers show.
+        Trailing spaces are not part of an identifier: when measured, the
+        County Business Patterns of 2011 padded every state's to sixteen
+        characters (``'0400000US01     '``). A summary level of three digits
+        (10,886 of the 11,449 levels of the listed products when measured)
+        is the identifier's first three characters, as in ``0500000US44001``
+        and ``1400000US44007010100``. Any other form says nothing about the
+        identifier and is not checked: two digits (120 levels, old County
+        Business Patterns, ``"02"`` for a state), letters with digits (48:
+        ``E60``, ``06V``), or none at all (385, and the ten written
+        ``"08,09"``, read as none). A supplied layout is compared with the
+        identifier without its trailing spaces."""
         k, geo, geography = self._geoid
         expected = self.expected
         geoid = r[k]
@@ -362,8 +379,11 @@ class TableCheck:
             if expected.layout is not None:
                 return ReplyProblem("level_mismatch", "A row has no GEO_ID where the level's identifiers are known.")
             return None
-        if expected.sumlev and not geoid.startswith(expected.sumlev):
-            return ReplyProblem("level_mismatch", f"A GEO_ID does not begin with the summary level {expected.sumlev}.")
+        geoid = geoid.rstrip(" ")
+        sumlev = expected.sumlev
+        if (isinstance(sumlev, str) and len(sumlev) == 3 and sumlev.isascii() and sumlev.isdigit()
+                and geoid[:3] != sumlev):
+            return ReplyProblem("level_mismatch", f"A GEO_ID does not begin with the summary level {sumlev}.")
         if expected.layout is not None:
             own = expected.layout.geoid({n: r[q] for n, q in zip(geography, geo)})
             if own is None or geoid != own:

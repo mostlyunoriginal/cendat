@@ -158,7 +158,7 @@ def _table(rng):
         level="tract",
         parents=("state", "county") if rng.random() < 0.95 else ("state", "county", "block"),
         asked=(("state", ("06",)), ("county", rng.choice([("001", "003"), ("001",), ALL])), ("tract", ALL)),
-        sumlev=rng.choice([None, "1400000US", "1500000US"]),
+        sumlev=rng.choice([None, "140", "150"]),
         layout=rng.choice([None, LAYOUT]),
         one_per_place=rng.random() < 0.7,
     )
@@ -243,7 +243,7 @@ def test_the_order_of_the_checks_is_the_order_of_the_module_docstring():
     is reported, however the rows are batched."""
     header = ("NAME", "GEO_ID", "state", "county", "county")
     expected = ReplyExpectation(columns=("NAME", "GEO_ID", "state", "county"), level="county", parents=("state",),
-                                asked=(("state", ("01",)), ("county", ALL)), sumlev="0500000US",
+                                asked=(("state", ("01",)), ("county", ALL)), sumlev="050",
                                 layout=IdentifierLayout("0500000US", ("state", "county")), one_per_place=True)
     serial = iter(range(10_000, 99_999))
 
@@ -262,7 +262,7 @@ def test_the_order_of_the_checks_is_the_order_of_the_module_docstring():
             ("A county code is not a geography code.", ["f", "x", "01", "-", "-"]),
             ("The reply holds a state code that was not asked for.", ["g", "0500000US02" + c[4], "02", c[4], c[4]]),
             ("The reply repeats a place: two rows have the same geography codes.", None),
-            ("A GEO_ID does not begin with the summary level 0500000US.", ["i", "0400000US01" + c[6], "01", c[6], c[6]]),
+            ("A GEO_ID does not begin with the summary level 050.", ["i", "0400000US01" + c[6], "01", c[6], c[6]]),
             ("A GEO_ID does not agree with the row's own geography codes.", ["j", "0500000US01" + c[0], "01", c[7], c[7]]),
         ]
 
@@ -288,7 +288,7 @@ def test_the_order_of_the_checks_is_the_order_of_the_module_docstring():
 def test_a_place_is_kept_as_eight_bytes_and_nothing_else_grows_with_the_rows():
     header = ("NAME", "GEO_ID", "state", "county")
     expected = ReplyExpectation(columns=header, level="county", parents=("state",),
-                                asked=(("state", ("01",)), ("county", ALL)), sumlev="0500000US",
+                                asked=(("state", ("01",)), ("county", ALL)), sumlev="050",
                                 layout=IdentifierLayout("0500000US", ("state", "county")), one_per_place=True)
     check = TableCheck(header, expected)
     n = 20_000

@@ -93,6 +93,44 @@ def test_without_a_layout_only_the_summary_level_is_checked():
     assert isinstance(check_table(HEADER, [row("001", geoid="anything")], bare), Checked)
 
 
+def _geoid_check(sumlev, geoid, layout=None, level="county", parents=("state",), codes=("10", "001")):
+    header = ("GEO_ID",) + parents + (level,)
+    expected = ReplyExpectation(columns=header, level=level, parents=parents, sumlev=sumlev, layout=layout)
+    return check_table(header, [(geoid,) + codes], expected)
+
+
+def test_a_three_digit_summary_level_begins_the_identifier():
+    assert isinstance(_geoid_check("050", "0500000US10001"), Checked)
+    assert isinstance(_geoid_check("140", "1400000US44007010100", level="tract", parents=("state", "county"),
+                                   codes=("44", "007", "010100")), Checked)
+    assert kind(_geoid_check("050", "0400000US10001")) == "level_mismatch"
+    assert _geoid_check("050", "0400000US10001").reason == "A GEO_ID does not begin with the summary level 050."
+    assert kind(_geoid_check("050", "05")) == "level_mismatch"
+
+
+def test_trailing_spaces_are_not_part_of_an_identifier():
+    # County Business Patterns 2011 padded each state's identifier so.
+    padded = "0400000US01     "
+    assert isinstance(_geoid_check("040", padded, level="state", parents=(), codes=("01",)), Checked)
+    layout = IdentifierLayout("0400000US", ("state",))
+    assert isinstance(_geoid_check("040", padded, layout, level="state", parents=(), codes=("01",)), Checked)
+    assert kind(_geoid_check("040", "0400000US02     ", layout, level="state", parents=(), codes=("01",))) == "level_mismatch"
+    assert kind(_geoid_check("040", "     ", level="state", parents=(), codes=("01",))) == "level_mismatch"
+
+
+@pytest.mark.parametrize("sumlev", ["02", "03", "E60", "E33", "06V", None, ""])
+def test_a_summary_level_of_any_other_form_says_nothing_about_the_identifier(sumlev):
+    # Two digits (old County Business Patterns: "02" for a state), letters
+    # with digits (economic and island area products), or none: the
+    # identifiers the service writes for them are not known to begin with
+    # them, so none is refused.
+    for geoid in ("0400000US10001", "E6000US1000124", "anything"):
+        assert isinstance(_geoid_check(sumlev, geoid), Checked), (sumlev, geoid)
+    # A supplied layout is still checked.
+    assert kind(_geoid_check(sumlev, "0500000US10002", LAYOUT)) == "level_mismatch"
+    assert isinstance(_geoid_check(sumlev, "0500000US10001", LAYOUT), Checked)
+
+
 def test_a_layout_makes_identifiers_from_codes():
     assert LAYOUT.geoid({"state": "10", "county": "001"}) == "0500000US10001"
     assert LAYOUT.geoid({"state": "10"}) is None

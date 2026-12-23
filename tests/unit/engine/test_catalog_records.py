@@ -39,8 +39,16 @@ from .catalog_support import (
 )
 
 
+def _group_of(path: str):
+    """The group a group's own document describes (``…/groups/NAME.json``), or None."""
+    parts = path.split("/")
+    return parts[-1][: -len(".json")] if len(parts) > 2 and parts[-2] == "groups" else None
+
+
 def _product_of(path: str) -> ProductRef:
     parts = path.split("/")[2:-1]
+    if _group_of(path) is not None:
+        parts = parts[:-1]
     return ProductRef(dataset="/".join(parts[1:]), vintage=int(parts[0]))
 
 
@@ -48,6 +56,8 @@ def _parse(path: str, body):
     if path == "/data.json":
         return parse_catalog(body)
     product = _product_of(path)
+    if _group_of(path) is not None:
+        return parse_group_schema(product, _group_of(path), body).members
     if path.endswith("geography.json"):
         return parse_levels(product, body)
     if path.endswith("groups.json"):
@@ -62,7 +72,10 @@ def _parse(path: str, body):
 
 def test_every_recorded_metadata_reply_parses_into_records():
     paths = recorded_metadata_paths()
-    assert len(paths) == 13  # data.json, and geography, groups, variables of four products
+    # data.json; geography, groups, variables of four products; two groups' own documents
+    assert len(paths) == 15
+    assert sorted(p for p in paths if _group_of(p)) == ["/data/2020/dec/dhc/groups/P1.json",
+                                                        "/data/2023/acs/acs5/groups/B01001.json"]
     for path in paths:
         records = _parse(path, recorded_document(path))
         assert isinstance(records, tuple)
@@ -187,6 +200,50 @@ def test_the_recorded_microdata_variables_keep_value_labels_ranges_and_weights()
     assert variables["PUMA"].declared_type is None
     assert variables["AGEP"].value_range == ("1", "99") and variables["AGEP"].labels["00"] == "Under 1 year"
     assert variables["PWGTP"].is_weight and variables["PWGTP"].value_range == ("1", "9999")
+
+
+def test_the_recorded_group_documents_list_every_column_typed_and_link_no_attributes():
+    # A real group document's entry has concept, group, label, limit,
+    # predicateOnly, predicateType and universe: no attributes member.
+    for path, group, count in (("/data/2023/acs/acs5/groups/B01001.json", "B01001", 198),
+                               ("/data/2020/dec/dhc/groups/P1.json", "P1", 4)):
+        body = recorded_document(path)
+        assert len(body["variables"]) == count
+        assert all("attributes" not in entry for entry in body["variables"].values())
+        schema = parse_group_schema(_product_of(path), group, body)
+        assert len(schema.members) == count and all(m.attributes == () and m.attribute_of is None for m in schema.members)
+        assert all(m.declared_type in ("int", "string") for m in schema.members)
+        assert {m.name for m in schema.members} >= {"NAME", "GEO_ID"}
+    by = {m.name: m for m in parse_group_schema(ACS5_2023, "B01001",
+                                                recorded_document("/data/2023/acs/acs5/groups/B01001.json")).members}
+    assert [by[n].declared_type for n in ("B01001_001E", "B01001_001EA", "B01001_001M", "B01001_001MA")] == [
+        "int", "string", "int", "string"]
+    by = {m.name: m for m in parse_group_schema(DHC_2020, "P1", recorded_document("/data/2020/dec/dhc/groups/P1.json")).members}
+    assert (by["P1_001N"].declared_type, by["P1_001NA"].declared_type) == ("int", "string")
+
+
+def test_a_long_type_is_an_integer_and_the_predicate_types_are_no_value_type():
+    # Two entries as the service wrote them: STATE of the 1992 SIPP topical
+    # module (wave 2) and GTCO of the 2024 CPS ASEC, each typed "long".
+    body = {"variables": {
+        "STATE": {"label": "FIPS State Code", "predicateType": "long", "group": "N/A", "limit": 0,
+                  "values": {"range": [{"min": "1", "max": "63", "description": "Continuous values of STATE"}]}},
+        "GTCO": {"label": "FIPS County Code.  Read the full description prior to using this field.",
+                 "predicateType": "long", "group": "N/A", "limit": 0,
+                 "values": {"item": {"000": "Not Identified"},
+                            "range": [{"min": "1", "max": "810", "description": "Specific County Code"}]}},
+        "for": {"label": "Census API FIPS 'for' clause", "predicateType": "fips-for", "group": "N/A", "limit": 0,
+                "predicateOnly": True},
+        "ucgid": {"label": "Uniform Census Geography Identifier clause", "predicateType": "ucgid", "group": "N/A",
+                  "limit": 0, "predicateOnly": True},
+        "OTHER": {"label": "a type the library does not know", "predicateType": "decimal", "group": "N/A"},
+    }}
+    by = {v.name: v for v in parse_variables(PUMS_2022, body)}
+    assert by["STATE"].declared_type == "int" and by["STATE"].value_range == ("1", "63")
+    assert by["GTCO"].declared_type == "int" and by["GTCO"].labels["000"] == "Not Identified"
+    assert by["for"].declared_type is None and by["ucgid"].declared_type is None and by["OTHER"].declared_type is None
+    member = parse_group_schema(PUMS_2022, "G1", {"variables": {"STATE": body["variables"]["STATE"]}}).members[0]
+    assert member.declared_type == "int"
 
 
 def test_an_attribute_column_listed_in_the_full_list_names_the_variable_it_belongs_to():
