@@ -164,22 +164,37 @@ def plan_lines(summary: Any, warnings: Any = ()) -> list:
     ``requests_estimated`` includes those, and is the most first sends a run
     can make if replies have to be divided or checked; ``sends_ceiling`` is
     the most sends of every kind with every resend; ``resolve_sends`` what
-    resolving the query already sent to make the plan."""
+    resolving the query already sent to make the plan.
+
+    ``lookups_failed`` (read with ``getattr``: an engine's summary may not
+    have it) counts the lists of places that could not be read: the
+    preview is then incomplete, its first line says so, and the counts
+    are worded as what could be planned without those lists."""
+    failed = getattr(summary, "lookups_failed", 0) or 0
     exact, most = summary.requests_exact, summary.requests_estimated
-    first = count(exact, "request") + " planned"
+    lines = []
+    if failed:
+        lines.append(f"This preview is incomplete: {count(failed, 'list')} of places could not be read, so the "
+                     f"requests for the places in {'it' if failed == 1 else 'them'} are not counted.")
+        first = count(exact, "request") + " could be planned without " + ("it" if failed == 1 else "them")
+    else:
+        first = count(exact, "request") + " planned"
     if most > exact:
         first += f" (up to {most:,} if replies have to be divided or checked)"
-    lines = [first + "."]
+    lines.append(first + ".")
     kinds = tuple(getattr(summary, "requests_by_kind", ()) or ())
     if kinds:
-        lines.append("Planned: " + ", ".join(f"{n:,} {REQUEST_KINDS.get(k, k)}" for k, n in kinds) + ".")
+        lines.append(("Could be planned: " if failed else "Planned: ")
+                     + ", ".join(f"{n:,} {REQUEST_KINDS.get(k, k)}" for k, n in kinds) + ".")
     sent = getattr(summary, "resolve_sends", 0)
     lookups = getattr(summary, "lookups_sent", 0)
     said = f"Making the plan sent {count(sent, 'request')} (metadata and place lists"
     lines.append(said + (f"; {lookups:,} of them place lists)." if lookups else ")."))
     ceiling = getattr(summary, "sends_ceiling", 0)
     if ceiling:
-        lines.append(f"At most {count(ceiling, 'send')} in all with {count(summary.retries, 'retry', 'retries')} each.")
+        what = " for what could be planned," if failed else ""
+        lines.append(f"At most {count(ceiling, 'send')} in all{what} with {count(summary.retries, 'retry', 'retries')} "
+                     f"each.")
     open_ = getattr(summary, "unplanned_partitions", 0)
     if open_:
         lines.append(f"{count(open_, 'group')} of places are planned when the run lists them.")

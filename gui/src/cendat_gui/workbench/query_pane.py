@@ -37,7 +37,7 @@ from ..draft.suggest import (
     suggest_vintages,
     suggest_within,
 )
-from ..draft.tabdraft import FAILED, ISSUES, NO_KEY, READY, RUNNING
+from ..draft.tabdraft import FAILED, ISSUES, KEY_REFUSED, NO_KEY, READY, RUNNING
 from ..draft.words import needed, plan_lines, within_summary
 from ..errors import issues_by_field
 from ..jobs import Outcome
@@ -59,6 +59,10 @@ TITLES = {
 SHOWN_VINTAGES = 8
 FOLD_STATES = 8
 FOLDED_STATES = 6
+#: What the request plan says when there is no key, and when the service
+#: refused the key in use; both offer the key button beside them.
+PLAN_NO_KEY = "A preview sends keyed requests that list places: enter a key to see it. Preview is never required."
+PLAN_KEY_REFUSED = "The Census API refused the key in use, so the plan could not be made: enter another key to see it."
 
 
 class QueryPane(QWidget):
@@ -111,6 +115,7 @@ class QueryPane(QWidget):
         self.scroll.setObjectName("queryScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll.setMinimumHeight(METRICS["query_fields_min"])
         inner = QWidget()
         inner.setObjectName("queryFieldsInner")
         self.scroll.setWidget(inner)
@@ -259,8 +264,23 @@ class QueryPane(QWidget):
         self.plan_button.toggled.connect(self._toggle_plan)
         col.addWidget(self.plan_button)
         self.plan_detail = label("", wrap=True, small=True, selectable=True, name="planDetail")
-        self.plan_detail.hide()
-        col.addWidget(self.plan_detail)
+        # The plan's text scrolls inside its own area, at most
+        # METRICS["plan_max"] high, so that a long plan never squeezes the
+        # fields (they keep METRICS["query_fields_min"]).
+        self.plan_scroll = QScrollArea()
+        self.plan_scroll.setObjectName("planScroll")
+        self.plan_scroll.setAccessibleName("Request plan details")
+        self.plan_scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.plan_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.plan_scroll.setWidgetResizable(True)
+        self.plan_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.plan_scroll.setWidget(self.plan_detail)
+        # The foot's own background shows through (setWidget turns the
+        # text's filling on: turned off after it).
+        self.plan_scroll.viewport().setAutoFillBackground(False)
+        self.plan_detail.setAutoFillBackground(False)
+        self.plan_scroll.hide()
+        col.addWidget(self.plan_scroll)
         self.plan_key = button("Enter a key…", name="planKey")
         self.plan_key.clicked.connect(lambda: self._ask_key(self.tab) if self._ask_key else None)
         self.plan_key.hide()
@@ -723,9 +743,11 @@ class QueryPane(QWidget):
                                   tip=title))
         for n in draft.variables:
             lab = index.label(n) if index is not None else ""
-            where = f" · {years_only(kept[n].present)}" if n in kept else ""
-            specs.append(ChipSpec(("variable", n), n, shorten(lab, 30) + where, kind="variable",
-                                  remove=f"Remove {n} from the query", tip=lab))
+            lab = lab if says_more(n, lab) else ""  # a label that only repeats the identifier is not shown
+            where = years_only(kept[n].present) if n in kept else ""
+            text = " · ".join(x for x in (shorten(lab, 30) if lab else "", where) if x)
+            specs.append(ChipSpec(("variable", n), n, text, kind="variable",
+                                  remove=f"Remove {n} from the query", tip=lab or n))
         fb.set_chips(specs)
         n = len(draft.tables) + len(draft.variables)
         fb.set_state(bool(n), f"{n} chosen" if n else "", self._need(compiled, "variables"), issues.get("variables", ()),
@@ -899,8 +921,12 @@ class QueryPane(QWidget):
             self.plan_button.setChecked(open_)
             self.plan_button.blockSignals(False)
         self.plan_button.setText(("▾ " if open_ else "▸ ") + "Request plan")
-        self._say(self.plan_detail, self._plan_text() if open_ else "")
-        self.plan_key.setVisible(open_ and model.preview.status == NO_KEY)
+        plan = self._plan_text() if open_ else ""
+        self._say(self.plan_detail, plan)
+        if self.plan_scroll.isVisibleTo(self) != bool(plan):
+            self.plan_scroll.setVisible(bool(plan))
+        self._fit_plan()
+        self.plan_key.setVisible(open_ and model.preview.status in (NO_KEY, KEY_REFUSED))
         # Run, Cancel, Retry.
         self.run_button.setVisible(not running)
         self.run_button.setText("Run again" if tab.stale and tab.has_result else "Run")
@@ -912,6 +938,24 @@ class QueryPane(QWidget):
         self.cancel_button.setText("Cancelling…" if cancelling else "Cancel")
         self.retry_button.setVisible(tab.can_retry)
 
+    def _fit_plan(self) -> None:
+        """The plan's area as high as its text, up to METRICS["plan_max"]."""
+        if not self.plan_scroll.isVisibleTo(self):
+            return
+        # The foot's column is the pane's width less its margins (known
+        # before the area itself is laid out).
+        width = self.foot.width() - 2 * METRICS["field_pad"]
+        need = self.plan_detail.heightForWidth(width) if width > 0 else METRICS["plan_max"]
+        if need > METRICS["plan_max"]:  # it scrolls: the scroll bar takes some of the width
+            need = self.plan_detail.heightForWidth(width - self.plan_scroll.verticalScrollBar().sizeHint().width())
+        height = max(1, min(METRICS["plan_max"], need))
+        if self.plan_scroll.height() != height or self.plan_scroll.minimumHeight() != height:
+            self.plan_scroll.setFixedHeight(height)
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        self._fit_plan()
+
     def _plan_text(self) -> str:
         preview = self.model.preview
         if self.model.query is None:
@@ -919,7 +963,9 @@ class QueryPane(QWidget):
         if preview.status == RUNNING:
             return "Planning… (this sends the lookups that list places)"
         if preview.status == NO_KEY:
-            return "A preview sends keyed requests that list places: enter a key to see it. Preview is never required."
+            return PLAN_NO_KEY
+        if preview.status == KEY_REFUSED:
+            return PLAN_KEY_REFUSED
         if preview.status == FAILED:
             return f"The plan could not be made: {preview.reason}"
         if preview.status != READY or preview.summary is None:
@@ -976,6 +1022,12 @@ class QueryPane(QWidget):
                   self.run_button, self.cancel_button, self.retry_button]
         return chain
 
+    def chips_made(self, field: str) -> None:
+        """A field made chips in a later turn of the event loop: the focus
+        order takes them in."""
+        if not self.tab.closed:
+            self._order()
+
     def _order(self) -> None:
         chain = self.focus_chain()
         signature = tuple(id(w) for w in chain)
@@ -1031,6 +1083,16 @@ def shorten(text: str, limit: int = 60) -> str:
     if text.startswith("Estimate › "):
         text = text[len("Estimate › "):]
     return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def says_more(name: str, label: str) -> bool:
+    """Whether a variable's label says more than its identifier: not empty,
+    and not the identifier again (alone, or after the service's
+    "Estimate" heading)."""
+    text = shorten(label, 10_000).strip(" ›").lower()
+    if text.startswith("estimate"):
+        text = text[len("estimate"):].strip(" ›")
+    return bool(text) and text != name.lower()
 
 
 def years_only(years: tuple) -> str:

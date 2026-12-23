@@ -42,6 +42,21 @@ def test_a_missing_key_is_recognised():
     assert needs_key(error) and not needs_key(None)
 
 
+@pytest.mark.parametrize("code, refused", [
+    ("credential.missing", False),
+    ("credential.invalid", True),
+    ("metadata.unavailable", False),
+])
+def test_a_refused_key_is_told_from_a_missing_one_by_its_code(code, refused):
+    from cendat.contracts import CredentialError
+
+    from cendat_gui.errors import key_refused
+
+    error = CredentialError(Issue(code=code, message="Whatever the engine says.", field="key"))
+    assert key_refused(error) is refused and not key_refused(None)
+    assert needs_key(error) is code.startswith("credential.")  # the key dialog is the fix for either
+
+
 def test_the_run_log_keeps_the_newest_entries_and_counts_retries():
     log = RunLog(max_entries=3)
     events = (

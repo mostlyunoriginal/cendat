@@ -84,6 +84,11 @@ METRICS = {
     "suggest_row": 40,
     "county_list": 180,
     "chip_close": 20,
+    # The request plan's text takes at most six rows' height and scrolls
+    # inside its own area above that; the fields above it keep at least
+    # this much (a field's head, a row of chips and its input, and more).
+    "plan_max": 156,
+    "query_fields_min": 160,
 }
 
 

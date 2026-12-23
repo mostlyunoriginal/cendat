@@ -248,6 +248,58 @@ def test_the_plan_in_words_says_what_each_figure_is():
         "Note: Boundaries are not offered."]
 
 
+def _summary(**changes):
+    from cendat.contracts import PlanSummary
+
+    fields = dict(requests_by_kind=(("data", 2), ("lookup", 1)), requests_exact=3, requests_estimated=12,
+                  data_requests=2, lookups_sent=1, unplanned_partitions=0, warnings=0, resolve_sends=3,
+                  sends_ceiling=48, retries=3)
+    fields.update(changes)
+    return PlanSummary(**fields)
+
+
+def test_a_plan_with_every_list_of_places_read_reads_as_before():
+    from cendat_gui.draft.words import plan_lines
+
+    assert plan_lines(_summary(lookups_failed=0), ("A note.",)) == [
+        "3 requests planned (up to 12 if replies have to be divided or checked).",
+        "Planned: 2 data, 1 place lists.",
+        "Making the plan sent 3 requests (metadata and place lists; 1 of them place lists).",
+        "At most 48 sends in all with 3 retries each.",
+        "Note: A note.",
+    ]
+
+
+def test_a_plan_whose_lists_of_places_could_not_be_read_says_first_that_it_is_incomplete():
+    from cendat_gui.draft.words import plan_lines
+
+    notes = ("The list of county places in acs/acs5 2023 failed: the service was down. The requests for the places "
+             "it would have listed are not counted in this plan.",)
+    lines = plan_lines(_summary(lookups_failed=1, warnings=1), notes)
+    assert lines == [
+        "This preview is incomplete: 1 list of places could not be read, so the requests for the places in it are "
+        "not counted.",
+        "3 requests could be planned without it (up to 12 if replies have to be divided or checked).",
+        "Could be planned: 2 data, 1 place lists.",
+        "Making the plan sent 3 requests (metadata and place lists; 1 of them place lists).",
+        "At most 48 sends in all for what could be planned, with 3 retries each.",
+        "Note: " + notes[0],
+    ]
+    two = plan_lines(_summary(lookups_failed=2, requests_exact=0, requests_estimated=0, requests_by_kind=()))
+    assert two[:2] == ["This preview is incomplete: 2 lists of places could not be read, so the requests for the "
+                       "places in them are not counted.", "0 requests could be planned without them."]
+    assert not any(line.startswith(("Planned:", "0 requests planned")) for line in two)
+
+
+def test_a_summary_without_a_count_of_failed_lists_reads_as_complete():
+    from types import SimpleNamespace
+
+    from cendat_gui.draft.words import plan_lines
+
+    summary = SimpleNamespace(requests_exact=1, requests_estimated=1)  # an engine whose summary has no such field
+    assert plan_lines(summary) == ["1 request planned.", "Making the plan sent 0 requests (metadata and place lists)."]
+
+
 def test_the_search_form_is_one_text_with_the_start_of_each_record(index):
     assert len(index.starts) == len(index.names) == 30_000
     for k in (0, 1, 4095, 4096, 29_999):

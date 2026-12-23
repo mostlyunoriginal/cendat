@@ -30,6 +30,8 @@ class GatedBackend:
         self.held = {}  # value -> (entered, release)
         self.lock = threading.Lock()
         self.history = []  # every value written, in order
+        self.late = {}  # value -> the thread whose held write of it went on
+        self.readers = []  # the thread of every read, in order
 
     def hold(self, value):
         entered, release = threading.Event(), threading.Event()
@@ -41,12 +43,14 @@ class GatedBackend:
         if gate is not None:
             gate[0].set()
             assert gate[1].wait(BOUND)
+            self.late[password] = threading.current_thread()
         with self.lock:
             self.store[(service, username)] = password
             self.history.append(password)
 
     def get_password(self, service, username):
         with self.lock:
+            self.readers.append(threading.current_thread())
             return self.store.get((service, username))
 
     def delete_password(self, service, username):
@@ -227,7 +231,10 @@ def test_a_late_store_after_the_same_key_was_stored_again_keeps_it():
     kc.store("A" * 32)
     release.set()
     assert wait_for(lambda: len(backend.history) == 2)  # the late write landed
-    assert wait_for(lambda: not kc._reconcile_lock.locked())
+    # Its reconciling has read the keychain (on the late write's own thread,
+    # inside the reconciling lock) and let the lock go: it is over.
+    late = backend.late["A" * 32]
+    assert wait_for(lambda: late in backend.readers and not kc._reconcile_lock.locked())
     assert backend.get_password(SERVICE, ACCOUNT) == "A" * 32  # the newer store of the same key is kept
 
 

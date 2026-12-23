@@ -55,3 +55,40 @@ def test_every_demo_sample_checks_clean_and_runs_to_the_end_it_shows(harness, tm
     finally:
         harness.quit(window)
         window.deleteLater()
+
+
+def test_the_large_samples_chips_each_show_their_label(harness, tmp_path):
+    from cendat_gui.demo import LABELS
+    from cendat_gui.workbench.query_pane import shorten
+
+    ctx = context_module.for_demo(tmp_path, large_rows=200)
+    window = MainWindow(ctx, confirm=harness.confirm, choose_file=lambda: "")
+    window.show()
+    try:
+        harness.pump(lambda: ctx.tabs.restored and ctx.tabs.tabs)
+        tab = ctx.tabs.active
+        view = window.views[tab.id]
+        harness.pump(lambda: view.home is not None and view.home.sample_buttons)
+        view.home.sample_buttons[0].click()  # Large
+        harness.pump(lambda: view.page is not None and tab.name == ctx.samples[0].name)
+        fb = view.page.query_pane.fields["variables"]
+        names = tuple(f"B{k:05d}_001E" for k in range(8))
+        assert tab.pane.draft.variables == names
+        wanted = [(n, shorten(LABELS[n], 30)) for n in names]
+
+        def shown():
+            return [(w.code_label.text(), w.text_label.full) for w in fb.widgets]
+
+        # The labels come from the catalog's read of the product's variables,
+        # and the chips are made a few at a time: wait for exactly that.
+        index_key = ("variables", "acs/acs5", 2023)
+        harness.pump(lambda: ctx.tabs.reads.get(index_key) is not None and not fb.settling and len(fb.widgets) == 8)
+        try:
+            harness.pump(lambda: shown() == wanted)  # the refresh after the read's arrival
+        except AssertionError:
+            pass  # said below, with what the chips show
+        assert shown() == wanted
+        assert all(code != text for code, text in shown()), shown()
+    finally:
+        harness.quit(window)
+        window.deleteLater()

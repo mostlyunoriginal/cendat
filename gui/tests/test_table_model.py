@@ -407,3 +407,21 @@ def test_the_table_tells_the_model_which_columns_are_visible(app):
     finally:
         table.close()
         model.close()
+
+
+def test_a_view_deleted_before_its_columns_are_reported_gets_no_call(app, monkeypatch):
+    import sys
+
+    from PySide6.QtCore import QEvent
+
+    from cendat_gui.table_model import Table
+
+    errors = []
+    monkeypatch.setattr(sys, "excepthook", lambda kind, exc, tb: errors.append(exc))
+    view = Table()
+    view._later()  # the report waits for the next turn of the event loop
+    view.deleteLater()
+    QApplication.sendPostedEvents(view, QEvent.Type.DeferredDelete)  # gone first (its tab closed)
+    app.processEvents()
+    app.processEvents()
+    assert errors == []

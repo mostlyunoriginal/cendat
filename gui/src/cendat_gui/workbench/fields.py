@@ -22,9 +22,9 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QAbstractItemView, QFrame, QLineEdit, QListWidget, QListWidgetItem, QPushButton, \
-    QToolButton, QWidget
+from PySide6.QtCore import QSize, Qt, QTimer
+from PySide6.QtWidgets import QAbstractItemView, QFrame, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPushButton, \
+    QSizePolicy, QToolButton, QWidget
 
 from ..shell.widgets import FlowLayout, box, label, plain_tip, repolish
 from ..theme.tokens import METRICS
@@ -71,6 +71,50 @@ class SuggestInput(QLineEdit):
         super().keyPressEvent(event)
 
 
+class ElidedLabel(QLabel):
+    """A one-line plain-text label that, given less width than its text
+    needs, shows the text cut short with an ellipsis ("…")
+    rather than clipped. :attr:`full` is the whole text, which is also its
+    accessible name."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setOpenExternalLinks(False)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.full = ""
+
+    def set_full(self, text: str) -> None:
+        if text == self.full:
+            return
+        self.full = text
+        self.setAccessibleName(text)
+        self.updateGeometry()
+        self._fit()
+
+    def _fit(self) -> None:
+        metrics = self.fontMetrics()
+        room = self.contentsRect().width()
+        shown = self.full if metrics.horizontalAdvance(self.full) <= room else \
+            metrics.elidedText(self.full, Qt.TextElideMode.ElideRight, room)
+        if self.text() != shown:
+            super().setText(shown)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        m = self.contentsMargins()
+        return QSize(self.fontMetrics().horizontalAdvance(self.full) + m.left() + m.right() + 1,
+                     super().sizeHint().height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        m = self.contentsMargins()
+        return QSize(self.fontMetrics().horizontalAdvance("…") + m.left() + m.right(), super().minimumSizeHint().height())
+
+    def resizeEvent(self, event: Any) -> None:  # noqa: N802 - Qt's name
+        super().resizeEvent(event)
+        self._fit()
+
+
 def _shape(spec: ChipSpec) -> tuple:
     """What a chip is made of: a chip whose shape changes is made again;
     any other change is made in place."""
@@ -103,7 +147,7 @@ class Chip(QFrame):
                 self.code_label = label("", mono=True)
                 row.addWidget(self.code_label)
             if spec.text:
-                self.text_label = label("")
+                self.text_label = ElidedLabel()  # cut with "…" when the chip is wider than its row
                 row.addWidget(self.text_label)
         self.remove: Optional[QToolButton] = None
         if spec.remove:
@@ -132,8 +176,9 @@ class Chip(QFrame):
             self.button.setAccessibleName(spec.action)
         if self.code_label is not None and self.code_label.text() != spec.code:
             self.code_label.setText(spec.code)
-        if self.text_label is not None and self.text_label.text() != spec.text:
-            self.text_label.setText(spec.text)
+        if self.text_label is not None:
+            self.text_label.set_full(spec.text)
+        self.setAccessibleName(" ".join(x for x in (spec.code, spec.text) if x))
         if self.remove is not None:
             self.remove.setAccessibleName(spec.remove)
             self.remove.setToolTip(plain_tip(spec.remove))
@@ -185,7 +230,8 @@ class ToggleChip(QPushButton):
 class FieldBox(QFrame):
     """One field of the pane (see the module docstring). ``owner`` gets
     ``key(field, key, text)``, ``remove(field, spec)``, ``press(field,
-    spec)``, ``typed(field, text)`` and ``take(field, value)``."""
+    spec)``, ``typed(field, text)`` and ``take(field, value)``, and, when it
+    has one, ``chips_made(field)`` after chips were made in a later turn."""
 
     def __init__(self, field: str, title: str, placeholder: str, owner: Any) -> None:
         super().__init__()
@@ -294,6 +340,7 @@ class FieldBox(QFrame):
             placed = []
             started = self.turn_started or time.perf_counter()
             deferred = False
+            made_now = 0
             for spec in specs:
                 w = old.get(spec.key)
                 if w is not None and not w.update_spec(spec):
@@ -303,13 +350,15 @@ class FieldBox(QFrame):
                     del old[spec.key]
                     w = None
                 if w is None:
-                    if widgets and time.perf_counter() - started > CHIP_BUDGET:
+                    if made_now and time.perf_counter() - started > CHIP_BUDGET:
                         # Making a widget is the costly part: the rest in
-                        # the next turn of the event loop.
+                        # the next turn of the event loop. At least one is
+                        # made each call, so the field always gets there.
                         deferred = True
                         continue
                     w = self._make(spec)
                     self.made += 1
+                    made_now += 1
                 self.flow.place(w, len(widgets))
                 widgets.append(w)
                 placed.append(spec)
@@ -339,7 +388,9 @@ class FieldBox(QFrame):
         self._rest = specs
         if not self._rest_asked:
             self._rest_asked = True
-            QTimer.singleShot(0, self._continue)
+            # The field is the timer's context: a field deleted before the
+            # next turn (its tab closed) is not called.
+            QTimer.singleShot(0, self, self._continue)
 
     def _continue(self) -> None:
         self._rest_asked = False
@@ -347,6 +398,9 @@ class FieldBox(QFrame):
         rest, self._rest = self._rest, None
         if rest is not None:
             self.set_chips(rest)
+            made = getattr(self.owner, "chips_made", None)
+            if made is not None:
+                made(self.field)  # the chips made in this turn take their place in the focus order
 
     @property
     def settling(self) -> bool:

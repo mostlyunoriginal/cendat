@@ -171,6 +171,9 @@ def test_closing_a_running_tab_asks_then_cancels(harness, tmp_path):
     try:
         run_checked(harness, window, tab)
         assert gate.wait_entered(BOUND)
+        # The engine's send can reach the gate before the controller has the
+        # run's handle (it is handed over from the executor): wait for it.
+        harness.pump(lambda: tab.controller.run is not None)
         run = tab.controller.run
         harness.answer = False
         window.close_tab(tab)

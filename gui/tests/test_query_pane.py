@@ -18,6 +18,10 @@ from cendat.contracts import GroupRecord, ProductRef, VariableRecord  # noqa: E4
 from cendat_gui.draft.model import Draft, LevelChoice  # noqa: E402
 from cendat_gui.draft.suggest import VariableIndex  # noqa: E402
 from cendat_gui.draft.tabdraft import CLEAN, ISSUES, NO_KEY, READY  # noqa: E402
+
+#: The status of a preview the service refused for the key (absent before
+#: the pane told a refused key from a missing one).
+KEY_REFUSED = "keyrefused"
 from cendat_gui.tabs import COMPLETE  # noqa: E402
 
 from .windowkit import SERVICE, harness, qapp  # noqa: E402, F401
@@ -121,6 +125,9 @@ def test_a_chip_under_a_pressed_pointer_is_not_replaced(harness, tmp_path):
     QTest.mouseRelease(chip.remove, Qt.MouseButton.LeftButton)
     harness.pump(lambda: [lv.name for lv in tab.pane.draft.levels] == ["state", "tract"])
     window.views[tab.id].refresh()
+    # A new chip may be made in a later turn of the event loop (the chips'
+    # time budget): wait until the field has made them all.
+    harness.pump(lambda: not fb.settling and len(fb.widgets) == 2)
     assert [w.spec.key[1][0] for w in fb.widgets] == ["state", "tract"]
 
 
@@ -133,8 +140,11 @@ def test_text_from_outside_in_chips_and_suggestions_stays_text(harness, tmp_path
     index = VariableIndex([VariableRecord(product=product, name="B01001_001E", label=markup, groups=("B01001",))],
                           [GroupRecord(product=product, name="B01001", description=markup)])
     reads = ctx.tabs.reads
-    harness.pump(lambda: reads.generation is not None)
-    reads._cache[("variables", "acs/acs5", 2023)] = index  # what the service said, as if it said this
+    key = ("variables", "acs/acs5", 2023)
+    # The service's own read of these variables has arrived (a read still
+    # in flight would replace the index put in its place below).
+    harness.pump(lambda: reads.get(key) is not None and not reads.pending(key))
+    reads._cache[key] = index  # what the service said, as if it said this
     window.views[tab.id].refresh()
     fb = pane.fields["variables"]
     chip = fb.chip(("variable", "B01001_001E"))
@@ -160,8 +170,45 @@ def test_a_restart_restores_a_half_built_pane(harness, tmp_path):
     pane2 = page2.query_pane
     harness.pump(lambda: "Choose a table or a variable" in pane2.why.text())
     assert [c.code for c in pane2.fields["product"].specs] == ["acs/acs5"]
-    assert [s.text for s in pane2.fields["vintages"].specs if s.checked] == ["2022", "2023"]
     assert pane2.fields["variables"].need.text() == "Choose a table or a variable"
+    # The vintages show as the family's toggles once the product list (a
+    # read of its own, not the one the reason came from) has arrived.
+    vintages = pane2.fields["vintages"]
+    harness.pump(lambda: ctx2.tabs.reads.get(("products",)) is not None and not vintages.settling
+                 and any(s.kind == "toggle" for s in vintages.specs))
+    assert [s.text for s in vintages.specs if s.checked] == ["2022", "2023"]
+
+
+def test_a_restored_pane_shows_its_vintages_as_chosen_while_the_product_list_is_read(harness, tmp_path):
+    ctx, window, tab, page = new_query(harness, tmp_path)
+    half = Draft(dataset="acs/acs5", vintages=(2022, 2023), levels=(COUNTY,)).add_county("10", "001")
+    ctx.tabs.edit_draft(tab, half)
+    harness.quit(window)
+    ctx2 = harness.context(tmp_path, SERVICE)
+    gate, entered = ctx2.engine.hold_catalog("products")
+    try:
+        window2 = harness.window(ctx2)
+        harness.pump(lambda: ctx2.tabs.restored and ctx2.tabs.tabs)
+        (back,) = ctx2.tabs.tabs
+        page2 = window2.views[back.id].page
+        pane2 = page2.query_pane
+        vintages = pane2.fields["vintages"]
+        harness.pump(lambda: entered.is_set() and "Choose a table or a variable" in pane2.why.text()
+                     and len(vintages.widgets) == 2 and not vintages.settling)
+        # Held: the product list has not arrived. The chosen vintages are
+        # shown as chosen (each with its remove control), not as unticked
+        # toggles, and nothing can run.
+        assert ctx2.tabs.reads.get(("products",)) is None
+        assert [(s.key, s.text, s.remove) for s in vintages.specs] == [
+            (("vintage", 2022), "2022", "Remove 2022"), (("vintage", 2023), "2023", "Remove 2023")]
+        assert [w.text_label.full for w in vintages.widgets] == ["2022", "2023"]
+        assert back.pane.draft == half and not page2.run_button.isEnabled()
+    finally:
+        gate.set()
+    harness.pump(lambda: ctx2.tabs.reads.get(("products",)) is not None and not vintages.settling
+                 and any(s.kind == "toggle" for s in vintages.specs))
+    assert [s.text for s in vintages.specs if s.checked] == ["2022", "2023"]
+    assert back.pane.draft == half
 
 
 def test_kept_where_available_says_so_and_offers_to_drop_the_vintage(harness, tmp_path):
@@ -218,6 +265,47 @@ def test_the_preview_without_a_key_says_so_and_offers_the_key_dialog(harness, tm
     harness.pump(lambda: window.key_dialog is not None and window.key_dialog.isVisible())
     window.key_dialog.reject()
     assert not any(s.keyed for s in harness.transport.sends())
+
+
+def test_the_preview_with_a_key_the_service_refuses_says_so_and_offers_the_key_dialog(harness, tmp_path):
+    from cendat.engine import Credential
+    from cendat.testing import TEST_KEY
+
+    refused = "Zx9" * 10 + "Q1"  # a key of the right shape the fake service does not know
+    ctx, window, tab, page = new_query(harness, tmp_path, credential=Credential(refused), accepted_keys={TEST_KEY})
+    pane = page.query_pane
+    # The tracts of this product are found by listing places first: a keyed request.
+    d = Draft(dataset="test/listed", vintages=(2023,), levels=(TRACT,), variables=("B01001_001E",)).add_state("10")
+    ctx.tabs.edit_draft(tab, d)
+    harness.pump(lambda: tab.pane.check.status == CLEAN)
+    pane.plan_button.click()
+    harness.pump(lambda: tab.pane.preview.status == KEY_REFUSED and pane.plan_key.isVisible())
+    text = pane.plan_detail.text()
+    assert text == "The Census API refused the key in use, so the plan could not be made: enter another key to see it."
+    assert refused not in text and "enter a key" not in text and "credential" not in text
+    pane.plan_key.click()
+    harness.pump(lambda: window.key_dialog is not None and window.key_dialog.isVisible())
+    window.key_dialog.reject()
+
+
+def test_a_preview_whose_list_of_places_could_not_be_read_says_first_that_it_is_incomplete(harness, tmp_path):
+    from cendat.testing.harness import Fault
+
+    ctx, window, tab, page = new_query(harness, tmp_path)
+    pane = page.query_pane
+    # The tracts of this product are found by listing places first.
+    d = Draft(dataset="test/listed", vintages=(2023,), levels=(TRACT,), variables=("B01001_001E",)).add_state("10")
+    ctx.tabs.edit_draft(tab, d)
+    harness.pump(lambda: tab.pane.check.status == CLEAN)
+    harness.transport.inject(Fault("lookup", "fail_final"))
+    pane.plan_button.click()
+    harness.pump(lambda: tab.pane.preview.status == READY and pane.plan_detail.isVisible())
+    assert tab.pane.preview.summary.lookups_failed == 1
+    lines = pane.plan_detail.text().splitlines()
+    assert lines[0] == ("This preview is incomplete: 1 list of places could not be read, so the requests for the "
+                        "places in it are not counted.")
+    assert lines[1].startswith("0 requests could be planned without it") and "planned." not in lines[1]
+    assert lines[-1].startswith("Note: ") and not pane.plan_key.isVisible()
 
 
 def test_a_product_change_without_loss_changes_at_once_with_undo(harness, tmp_path):
@@ -348,7 +436,8 @@ def test_a_state_opens_its_county_list_directly_under_its_chip(harness, tmp_path
     pane = page.query_pane
     ctx.tabs.edit_draft(tab, Draft(dataset="acs/acs5", vintages=(2023,), levels=(COUNTY,)).add_state("10").add_state("44"))
     fb = pane.fields["within"]
-    harness.pump(lambda: fb.chip(("state", "10")) is not None)
+    harness.pump(lambda: fb.chip(("state", "10")) is not None and fb.chip(("state", "44")) is not None
+                 and not fb.settling)
     fb.chip(("state", "10")).button.click()
     harness.pump(lambda: pane.county_box.isVisible())
     de, ri = fb.chip(("state", "10")), fb.chip(("state", "44"))
@@ -429,6 +518,11 @@ def test_tab_and_shift_tab_walk_the_whole_pane_in_order(harness, tmp_path):
     ctx.tabs.edit_draft(tab, d)
     harness.pump(lambda: page.run_button.isEnabled())
     f = pane.fields
+    # The vintages' toggles come from the product list, a read of its own,
+    # and chips may be made over a few turns: wait for the toggle the walk
+    # passes, and for every field to have made its chips.
+    harness.pump(lambda: ctx.tabs.reads.get(("products",)) is not None
+                 and f["vintages"].chip(("toggle", 2023)) is not None and not any(fb.settling for fb in f.values()))
     landmarks = [f["product"].input, f["vintages"].input, f["levels"].input, f["within"].input, f["variables"].input,
                  pane.attributes_check, pane.names_check, pane.geoids_check, pane.plan_button, page.run_button]
     first = f["product"].chip(("product",)).remove
@@ -535,3 +629,242 @@ def test_run_is_held_while_the_check_is_in_flight_and_then_acts_on_what_it_found
     page.run_button.click()
     harness.pump(lambda: not tab.running and tab.facts is not None)
     assert tab.badge == COMPLETE
+
+
+def test_chips_left_for_later_turns_all_arrive_and_join_the_focus_order(harness, tmp_path, monkeypatch):
+    from cendat_gui.workbench import fields
+
+    ctx, window, tab, page = new_query(harness, tmp_path)
+    pane = page.query_pane
+    fb = pane.fields["within"]
+    ctx.tabs.edit_draft(tab, Draft(dataset="acs/acs5", vintages=(2023,), levels=(COUNTY,)).add_state("10"))
+    harness.pump(lambda: fb.chip(("state", "10")) is not None and not fb.settling)
+    monkeypatch.setattr(fields, "CHIP_BUDGET", -1.0)  # as on a slow machine: one new chip a turn
+    many = tab.pane.draft
+    for code in ("01", "02", "04", "05", "06", "08", "09"):
+        many = many.add_state(code)
+    ctx.tabs.edit_draft(tab, many)
+    assert fb.settling  # one made now, the rest in later turns
+    harness.pump(lambda: not fb.settling and len(fb.widgets) == 8)
+    chain = pane.focus_chain()
+    assert all(w.button in chain for w in fb.widgets)
+    assert pane._chain == tuple(id(w) for w in chain)  # the focus order was set after the last chip
+
+
+def test_a_field_deleted_while_its_chips_wait_for_a_later_turn_gets_no_call(harness, monkeypatch):
+    from types import SimpleNamespace
+
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QApplication
+
+    from cendat_gui.workbench import fields
+
+    monkeypatch.setattr(fields, "CHIP_BUDGET", -1.0)  # one new chip a turn
+    owner = SimpleNamespace(key=None, remove=None, press=None, typed=None, take=None, retry=None, made=[])
+    owner.chips_made = owner.made.append
+    fb = fields.FieldBox("within", "Within", "Type a state", owner)
+    fb.set_chips([fields.ChipSpec(("state", c), c, f"state {c}", remove=f"Remove {c}") for c in ("01", "02", "04")])
+    assert fb.settling and len(fb.widgets) == 1
+    fb.deleteLater()
+    QApplication.sendPostedEvents(fb, QEvent.Type.DeferredDelete)  # gone before the next turn (its tab closed)
+    harness.app.processEvents()
+    harness.app.processEvents()
+    assert not harness.errors and owner.made == []  # nothing was called on the deleted field
+
+
+def _listed_draft():
+    # The tracts of this product are found by listing places first: a keyed request.
+    return Draft(dataset="test/listed", vintages=(2023,), levels=(TRACT,), variables=("B01001_001E",)).add_state("10")
+
+
+def _enter_key(harness, window, key):
+    dialog = window.open_key_dialog()
+    harness.pump(lambda: dialog.isVisible())
+    dialog.field.setText(key)
+    dialog.save_button.click()
+    return dialog
+
+
+def _open_plan(harness, ctx, tab, pane, status):
+    ctx.tabs.edit_draft(tab, _listed_draft())
+    harness.pump(lambda: tab.pane.check.status == CLEAN)
+    pane.plan_button.click()
+    harness.pump(lambda: tab.pane.preview.status == status and pane.plan_key.isVisible())
+
+
+def test_a_refused_key_replaced_makes_the_open_preview_again(harness, tmp_path):
+    from cendat.engine import Credential
+    from cendat.testing import TEST_KEY
+
+    refused = "Zx9" * 10 + "Q1"
+    ctx, window, tab, page = new_query(harness, tmp_path, credential=Credential(refused), accepted_keys={TEST_KEY})
+    pane = page.query_pane
+    _open_plan(harness, ctx, tab, pane, KEY_REFUSED)
+    engine = ctx.engine
+    engine.plan_gate.clear()
+    engine.plan_entered.clear()
+    try:
+        _enter_key(harness, window, TEST_KEY)
+        # Made again without touching the disclosure: held at the plan.
+        harness.pump(lambda: engine.plan_entered.is_set() and tab.pane.preview.status == "running"
+                     and pane.plan_detail.text().startswith("Planning"))
+        assert pane.plan_button.isChecked() and not pane.plan_key.isVisible()
+    finally:
+        engine.plan_gate.set()
+    harness.pump(lambda: tab.pane.preview.status == READY and "planned" in pane.plan_detail.text())
+    assert pane.plan_button.isChecked()
+    texts = [pane.plan_detail.text()] + [w.text() for w in pane.findChildren(QLabel)]
+    assert not any(TEST_KEY in t or refused in t for t in texts)
+
+
+def test_a_key_entered_makes_the_open_preview_and_removing_it_keeps_the_plan(harness, tmp_path):
+    from cendat.testing import TEST_KEY
+
+    ctx, window, tab, page = new_query(harness, tmp_path, keyed=False)
+    pane = page.query_pane
+    _open_plan(harness, ctx, tab, pane, NO_KEY)
+    engine = ctx.engine
+    engine.plan_gate.clear()
+    engine.plan_entered.clear()
+    try:
+        _enter_key(harness, window, TEST_KEY)
+        harness.pump(lambda: engine.plan_entered.is_set() and tab.pane.preview.status == "running")
+        assert pane.plan_button.isChecked()
+    finally:
+        engine.plan_gate.set()
+    harness.pump(lambda: tab.pane.preview.status == READY and "planned" in pane.plan_detail.text())
+    made = pane.plan_detail.text()
+    plans = engine.names().count("plan")
+    epoch = ctx.key_epoch
+    ctx.remove_key()
+    harness.pump(lambda: ctx.key_epoch > epoch and not ctx.has_key() and ctx.jobs.idle)
+    assert tab.pane.preview.status == READY and pane.plan_detail.text() == made  # a made plan stays
+    assert engine.names().count("plan") == plans
+    assert not any(TEST_KEY in w.text() for w in pane.findChildren(QLabel))
+
+
+def test_a_key_entered_makes_the_open_previews_of_every_tab_again(harness, tmp_path):
+    from cendat.testing import TEST_KEY
+
+    ctx, window, tab, page = new_query(harness, tmp_path, keyed=False)
+    pane = page.query_pane
+    _open_plan(harness, ctx, tab, pane, NO_KEY)
+    other = window.new_tab()
+    oview = window.views[other.id]
+    harness.pump(lambda: oview.home is not None)
+    oview.home.new_query.click()
+    harness.pump(lambda: oview.page is not None)
+    opane = oview.page.query_pane
+    _open_plan(harness, ctx, other, opane, NO_KEY)
+    _enter_key(harness, window, TEST_KEY)
+    harness.pump(lambda: tab.pane.preview.status == READY and other.pane.preview.status == READY)
+    harness.pump(lambda: "planned" in pane.plan_detail.text() and "planned" in opane.plan_detail.text())
+
+
+def test_a_chip_never_shows_its_identifier_twice(harness, tmp_path):
+    ctx, window, tab, page = new_query(harness, tmp_path)
+    pane = page.query_pane
+    d = Draft(dataset="acs/acs5", vintages=(2023,), levels=(COUNTY,),
+              variables=("B01001_001E", "B01001_002E", "B01001_003E")).add_state("10")
+    ctx.tabs.edit_draft(tab, d)
+    product = ProductRef(dataset="acs/acs5", vintage=2023)
+    index = VariableIndex([
+        VariableRecord(product=product, name="B01001_001E", label="Estimate!!Total:"),  # says more
+        VariableRecord(product=product, name="B01001_002E", label="Estimate!!B01001_002E"),  # only the identifier
+        VariableRecord(product=product, name="B01001_003E", label=""),  # no label
+    ])
+    reads = ctx.tabs.reads
+    key = ("variables", "acs/acs5", 2023)
+    # The service's own read of these variables has arrived (a read still
+    # in flight would replace the index put in its place below).
+    harness.pump(lambda: reads.get(key) is not None and not reads.pending(key))
+    reads._cache[key] = index
+    window.views[tab.id].refresh()
+    fb = pane.fields["variables"]
+    harness.pump(lambda: not fb.settling and len(fb.widgets) == 3)
+
+    def shown(name):
+        chip = fb.chip(("variable", name))
+        return [chip.code_label.text()] + ([chip.text_label.full] if chip.text_label is not None else [])
+
+    assert shown("B01001_001E") == ["B01001_001E", "Total"]
+    assert shown("B01001_002E") == ["B01001_002E"] and shown("B01001_003E") == ["B01001_003E"]
+    from cendat_gui.shell.widgets import plain_tip
+
+    assert fb.chip(("variable", "B01001_003E")).toolTip() == plain_tip("B01001_003E")
+
+
+def test_a_chip_kept_where_available_without_a_label_shows_its_identifier_once(harness, tmp_path):
+    ctx, window, tab, page = new_query(harness, tmp_path)
+    pane = page.query_pane
+    d = Draft(dataset="acs/acs5", vintages=(2022, 2023), levels=(COUNTY,), variables=("B01001_003E",)).add_state("10")
+    ctx.tabs.edit_draft(tab, d)
+    fb = pane.fields["variables"]
+    # The fake service labels it only with its identifier ("Estimate!!B01001_003E").
+    harness.pump(lambda: pane.kept.isVisible() and ctx.tabs.reads.get(("variables", "acs/acs5", 2023)) is not None
+                 and not fb.settling and fb.chip(("variable", "B01001_003E")) is not None
+                 and "only" in fb.chip(("variable", "B01001_003E")).spec.text)
+    chip = fb.chip(("variable", "B01001_003E"))
+    assert (chip.code_label.text(), chip.text_label.full) == ("B01001_003E", "2023 only")
+
+
+def test_a_chip_too_wide_for_its_row_elides_its_label_and_keeps_it_whole_elsewhere(harness):
+    from types import SimpleNamespace
+
+    from cendat_gui.workbench import fields
+
+    owner = SimpleNamespace(key=None, remove=None, press=None, typed=None, take=None, retry=None)
+    fb = fields.FieldBox("variables", "Variables", "Type", owner)
+    fb.resize(220, 200)
+    fb.show()
+    whole = "Median household income in the past 12 months"
+    fb.set_chips([fields.ChipSpec(("variable", "B00002_001E"), "B00002_001E", whole, kind="variable",
+                                  remove="Remove B00002_001E from the query", tip=whole)])
+    chip = fb.widgets[0]
+    harness.pump(lambda: chip.text_label.text() != whole)
+    shown = chip.text_label.text()
+    assert shown.endswith("…") and whole.startswith(shown[:-1])
+    metrics = chip.text_label.fontMetrics()
+    assert metrics.horizontalAdvance(shown) <= chip.text_label.contentsRect().width()  # drawn whole, not clipped
+    assert chip.geometry().right() <= fb.chips.width()
+    assert chip.text_label.full == whole and chip.text_label.accessibleName() == whole
+    from cendat_gui.shell.widgets import plain_tip
+
+    assert chip.toolTip() == plain_tip(whole) and chip.accessibleName() == f"B00002_001E {whole}"
+    fb.hide()
+    fb.deleteLater()
+
+
+def test_a_long_plan_scrolls_in_its_own_area_and_the_fields_keep_their_room(harness, tmp_path):
+    from cendat.testing.harness import Fault
+
+    from cendat_gui.theme.tokens import METRICS
+
+    ctx, window, tab, page = new_query(harness, tmp_path)
+    window.resize(METRICS["window_min_width"], METRICS["window_min_height"])
+    pane = page.query_pane
+    ctx.tabs.edit_draft(tab, _listed_draft().add_state("44"))  # two lists of places, both failing: a long plan
+    harness.pump(lambda: tab.pane.check.status == CLEAN)
+    harness.transport.inject(Fault("lookup", "fail_final"))
+    pane.plan_button.click()
+    harness.pump(lambda: tab.pane.preview.status == READY and pane.plan_scroll.isVisible())
+    assert window.height() == METRICS["window_min_height"]
+    bar = pane.plan_scroll.verticalScrollBar()
+
+    def laid_out():
+        return (pane.plan_scroll.height() <= METRICS["plan_max"] and bar.maximum() > 0
+                and pane.scroll.height() >= METRICS["query_fields_min"])
+
+    harness.pump(laid_out)  # a long plan: its area is bounded and scrolls; the fields keep their minimum
+    assert pane.plan_detail.heightForWidth(pane.plan_scroll.viewport().width()) > METRICS["plan_max"]
+    run = page.run_button
+    assert run.isVisible() and run.mapTo(window, run.rect().bottomLeft()).y() <= window.height()
+    assert pane.foot.geometry().bottom() <= pane.height()
+    # A short plan takes only the room its text needs.
+    pane.plan_button.click()
+    harness.transport.lift_all()
+    ctx.tabs.edit_draft(tab, tab.pane.draft.add_variable("B01001_002E"))
+    harness.pump(lambda: tab.pane.check.status == CLEAN)
+    pane.plan_button.click()
+    harness.pump(lambda: tab.pane.preview.status == READY and pane.plan_scroll.isVisible() and bar.maximum() == 0
+                 and pane.plan_scroll.height() < METRICS["plan_max"])

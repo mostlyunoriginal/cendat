@@ -46,6 +46,9 @@ FIELDS = {
 
 #: Codes that mean the key is missing or refused: the fix is the key dialog.
 KEY_CODES = ("credential.missing", "credential.invalid", "invalid_key", "transport.invalid_key")
+#: Of those, the codes that mean a key was given and the service refused it
+#: (as opposed to no key at all).
+KEY_REFUSED_CODES = ("credential.invalid", "invalid_key", "transport.invalid_key")
 
 
 def _where(issue: Any) -> str:
@@ -184,6 +187,15 @@ def needs_key(exc: Optional[BaseException]) -> bool:
         if code in KEY_CODES or code.startswith("credential."):
             return True
     return False
+
+
+def key_refused(exc: Optional[BaseException]) -> bool:
+    """Whether ``exc`` says the service refused the key that was given (the
+    fix is another key), told from the issues' codes alone: a missing key
+    (``credential.missing``) is not a refused one."""
+    if exc is None:
+        return False
+    return any((getattr(issue, "code", "") or "") in KEY_REFUSED_CODES for issue in getattr(exc, "issues", ()) or ())
 
 
 def unexpected(log_path: Any) -> str:

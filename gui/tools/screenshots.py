@@ -10,8 +10,11 @@ incomplete result with its notice; the key dialog; the About dialog; the
 Settings dialog with no key stored, with a key in the (in-memory)
 keychain, and scrolled to its lower sections; and the query pane's states: empty, half-built with a reason, suggestions open
 under Variables, Within with two states (one opened to its counties), a
-name kept where available, the request plan opened, and the question a
-change of product asks (``--pane`` takes only those). It
+name kept where available, the request plan opened, the plan when the
+service refused the key, made again once a key is entered, and when a
+list of places could not be read (also at the window's minimum height),
+the question a change of product asks, and the Large sample's variable
+chips (``--pane`` takes only those). It
 uses ``--demo``'s context (the test kit's engine over the fake API, a
 fabricated key, a keychain held in memory, a throwaway folder): no network,
 no system keychain. Offscreen font rendering is crude: judge structure,
@@ -290,11 +293,78 @@ def shoot_pane(app: QApplication, out: Path, theme: str) -> list:
     save("25-pane-plan-open")
     pane.plan_button.click()
 
+    # The request plan when a list of places is refused or cannot be read:
+    # the demo's engine plans a query whose tracts are found by listing
+    # counties first, and the demo's service is scripted to answer those
+    # listings with a refusal of the key, then with a server error. Every
+    # word of the plan is the app's or the engine's own.
+    from cendat.testing import TEST_KEY, Fatal
+
+    from cendat_gui.draft.tabdraft import KEY_REFUSED, READY
+
+    listed = ctx.tabs.open()
+    lview = window.views[listed.id]
+    pump(app, lambda: lview.home is not None)
+    lview.home.new_query.click()
+    pump(app, lambda: lview.page is not None)
+    lpane = lview.page.query_pane
+    tract = LevelChoice("tract", ("state", "county"), "140")
+    ctx.tabs.edit_draft(listed, Draft(dataset="test/listed", vintages=(2023,), levels=(tract,),
+                                      variables=("B01001_001E",)).add_state("10").add_state("44"))
+    pump(app, lambda: listed.query is not None and not listed.pane.checking)
+    case = ctx.demo.scenario.case_for(listed.query)
+    case.on("lookup", *[Fatal(kind="invalid_key", status=302) for _ in range(8)])
+    lpane.plan_button.click()
+    pump(app, lambda: listed.pane.preview.status == KEY_REFUSED and lpane.plan_key.isVisible(), settle=0.3)
+    save("28-pane-plan-key-refused")
+
+    # A key entered while the plan says the key was refused: the plan is
+    # made again, without closing and opening it.
+    case.rules.clear()
+    dialog = window.open_key_dialog()
+    pump(app, lambda: dialog.isVisible())
+    dialog.field.setText(TEST_KEY)
+    dialog.save_button.click()
+    pump(app, lambda: listed.pane.preview.status == READY and "planned" in lpane.plan_detail.text(), settle=0.3)
+    save("31-pane-plan-made-after-a-key-was-entered")
+    lpane.plan_button.click()
+
+    case.on("lookup", *[Fatal(kind="server_error", status=503) for _ in range(8)])
+    lpane.plan_button.click()
+    pump(app, lambda: listed.pane.preview.status == READY and "incomplete" in lpane.plan_detail.text(), settle=0.3)
+    save("29-pane-plan-incomplete")
+    size = window.size()
+    window.resize(METRICS["window_min_width"], METRICS["window_min_height"])
+    pump(app, lambda: window.height() == METRICS["window_min_height"], settle=0.3)
+    save("32-pane-plan-incomplete-at-the-minimum-height")
+    window.resize(size)
+    pump(app, lambda: window.size() == size, settle=0.2)
+    lpane.plan_button.click()
+    case.rules.clear()
+    ctx.tabs.close(listed)
+    ctx.tabs.activate(tab)
+    pump(app, lambda: view.isVisible(), settle=0.1)
+
     typed("product", "test/large", lambda v: v == "test/large")
     pump(app, lambda: pane.dialog is not None and pane.dialog.isVisible(), settle=0.3)
     save("26-pane-product-change", with_dialog(window, pane.dialog, theme))
     pane.dialog.keep_button.click()
     pump(app, lambda: pane.dialog is None)
+
+    # The Large sample, taken from a new tab's home screen: every variable
+    # chip shows its label under its identifier.
+    large = ctx.tabs.open()
+    lview = window.views[large.id]
+    pump(app, lambda: lview.home is not None and bool(lview.home.sample_buttons))
+    lview.home.sample_buttons[0].click()
+    pump(app, lambda: lview.page is not None and large.name == ctx.samples[0].name)
+    lpane = lview.page.query_pane
+    chips = lpane.fields["variables"]
+    pump(app, lambda: ctx.tabs.reads.get(("variables", "acs/acs5", 2023)) is not None and not chips.settling
+         and len(chips.widgets) == 8 and all(w.text_label.full != w.code_label.text() for w in chips.widgets),
+         settle=0.3)
+    lpane.scroll.ensureWidgetVisible(chips)
+    save("30-pane-large-sample-chips")
 
     window.begin_quit()
     pump(app, lambda: window.finished, 30.0)

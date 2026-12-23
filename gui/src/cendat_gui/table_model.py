@@ -665,7 +665,9 @@ class Table(QTableView):
 
     def _later(self) -> None:
         self._reported = None
-        QTimer.singleShot(0, self.report_columns)
+        # The view is the timer's context: a view deleted before the next
+        # turn (its tab closed) is not called.
+        QTimer.singleShot(0, self, self.report_columns)
 
     def scrollContentsBy(self, dx: int, dy: int) -> None:  # noqa: N802
         super().scrollContentsBy(dx, dy)

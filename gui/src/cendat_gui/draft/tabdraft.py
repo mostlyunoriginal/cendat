@@ -53,6 +53,8 @@ CLEAN = "clean"
 ISSUES = "issues"
 FAILED = "failed"
 NO_KEY = "nokey"
+#: A preview the service refused for the key given: the fix is another key.
+KEY_REFUSED = "keyrefused"
 READY = "ready"
 
 #: Why Run waits while the check of the query is in flight.
@@ -71,7 +73,7 @@ class CheckState:
 
 @dataclass(frozen=True)
 class PreviewState:
-    status: str = NONE  # none, running, ready, failed, nokey
+    status: str = NONE  # none, running, ready, failed, nokey, keyrefused
     summary: Any = None  # PlanSummary
     warnings: tuple = ()  # texts
     reason: Optional[str] = None
@@ -400,9 +402,14 @@ class TabDraft:
             if outcome.cancelled:
                 self.preview = PreviewState()
             elif outcome.error is not None:
-                from ..errors import describe, needs_key
+                from ..errors import describe, key_refused, needs_key
 
-                status = NO_KEY if needs_key(outcome.error) else FAILED
+                # A key refused is told apart from no key by the error's
+                # code: the words differ, the fix (the key dialog) is the same.
+                if key_refused(outcome.error):
+                    status = KEY_REFUSED
+                else:
+                    status = NO_KEY if needs_key(outcome.error) else FAILED
                 self.preview = PreviewState(status, reason=describe(outcome.error), revision=revision, op=op,
                                             digest=digest)
             else:
@@ -412,6 +419,16 @@ class TabDraft:
             self.host.draft_changed(self.tab, write=False)
 
         self._preview_job = self.host.jobs.submit("preview", work, done, owner=self.tab.owner)
+
+    def key_changed(self) -> None:
+        """The key changed: an open preview that said there was no key, or
+        that the key was refused, is made again for the query held now. A
+        plan already made stays until the query changes."""
+        if not self.preview_open or self.preview.status not in (NO_KEY, KEY_REFUSED):
+            return
+        self.preview = PreviewState()
+        self.open_preview()
+        self.host.draft_changed(self.tab, write=False)
 
     def close_preview(self) -> None:
         self.preview_open = False

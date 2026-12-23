@@ -84,6 +84,15 @@ def sample_variables(cases: tuple, known: tuple) -> tuple:
     return tuple(out.values())
 
 
+def with_labels(variables: tuple) -> tuple:
+    """The catalog's records, each whose label only repeats its identifier
+    (the world's catalog labels every variable ``Estimate!!<name>``) given
+    its label from :data:`LABELS` where there is one: the pane's chips and
+    suggestions then say what the table's columns say."""
+    return tuple(dataclasses.replace(v, label=LABELS[v.name])
+                 if v.name in LABELS and v.label in (v.name, f"Estimate!!{v.name}") else v for v in variables)
+
+
 def labelled(case: Any) -> Any:
     """The case with its columns' labels set from :data:`LABELS`."""
     case.columns = tuple(
@@ -157,7 +166,7 @@ class Demo:
         groups = {(g, v.product) for v in world.variables for g in v.groups}
         self.scenario = Scenario(
             *self.cases, products=world.products, levels=world.levels,
-            variables=tuple(world.variables) + sample_variables(self.cases, tuple(world.variables)),
+            variables=with_labels(tuple(world.variables)) + sample_variables(self.cases, tuple(world.variables)),
             groups=tuple(GroupRecord(product=p, name=g, description=GROUP_TITLES.get(g, f"Table {g}"))
                          for g, p in sorted(groups, key=lambda x: (x[1].dataset, x[1].vintage, x[0]))),
             source=world.source)

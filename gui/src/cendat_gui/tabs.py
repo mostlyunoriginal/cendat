@@ -451,6 +451,13 @@ class Tabs:
     def has_key(self) -> bool:
         return self.ctx.has_key()
 
+    def key_changed(self) -> None:
+        """The engine was given another key (or none): every tab's preview
+        that waited for a key, or whose key was refused, is made again."""
+        for tab in list(self.tabs):
+            if not tab.closed and tab.pane is not None:
+                tab.pane.key_changed()
+
     def draft_changed(self, tab: Tab, write: bool = True) -> None:
         """A tab's draft, or what is known about it, changed: the session is
         written (for an edit) and the window told."""

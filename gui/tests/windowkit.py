@@ -54,8 +54,22 @@ class RecordingEngine:
         self.check_gate = threading.Event()
         self.check_gate.set()
         self.check_entered = threading.Event()
+        #: ``plan`` waits at this gate (open unless a test clears it).
+        self.plan_gate = threading.Event()
+        self.plan_gate.set()
+        self.plan_entered = threading.Event()
         #: The run settings each ``start`` was given, in order.
         self.started_settings: list = []
+        #: Catalog calls held, by name: ``(gate, entered)`` (see :meth:`hold_catalog`).
+        self.catalog_gates: dict = {}
+
+    def hold_catalog(self, name: str) -> tuple:
+        """Hold every catalog call ``name`` (``products``, ``levels``,
+        ``variables``...) at a gate until the test sets it; returns ``(gate,
+        entered)``: ``entered`` is set when a call is held."""
+        gate, entered = threading.Event(), threading.Event()
+        self.catalog_gates[name] = (gate, entered)
+        return gate, entered
 
     def _note(self, name: str) -> None:
         with self.lock:
@@ -72,7 +86,7 @@ class RecordingEngine:
     @property
     def catalog(self) -> Any:
         self._note("catalog")
-        return RecordingCatalog(self.engine.catalog, self._note)
+        return RecordingCatalog(self.engine.catalog, self._note, self.catalog_gates)
 
     def check(self, query: Any, **kwargs: Any) -> Any:
         self._note("check")
@@ -96,6 +110,8 @@ class RecordingEngine:
 
     def plan(self, query: Any, **kwargs: Any) -> Any:
         self._note("plan")
+        self.plan_entered.set()
+        assert self.plan_gate.wait(BOUND)
         return self.engine.plan(query, **kwargs)
 
     def start(self, what: Any, **kwargs: Any) -> Any:
@@ -118,11 +134,13 @@ class RecordingEngine:
 
 class RecordingCatalog:
     """The engine's catalog, with the thread of every call kept (as
-    ``catalog``: a catalog read is blocking)."""
+    ``catalog``: a catalog read is blocking), each call held at its gate
+    when the test holds that call."""
 
-    def __init__(self, catalog: Any, note: Any) -> None:
+    def __init__(self, catalog: Any, note: Any, gates: Any = None) -> None:
         self._catalog = catalog
         self._note = note
+        self._gates = gates if gates is not None else {}
 
     @property
     def generation(self) -> int:
@@ -135,6 +153,10 @@ class RecordingCatalog:
 
         def call(*args: Any, **kwargs: Any) -> Any:
             self._note("catalog")
+            held = self._gates.get(name)
+            if held is not None:
+                held[1].set()
+                assert held[0].wait(BOUND)
             return method(*args, **kwargs)
 
         return call
@@ -235,7 +257,8 @@ class Harness:
         return self.answer
 
     def context(self, root: Any, scenario: Any, *, keyed: bool = True, backend: Any = None, check: Any = None,
-                credential: Any = None, session_ops: Any = None, keychain_time_limit: float = 5.0) -> Any:
+                credential: Any = None, session_ops: Any = None, keychain_time_limit: float = 5.0,
+                accepted_keys: Any = None) -> Any:
         engines: list = []
 
         def factory(settings: Any) -> RecordingEngine:
@@ -247,7 +270,8 @@ class Harness:
                 from cendat.testing.transport import FakeTransport
                 from cendat.testing.world import World
 
-                self.transport = FakeTransport(FakeCensusAPI(World()))
+                # ``accepted_keys``: the keys the fake service knows (None: every key).
+                self.transport = FakeTransport(FakeCensusAPI(World(), accepted_keys=accepted_keys))
                 inner = create_engine(given, settings=settings, transport=self.transport)
             else:
                 inner = ReferenceEngine(scenario, given, settings=settings)

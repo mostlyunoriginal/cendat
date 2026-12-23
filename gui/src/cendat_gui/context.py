@@ -226,7 +226,12 @@ class Context:
 
     def apply_key(self, on_done: Optional[Callable[[Outcome], Any]] = None, *, owner: Optional[Owner] = None) -> Any:
         """Give the engine the provider's key, as a job (an engine call
-        other than ``start`` never runs on the window's thread)."""
+        other than ``start`` never runs on the window's thread). Once the
+        engine has it, the tabs are told (:meth:`~cendat_gui.tabs.Tabs.key_changed`:
+        a preview that waited for a key is made again); ``on_done`` is then
+        called unless ``owner`` has closed. The job is the context's: the
+        provider already holds the key, so the engine is given it even if
+        the dialog that asked has gone."""
         credential = self.keys.credential
         engine = self.engine
 
@@ -235,7 +240,13 @@ class Context:
             self.key_epoch += 1
             return credential is not None
 
-        return self.jobs.submit("set key", work, on_done, owner=owner)
+        def done(outcome: Outcome) -> None:
+            if not self.closed and not outcome.cancelled:
+                self.tabs.key_changed()
+            if on_done is not None and not (owner is not None and owner.closed):
+                on_done(outcome)
+
+        return self.jobs.submit("set key", work, done, owner=self.owner)
 
     def note_key_outcome(self, outcome: Any) -> None:
         """Remember the key provider's last outcome (what the settings show
