@@ -257,9 +257,35 @@ class Column:
         return r.finish(read_column(r, document, ()))
 
 
+def _check_rows(rows: Any, width: int, what: str) -> None:
+    """Every row a tuple as wide as the columns, every cell text, a number
+    (not a bool) or None."""
+    for row in rows:
+        _require(isinstance(row, tuple) and len(row) == width, f"every row of a {what} is a tuple as wide as its columns")
+        for cell in row:
+            _require(
+                cell is None or isinstance(cell, str) or (isinstance(cell, (int, float)) and not isinstance(cell, bool)),
+                "a cell is text, a number or None",
+            )
+
+
+def _built(cls: type, values: dict) -> Any:
+    """An instance of the frozen record ``cls`` with ``values``, its checks
+    skipped: for the engine's own pages, built from storage whose every
+    cell was checked when it was stored."""
+    out = object.__new__(cls)
+    for name, value in values.items():
+        object.__setattr__(out, name, value)
+    return out
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Page:
-    """Rows ``start`` to ``stop`` (exclusive) of some columns."""
+    """Rows ``start`` to ``stop`` (exclusive) of some columns.
+
+    A page a caller constructs is checked cell by cell. A page the engine
+    reads from a result is built from storage it checked when it stored it,
+    and is not checked again."""
 
     start: int
     stop: int
@@ -271,17 +297,82 @@ class Page:
         _require(isinstance(self.columns, tuple) and all(isinstance(c, Column) for c in self.columns), "Page.columns is a tuple of Column")
         _require(isinstance(self.rows, tuple), "Page.rows is a tuple")
         _require(len(self.rows) == self.stop - self.start, "Page holds exactly stop - start rows")
-        width = len(self.columns)
-        for row in self.rows:
-            _require(isinstance(row, tuple) and len(row) == width, "every row of a page is a tuple as wide as its columns")
-            for cell in row:
-                _require(
-                    cell is None or isinstance(cell, str) or (isinstance(cell, (int, float)) and not isinstance(cell, bool)),
-                    "a cell is text, a number or None",
-                )
+        _check_rows(self.rows, len(self.columns), "page")
+
+    @classmethod
+    def _trusted(cls, start: int, stop: int, columns: tuple, rows: tuple) -> "Page":
+        """A page built by the engine from its own checked storage: the
+        same value, without the checks (private to engines)."""
+        return _built(cls, {"start": start, "stop": stop, "columns": columns, "rows": rows})
 
     def __len__(self) -> int:
         return len(self.rows)
+
+
+#: The most row positions one read by position takes (:meth:`TableView.take`,
+#: :meth:`ResultSet.take`, :meth:`TableView.row_ids_at`,
+#: :meth:`ResultSet.geoids_at`), and the most rows one bulk identifier read
+#: of a range returns (:meth:`TableView.row_ids`, :meth:`ResultSet.geoids`).
+#: More is refused with ``QueryError`` (``query.too_large``) before anything
+#: is read.
+MAX_POSITIONS = 1 << 20
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PositionPage:
+    """The rows at chosen positions, in the order asked (repeats allowed):
+    what :meth:`TableView.take` and :meth:`ResultSet.take` return.
+
+    A sibling of :class:`Page`, which holds a run of consecutive rows and
+    could not say which rows a scattered read returned. ``positions`` are
+    the row positions asked for, ``rows`` one tuple per position as wide as
+    ``columns``. ``present`` has one entry per column: None when no row of
+    the view can lack the column (a set's own column, a context column, a
+    column every stacked set has), else one bool per row, False where the
+    row's set does not have the column, so its ``None`` cell is absent, not
+    null (as :meth:`TableView.present` says)."""
+
+    positions: tuple
+    columns: tuple
+    rows: tuple
+    present: tuple
+
+    def __post_init__(self) -> None:
+        _require(isinstance(self.positions, tuple) and all(_is_int(p) and p >= 0 for p in self.positions),
+                 "PositionPage.positions is a tuple of row positions")
+        _require(isinstance(self.columns, tuple) and all(isinstance(c, Column) for c in self.columns),
+                 "PositionPage.columns is a tuple of Column")
+        _require(isinstance(self.rows, tuple) and len(self.rows) == len(self.positions),
+                 "PositionPage holds one row per position")
+        _check_rows(self.rows, len(self.columns), "position page")
+        _require(isinstance(self.present, tuple) and len(self.present) == len(self.columns),
+                 "PositionPage.present has one entry per column")
+        for flags in self.present:
+            _require(flags is None or (isinstance(flags, tuple) and len(flags) == len(self.positions)
+                                       and all(isinstance(f, bool) for f in flags)),
+                     "PositionPage.present holds None or one bool per row for each column")
+
+    @classmethod
+    def _trusted(cls, positions: tuple, columns: tuple, rows: tuple, present: tuple) -> "PositionPage":
+        """Built by the engine from its own checked storage, unchecked
+        (private to engines)."""
+        return _built(cls, {"positions": positions, "columns": columns, "rows": rows, "present": present})
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class OrderKey:
+    """One key of :meth:`TableView.order`: a column (by index or name) and
+    its direction."""
+
+    column: Any
+    descending: bool = False
+
+    def __post_init__(self) -> None:
+        _require(isinstance(self.column, str) or _is_int(self.column), "OrderKey.column is a column index or name")
+        _require(isinstance(self.descending, bool), "OrderKey.descending is True or False")
 
 
 def _bounds(value: Any, what: str) -> tuple:
@@ -864,6 +955,53 @@ class TableView(ViewExports, Protocol):
         where this is False is an absent column, not a null value."""
         ...
 
+    def take(self, positions: Sequence, *, columns: Optional[Sequence] = None, typed: bool = False) -> PositionPage:
+        """The rows at ``positions`` (any order, repeats allowed), in that
+        order, in one read: a :class:`PositionPage` that also says, for each
+        column some row may lack, which returned cells are present.
+        ``columns`` and ``typed`` are as for :meth:`page`. At most
+        :data:`MAX_POSITIONS` positions (``query.too_large``); a position
+        outside the view is ``query.bad_value``. A bounded read: it
+        finishes if it began before ``close()``, and is refused after."""
+        ...
+
+    def order(self, keys: Sequence, *, rows: Optional[Sequence] = None, cancel: Any = None, progress: Any = None) -> Any:
+        """The positions of the view's rows (or of ``rows``, positions of the
+        view) ordered by ``keys``, as an ``array`` of unsigned integers
+        (``"I"``, 4 bytes a row; ``"Q"`` for a view of 2**32 rows or more).
+
+        Each key is an :class:`OrderKey` or a column (index or name,
+        ascending); the first key is the most significant. Numbers compare
+        as numbers and text as text (by code point); the order is stable
+        (rows that compare equal keep the order of ``rows``, the view's
+        order by default); null cells come after every value and absent
+        cells (a set without the column) after the nulls, whichever the
+        direction.
+
+        Done in steps of a bounded number of rows: between steps
+        ``cancel`` (anything with ``cancelled``) is checked, and a cancel
+        raises ``OperationCancelled`` (``operation.cancelled``); and
+        ``progress(done, total)`` is called on the calling thread at most
+        about 20 times a second, ``done`` and ``total`` counting row-steps
+        (each key reads every row of the view once and moves each row to
+        order twice); an exception from it ends the ordering and is raised.
+        An iteration under the result's rules: a ``close()`` stops it at
+        its next step with ``RunStateError``, and it is refused after.
+        What it builds while it runs is counted in the result's
+        ``held_bytes``; the array returned is the caller's and is not."""
+        ...
+
+    def row_ids(self, start: int = 0, stop: Optional[int] = None) -> tuple:
+        """:meth:`row_id` of each row from ``start`` to ``stop`` (clipped as
+        :meth:`page` clips), in order: at most :data:`MAX_POSITIONS` rows. A
+        bounded read."""
+        ...
+
+    def row_ids_at(self, positions: Sequence) -> tuple:
+        """:meth:`row_id` of each of ``positions``, in order (repeats
+        allowed); at most :data:`MAX_POSITIONS`. A bounded read."""
+        ...
+
 
 @runtime_checkable
 class ResultSet(Protocol):
@@ -896,7 +1034,24 @@ class ResultSet(Protocol):
 
     def geoid(self, row: int) -> Optional[str]: ...
 
+    def geoids(self, start: int = 0, stop: Optional[int] = None) -> tuple:
+        """:meth:`geoid` of each row from ``start`` to ``stop`` (clipped as
+        :meth:`page` clips), in order: at most :data:`MAX_POSITIONS` rows. A
+        bounded read."""
+        ...
+
+    def geoids_at(self, positions: Sequence) -> tuple:
+        """:meth:`geoid` of each of ``positions``, in order (repeats
+        allowed); at most :data:`MAX_POSITIONS`. A bounded read."""
+        ...
+
     def page(self, start: int, stop: int, *, columns: Optional[Sequence] = None, typed: bool = False) -> Page: ...
+
+    def take(self, positions: Sequence, *, columns: Optional[Sequence] = None, typed: bool = False) -> PositionPage:
+        """The rows at ``positions``, in that order, in one read (see
+        :meth:`TableView.take`); every column of a set is its own, so each
+        entry of ``present`` is None."""
+        ...
 
     def column(self, which: Any, start: int = 0, stop: Optional[int] = None, *, typed: bool = False) -> tuple: ...
 
@@ -1030,12 +1185,23 @@ class Result(ResultExports, Protocol):
 
     def view(self, sets: Optional[Sequence[int]] = None) -> TableView: ...
 
-    def save(self, folder: Any, *, overwrite: bool = False, app_files: Optional[Mapping] = None) -> ArchiveInfo:
+    def save(self, folder: Any, *, overwrite: bool = False, app_files: Optional[Mapping] = None, cancel: Any = None,
+             progress: Any = None) -> ArchiveInfo:
         """Save the result to ``folder``; ``app_files`` (``{name: bytes}``)
         are a front end's own files, kept in the folder's ``app/``, never
         interpreted and never searched for a key by the library. Closing
         during feature output stops the next feature with ``RunStateError``
-        and leaves no partial archive."""
+        and leaves no partial archive.
+
+        ``cancel`` (anything with ``cancelled``) is checked at least every
+        50 ms of work until the archive is put in place; a cancel raises
+        ``OperationCancelled`` and leaves ``folder`` exactly as it was (no
+        partial folder; an existing archive not replaced).
+        ``progress(done, total)`` is called on the calling thread, at most
+        about 20 times a second and once at the end with ``done ==
+        total``, in bytes: the archive's estimated size, counted once as
+        its rows are checked and once as it is written. An exception from
+        ``progress`` ends the save as a cancel does, and is raised."""
         ...
 
     def estimate_archive_bytes(self) -> int:

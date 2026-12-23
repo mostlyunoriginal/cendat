@@ -18,9 +18,15 @@ and runs it.
   :data:`~.query.MAX_JSON_BYTES`, read through one handle with a bounded
   read, then checked by :meth:`~.query.Query.from_json` (unknown and
   missing fields, a newer schema, wrong types, sizes). Nothing in it is
-  executed. Every problem is a :class:`~.errors.QueryFileError`:
-  ``file.not_found``, ``file.damaged`` (unreadable, or not a plain file),
-  ``query.too_large``, or the reader's own codes.
+  executed. Every problem is a :class:`~.errors.QueryFileError` whose
+  code says which kind of refusal it is (:data:`~.errors.QUERY_FILE_CODES`,
+  listed in :class:`~.errors.QueryFileError`): ``file.not_found``,
+  ``file.damaged`` (unreadable, or not a plain file), ``query.too_large``,
+  ``file.not_json`` (not a JSON document), ``file.not_a_query`` (JSON, but
+  not a query), or the reader's own codes (``file.newer_schema``,
+  ``file.unknown_field``, ``file.missing_field``, ``file.malformed``).
+* :func:`query_text` gives exactly the bytes :func:`save_query` writes,
+  without writing them.
 * **A front end's own member.** A query file may carry one optional
   top-level member ``app``: a JSON object of at most :data:`MAX_APP_BYTES`
   as compact UTF-8, which the library never interprets and preserves
@@ -119,8 +125,9 @@ def _app_value(app: Any) -> dict:
 
 
 def query_text(query: Query, app: Any = None) -> bytes:
-    """The bytes :func:`save_query` writes for ``query`` (and a front end's
-    ``app`` member): indented JSON when it fits in
+    """Exactly the bytes :func:`save_query` writes for ``query`` (and a
+    front end's ``app`` member), which :func:`load_query` reads back:
+    indented JSON when it fits in
     :data:`~.query.MAX_JSON_BYTES` (the ``app`` member's size added), else
     compact JSON (which always fits: a query's size is measured compactly)."""
     document = query.to_json()
@@ -233,8 +240,10 @@ def load_query(path: Any, *, with_app: bool = False) -> Any:
                 E.Issue(code=E.QUERY_TOO_LARGE, message=f"A query file is at most {MAX_JSON_BYTES:,} bytes.", field="file",
                         value=str(len(data)))
             )
+        _check_is_query_json(data, target)
         query = Query.from_json(data)
         return (query, None) if with_app else query
+    _check_is_query_json(data, target)
     document = load_document(data, limit_bytes=_file_limit(), what="query file")
     app = document.pop(APP_MEMBER, None)
     if app is not None:
@@ -247,6 +256,28 @@ def load_query(path: Any, *, with_app: bool = False) -> Any:
                                            message=f"A query file's app member holds at most {MAX_APP_BYTES:,} bytes of JSON.", value=str(size)))
     query = Query.from_json(document)
     return (query, app) if with_app else query
+
+
+#: The members every query document has; a JSON object with none of them is
+#: some other document.
+_QUERY_MEMBERS = ("targets", "scope", "options")
+
+
+def _not_json_constant(name: str) -> Any:
+    raise ValueError(f"{name} is not JSON")
+
+
+def _check_is_query_json(data: bytes, path: Any) -> None:
+    """Refuse bytes that are not one JSON document (``file.not_json``) or
+    JSON that is not a query document (``file.not_a_query``); anything else
+    is left to the query's own reader, which gives the other codes."""
+    try:
+        text = str(data, "utf-8")
+        value = json.loads(text, parse_constant=_not_json_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise _file_error(E.FILE_NOT_JSON, "The file is not a JSON document, so it is not a query file.", path) from None
+    if not isinstance(value, dict) or not any(name in value for name in _QUERY_MEMBERS):
+        raise _file_error(E.FILE_NOT_A_QUERY, "The file holds JSON, but not a query.", path)
 
 
 def query_to_python(query: Query) -> str:

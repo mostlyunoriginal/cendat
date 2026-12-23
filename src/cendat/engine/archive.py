@@ -190,19 +190,24 @@ from .store import (
     DICT_MAX,
     INT32_NULL,
     INT64_NULL,
+    PACE_ROWS,
     BlockColumn,
     DictColumn,
     IntColumn,
+    Pacer,
     Piece,
     Segment,
     StoredFragment,
     StoredResult,
     StoredSet,
     TextColumn,
+    check_pacing,
     copy_rows,
+    current_pacer,
     geography_problems,
     text_bytes,
     text_parts,
+    unwrapped,
 )
 
 ARCHIVE_SCHEMA = 2
@@ -704,16 +709,41 @@ def _estimate(result: StoredResult) -> int:
 
 
 def _write_file(path: Path, chunks: Any) -> tuple:
+    """Write ``chunks`` to ``path``; during a paced save each write is a
+    step of the pacer (:class:`_PacedFile`)."""
+    pacer = current_pacer()
     digest = hashlib.sha256()
     size = 0
     with open(path, "wb") as f:
+        out = f if pacer is None else _PacedFile(f, pacer)
         for chunk in chunks:
-            f.write(chunk)
+            out.write(chunk)
             digest.update(chunk)
             size += len(chunk)
         f.flush()
         os.fsync(f.fileno())
     return size, digest.hexdigest()
+
+
+#: The most bytes a paced writer hands the file at once (a step).
+_PACE_BYTES = 1 << 20
+
+
+class _PacedFile:
+    """A file being written for a paced save: each write is handed on at
+    most :data:`_PACE_BYTES` at a time, a step of the pacer after each (its
+    bytes counted)."""
+
+    def __init__(self, handle: Any, pacer: Pacer) -> None:
+        self.handle = handle
+        self.pacer = pacer
+
+    def write(self, data: Any) -> None:
+        view = memoryview(data).cast("B")
+        for k in range(0, view.nbytes, _PACE_BYTES):
+            part = view[k:k + _PACE_BYTES]
+            self.handle.write(part)
+            self.pacer.step(part.nbytes)
 
 
 class _HashingFile:
@@ -727,8 +757,22 @@ class _HashingFile:
 
 
 def save_result(result: StoredResult, folder: Any, *, overwrite: bool = False, created_at: Optional[datetime] = None,
-                app_files: Optional[Mapping] = None) -> ArchiveInfo:
+                app_files: Optional[Mapping] = None, cancel: Any = None, progress: Any = None) -> ArchiveInfo:
     """Write ``result`` to ``folder`` (see the module docstring).
+
+    **Cancel and progress.** ``cancel`` (anything with ``cancelled``) is
+    checked between steps of the work until the new archive is moved into
+    place: while the rows are checked, every :data:`~.store.PACE_ROWS` rows,
+    and while files are written, every 1 MiB; a cancel raises
+    ``OperationCancelled``, and the folder is left exactly as it was (the
+    temporary folder is removed; an existing archive is not replaced).
+    ``progress(done, total)`` is called on the calling thread at most about
+    20 times a second, and once at the end with ``done == total``. The unit
+    is bytes: ``total`` is twice the archive's estimated size
+    (:func:`estimate_archive_bytes`), one share counted as the rows are
+    checked before anything is written, the other as the files are
+    written. An exception from ``progress`` ends the save as a cancel does
+    and is raised as it was.
 
     Features are written one at a time. Closing the result stops the next
     feature with ``RunStateError`` and discards the unfinished archive.
@@ -766,8 +810,9 @@ def save_result(result: StoredResult, folder: Any, *, overwrite: bool = False, c
                                    or created_at.utcoffset().total_seconds() != 0):
         raise ValueError("created_at is a UTC datetime")
     apps = _app_files_arg(app_files)
-    with result._reading():  # a concurrent close cannot release the rows mid-way
-        return _save(result, folder, overwrite, created_at, apps)
+    check_pacing(cancel, progress)
+    with unwrapped(), result._reading():  # a concurrent close cannot release the rows mid-way
+        return _save(result, folder, overwrite, created_at, apps, Pacer(cancel, progress, 0, "save"))
 
 
 def app_name_problem(name: Any) -> Optional[str]:
@@ -840,8 +885,22 @@ def _write_error(what: str, exc: BaseException, path: Any) -> QueryFileError:
     return QueryFileError(_issue("file.damaged", f"{what} ({type(exc).__name__}).", str(path)))
 
 
+def _save_pacer(result: StoredResult, pacer: Pacer) -> None:
+    """Size the save's work for ``pacer``: twice the archive's estimated
+    bytes, one share for checking the rows (each geography cell read
+    counts its share), the other for writing."""
+    estimate = _estimate(result)
+    reads = 0
+    for s in result.sets:
+        geo = sum(1 for c in s.columns or () if c.role == "geography")
+        reads += geo * (s.n_rows + sum(f.n_rows for f in s.fragments))
+    pacer.total = 2 * estimate
+    pacer.row_weight = estimate / reads if reads else 0.0
+    pacer.start()
+
+
 def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Optional[datetime] = None,
-          app_files: Optional[dict] = None) -> ArchiveInfo:
+          app_files: Optional[dict] = None, pacer: Optional[Pacer] = None) -> ArchiveInfo:
     target = _folder_path(folder)
     parent = target.parent
     if not parent.is_dir():
@@ -860,7 +919,17 @@ def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Option
                     str(target),
                 )
             )
+    pacer = pacer or Pacer()
+    with pacer.installed():
+        return _save_paced(result, target, exists, old_entries, created_at, app_files, pacer)
+
+
+def _save_paced(result: StoredResult, target: Path, exists: bool, old_entries: Any, created_at: Optional[datetime],
+                app_files: Optional[dict], pacer: Pacer) -> ArchiveInfo:
+    parent = target.parent
+    _save_pacer(result, pacer)
     _check_publishable(result)
+    pacer.done = pacer.total / 2
     token = secrets.token_hex(4)
     tmp = parent / f".{target.name}.tmp-{token}"
     try:
@@ -869,9 +938,10 @@ def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Option
         raise _write_error("The folder to write the archive in could not be made", exc, tmp) from None
     try:
         try:
-            _write_archive(result, tmp, created_at, app_files or {})
+            _write_archive(result, tmp, created_at, app_files or {}, pacer)
         except OSError as exc:
             raise _write_error("The archive could not be written", exc, target) from None
+        pacer.step()  # the last moment a cancel is seen: the archive is put in place next
         if exists:
             _replace(tmp, target, parent / f".{target.name}.old-{token}", old_entries)
         else:
@@ -882,7 +952,9 @@ def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Option
     except BaseException:
         _remove_archive(tmp, None)
         raise
-    return archive_info(target)
+    info = archive_info(target)
+    pacer.finish()
+    return info
 
 
 def _replace(tmp: Path, target: Path, old: Path, old_entries: list) -> None:
@@ -928,12 +1000,15 @@ def _aside_suffix(old: Path) -> str:
     return old.name[old.name.rindex(".old-"):]
 
 
-def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetime], app_files: dict) -> None:
-    """Write every file of the archive into the folder ``tmp``."""
+def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetime], app_files: dict,
+                   pacer: Optional[Pacer] = None) -> None:
+    """Write every file of the archive into the folder ``tmp``; each write
+    a step of ``pacer`` (by default the save's, :func:`current_pacer`)."""
+    pacer = pacer or current_pacer() or Pacer()
     _mkdir(tmp / "sets")
     _mkdir(tmp / "geometry")
     with open(tmp / LEDGER, "wb") as handle:
-        sink = _LedgerFile(handle)
+        sink = _LedgerFile(_PacedFile(handle, pacer))
         ledger = _ledger_records(result, sink)
         handle.flush()
         os.fsync(handle.fileno())
@@ -946,7 +1021,7 @@ def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetim
         if _has_data(s):
             data_file = f"sets/{i:04d}.bin"
             with open(tmp / data_file, "wb") as handle:
-                hashing = _HashingFile(handle)
+                hashing = _HashingFile(_PacedFile(handle, pacer))
                 writer = _Writer(hashing)
                 counts, _layout = _set_layout(s, writer)
                 handle.flush()
@@ -1202,18 +1277,27 @@ def _same_file_known(a: Any, b: Any) -> bool:
     return 0 < a.st_ino < 2**64 and 0 < b.st_ino < 2**64
 
 
+#: The most bytes read from a file in one call while a load is paced.
+_READ_STEP = 8 << 20
+
+
 def _read_fd(fd: int, size: int, relative: str) -> bytearray:
     """Exactly ``size`` bytes from ``fd``, refusing a file that is shorter
-    or longer than that now (it changed after it was measured)."""
+    or longer than that now (it changed after it was measured). During a
+    paced load (:class:`~.store.Pacer`) it reads at most :data:`_READ_STEP`
+    bytes at a time, a step after each, counting the bytes."""
     buffer = bytearray(size)
     view = memoryview(buffer)
+    pacer = current_pacer()
     with os.fdopen(fd, "rb", buffering=0, closefd=False) as f:
         pos = 0
         while pos < size:
-            got = f.readinto(view[pos:])
+            got = f.readinto(view[pos:] if pacer is None else view[pos:pos + _READ_STEP])
             if not got:
                 raise _damaged(f"{shown_text(relative)} is shorter than the manifest says.", relative)
             pos += got
+            if pacer is not None:
+                pacer.step(got)
         if f.read(1):
             raise _damaged(f"{shown_text(relative)} is longer than the manifest says.", relative)
     view.release()
@@ -1455,8 +1539,12 @@ class ArchiveFiles:
             view = view.toreadonly()
             self._views.append(view)
         h = hashlib.sha256()
+        pacer = current_pacer()
         for k in range(0, size, _CHUNK):
             h.update(view[k:k + _CHUNK])
+            if pacer is not None:
+                # A mapped file is read as it is hashed: its bytes count here.
+                pacer.step(min(_CHUNK, size - k) if mapped else 0)
         if h.hexdigest() != digest:
             raise _damaged("A data file's checksum does not match the manifest.", name)
         return buffer, view
@@ -1565,7 +1653,10 @@ def _text_problem(ends: Any, blob: memoryview, null_bit: int) -> Optional[str]:
     mask = null_bit - 1
     size = blob.nbytes
     prev = 0
-    for e in ends:
+    pacer = current_pacer()
+    for k, e in enumerate(ends):
+        if pacer is not None and not k % 65_536:
+            pacer.step()
         if e & null_bit:
             if e & mask != prev:
                 return "a null cell takes bytes"
@@ -1640,6 +1731,9 @@ def _load_segment(files: ArchiveFiles, base: memoryview, desc: Any, width: int, 
     if rows and not n:
         raise _damaged(f"{where} holds no rows.")
     columns = tuple(_load_column(files, base, c, n, f"{where}.columns[{j}]", layout) for j, c in enumerate(cols))
+    pacer = current_pacer()
+    if pacer is not None:
+        pacer.step(sum(c.nbytes for c in columns))
     return Segment(columns, n, holder=files)
 
 
@@ -1768,6 +1862,7 @@ def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
     features: dict = {}
     pos = 0
     k = 0
+    pacer = current_pacer()
     while pos < size:
         end = buffer.find(b"\n", pos, min(size, pos + MAX_GEOMETRY_LINE + 1))
         if end < 0:
@@ -1777,6 +1872,8 @@ def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
         line = bytes(buffer[pos:end])
         pos = end + 1
         k += 1
+        if pacer is not None and not k % 256:
+            pacer.step()
         if k > declared:
             raise _damaged(f"{name} holds more features than the manifest says.", name)
         try:
@@ -1798,9 +1895,23 @@ def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
     return features
 
 
-def load_result(folder: Any, *, map_files: bool = False) -> StoredResult:
+def load_result(folder: Any, *, map_files: bool = False, cancel: Any = None, progress: Any = None) -> StoredResult:
     """Read a saved result back, treating the folder as untrusted (see the
     module docstring).
+
+    **Cancel and progress.** ``cancel`` (anything with ``cancelled``) is
+    checked between steps of the work: every 8 MiB read, every 1 MiB
+    hashed, every segment decoded and every :data:`~.store.PACE_ROWS` rows
+    checked; a cancel raises ``OperationCancelled``, and nothing is
+    returned or held (every buffer and map is let go).
+    ``progress(done, total)`` is called on the calling thread at most about
+    20 times a second, and once at the end with ``done == total``; the unit
+    is bytes: the archive's files (as its manifest lists them) once as they
+    are read and checked, and its data files twice more, once as they are
+    decoded and once as their rows are checked against the ledger (an
+    estimate of the work; ``done`` never goes back or passes ``total``).
+    It is first called once the manifest has been read. An exception from
+    ``progress`` ends the load as a cancel does and is raised as it was.
 
     **What is held, and what a map cannot promise.** By default every data
     file is read into memory through the handle it was checked on, and the
@@ -1819,18 +1930,27 @@ def load_result(folder: Any, *, map_files: bool = False) -> StoredResult:
     The result holds its buffers (or maps) until ``close()``.
     """
     path = _check_folder(folder)
-    try:
-        with _Folder(path) as handle:
-            return _load(handle, bool(map_files))
-    except QueryFileError as exc:
-        raise _as_archive_error(exc) from None
-    except QueryError as exc:  # pragma: no cover - a guard: contract values read here raise QueryFileError
-        raise QueryFileError(tuple(_issue("file.malformed", i.message, i.value, i.path) for i in exc.issues)) from exc
-    except OSError as exc:
-        raise _damaged("The archive could not be read.", type(exc).__name__) from exc
-    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, UnicodeError, RecursionError) as exc:
-        # every check above is explicit; this is the last guard of the contract
-        raise _damaged("The archive holds something this version cannot read.", type(exc).__name__) from exc
+    check_pacing(cancel, progress)
+    pacer = Pacer(cancel, progress, 0, "load")
+    with unwrapped():
+        try:
+            with pacer.installed(), _Folder(path) as handle:
+                result = _load(handle, bool(map_files))
+        except QueryFileError as exc:
+            raise _as_archive_error(exc) from None
+        except QueryError as exc:  # pragma: no cover - a guard: contract values read here raise QueryFileError
+            raise QueryFileError(tuple(_issue("file.malformed", i.message, i.value, i.path) for i in exc.issues)) from exc
+        except OSError as exc:
+            raise _damaged("The archive could not be read.", type(exc).__name__) from exc
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, UnicodeError, RecursionError) as exc:
+            # every check above is explicit; this is the last guard of the contract
+            raise _damaged("The archive holds something this version cannot read.", type(exc).__name__) from exc
+        try:
+            pacer.finish()
+        except BaseException:
+            result.close()
+            raise
+        return result
 
 
 #: The codes an archive's error carries; a nested document's own codes (a
@@ -2161,14 +2281,38 @@ def _stored_problem(result: StoredResult, plans: list) -> Optional[str]:
     return None
 
 
+def _load_pacer(m: "_Manifest", manifest_size: int) -> Optional[Pacer]:
+    """Size the load's work for the pacer of this context, if any (see
+    :func:`load_result`), and make its first report."""
+    pacer = current_pacer()
+    if pacer is None:
+        return None
+    data = sum(size for name, (size, _digest) in m.known.items() if name.startswith("sets/"))
+    pacer.total = manifest_size + sum(size for size, _digest in m.known.values()) + 2 * data
+    # The rows check reads each geography column of each row about twice,
+    # and the identifiers once.
+    reads = 0
+    for p, target in zip(m.plans, m.query.targets):
+        reads += (p.n_rows + p.fragment_rows) * (2 * len(target.level.hierarchy) + 1)
+    pacer.row_weight = data / reads if reads else 0.0
+    pacer.start()
+    pacer.step(manifest_size)
+    return pacer
+
+
 def _load(folder: _Folder, mapped: bool) -> StoredResult:
-    document, _size = _read_manifest(folder)
+    document, size = _read_manifest(folder)
     m = _parse_manifest(document)
+    pacer = _load_pacer(m, size)
     _read_ledger(folder, m)
+    if pacer is not None:
+        pacer.step()
     query, coverage, known, plans = m.query, m.coverage, m.known, m.plans
     problem = _ledger_problem(coverage, query, plans, m.failures)
     if problem is not None:
         raise _damaged(f"The archive's ledger does not agree with itself: {clipped(problem)}.")
+    if pacer is not None:
+        pacer.step()
     _read_app(folder, known)  # checked like every file of the inventory; not kept
 
     # The ids the index names, as the ledger holds them (one string each).

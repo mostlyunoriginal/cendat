@@ -5,6 +5,11 @@ A :class:`RowIndex` maps a display row to a row of a
 (4 bytes a row), or nothing at all for the view's own order. It is not a
 copy of the data.
 
+A view of the engine orders itself (``TableView.order``: compact arrays
+read straight from storage, in bounded steps, cancellable):
+:func:`build_index` hands it the sort and the rows the filters kept. A view
+without ``order`` (a test's stand-in) is sorted here, as follows.
+
 :func:`build_index` makes one on a worker thread from the view's columns,
 read in bounded pieces (``piece`` rows at a time), and checks its cancel
 token between pieces and between the steps of the sort, so a cancel is
@@ -238,13 +243,32 @@ def _sort_by(rows: list, values: list, descending: bool, cancel: Any, run: int) 
     return valued
 
 
+def _engine_order(view: Any, sort: tuple, rows: Optional[list], cancel: Any) -> array:
+    """The view's own ordering (``TableView.order``) of ``rows`` (None:
+    every row) by ``sort``, as 4-byte positions; a cancel is
+    :class:`IndexCancelled`."""
+    from cendat.contracts import Column, OperationCancelled, OrderKey
+
+    keys = [OrderKey(column=k.column.index if isinstance(k.column, Column) else k.column, descending=bool(k.descending))
+            for k in sort]
+    try:
+        positions = view.order(keys, rows=rows, cancel=cancel)
+    except OperationCancelled:
+        raise IndexCancelled("cancelled") from None
+    if positions.typecode != "I":  # pragma: no cover - a view of 2**32 rows or more cannot be indexed here
+        raise ValueError("a table of more than 2**32 - 1 rows cannot be indexed")
+    return positions
+
+
 def build_index(view: Any, *, sort: Sequence[SortKey] = (), filters: Sequence[RowFilter] = (), cancel: Any = None,
                 piece: int = PIECE_ROWS, run: int = SORT_RUN_ROWS) -> RowIndex:
     """The row index of ``view`` sorted by ``sort`` (most significant key
     first) and keeping the rows every filter keeps. Raises
     :class:`IndexCancelled` when ``cancel`` (anything with ``cancelled``) is
     set; the check runs between pieces of ``piece`` rows and between sort
-    runs of ``run`` rows."""
+    runs of ``run`` rows. A view that offers ``order`` (the engine's) does
+    the sort itself, in its own bounded steps (``piece`` and ``run`` then
+    apply to the filters only)."""
     n = view.n_rows
     if n > MAX_ROWS:
         raise ValueError("a table of more than 2**32 - 1 rows cannot be indexed")
@@ -260,7 +284,7 @@ def build_index(view: Any, *, sort: Sequence[SortKey] = (), filters: Sequence[Ro
         return cache[which]
 
     if filters:
-        keep = None
+        keep: Any = None
         for f in filters:
             values = values_of(f.column)
             test = f.keep
@@ -276,6 +300,8 @@ def build_index(view: Any, *, sort: Sequence[SortKey] = (), filters: Sequence[Ro
     else:
         rows = list(range(n))
     _check(cancel)
+    if sort and callable(getattr(view, "order", None)):
+        return RowIndex(_engine_order(view, sort, None if not filters else rows, cancel), n, sort=sort, filters=filters)
     for key in reversed(sort):
         rows = _sort_by(rows, values_of(key.column), key.descending, cancel, run)
     cache.clear()

@@ -9,33 +9,67 @@ the columns fetched). The cache is bounded: at most ``max_pages`` pages,
 each holding only the columns that were visible when it was fetched.
 
 A page of a sorted or filtered view names scattered rows of the view.
-:func:`fetch_page` groups them into as few engine page calls as it can
-(runs of consecutive rows, and rows close enough that reading the gap costs
-less than another call) and puts the rows back in display order.
+:func:`fetch_page` reads them with the view's one read by position
+(``TableView.take``: the rows in display order, and which cells are absent,
+in one call). A view without it (a test's stand-in) is read in as few page
+calls as can be (runs of consecutive rows, and rows close enough that
+reading the gap costs less than another call), the rows put back in display
+order.
+
+**Who runs the fetches.** The model never makes a pool of its own in the
+app: the window's shell passes its shared runner as ``executor``. The
+runner needs one method, ``submit(fn)``, returning a
+:class:`concurrent.futures.Future` (or anything with ``cancel()`` and
+``add_done_callback()``); ``fn`` takes no argument. To refuse, ``submit``
+raises. The model cancels a fetch it no longer needs through the future;
+a fetch that never runs (refused, cancelled before it starts, dropped when
+the runner shuts down) is seen through the future's done callback, and its
+page's columns are no longer counted as sent, so the page is asked for
+again when the view next needs it; nothing is announced for it. Without
+``executor`` the model runs a :class:`PageFetcher` of its own (tests and
+tools); a plain callable ``executor(fn)`` is accepted for tests too.
 
 Every request carries the model's revision; a change of source, of row
 index or a reset raises it, and an answer from another revision is dropped.
+
+**Nothing that grows with the result runs on the window's thread.**
+:meth:`TableModel.set_source` takes a view built elsewhere (the shell builds
+it on a job) and asks nothing of it; which columns can be absent is asked of
+the view on the fetch worker, a column at a time, the first time a page
+needs it. One wake-up of the window's thread handles arrived pages for at
+most :data:`DRAIN_SECONDS` and :data:`DRAIN_PAGES` pages, announces those,
+and asks for one more wake-up if any are left.
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from collections import OrderedDict, deque
+from concurrent.futures import Future
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, QTimer
 from PySide6.QtWidgets import QTableView, QWidget
 
-from .rowindex import ABSENT, RowFilter, RowIndex, SortKey, build_index
+from .rowindex import ABSENT, RowIndex
 from .wakeup import Wakeup
 
 PAGE_ROWS = 128
 MAX_PAGES = 64
+#: One wake-up of the window's thread handles arrived pages for at most
+#: this long, and at most :data:`DRAIN_PAGES` pages of the view shown (an
+#: answer for a view no longer shown costs only its check, and is not
+#: counted); what is left waits for one more wake-up.
+DRAIN_SECONDS = 0.008
+DRAIN_PAGES = 16
 #: Rows between two wanted rows that are read rather than making another
 #: engine call (the cost of one call is about that of reading this many
 #: extra rows).
 GAP_ROWS = 8
 PLACEHOLDER = "…"
+#: The answer of a fetch that never ran.
+_DROPPED = object()
 NULL_TEXT = ""
 ABSENT_TEXT = "—"
 #: A role answering "loading", "value", "null" or "absent" for a cell.
@@ -74,16 +108,29 @@ def absent_columns(view: Any, columns: Sequence[int]) -> set:
 
 
 def fetch_page(view: Any, index: RowIndex, start: int, stop: int, columns: Sequence[int], *,
-               gap: int = GAP_ROWS, maybe_absent: Optional[set] = None) -> dict:
+               gap: int = GAP_ROWS, maybe_absent: Any = None) -> dict:
     """Display rows ``start`` to ``stop`` of ``columns``: ``{column: [cell,
     ...]}`` in display order, an absent cell as :data:`ABSENT`. Reads the
-    view in as few page calls as the row index allows."""
+    view in as few calls as the row index allows. ``maybe_absent`` (the
+    columns some row may lack, or a function of the columns giving them) is
+    asked for only when the view's own read does not say which cells are
+    absent; None: worked out here."""
     columns = list(columns)
-    if maybe_absent is None:
-        maybe_absent = absent_columns(view, columns)
     sources = index.sources(start, stop)
     if not len(sources) or not columns:
         return {j: [] for j in columns}
+    if not isinstance(sources, range) and callable(getattr(view, "take", None)):
+        taken = view.take(sources, columns=columns)
+        out = dict(zip(columns, zip(*taken.rows)))
+        for j, flags in zip(columns, taken.present):
+            if flags is not None:
+                out[j] = tuple(c if p else ABSENT for c, p in zip(out[j], flags))
+        return out
+    if maybe_absent is None:
+        maybe_absent = absent_columns(view, columns)
+    elif callable(maybe_absent):
+        maybe_absent = maybe_absent(columns)
+    maybe_absent = set(maybe_absent) & set(columns)
     if isinstance(sources, range):
         spans = [(sources.start, sources.stop)]
     else:
@@ -111,8 +158,11 @@ def fetch_page(view: Any, index: RowIndex, start: int, stop: int, columns: Seque
 
 class PageFetcher:
     """One worker thread running submitted calls, newest first (the rows on
-    screen now matter more than those scrolled past). ``close`` never
-    waits for a call in progress."""
+    screen now matter more than those scrolled past): the model's own
+    runner when none is given. :meth:`submit` returns a future; ``close``
+    never waits for a call in progress, and cancels the futures of calls
+    still queued (so their pages are not left counted as sent); after it,
+    :meth:`submit` refuses (``RuntimeError``)."""
 
     def __init__(self, name: str = "cendat-pages") -> None:
         self._cond = threading.Condition()
@@ -121,12 +171,20 @@ class PageFetcher:
         self._thread = threading.Thread(target=self._loop, daemon=True, name=name)
         self._thread.start()
 
-    def __call__(self, fn: Callable[[], None]) -> None:
+    def submit(self, fn: Callable[[], Any]) -> Future:
+        future: Future = Future()
         with self._cond:
             if self._closed:
-                return
-            self._stack.append(fn)
+                raise RuntimeError("the page fetcher is closed")
+            self._stack.append((future, fn))
             self._cond.notify()
+        return future
+
+    def __call__(self, fn: Callable[[], None]) -> None:
+        try:
+            self.submit(fn)
+        except RuntimeError:
+            pass
 
     def _loop(self) -> None:
         while True:
@@ -135,17 +193,21 @@ class PageFetcher:
                     self._cond.wait()
                 if self._closed:
                     return
-                fn = self._stack.pop()
+                future, fn = self._stack.pop()
+            if not future.set_running_or_notify_cancel():
+                continue
             try:
-                fn()
-            except Exception:  # noqa: BLE001 - the call reports its own failure
-                pass
+                future.set_result(fn())
+            except BaseException as exc:  # noqa: BLE001 - the call reports its own failure
+                future.set_exception(exc)
 
     def close(self) -> None:
         with self._cond:
             self._closed = True
-            self._stack.clear()
+            queued, self._stack = list(self._stack), deque()
             self._cond.notify_all()
+        for future, _fn in queued:
+            future.cancel()
 
 
 # --------------------------------------------------------------------------
@@ -167,11 +229,26 @@ class _Source:
     def __init__(self, view: Any, index: RowIndex, reader: Any) -> None:
         self.view = view
         self.index = index
-        self.maybe_absent = absent_columns(view, range(len(view.columns))) if view is not None else set()
+        #: Per column, whether some row may lack it: asked of the view on
+        #: the fetch worker, the first time a page needs the column, never
+        #: on the window's thread (it grows with the result).
+        self._absent: dict = {}
         self._lock = threading.Lock()
         self._reader = reader
         self._reading = 0
         self._retired = False
+
+    def maybe_absent(self, columns: Sequence[int]) -> set:
+        """Which of ``columns`` some row may lack (worker thread; cached)."""
+        with self._lock:
+            unknown = [j for j in columns if j not in self._absent]
+        if unknown:
+            found = absent_columns(self.view, unknown)
+            with self._lock:
+                for j in unknown:
+                    self._absent[j] = j in found
+        with self._lock:
+            return {j for j in columns if self._absent.get(j)}
 
     @property
     def reading(self) -> int:
@@ -215,13 +292,18 @@ class TableModel(QAbstractTableModel):
     """A table model over a :class:`~cendat.contracts.TableView` and a
     :class:`~cendat_gui.rowindex.RowIndex`.
 
-    ``executor`` runs a fetch (a function of no arguments) somewhere off the
-    window's thread; by default a :class:`PageFetcher` of the model's own.
-    Tests give one they drive by hand."""
+    ``executor`` runs a fetch (a function of no arguments) off the window's
+    thread: the app's shared runner, an object whose ``submit(fn)`` returns
+    a :class:`concurrent.futures.Future` (see the module docstring); by
+    default a :class:`PageFetcher` of the model's own. A plain callable
+    ``executor(fn)`` (tests drive one by hand) is accepted too; it has no
+    future, so it must run every call it is given."""
 
-    def __init__(self, parent: Optional[QObject] = None, *, executor: Optional[Callable[[Callable], None]] = None,
-                 max_pages: int = MAX_PAGES, page_rows: int = PAGE_ROWS) -> None:
+    def __init__(self, parent: Optional[QObject] = None, *, executor: Any = None,
+                 max_pages: int = MAX_PAGES, page_rows: int = PAGE_ROWS,
+                 clock: Callable[[], float] = time.perf_counter) -> None:
         super().__init__(parent)
+        self._clock = clock
         self._own_fetcher = executor is None
         self._executor = executor or PageFetcher()
         self._max_pages = max_pages
@@ -237,8 +319,11 @@ class TableModel(QAbstractTableModel):
         # batch; no Qt object is touched from the worker beyond the wake-up.
         self._arrivals: deque = deque()
         self._wakeup = Wakeup(self._drain_arrivals)
+        self._futures: set = set()  # fetches submitted and not yet finished
         self.stale_answers = 0
         self.requests_sent = 0
+        self.requests_dropped = 0
+        self.drain_turns: list = []  # (pages handled, seconds) of each wake-up, for tests and measurements
         self.failures: list = []
 
     # -- what is shown --------------------------------------------------------
@@ -302,6 +387,10 @@ class TableModel(QAbstractTableModel):
         self._cache.clear()
         self._wanted.clear()
         self._sent.clear()
+        # Fetches for what is no longer shown are not wanted: those not yet
+        # started are cancelled (their drop arrives stale and is ignored).
+        for future in list(self._futures):
+            future.cancel()
 
     # -- Qt's model interface --------------------------------------------------
 
@@ -385,7 +474,7 @@ class TableModel(QAbstractTableModel):
     def _send(self, source: _Source, revision: int, page_no: int, cols: list) -> None:
         start = page_no * self._page_rows
         stop = min(start + self._page_rows, len(source.index))
-        view, index, maybe_absent = source.view, source.index, source.maybe_absent & set(cols)
+        view, index, maybe_absent = source.view, source.index, source.maybe_absent
         arrivals, wake = self._arrivals, self._wakeup.request
         self.requests_sent += 1
 
@@ -403,18 +492,31 @@ class TableModel(QAbstractTableModel):
             arrivals.append((source, revision, page_no, cols, answer))
             wake()
 
-        self._executor(fetch)
+        submit = getattr(self._executor, "submit", None)
+        if submit is None:
+            self._executor(fetch)
+            return
+        try:
+            future = submit(fetch)
+        except Exception:  # noqa: BLE001 - a runner that refuses: the page is asked for again later
+            self._dropped(source, revision, page_no, cols)
+            return
+        futures = self._futures
+        futures.add(future)
 
-    def _drain_arrivals(self) -> None:
-        while True:
-            try:
-                message = self._arrivals.popleft()
-            except IndexError:
-                return
-            self._arrived(message)
+        def done(f: Any) -> None:  # any thread; the window's own if already done
+            futures.discard(f)
+            if f.cancelled():  # it never ran: no reader was taken, nothing arrives
+                arrivals.append((source, revision, page_no, cols, _DROPPED))
+                wake()
 
-    def _arrived(self, message: tuple) -> None:
-        source, revision, page_no, cols, answer = message
+        future.add_done_callback(done)
+
+    def _dropped(self, source: _Source, revision: int, page_no: int, cols: list) -> None:
+        """A fetch that will never run: its page's columns are no longer
+        counted as sent (for the view it was made for), and nothing is
+        announced."""
+        self.requests_dropped += 1
         if revision != self._revision or source is not self._source:
             self.stale_answers += 1
             return
@@ -423,9 +525,44 @@ class TableModel(QAbstractTableModel):
             sent.difference_update(cols)
             if not sent:
                 del self._sent[page_no]
+
+    def _drain_arrivals(self) -> None:
+        """Handle arrived pages for at most :data:`DRAIN_SECONDS` and
+        :data:`DRAIN_PAGES` pages of the view shown; if any are left, ask
+        for exactly one more wake-up (a request that arrives meanwhile is
+        the same one: the wake-up coalesces them)."""
+        clock = self._clock
+        began = clock()
+        handled = 0
+        while handled < DRAIN_PAGES and clock() - began < DRAIN_SECONDS:
+            try:
+                message = self._arrivals.popleft()
+            except IndexError:
+                self.drain_turns.append((handled, clock() - began))
+                return
+            if self._arrived(message):
+                handled += 1
+        self.drain_turns.append((handled, clock() - began))
+        if self._arrivals:
+            self._wakeup.request()
+
+    def _arrived(self, message: tuple) -> bool:
+        """Handle one arrival; whether it was a page of the view shown."""
+        source, revision, page_no, cols, answer = message
+        if answer is _DROPPED:
+            self._dropped(source, revision, page_no, cols)
+            return False
+        if revision != self._revision or source is not self._source:
+            self.stale_answers += 1
+            return False
+        sent = self._sent.get(page_no)
+        if sent is not None:
+            sent.difference_update(cols)
+            if not sent:
+                del self._sent[page_no]
         if isinstance(answer, Exception):
             self.failures.append(answer)
-            return
+            return True
         page = self._cache.get(page_no)
         if page is None:
             page = self._cache[page_no] = {}
@@ -436,15 +573,34 @@ class TableModel(QAbstractTableModel):
         first = page_no * self._page_rows
         last = first + len(next(iter(answer.values()), ())) - 1
         if last < first:
-            return
+            return True
         for a, b in _runs(cols):
             self.dataChanged.emit(self.index(first, a), self.index(last, b),
                                   [Qt.ItemDataRole.DisplayRole, CellStateRole, RawValueRole])
+        return True
 
     # -- for tests and measurements ---------------------------------------------
 
     def cached_pages(self) -> dict:
         return {p: set(cols) for p, cols in self._cache.items()}
+
+    def sent_columns(self, page_no: int) -> set:
+        """The columns of a page asked for and not yet answered."""
+        return set(self._sent.get(page_no, ()))
+
+    # -- identifiers ----------------------------------------------------------
+
+    def row_ids(self, rows: Iterable[int]) -> tuple:
+        """``(set index, row in the set)`` of display ``rows``, in order: how
+        the table names its selection to the map. One read of the view
+        (``TableView.row_ids_at``) for every row asked; call it off the
+        window's thread for a large selection."""
+        view = self._source.view
+        if view is None:
+            raise ValueError("the model shows no view")
+        index = self._source.index
+        positions = [index.source(r) for r in rows]
+        return view.row_ids_at(positions)
 
     def pending(self) -> int:
         return sum(1 for c in self._sent.values() if c) + sum(1 for c in self._wanted.values() if c)
@@ -462,88 +618,8 @@ def _runs(columns: Iterable[int]) -> list:
 
 
 # --------------------------------------------------------------------------
-# Wiring: a tab's controller to its model, and the view's visible columns
+# The view's visible columns
 # --------------------------------------------------------------------------
-
-
-class TableBinding:
-    """Shows a tab's current result in a :class:`TableModel` and orders it.
-
-    * :meth:`show` takes a reader from the controller for the model (the
-      model releases it when it moves on, or once its last fetch returns);
-    * :meth:`order` builds a row index as one of the controller's jobs (the
-      job holds its own reader and is cancellable);
-    * :meth:`on_update` is called with each :class:`~cendat_gui.controller.Update`
-      the controller's drain returns: the answer of the latest ordering job
-      is applied to the model, unless the model now shows another view (a
-      new result, or the same result shown again); the answer of an older
-      ordering, and a cancelled or failed one, is dropped."""
-
-    def __init__(self, controller: Any, model: TableModel) -> None:
-        self.controller = controller
-        self.model = model
-        self._job: Any = None
-        self._job_view: Any = None
-        self.dropped = 0
-        self.failures: list = []
-
-    def show(self) -> None:
-        """Show the controller's current result in the model."""
-        self.cancel_order()
-        reader = self.controller.acquire()
-        try:
-            view = reader.result.view()
-        except BaseException:
-            reader.release()
-            raise
-        self.model.set_source(view, reader=reader)
-
-    def hide(self) -> None:
-        self.cancel_order()
-        self.model.set_source(None)
-
-    def order(self, sort: Sequence[SortKey] = (), filters: Sequence[RowFilter] = ()) -> Any:
-        """Sort and filter the shown table on a worker. Returns the job; a
-        later call supersedes it (and cancels it)."""
-        view = self.model.view
-        if view is None:
-            raise ValueError("the model shows no table")
-        self.cancel_order()
-        sort, filters = tuple(sort), tuple(filters)
-
-        def work(result: Any, token: Any) -> RowIndex:
-            return build_index(view, sort=sort, filters=filters, cancel=token)
-
-        self._job = self.controller.submit("index", work)
-        self._job_view = view
-        return self._job
-
-    def cancel_order(self) -> None:
-        job, self._job = self._job, None
-        if job is not None:
-            job.cancel()
-
-    def on_update(self, update: Any) -> bool:
-        """Apply an ordering that arrived in ``update``; whether one was."""
-        applied = False
-        for job in update.jobs:
-            if job.name != "index":
-                continue
-            if job is not self._job:
-                self.dropped += 1
-                continue
-            self._job = None
-            if job.error is not None:
-                if not job.cancelled:
-                    self.failures.append(job.error)
-                self.dropped += 1
-                continue
-            if self.model.view is not self._job_view:
-                self.dropped += 1
-                continue
-            self.model.set_row_index(job.value)
-            applied = True
-        return applied
 
 
 class Table(QTableView):

@@ -24,7 +24,6 @@ from cendat_gui.table_model import (  # noqa: E402
     PLACEHOLDER,
     CellStateRole,
     Table,
-    TableBinding,
     TableModel,
     fetch_page,
     group_rows,
@@ -336,18 +335,6 @@ def tab(app):
     engine.close(timeout=5)
 
 
-def drain_until_job(ctl, binding, job, app):
-    deadline = time.monotonic() + BOUND
-    while time.monotonic() < deadline:
-        update = ctl.drain()
-        binding.on_update(update)
-        app.processEvents()
-        if job in update.jobs:
-            return update
-        time.sleep(0.002)
-    raise AssertionError("the job did not end in time")
-
-
 def names_shown(model, app, col):
     for r in range(model.rowCount()):
         model.data(model.index(r, col))
@@ -356,95 +343,17 @@ def names_shown(model, app, col):
     return [model.data(model.index(r, col)) for r in range(model.rowCount())]
 
 
-def test_sort_and_filter_end_to_end(tab, app):
-    model = TableModel(page_rows=8)
-    binding = TableBinding(tab, model)
-    try:
-        binding.show()
-        view = model.view
-        name_col = next(c.index for c in view.columns if c.name == "NAME")
-        state_col = next(c.index for c in view.columns if c.name == "state")
-        job = binding.order(sort=[SortKey("NAME", descending=True)],
-                            filters=[RowFilter("state", lambda v: v in ("01", "02"))])
-        drain_until_job(tab, binding, job, app)
-        assert model.rowCount() == 6 and binding.dropped == 0
-        names = names_shown(model, app, name_col)
-        assert names == sorted(names, reverse=True)
-        assert {model.data(model.index(r, state_col)) for r in range(6)} <= {"01", "02"}
-    finally:
-        binding.hide()
-        model.close()
-
-
-def test_an_older_ordering_and_one_for_another_view_are_dropped(tab, app):
-    model = TableModel(page_rows=8)
-    binding = TableBinding(tab, model)
-    try:
-        binding.show()
-        n = model.rowCount()
-        first = binding.order(sort=[SortKey("NAME")])
-        second = binding.order(filters=[RowFilter("state", lambda v: v == "01")])
-        assert first.cancelled
-        for job in (first, second):
-            assert job.done.wait(BOUND)
-        drain_until_job(tab, binding, second, app)
-        update = tab.drain()
-        binding.on_update(update)
-        assert model.rowCount() == 3  # the second ordering, not the first
-        # The model is given another view (another result, or the same one
-        # shown again) while an ordering builds: its answer is dropped.
-        third = binding.order(sort=[SortKey("NAME")])
-        assert third.done.wait(BOUND)
-        model.set_source(tab.result.view(), reader=tab.acquire())
-        drain_until_job(tab, binding, third, app)
-        assert model.rowCount() == n and model.row_index.is_identity
-        assert binding.dropped >= 2
-    finally:
-        binding.hide()
-        model.close()
-
-
-def test_cancel_while_the_index_builds(tab, app):
-    model = TableModel(page_rows=8)
-    binding = TableBinding(tab, model)
-    entered, go_on = threading.Event(), threading.Event()
-
-    def keep(value):
-        entered.set()
-        go_on.wait(BOUND)
-        return True
-
-    try:
-        binding.show()
-        before = model.row_index
-        job = binding.order(filters=[RowFilter("state", keep)])
-        assert entered.wait(BOUND)
-        t0 = time.monotonic()
-        binding.cancel_order()
-        assert time.monotonic() - t0 < 0.5
-        go_on.set()
-        assert job.done.wait(BOUND)
-        drain_until_job(tab, binding, job, app)
-        assert isinstance(job.error, IndexCancelled)
-        assert model.row_index is before and binding.failures == []
-        assert tab.readers() == 1  # the model's own reader; the job's is gone
-    finally:
-        go_on.set()
-        binding.hide()
-        model.close()
-
-
 def test_release_if_idle_is_refused_while_the_model_holds_its_reader(tab, app):
     model = TableModel(page_rows=8)
-    binding = TableBinding(tab, model)
     try:
-        binding.show()
+        reader = tab.acquire()
+        model.set_source(reader.result.view(), reader=reader)  # the shell builds the view on a job; here, inline
         names_shown(model, app, 4)
         assert tab.readers() == 1
         assert tab.release_if_idle() is False
         result = tab.result
         assert not result.closed
-        binding.hide()
+        model.set_source(None)
         assert tab.readers() == 0
         assert tab.release_if_idle() is True and result.closed
     finally:

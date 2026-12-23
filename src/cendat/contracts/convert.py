@@ -211,12 +211,22 @@ class Tabulation:
 class ViewExports(Protocol):
     """What a combined view (:class:`~.result.TableView`) offers: its own
     columns and rows, as records or CSV. ``context=False`` leaves out the
-    context columns."""
+    context columns.
 
-    def to_records(self, *, typed: bool = True, context: bool = True, allow_incomplete: bool = False) -> Iterator[dict]: ...
+    ``rows`` (positions of the view, in the order to write them; repeats
+    allowed) exports only those rows; None, every row in the view's order.
+    It is a sequence (a list, a tuple, a ``range`` or an ``array`` of
+    integers), every position checked before anything is read or written
+    (``QueryError``, ``query.bad_value``). Everything else is as for every
+    row: the same columns and keys, the ``allow_incomplete`` rule over the
+    view's sets, cancellation between pages, no partial file, and a close
+    that stops the export at its next step."""
+
+    def to_records(self, *, typed: bool = True, context: bool = True, allow_incomplete: bool = False,
+                   rows: Optional[Sequence[int]] = None) -> Iterator[dict]: ...
 
     def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, spreadsheet_safe: bool = False,
-               allow_incomplete: bool = False, cancel: Any = None) -> ExportInfo: ...
+               allow_incomplete: bool = False, cancel: Any = None, rows: Optional[Sequence[int]] = None) -> ExportInfo: ...
 
 
 class ResultExports(Protocol):

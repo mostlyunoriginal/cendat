@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any
 
 from cendat.contracts import Query, QueryError, QueryFileError, load_query, save_query
+from cendat.contracts import errors as E
 from cendat.engine import read_app_files
 
 from .guard import KeyGuard
@@ -86,15 +87,24 @@ def issue_of(exc: Exception) -> tuple[str, str]:
 
 
 def _query_error(exc: Exception, path: Any) -> StoreError:
+    """The app's error for the engine's refusal of a query file, told apart
+    by the refusal's code (the engine's ``QUERY_FILE_CODES``)."""
     code, message = issue_of(exc)
-    if code == "file.not_found":
-        return StoreError(f"There is no query file at {Path(path).name}.", path=path, code="missing")
-    if code == "query.too_large":
-        return StoreError(f"The query file {Path(path).name} is too large to be a query ({message})", path=path, code="too_large")
-    if code == "file.newer_schema" or "newer" in message:
-        return StoreError(f"The query file {Path(path).name} was written by a newer version of cendat. Update the app to open it.",
+    name = Path(path).name
+    if code == E.FILE_NOT_FOUND:
+        return StoreError(f"There is no query file at {name}.", path=path, code="missing")
+    if code == E.QUERY_TOO_LARGE:
+        return StoreError(f"The query file {name} is too large to be a query ({message})", path=path, code="too_large")
+    if code == E.FILE_NEWER_SCHEMA:
+        return StoreError(f"The query file {name} was written by a newer version of cendat. Update the app to open it.",
                           path=path, code="newer_schema")
-    return StoreError(f"The query file {Path(path).name} could not be read: {message}", path=path)
+    if code in (E.FILE_NOT_JSON, E.FILE_NOT_A_QUERY):
+        return StoreError(f"{name} is not a query file.", path=path)
+    if code == E.FILE_EXISTS:
+        return StoreError(f"{name} already exists; it was not replaced.", path=path, code="write")
+    if code == E.FILE_DAMAGED:
+        return StoreError(f"The query file {name} could not be read or written: {message}", path=path)
+    return StoreError(f"The query file {name} could not be read: {message}", path=path)
 
 
 def save_query_file(path: Any, query: Query, recipe: dict | None, guard: KeyGuard, *, overwrite: bool = False) -> None:

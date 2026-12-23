@@ -44,6 +44,7 @@ from .coverage import (
 from .errors import (
     FAILURE_KINDS,
     ISSUE_CODES,
+    QUERY_FILE_CODES,
     CendatError,
     ConversionError,
     CredentialError,
@@ -150,7 +151,7 @@ from .query import (
     planned_columns,
     scope_from_within,
 )
-from .queryfile import load_query, query_to_python, save_query
+from .queryfile import load_query, query_text, query_to_python, save_query
 from .records import (
     CodeRecord,
     GroupRecord,
@@ -161,13 +162,16 @@ from .records import (
     VariableRecord,
 )
 from .result import (
+    MAX_POSITIONS,
     ArchiveInfo,
     Column,
     FailureRecord,
     Feature,
     Fragment,
     GeometrySet,
+    OrderKey,
     Page,
+    PositionPage,
     Result,
     ResultSet,
     TableView,
@@ -261,6 +265,7 @@ __all__ = [
     "is_prefix_pattern",
     "Issue",
     "ISSUE_CODES",
+    "MAX_POSITIONS",
     "issue_location_problems",
     "Leaf",
     "LevelRecord",
@@ -283,8 +288,10 @@ __all__ = [
     "Notice",
     "OperationCancelled",
     "Options",
+    "OrderKey",
     "OWED_OUTCOMES",
     "Page",
+    "PositionPage",
     "parse_condition",
     "parse_where",
     "Partition",
@@ -309,8 +316,10 @@ __all__ = [
     "Progress",
     "Query",
     "query_columns",
+    "query_text",
     "query_to_python",
     "QueryError",
+    "QUERY_FILE_CODES",
     "QueryFileError",
     "Ratio",
     "Reply",

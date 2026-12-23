@@ -36,6 +36,20 @@ Parts:
 * ``holds``: the longest stretch each operation keeps the interpreter
   without letting another thread run.
 * ``cancel``: cancel to end state of a running tab.
+* ``take``: a page of 128 rows at random positions across the whole result,
+  at 8, 16 and 50 columns: the engine's one read by position
+  (``TableView.take``) against the way without it (runs of ``page()`` and
+  ``present()``), for the same 200 sets of positions, timed alternately in
+  one process; median and 95th percentile of each and of the difference.
+* ``trusted``: a page of 128 consecutive rows by 50 columns, built from
+  checked storage without a second check of every cell, against the same
+  page through the checking constructor, alternately.
+* ``order``: ordering every row by a number and by text: the engine's own
+  ordering (``TableView.order``) against the app's (read the column, sort
+  here), alternately; the longest hold of the interpreter of each.
+* ``pacing``: a save and a load of the result with progress and a cancel
+  token: progress calls, and the time from a cancel to the end of the call.
+* ``ids``: the identifiers of 100,000 rows of a set, in one call.
 """
 
 from __future__ import annotations
@@ -62,7 +76,8 @@ SAMPLES = 300
 CLICK_PERIOD = 0.004  # a click scheduled every 4 ms
 CLICK_SECONDS = 8.0  # about 2,000 clicks a cell
 CLICK_PARTS = ("click_idle", "click", "click_switch1ms", "click_net50", "click_net50_switch1ms")
-PARTS = ("pages", "sort", "memory", "holds", *CLICK_PARTS, *(p + "_poll" for p in CLICK_PARTS), "click_model", "cancel")
+PARTS = ("pages", "sort", "memory", "holds", *CLICK_PARTS, *(p + "_poll" for p in CLICK_PARTS), "click_model", "cancel",
+         "take", "trusted", "order", "pacing", "ids")
 
 
 def peak_mib() -> float:
@@ -782,6 +797,213 @@ def part_holds(scratch: Path) -> dict:
 
 
 # --------------------------------------------------------------------------
+# The engine's reads for the app, each against the way without it
+# --------------------------------------------------------------------------
+
+
+class _Without:
+    """A view without the engine's read by position and ordering: the app
+    then reads runs of pages and sorts by itself."""
+
+    def __init__(self, view):
+        self._view = view
+
+    def __getattr__(self, name):
+        if name in ("take", "order"):
+            raise AttributeError(name)
+        return getattr(self._view, name)
+
+
+def interleaved(new, old, inputs) -> dict:
+    """``new(x)`` and ``old(x)`` timed alternately for each ``x`` (new, old,
+    new, old ...): median and 95th percentile of each and of the paired
+    difference (old less new), in ms."""
+    a, b = [], []
+    for x in inputs:
+        t = time.perf_counter()
+        new(x)
+        a.append((time.perf_counter() - t) * 1000)
+        t = time.perf_counter()
+        old(x)
+        b.append((time.perf_counter() - t) * 1000)
+    return {"new_ms": stats(a), "old_ms": stats(b), "saved_ms": stats([y - x for x, y in zip(a, b)])}
+
+
+def part_take(scratch: Path) -> dict:
+    from cendat_gui.rowindex import RowIndex
+    from cendat_gui.table_model import absent_columns, fetch_page
+
+    result = load(scratch)
+    view = result.view()
+    n = view.n_rows
+    rng = random.Random(17)
+    sets = [array_of([rng.randrange(n) for _ in range(PAGE)]) for _ in range(200)]
+    out: dict = {"rows": n, "uptime_load": os.getloadavg() if hasattr(os, "getloadavg") else None}
+    plain = _Without(view)
+    for label, cols in (("8", list(range(4, 12))), ("16", list(range(4, 20))), ("50", list(range(len(view.columns))))):
+        absent = absent_columns(view, cols)
+        for positions in sets[:5]:  # the same answer both ways
+            index = RowIndex(positions, n)
+            assert fetch_page(view, index, 0, PAGE, cols, maybe_absent=absent) == fetch_page(
+                plain, index, 0, PAGE, cols, maybe_absent=absent)
+        out[label] = interleaved(lambda p, c=cols: view.take(p, columns=c),
+                                 lambda p, c=cols, a=absent: fetch_page(plain, RowIndex(p, n), 0, PAGE, c, maybe_absent=a),
+                                 sets)
+    result.close()
+    return out
+
+
+def array_of(values):
+    from array import array
+
+    return array("I", values)
+
+
+def part_trusted(scratch: Path) -> dict:
+    from cendat.contracts import Page
+
+    result = load(scratch)
+    view = result.view()
+    n = view.n_rows
+    rng = random.Random(5)
+    starts = [rng.randrange(0, n - PAGE) for _ in range(200)]
+    trusted = Page.__dict__["_trusted"]
+
+    def checked(cls, start, stop, columns, rows):
+        return cls(start=start, stop=stop, columns=columns, rows=rows)
+
+    def new(a):
+        view.page(a, a + PAGE)
+
+    def old(a):
+        Page._trusted = classmethod(checked)
+        try:
+            view.page(a, a + PAGE)
+        finally:
+            Page._trusted = trusted
+
+    out = {"columns": len(view.columns), "consecutive_128": interleaved(new, old, starts)}
+    result.close()
+    return out
+
+
+def part_order(scratch: Path) -> dict:
+    from cendat_gui.rowindex import SortKey, build_index
+
+    result = load(scratch)
+    view = result.view()
+    plain = _Without(view)
+    out: dict = {}
+    for label, key in (("number", view.columns[5].name), ("text", "NAME")):
+        assert list(build_index(view, sort=[SortKey(key)]).positions) == list(build_index(plain, sort=[SortKey(key)]).positions)
+        out[label] = interleaved(lambda _x, k=key: build_index(view, sort=[SortKey(k)]),
+                                 lambda _x, k=key: build_index(plain, sort=[SortKey(k)]), range(3))
+        worst = []
+        for _ in range(2):
+            with HoldProbe() as probe:
+                view.order([key])
+            worst.append(probe.worst * 1000)
+        out[label]["longest_hold_ms"] = round(max(worst), 1)
+    result.close()
+    return out
+
+
+def _cancel_after(fn, delay: float) -> tuple:
+    """Run ``fn(token)`` on this thread; cancel the token from another
+    after ``delay`` s: ``(ms from the cancel to the end, whether it was
+    cancelled)``."""
+    from cendat.contracts import OperationCancelled
+    from cendat.engine import CancelToken
+
+    token = CancelToken()
+    at: list = []
+
+    def cancel():
+        time.sleep(delay)
+        at.append(time.perf_counter())
+        token.cancel()
+
+    thread = threading.Thread(target=cancel)
+    thread.start()
+    try:
+        fn(token)
+        cancelled = False
+    except OperationCancelled:
+        cancelled = True
+    ended = time.perf_counter()
+    thread.join()
+    return (round((ended - at[0]) * 1000, 1) if at and cancelled else None), cancelled
+
+
+def part_pacing(scratch: Path) -> dict:
+    from cendat.engine import load_result
+
+    folder, _ = archive(scratch)
+    result = load(scratch)
+    target = scratch / "bench-pacing-save"
+    shutil.rmtree(target, ignore_errors=True)
+    out: dict = {}
+    calls: list = []
+    t = time.perf_counter()
+    result.save(target, progress=lambda d, total: calls.append((time.perf_counter(), d, total)))
+    out["save_s"] = round(time.perf_counter() - t, 2)
+    out["save_progress_calls"] = len(calls)
+    out["save_progress_max_per_s"] = _max_rate(calls)
+    shutil.rmtree(target, ignore_errors=True)
+    calls = []
+    t = time.perf_counter()
+    load_result(folder, progress=lambda d, total: calls.append((time.perf_counter(), d, total))).close()
+    out["load_s"] = round(time.perf_counter() - t, 2)
+    out["load_progress_calls"] = len(calls)
+    out["load_progress_max_per_s"] = _max_rate(calls)
+    save_lat, load_lat = [], []
+    for delay in (0.05, 0.2, 0.5, 0.8, 1.0, 1.3):
+        ms, done = _cancel_after(lambda tok: result.save(target, cancel=tok), delay)
+        assert not target.exists() or not done
+        shutil.rmtree(target, ignore_errors=True)
+        if ms is not None:
+            save_lat.append(ms)
+    for delay in (0.05, 0.3, 0.8, 1.5, 2.2, 2.8):
+        ms, _done = _cancel_after(lambda tok: load_result(folder, cancel=tok).close(), delay)
+        if ms is not None:
+            load_lat.append(ms)
+    out["save_cancel_to_end_ms"] = stats(save_lat, 1) if save_lat else None
+    out["load_cancel_to_end_ms"] = stats(load_lat, 1) if load_lat else None
+    result.close()
+    return out
+
+
+def _max_rate(calls: list) -> float:
+    """The most progress calls in any one second."""
+    times = [c[0] for c in calls]
+    best = 0
+    for i, t in enumerate(times):
+        j = i
+        while j < len(times) and times[j] - t < 1.0:
+            j += 1
+        best = max(best, j - i)
+    return best
+
+
+def part_ids(scratch: Path) -> dict:
+    result = load(scratch)
+    s = result[0]
+    values = []
+    for _ in range(20):
+        t = time.perf_counter()
+        s.geoids(0, 100_000)
+        values.append((time.perf_counter() - t) * 1000)
+    view = result.view()
+    ids = []
+    for _ in range(20):
+        t = time.perf_counter()
+        view.row_ids(0, 100_000)
+        ids.append((time.perf_counter() - t) * 1000)
+    result.close()
+    return {"geoids_100k_ms": stats(values), "row_ids_100k_ms": stats(ids)}
+
+
+# --------------------------------------------------------------------------
 # Running and reporting
 # --------------------------------------------------------------------------
 
@@ -798,6 +1020,11 @@ def run_part(name: str, scratch: Path) -> dict:
            for suffix, loop in (("", "exec"), ("_poll", "poll"))},
         "click_model": part_click_model,
         "cancel": part_cancel,
+        "take": part_take,
+        "trusted": part_trusted,
+        "order": part_order,
+        "pacing": part_pacing,
+        "ids": part_ids,
     }[name]
     t = time.perf_counter()
     value = fn(scratch)
@@ -861,6 +1088,31 @@ def summary(report: dict) -> list:
         if isinstance(s, dict):
             add(f"hold: {name}", "-", s, " ms")
     add("cancel to end state", "2 s", report.get("cancel", {}).get("cancel_to_end_s"), " s")
+    for w in ("8", "16", "50"):
+        r = report.get("take", {}).get(w)
+        if r:
+            add(f"take 128 random rows, {w} cols", "4.4 ms" if w == "50" else "-", r["new_ms"], " ms")
+            add(f"  pages and present, {w} cols", "-", r["old_ms"], " ms")
+            add("  saved (paired)", "-", r["saved_ms"], " ms")
+    r = report.get("trusted", {}).get("consecutive_128")
+    if r:
+        add("page 128 consecutive, unchecked", "-", r["new_ms"], " ms")
+        add("  checked cell by cell", "-", r["old_ms"], " ms")
+        add("  saved (paired)", "-", r["saved_ms"], " ms")
+    for label in ("number", "text"):
+        r = report.get("order", {}).get(label)
+        if r:
+            add(f"order 1M by {label}: engine (hold {r['longest_hold_ms']} ms)", "0.87 s", r["new_ms"], " ms")
+            add("  the app's own", "1.74 s", r["old_ms"], " ms")
+    pacing = report.get("pacing", {})
+    for kind in ("save", "load"):
+        if f"{kind}_s" in pacing:
+            rows.append((f"{kind} 1M with progress: {pacing[f'{kind}_progress_calls']} calls, at most "
+                         f"{pacing[f'{kind}_progress_max_per_s']} in a second", "-", f"{pacing[f'{kind}_s']} s", "", ""))
+            add(f"  {kind}: cancel to end", "50 ms", pacing.get(f"{kind}_cancel_to_end_ms"), " ms")
+    ids = report.get("ids", {})
+    add("geoids of 100,000 rows", "50 ms", ids.get("geoids_100k_ms"), " ms")
+    add("row ids of 100,000 rows", "-", ids.get("row_ids_100k_ms"), " ms")
     return rows
 
 

@@ -437,10 +437,10 @@ def test_a_query_is_saved_atomically_and_read_back_as_untrusted_input(tmp_path):
 @pytest.mark.parametrize(
     "content, code",
     [
-        (b"{", "file.malformed"),
+        (b"{", "file.not_json"),
         (b'{"schema": 9, "targets": [], "scope": [], "options": {}}', "file.newer_schema"),
         (b'{"schema": 1, "targets": [], "scope": [], "options": {}, "run": "x"}', "file.unknown_field"),
-        (b"\xff\xfe", "file.malformed"),
+        (b"\xff\xfe", "file.not_json"),
     ],
 )
 def test_a_query_file_that_cannot_be_accepted_is_refused(tmp_path, content, code):

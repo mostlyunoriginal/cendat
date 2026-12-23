@@ -48,6 +48,30 @@ FILE_NEWER_SCHEMA = "file.newer_schema"
 FILE_NOT_FOUND = "file.not_found"
 FILE_DAMAGED = "file.damaged"
 FILE_EXISTS = "file.exists"
+#: A query file whose bytes are not one JSON document at all: not UTF-8
+#: text, not well-formed JSON, or nested too deeply to read.
+FILE_NOT_JSON = "file.not_json"
+#: A query file holding well-formed JSON that is not a query document: not
+#: a JSON object, or an object with none of a query's members
+#: (``targets``, ``scope``, ``options``).
+FILE_NOT_A_QUERY = "file.not_a_query"
+
+#: The codes a :class:`QueryFileError` from reading or writing a query file
+#: (``load_query``, ``save_query``) carries, each one kind of refusal; see
+#: :class:`QueryFileError`. Stable: a front end may tell the kinds apart by
+#: these codes.
+QUERY_FILE_CODES = (
+    FILE_NOT_JSON,
+    FILE_NOT_A_QUERY,
+    FILE_NEWER_SCHEMA,
+    FILE_UNKNOWN_FIELD,
+    FILE_MISSING_FIELD,
+    FILE_MALFORMED,
+    QUERY_TOO_LARGE,
+    FILE_NOT_FOUND,
+    FILE_DAMAGED,
+    FILE_EXISTS,
+)
 
 # The selection is incomplete or names something that does not exist.
 SELECTION_NO_PRODUCTS = "selection.no_products"
@@ -568,7 +592,46 @@ class QueryError(CendatError):
 
 class QueryFileError(QueryError):
     """A saved document cannot be accepted: unknown fields, a newer schema,
-    over the limits, or not well-formed JSON."""
+    over the limits, or not well-formed JSON.
+
+    Each issue's ``code`` says which kind of refusal it is; :attr:`code` is
+    the first issue's. For a query file (``load_query``, ``save_query``)
+    the codes are those of :data:`QUERY_FILE_CODES`, stable from one
+    version to the next:
+
+    * ``file.not_json`` (:data:`FILE_NOT_JSON`): the bytes are not one JSON
+      document (not UTF-8 text, not well-formed JSON, nested too deeply);
+    * ``file.not_a_query`` (:data:`FILE_NOT_A_QUERY`): well-formed JSON
+      that is not a query document (not an object, or an object with none
+      of ``targets``, ``scope`` and ``options``);
+    * ``file.newer_schema`` (:data:`FILE_NEWER_SCHEMA`): written by a newer
+      version of cendat than this one reads;
+    * ``file.unknown_field`` (:data:`FILE_UNKNOWN_FIELD`): a member this
+      version does not know;
+    * ``file.missing_field`` (:data:`FILE_MISSING_FIELD`): a member a query
+      must have is missing;
+    * ``file.malformed`` (:data:`FILE_MALFORMED`): a member has the wrong
+      type or shape (also a repeated member name, or a number that is not
+      finite);
+    * ``query.too_large`` (:data:`QUERY_TOO_LARGE`): over a size limit;
+    * ``file.not_found`` (:data:`FILE_NOT_FOUND`): no file at the path, the
+      folder to write in does not exist, or the path cannot name a file;
+    * ``file.damaged`` (:data:`FILE_DAMAGED`): the file cannot be read from
+      disk or written to it (an error of the system, or not a plain file);
+    * ``file.exists`` (:data:`FILE_EXISTS`): writing would overwrite a file
+      and ``overwrite`` was not given, or the path holds something that is
+      not a file.
+
+    A query file that is a query document with a value the query refuses
+    (a code that is not one, an empty scope) carries that value's own
+    ``query.*`` code, as :meth:`~.query.Query.from_json` gives it.
+    Elsewhere (archives, catalogs, records) the same ``file.*`` codes keep
+    their meaning; a document that is not JSON is ``file.malformed`` there."""
+
+    @property
+    def code(self) -> str:
+        """The first issue's code."""
+        return self.issues[0].code
 
 
 class SelectionError(CendatError):

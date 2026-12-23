@@ -56,23 +56,30 @@ from __future__ import annotations
 import abc
 import bisect
 import contextlib
+import contextvars
 import dataclasses
 import itertools
 import math
+import random
 import re
 import threading
+import time
 from array import array
 from collections.abc import Mapping
 from typing import Any, Iterator, Optional, Sequence
 
 from cendat.contracts import (
+    MAX_POSITIONS,
     Column,
     ConversionError,
     Feature,
     IncompleteResultError,
     Issue,
+    OperationCancelled,
+    OrderKey,
     Page,
     PlanPolicy,
+    PositionPage,
     QueryError,
     RetryEligibility,
     RunStateError,
@@ -270,6 +277,20 @@ class TextColumn:
         prev = (ends[start - 1] & mask) if start else 0
         out = []
         append = out.append
+        if stop - start > 8:
+            # Decoded once; when every character is one byte (ASCII) the
+            # offsets are character offsets, and each cell is a slice.
+            last = ends[stop - 1] & mask
+            text = str(blob[prev:last], "utf-8")
+            if len(text) == last - prev:
+                base = prev
+                for e in ends[start:stop]:
+                    if e & null:
+                        append(None)
+                    else:
+                        append(text[prev - base:e - base])
+                        prev = e
+                return out
         for e in ends[start:stop]:
             if e & null:
                 append(None)
@@ -277,6 +298,27 @@ class TextColumn:
             else:
                 append(str(blob[prev:e], "utf-8"))
                 prev = e
+        return out
+
+    def one(self, r: int, kind: Optional[str] = None) -> Any:
+        """The cell of row ``r``, as text (``kind`` is only for integers)."""
+        e = self.ends[r]
+        if e & self.null_bit:
+            return None
+        return str(self.blob[(self.ends[r - 1] & (self.null_bit - 1)) if r else 0:e], "utf-8")
+
+    def at(self, rows: Sequence) -> list:
+        """The cells of ``rows`` (row numbers in any order), in that order."""
+        ends, blob, null = self.ends, self.blob, self.null_bit
+        mask = null - 1
+        out = []
+        append = out.append
+        for r in rows:
+            e = ends[r]
+            if e & null:
+                append(None)
+            else:
+                append(str(blob[(ends[r - 1] & mask) if r else 0:e], "utf-8"))
         return out
 
     def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
@@ -314,6 +356,13 @@ class DictColumn:
     def cells(self, start: int, stop: int) -> list:
         values = self.values
         return [values[c] for c in self.codes[start:stop]]
+
+    def at(self, rows: Sequence) -> list:
+        values, codes = self.values, self.codes
+        return [values[codes[r]] for r in rows]
+
+    def one(self, r: int, kind: Optional[str] = None) -> Any:
+        return self.values[self.codes[r]]
 
     def _bad_values(self, kind: str) -> set:
         check = _PARSERS[kind]
@@ -360,6 +409,21 @@ class IntColumn:
     def ints(self, start: int, stop: int) -> list:
         null = self.null
         return [None if v == null else v for v in self.data[start:stop]]
+
+    def at(self, rows: Sequence) -> list:
+        null, data = self.null, self.data
+        return [None if v == null else str(v) for v in map(data.__getitem__, rows)]
+
+    def one(self, r: int, kind: Optional[str] = None) -> Any:
+        """The cell of row ``r``: an int when ``kind`` is ``"int"``, else text."""
+        v = self.data[r]
+        if v == self.null:
+            return None
+        return v if kind == "int" else str(v)
+
+    def ints_at(self, rows: Sequence) -> list:
+        null, data = self.null, self.data
+        return [None if v == null else v for v in map(data.__getitem__, rows)]
 
     def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
         return 0
@@ -484,6 +548,17 @@ class BlockColumn:
             out.extend(blocks[k].cells(j, start - base, end - base))
             start = end
             k += 1
+        return out
+
+    def one(self, r: int, kind: Optional[str] = None) -> Any:
+        return self.at((r,))[0]
+
+    def at(self, rows: Sequence) -> list:
+        blocks, starts, j = self.blocks, self.starts, self.j
+        out = []
+        for r in rows:
+            k = bisect.bisect_right(starts, r) - 1
+            out.append(blocks[k].cells(j, r - starts[k], r - starts[k] + 1)[0])
         return out
 
     def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
@@ -691,6 +766,159 @@ def _read_only(column: Any) -> Any:
         if not isinstance(buffer, bytes):
             setattr(column, name, memoryview(buffer).toreadonly())
     return column
+
+
+# --------------------------------------------------------------------------
+# Pacing long work: cancel and progress
+# --------------------------------------------------------------------------
+
+
+#: The longest a pacer waits between two calls of its progress function.
+PROGRESS_INTERVAL = 0.05
+#: Rows read from storage between two steps of a paced operation.
+PACE_ROWS = 1024
+
+
+class _ProgressFailed(BaseException):
+    """A caller's progress function raised: carried past every handler that
+    turns errors of the work into its own errors, and raised again as it
+    was (:func:`unwrapped`)."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self.error = error
+
+
+@contextlib.contextmanager
+def unwrapped() -> Iterator[None]:
+    """Raise the exception a progress function raised, as it was."""
+    try:
+        yield
+    except _ProgressFailed as failed:
+        raise failed.error.with_traceback(failed.error.__traceback__) from None
+
+
+def _cancelled(what: str) -> OperationCancelled:
+    """The error of a cancelled save, load or ordering."""
+    if what == "save":
+        message = "The save was cancelled."
+    elif what == "load":
+        message = "The load was cancelled."
+    elif what == "order":
+        message = "The ordering was cancelled."
+    else:
+        message = "The operation was cancelled."
+    return OperationCancelled(Issue(code="operation.cancelled", message=message))
+
+
+def check_pacing(cancel: Any, progress: Any) -> None:
+    """Refuse a cancel token without ``cancelled`` or a progress that cannot
+    be called, before any work."""
+    if cancel is not None and not hasattr(cancel, "cancelled"):
+        raise _bad("cancel is a token with a 'cancelled' flag (a CancelToken) or None.", type(cancel).__name__)
+    if progress is not None and not callable(progress):
+        raise _bad("progress is a function of (done, total) or None.", type(progress).__name__)
+
+
+class Pacer:
+    """Paces one long operation on its calling thread: :meth:`step` checks
+    the cancel token (``OperationCancelled``) and calls ``progress(done,
+    total)`` when :data:`PROGRESS_INTERVAL` has passed since the last call,
+    so at most about 20 times a second; :meth:`finish` calls it once more
+    with ``done == total``. ``done`` never passes ``total`` and never goes
+    back. An exception from ``progress`` ends the operation and is raised as
+    it was (through :func:`unwrapped`).
+
+    While :meth:`installed`, reads of storage on this thread
+    (:meth:`Piece.cells`, :func:`geography_problems`) step it too, every
+    :data:`PACE_ROWS` rows, adding ``row_weight`` for each row: so work
+    done by code that knows nothing of pacing is cancellable and counted."""
+
+    __slots__ = ("cancel", "progress", "total", "done", "what", "row_weight", "_last", "_reported")
+
+    def __init__(self, cancel: Any = None, progress: Any = None, total: int = 0, what: str = "operation") -> None:
+        self.cancel = cancel
+        self.progress = progress
+        self.total = max(0, int(total))
+        self.done = 0.0
+        self.what = what
+        self.row_weight = 0.0
+        self._last = time.monotonic()
+        self._reported = -1
+
+    def step(self, amount: float = 0.0) -> None:
+        self.done += amount
+        cancel = self.cancel
+        if cancel is not None and cancel.cancelled:
+            raise _cancelled(self.what)
+        if self.progress is not None:
+            now = time.monotonic()
+            if now - self._last >= PROGRESS_INTERVAL:
+                self._last = now
+                self._report(False)
+
+    def rows(self, n: int) -> None:
+        """A step after reading ``n`` rows."""
+        self.step(n * self.row_weight)
+
+    def _report(self, final: bool) -> None:
+        done = self.total if final else min(int(self.done), self.total - 1 if self.total else 0)
+        done = max(done, self._reported, 0)
+        self._reported = done
+        try:
+            self.progress(done, self.total)
+        except BaseException as exc:
+            raise _ProgressFailed(exc) from exc
+
+    def start(self) -> None:
+        """The first report, ``(0, total)``, and a first check of the token."""
+        self.step()
+        if self.progress is not None:
+            self._last = time.monotonic()
+            self._report(False)
+
+    def finish(self) -> None:
+        """The last report: ``(total, total)``."""
+        if self.progress is not None:
+            self._report(True)
+
+    @contextlib.contextmanager
+    def installed(self) -> Iterator["Pacer"]:
+        token = _PACE.set(self)
+        try:
+            yield self
+        finally:
+            _PACE.reset(token)
+
+
+#: The pacer of the long operation running in this context, if any.
+_PACE: contextvars.ContextVar = contextvars.ContextVar("cendat_pacer", default=None)
+
+
+def current_pacer() -> Optional[Pacer]:
+    return _PACE.get()
+
+
+class _PacedCells(list):
+    """A column's cells, read for a paced operation: iterating them steps
+    the pacer every :data:`PACE_ROWS` cells. Otherwise a list."""
+
+    __slots__ = ("_pacer",)
+
+    def __init__(self, cells: list, pacer: Pacer) -> None:
+        super().__init__(cells)
+        self._pacer = pacer
+
+    def __iter__(self) -> Iterator[Any]:
+        return itertools.chain.from_iterable(self._steps())
+
+    def _steps(self) -> Iterator[list]:
+        pacer = self._pacer
+        n = len(self)
+        for a in range(0, n, PACE_ROWS):
+            b = min(n, a + PACE_ROWS)
+            pacer.rows(b - a)
+            yield list.__getitem__(self, slice(a, b))
 
 
 # --------------------------------------------------------------------------
@@ -950,8 +1178,14 @@ class Piece:
         return self.first + self.n_rows
 
     def cells(self, j: int) -> list:
-        """Every cell of column ``j`` in this piece."""
-        return self.segment.columns[j].cells(self.first, self.first + self.n_rows)
+        """Every cell of column ``j`` in this piece. During a paced save or
+        load (:class:`Pacer`) the list steps the pacer as it is iterated."""
+        cells = self.segment.columns[j].cells(self.first, self.first + self.n_rows)
+        pacer = _PACE.get()
+        if pacer is None:
+            return cells
+        pacer.step()
+        return _PacedCells(cells, pacer)
 
     def type_errors(self, j: int, kind: str) -> int:
         return self.segment.type_errors(j, kind, self.first, self.first + self.n_rows)
@@ -1254,16 +1488,23 @@ def geography_problems(sets: Sequence) -> list:
     are all codes is checked by its values alone, once however many pieces
     share it; any other column a bounded number of cells at a time."""
     codes_only: dict = {}  # id of a dictionary column: whether all its values are codes
+    pacer = _PACE.get()
 
     def bad(column: Any, first: int, stop: int) -> bool:
+        if pacer is not None:
+            pacer.rows(stop - first)
         if isinstance(column, DictColumn):
             known = codes_only.get(id(column))
             if known is None:
                 known = codes_only[id(column)] = all(is_code(v) for v in column.values)
             if known:
                 return False
-        return any(not all(is_code(c) for c in column.cells(a, min(stop, a + SEAL_ROWS)))
-                   for a in range(first, stop, SEAL_ROWS))
+        for a in range(first, stop, SEAL_ROWS):
+            if pacer is not None and (a - first) % PACE_ROWS == 0:
+                pacer.step()
+            if not all(is_code(c) for c in column.cells(a, min(stop, a + SEAL_ROWS))):
+                return True
+        return False
 
     out = []
     for s in sets:
@@ -1383,7 +1624,7 @@ def _count_bytes(items: Sequence, *, full: bool) -> int:
                     total += geometry._index_bytes()
         elif isinstance(item, StoredResult):
             if full:
-                total += _ledger_bytes(item)
+                total += _ledger_bytes(item) + max(0, getattr(item, "_scratch", 0))
                 index = item._segment_index
                 if index is not None:
                     # The mapping, one slot and tuple header per partition,
@@ -1406,13 +1647,24 @@ def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list
     column = segment.columns[j]
     if kind == "int" and isinstance(column, IntColumn):
         return column.ints(a, b)
-    cells = column.cells(a, b)
+    return _typed(column.cells(a, b), kind, j)
+
+
+def _typed(cells: list, kind: Optional[str], j: int) -> list:
     if kind not in ("int", "float"):
         return cells
     try:
         return convert(cells, kind)
     except (ValueError, OverflowError):
         raise ConversionError(Issue(code="convert.failed", message=f"A cell of column {j:d} is not a {shown_text(kind)}, which the column's type says it is.")) from None
+
+
+def _read_at(segment: Segment, j: int, rows: Sequence, kind: Optional[str]) -> list:
+    """The cells of column ``j`` at segment rows ``rows``, in that order."""
+    column = segment.columns[j]
+    if kind == "int" and isinstance(column, IntColumn):
+        return column.ints_at(rows)
+    return _typed(column.at(rows), kind, j)
 
 
 class _Rows:
@@ -1467,6 +1719,23 @@ class _Rows:
         k = bisect.bisect_right(self.starts, row) - 1
         return self.segments[k], self.firsts[k] + row - self.starts[k]
 
+    def group(self, rows: Sequence, offset: int = 0) -> dict:
+        """``rows`` (rows of the set, any order) by segment: ``{segment:
+        (indices into rows, segment rows)}``, each in the order of
+        ``rows``; ``offset`` is added to every index."""
+        starts, firsts, segments = self.starts, self.firsts, self.segments
+        where = bisect.bisect_right
+        out: dict = {}
+        for i, row in enumerate(rows, offset):
+            k = where(starts, row) - 1
+            seg = segments[k]
+            entry = out.get(seg)
+            if entry is None:
+                entry = out[seg] = ([], [])
+            entry[0].append(i)
+            entry[1].append(firsts[k] + row - starts[k])
+        return out
+
 
 # --------------------------------------------------------------------------
 # Reading helpers
@@ -1492,6 +1761,50 @@ def _clip(start: Any, stop: Any, n: int) -> tuple:
     if start > stop:
         raise _bad("start cannot be after stop.", f"{start} > {stop}")
     return min(start, n), min(stop, n)
+
+
+def _too_many(what: str, limit: int) -> QueryError:
+    return QueryError(Issue(code="query.too_large", message=f"One read takes at most {limit:,} {what}.", value=f"more than {limit:,}"))
+
+
+_INT_ARRAYS = frozenset("bBhHiIlLqQ")
+
+
+def _positions(positions: Any, n: int, limit: Optional[int] = None, what: str = "positions") -> list:
+    """``positions`` (a sequence or iterable of row positions) as a list,
+    every one a whole number from 0 to ``n - 1``; at most ``limit`` of them
+    are ever read from it (``query.too_large`` past that), so an endless
+    iterable is refused, not consumed."""
+    if positions is None or isinstance(positions, (str, bytes, bytearray, Mapping)) or not hasattr(positions, "__iter__"):
+        raise _bad(f"{what} is a sequence of row positions.", type(positions).__name__)
+    limit = MAX_POSITIONS if limit is None else limit
+    out = list(itertools.islice(positions, limit + 1))
+    if len(out) > limit:
+        raise _too_many(what, limit)
+    if not out:
+        return out
+    if not (isinstance(positions, (array, range)) and getattr(positions, "typecode", "q") in _INT_ARRAYS):
+        if set(map(type, out)) != {int}:
+            for p in out:
+                if not isinstance(p, int) or isinstance(p, bool):
+                    raise _bad(f"A row position is a whole number, in {what}.", p)
+            out = [int(p) for p in out]
+    low, high = min(out), max(out)
+    if low < 0:
+        raise _bad(f"A row position cannot be negative, in {what}.", low)
+    if high >= n:
+        raise _bad(f"Row {high:d} is out of range ({n:d} rows), in {what}.", high)
+    return out
+
+
+def _range_rows(start: Any, stop: Any, n: int) -> tuple:
+    """Rows ``start`` to ``stop`` clipped as :func:`_clip` clips, at most
+    :data:`MAX_POSITIONS` of them."""
+    limit = MAX_POSITIONS
+    a, b = _clip(start, stop, n)
+    if b - a > limit:
+        raise _too_many("rows", limit)
+    return a, b
 
 
 def _columns_arg(columns: Any) -> Any:
@@ -1600,7 +1913,7 @@ class StoredFragment:
         with _reading_of(self._owner):
             a, b = _clip(start, stop, self.n_rows)
             cols = [self.segment.columns[j].cells(a, b) for j in range(len(self.columns))]
-            return Page(start=a, stop=b, columns=self.columns, rows=tuple(zip(*cols)) if cols else ((),) * (b - a))
+            return Page._trusted(a, b, self.columns, tuple(zip(*cols)) if cols else ((),) * (b - a))
 
     def cells(self, name: str) -> list:
         """Every cell of the column called ``name`` (first occurrence)."""
@@ -1817,8 +2130,11 @@ class StoredSet:
         construction or under the caller's single read guard. Acquiring
         another guard here could refuse a later block after close()."""
         n = self.n_rows
+        pacer = _PACE.get()
         for a in range(0, n, SEAL_ROWS * 16):
             b = min(n, a + SEAL_ROWS * 16)
+            if pacer is not None:
+                pacer.step()
             if self._geoid_column is None:
                 yield [None] * (b - a)
                 continue
@@ -1843,6 +2159,52 @@ class StoredSet:
             seg, r = self._rows.locate(row)
             return seg.columns[self._geoid_column].cells(r, r + 1)[0]
 
+    def geoids(self, start: int = 0, stop: Optional[int] = None) -> tuple:
+        """:meth:`geoid` of each row from ``start`` to ``stop``, in order
+        (``None`` throughout when the set has no identifier column)."""
+        with self._read():
+            self._check()
+            a, b = _range_rows(start, stop, self.n_rows)
+            if self._geoid_column is None:
+                return (None,) * (b - a)
+            j = self._geoid_column
+            out: list = []
+            for seg, x, y in self._rows.spans(a, b):
+                out.extend(seg.columns[j].cells(x, y))
+            return tuple(out)
+
+    def geoids_at(self, positions: Sequence) -> tuple:
+        """:meth:`geoid` of each of ``positions``, in order."""
+        with self._read():
+            self._check()
+            rows = _positions(positions, self.n_rows)
+            if self._geoid_column is None:
+                return (None,) * len(rows)
+            out: list = [None] * len(rows)
+            for seg, (where, at) in self._rows.group(rows).items():
+                for i, cell in zip(where, seg.columns[self._geoid_column].at(at)):
+                    out[i] = cell
+            return tuple(out)
+
+    def take(self, positions: Sequence, *, columns: Any = None, typed: bool = False) -> PositionPage:
+        """The rows at ``positions``, in that order (see
+        :meth:`cendat.contracts.TableView.take`)."""
+        with self._read():
+            self._check()
+            rows = _positions(positions, self.n_rows)
+            chosen = _select(self.columns, columns)
+            kinds = self._kinds(chosen, typed)
+            groups = self._rows.group(rows)
+            data = []
+            for k, j in enumerate(chosen):
+                out: list = [None] * len(rows)
+                for seg, (where, at) in groups.items():
+                    for i, cell in zip(where, _read_at(seg, j, at, kinds[k])):
+                        out[i] = cell
+                data.append(out)
+            table = tuple(zip(*data)) if chosen else ((),) * len(rows)
+            return PositionPage._trusted(tuple(rows), tuple(self.columns[j] for j in chosen), table, (None,) * len(chosen))
+
     def _kinds(self, chosen: list, typed: bool) -> list:
         return [self.columns[j].effective_type if typed else None for j in chosen]
 
@@ -1857,7 +2219,7 @@ class StoredSet:
                 for k, j in enumerate(chosen):
                     data[k].extend(_read(seg, j, x, y, kinds[k]))
             rows = tuple(zip(*data)) if chosen else ((),) * (b - a)
-            return Page(start=a, stop=b, columns=tuple(self.columns[j] for j in chosen), rows=rows)
+            return Page._trusted(a, b, tuple(self.columns[j] for j in chosen), rows)
 
     def column(self, which: Any, start: int = 0, stop: Optional[int] = None, *, typed: bool = False) -> tuple:
         with self._read():
@@ -1992,6 +2354,8 @@ class StoredView:
             starts.append(starts[-1] + s.n_rows)
         self._starts = starts
         self.n_rows = starts[-1]
+        #: The data columns some stacked set lacks (their cells can be absent).
+        self._lacking = frozenset(4 + j for j in range(len(keys)) if any(m[j] is None for m in self._maps))
 
     def __repr__(self) -> str:
         return f"TableView(sets={self._indices}, rows={self.n_rows}, columns={len(self.columns)})"
@@ -2011,22 +2375,32 @@ class StoredView:
         for owner in self._owners:
             owner._check_open()
 
-    def to_records(self, *, typed: bool = True, context: bool = True, allow_incomplete: bool = False) -> Iterator[dict]:
-        """Yield dictionaries until close, which refuses the next record."""
+    def _exported(self, rows: Any) -> Any:
+        """The view an export reads: this one, or the rows ``rows`` of it
+        (:class:`_ChosenRows`), every position checked first."""
+        if rows is None:
+            return self
+        return _ChosenRows(self, rows)
+
+    def to_records(self, *, typed: bool = True, context: bool = True, allow_incomplete: bool = False,
+                   rows: Optional[Sequence[int]] = None) -> Iterator[dict]:
+        """Yield dictionaries until close, which refuses the next record.
+        ``rows``: only those rows of the view, in that order."""
         from .export import records
 
         self._check_open()
         owner = self._sets[0]._owner if self._sets else None
-        return records(owner, self, typed=typed, context=context, allow_incomplete=allow_incomplete)
+        return records(owner, self._exported(rows), typed=typed, context=context, allow_incomplete=allow_incomplete)
 
     def to_csv(self, path: Any, *, typed: bool = True, context: bool = True, spreadsheet_safe: bool = False,
-               allow_incomplete: bool = False, cancel: Any = None) -> Any:
-        """Write CSV atomically. Close stops the export at the next row."""
+               allow_incomplete: bool = False, cancel: Any = None, rows: Optional[Sequence[int]] = None) -> Any:
+        """Write CSV atomically. Close stops the export at the next row.
+        ``rows``: only those rows of the view, in that order."""
         from .export import write_csv
 
         self._check_open()
         owner = self._sets[0]._owner if self._sets else None
-        return write_csv(owner, self, path, typed=typed, context=context, spreadsheet_safe=spreadsheet_safe,
+        return write_csv(owner, self._exported(rows), path, typed=typed, context=context, spreadsheet_safe=spreadsheet_safe,
                          allow_incomplete=allow_incomplete, cancel=cancel)
 
     def row_id(self, row: int) -> tuple:
@@ -2036,6 +2410,115 @@ class StoredView:
             raise _bad(f"Row {row:d} is out of range ({self.n_rows:d} rows).", row)
         k = bisect.bisect_right(self._starts, row) - 1
         return (self._indices[k], row - self._starts[k])
+
+    @contextlib.contextmanager
+    def _guarded(self) -> Iterator[None]:
+        """One read of the view: every owner's read guard (a close after
+        admission must not refuse a later set; a view may stack sets of
+        distinct owners)."""
+        with contextlib.ExitStack() as guards:
+            for owner in self._owners:
+                guards.enter_context(_reading_of(owner))
+            yield
+
+    def row_ids(self, start: int = 0, stop: Optional[int] = None) -> tuple:
+        """:meth:`row_id` of each row from ``start`` to ``stop``, in order."""
+        with self._guarded():
+            a, b = _range_rows(start, stop, self.n_rows)
+            out: list = []
+            k = bisect.bisect_right(self._starts, a) - 1 if a < self.n_rows else len(self._sets)
+            row = a
+            while row < b and k < len(self._sets):
+                base = self._starts[k]
+                y = min(b, self._starts[k + 1])
+                out.extend(zip(itertools.repeat(self._indices[k]), range(row - base, y - base)))
+                row = y
+                k += 1
+            return tuple(out)
+
+    def row_ids_at(self, positions: Sequence) -> tuple:
+        """:meth:`row_id` of each of ``positions``, in order."""
+        with self._guarded():
+            rows = _positions(positions, self.n_rows)
+            starts, indices = self._starts, self._indices
+            where = bisect.bisect_right
+            out = []
+            for p in rows:
+                k = where(starts, p) - 1
+                out.append((indices[k], p - starts[k]))
+            return tuple(out)
+
+    def take(self, positions: Sequence, *, columns: Any = None, typed: bool = False) -> PositionPage:
+        """The rows at ``positions`` (any order, repeats allowed), in that
+        order, in one read (see :meth:`cendat.contracts.TableView.take`)."""
+        with self._guarded():
+            return self._take(positions, columns, typed)
+
+    def _take(self, positions: Any, columns: Any, typed: bool) -> PositionPage:
+        rows = _positions(positions, self.n_rows)
+        chosen = _select(self.columns, columns)
+        m = len(rows)
+        starts = self._starts
+        where = bisect.bisect_right
+        # The set of each position, then each set's rows grouped by segment.
+        sets = [where(starts, p) - 1 for p in rows] if len(self._sets) > 1 else [0] * m
+        by_set: dict = {}
+        for i, (k, p) in enumerate(zip(sets, rows)):
+            entry = by_set.get(k)
+            if entry is None:
+                entry = by_set[k] = ([], [])
+            entry[0].append(i)
+            entry[1].append(p - starts[k])
+        groups = []  # (set position, segment, indices, segment rows)
+        for k, (where_i, set_rows) in by_set.items():
+            for seg, (idx, at) in self._sets[k]._rows.group(set_rows).items():
+                groups.append((k, seg, [where_i[x] for x in idx], at))
+        data: list = []
+        kinds = []
+        for j in chosen:
+            if j < 4:
+                values = [c[j] for c in self._context]
+                if j == 1 and not typed:
+                    values = [str(v) for v in values]
+                data.append([values[k] for k in sets])
+            else:
+                data.append([None] * m)
+            kinds.append(self.columns[j].effective_type if typed and j >= 4 else None)
+        # Per stacked set: (output column, the set's own column, type) for
+        # each chosen data column the set has.
+        wanted = {k: [(data[c], self._maps[k][j - 4], kinds[c]) for c, j in enumerate(chosen)
+                      if j >= 4 and self._maps[k][j - 4] is not None] for k in by_set}
+        for k, seg, idx, at in groups:
+            columns_ = seg.columns
+            if len(idx) == 1:
+                # The common case of a scattered read: one row of this
+                # segment. One call per cell, no list per column.
+                i, r = idx[0], at[0]
+                for out, src, kind in wanted[k]:
+                    column = columns_[src]
+                    if kind is None or (kind == "int" and type(column) is IntColumn):
+                        out[i] = column.one(r, kind)
+                    else:
+                        out[i] = _read_at(seg, src, at, kind)[0]
+                continue
+            for out, src, kind in wanted[k]:
+                for i, cell in zip(idx, _read_at(seg, src, at, kind)):
+                    out[i] = cell
+        present = []
+        for j in chosen:
+            if j in self._lacking:
+                has = [m_[j - 4] is not None for m_ in self._maps]
+                present.append(tuple([has[k] for k in sets]))
+            else:
+                present.append(None)
+        table = tuple(zip(*data)) if chosen else ((),) * m
+        return PositionPage._trusted(tuple(rows), tuple(self.columns[j] for j in chosen), table, tuple(present))
+
+    def order(self, keys: Sequence, *, rows: Optional[Sequence] = None, cancel: Any = None, progress: Any = None) -> array:
+        """The positions of the view's rows (or of ``rows``) ordered by
+        ``keys`` (see :meth:`cendat.contracts.TableView.order` and
+        :func:`order_view`)."""
+        return order_view(self, keys, rows=rows, cancel=cancel, progress=progress)
 
     def _cells(self, k: int, j: int, a: int, b: int, typed: bool) -> list:
         """Rows ``a`` to ``b`` of view column ``j`` from set position ``k``."""
@@ -2077,7 +2560,7 @@ class StoredView:
             row = base + y
             k += 1
         rows = tuple(zip(*data)) if chosen else ((),) * (b - a)
-        return Page(start=a, stop=b, columns=tuple(self.columns[j] for j in chosen), rows=rows)
+        return Page._trusted(a, b, tuple(self.columns[j] for j in chosen), rows)
 
     def column(self, which: Any, start: int = 0, stop: Optional[int] = None, *, typed: bool = False) -> tuple:
         j = _one_column(self.columns, which)
@@ -2124,6 +2607,340 @@ class StoredView:
         _select(self.columns, columns)
         for start in range(0, self.n_rows, size):
             yield self.page(start, start + size, columns=columns, typed=typed)
+
+
+class _ChosenRows:
+    """Rows ``rows`` of a view, in that order, read as an export reads a
+    view: the view's columns, sets and states, and :meth:`batches` of
+    :class:`~cendat.contracts.PositionPage` read through
+    :meth:`StoredView.take`, so every read is guarded as the view's own.
+    Every position is checked when it is made, before anything is read."""
+
+    def __init__(self, view: "StoredView", rows: Any) -> None:
+        if (isinstance(rows, (str, bytes, bytearray, Mapping)) or not hasattr(rows, "__len__")
+                or not hasattr(rows, "__getitem__")):
+            raise _bad("rows is a sequence of row positions (a list, a tuple, a range or an array).", type(rows).__name__)
+        for a in range(0, len(rows), MAX_POSITIONS):
+            _positions(rows[a:a + MAX_POSITIONS], view.n_rows, what="rows")
+        self._view = view
+        self._rows = rows
+        self.columns = view.columns
+        self.n_rows = len(rows)
+
+    @property
+    def set_indices(self) -> tuple:
+        return self._view.set_indices
+
+    @property
+    def set_states(self) -> tuple:
+        return self._view.set_states
+
+    def batches(self, size: int = 10_000, *, columns: Any = None, typed: bool = False) -> Iterator[PositionPage]:
+        size = _batch_size(size)
+        rows = self._rows
+        for a in range(0, len(rows), size):
+            yield self._view.take(rows[a:a + size], columns=columns, typed=typed)
+
+
+# --------------------------------------------------------------------------
+# Ordering a view
+# --------------------------------------------------------------------------
+
+
+#: Rows one step of an ordering reads, splits, sorts or copies; each step
+#: holds the interpreter for at most a few milliseconds in one call.
+ORDER_STEP = 16_384
+#: The most keys one ordering takes.
+MAX_ORDER_KEYS = 64
+#: What the ordering of one row holds while it runs (its position in the
+#: lists of positions, and the lists that sort it), and what one key value
+#: of a row holds (its slot, and a number or a text's header); counted in
+#: the result's ``held_bytes`` while the ordering runs.
+ORDER_ROW_BYTES = 72
+ORDER_VALUE_BYTES = 40
+ORDER_TEXT_BYTES = 64
+
+
+class _Missing:
+    """The key of a row whose set lacks the column: after every null."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "ABSENT"
+
+
+_ABSENT = _Missing()
+
+
+def _order_keys(view: "StoredView", keys: Any) -> list:
+    """``keys`` as ``[(view column, descending)]``, most significant first."""
+    if isinstance(keys, (str, int, OrderKey)):
+        keys = (keys,)
+    if keys is None or isinstance(keys, (bytes, bytearray, Mapping)) or not hasattr(keys, "__iter__"):
+        raise _bad("keys is a sequence of columns or OrderKey values.", type(keys).__name__)
+    items = list(itertools.islice(keys, MAX_ORDER_KEYS + 1))
+    if len(items) > MAX_ORDER_KEYS:
+        raise _too_many("keys", MAX_ORDER_KEYS)
+    out = []
+    for item in items:
+        if isinstance(item, OrderKey):
+            out.append((_one_column(view.columns, item.column), item.descending))
+        else:
+            out.append((_one_column(view.columns, item), False))
+    return out
+
+
+class _Ordering:
+    """One run of :func:`order_view`: its steps, each checking the cancel
+    token and the result's state, and the working storage it holds,
+    counted in the first owner's ``held_bytes``."""
+
+    def __init__(self, view: "StoredView", pacer: Pacer) -> None:
+        self.view = view
+        self.pacer = pacer
+        self.owner = view._owners[0] if view._owners else None
+        self.held = 0
+
+    def step(self, rows: int = 0) -> None:
+        self.view._check_open()
+        self.pacer.step(rows)
+
+    def hold(self, nbytes: int) -> None:
+        """Count ``nbytes`` more (or, negative, fewer) held."""
+        self.held += nbytes
+        if self.owner is not None:
+            self.owner._scratch_add(nbytes)
+
+    def release(self) -> None:
+        if self.owner is not None and self.held:
+            self.owner._scratch_add(-self.held)
+        self.held = 0
+
+    def drop(self, items: list) -> None:
+        """Empty a large list a step at a time: freeing a million values
+        at once is one long call."""
+        while items:
+            del items[-ORDER_STEP:]
+            self.step()
+
+
+def _key_cells(segment: Segment, j: int, a: int, b: int, kind: Optional[str], cache: dict) -> tuple:
+    """Rows ``a`` to ``b`` of column ``j`` of ``segment`` as key values
+    (numbers for a numeric column, text otherwise, None for a null), and
+    what they hold beyond their slots."""
+    column = segment.columns[j]
+    numeric = kind in ("int", "float")
+    if isinstance(column, IntColumn) and numeric:
+        values = column.data[a:b].tolist()
+        if column.null in values:
+            null = column.null
+            values = [None if v == null else v for v in values]
+        return values, (b - a) * ORDER_VALUE_BYTES
+    if isinstance(column, DictColumn):
+        table = cache.get(id(column))
+        if table is None:
+            table = cache[id(column)] = _typed(list(column.values), kind, j) if numeric else column.values
+        return list(map(table.__getitem__, column.codes[a:b])), 0
+    cells = _typed(column.cells(a, b), kind, j)
+    rows = max(1, len(column))
+    return cells, (b - a) * (ORDER_VALUE_BYTES if numeric else ORDER_TEXT_BYTES + column.nbytes // rows)
+
+
+def _key_values(view: "StoredView", j: int, run: _Ordering) -> tuple:
+    """Every row's key value of view column ``j``, in the view's order, read
+    a step at a time under the view's read guard; and whether any is a null
+    or absent."""
+    out: list = []
+    kind = view.columns[j].effective_type
+    cache: dict = {}
+    missing = False
+    for k, s in enumerate(view._sets):
+        n = s.n_rows
+        if j < 4:
+            value = view._context[k][j]
+            for a in range(0, n, ORDER_STEP):
+                out.extend(itertools.repeat(value, min(n, a + ORDER_STEP) - a))
+                run.step(min(n, a + ORDER_STEP) - a)
+            continue
+        src = view._maps[k][j - 4]
+        if src is None:
+            missing = missing or n > 0
+            for a in range(0, n, ORDER_STEP):
+                out.extend(itertools.repeat(_ABSENT, min(n, a + ORDER_STEP) - a))
+                run.step(min(n, a + ORDER_STEP) - a)
+            continue
+        for a in range(0, n, ORDER_STEP):
+            b = min(n, a + ORDER_STEP)
+            with view._guarded():
+                for seg, x, y in s._rows.spans(a, b):
+                    cells, nbytes = _key_cells(seg, src, x, y, kind, cache)
+                    missing = missing or None in cells
+                    out.extend(cells)
+                    run.hold(nbytes + 8 * (y - x))
+            run.step(b - a)
+    return out, missing
+
+
+def _sample_sort(rows: list, key: Any, run: _Ordering) -> list:
+    """``rows`` stably sorted by ``key`` (ascending), no one call sorting or
+    copying more than about :data:`ORDER_STEP` rows.
+
+    A sample of the keys chooses splitters; the rows are taken a step at a
+    time, each step sorted and cut at the splitters into buckets (between
+    two splitters, or equal to one); each bucket between splitters is then
+    sorted (a bucket still too large is sorted the same way again), and the
+    buckets are joined in order. A bucket of rows equal to one splitter
+    needs no sort: its rows arrive in order. Every sort is stable, and the
+    steps are taken in order, so rows with equal keys keep their order."""
+    m = len(rows)
+    if m <= ORDER_STEP:
+        rows = sorted(rows, key=key)
+        run.step(2 * m)
+        return rows
+    wanted = 2 * -(-m // ORDER_STEP)
+    rng = random.Random(m)
+    sample = sorted(key(rows[i]) for i in rng.sample(range(m), min(m, 32 * wanted)))
+    every = max(1, len(sample) // wanted)
+    splitters: list = []
+    for v in sample[every::every]:
+        if not splitters or splitters[-1] < v:
+            splitters.append(v)
+    del sample
+    run.step()
+    buckets: list = [[] for _ in range(2 * len(splitters) + 1)]
+    left, right = bisect.bisect_left, bisect.bisect_right
+    for a in range(0, m, ORDER_STEP):
+        part = sorted(rows[a:a + ORDER_STEP], key=key)
+        keys = list(map(key, part))
+        lo = 0
+        end = len(part)
+        first = left(splitters, keys[0])  # splitters below every key of the part take nothing
+        for s in range(first, len(splitters)):
+            if lo >= end:
+                break
+            v = splitters[s]
+            eq = left(keys, v, lo)
+            gt = right(keys, v, eq)
+            if eq > lo:
+                buckets[2 * s].extend(part[lo:eq])
+            if gt > eq:
+                buckets[2 * s + 1].extend(part[eq:gt])
+            lo = gt
+        if lo < end:
+            buckets[-1].extend(part[lo:])
+        run.step(len(part))
+    out: list = []
+    for b, bucket in enumerate(buckets):
+        if b % 2 == 0 and len(bucket) > 1:
+            if len(bucket) > 2 * ORDER_STEP:
+                bucket = _sample_sort(bucket, key, run)
+            else:
+                bucket.sort(key=key)
+        for a in range(0, len(bucket), ORDER_STEP):
+            out.extend(bucket[a:a + ORDER_STEP])
+            run.step(min(len(bucket), a + ORDER_STEP) - a)
+        buckets[b] = None
+    return out
+
+
+def _order_by(perm: list, values: list, descending: bool, missing: bool, run: _Ordering) -> list:
+    """``perm`` stably ordered by ``values``: the values in order (or in
+    reverse), then the nulls, then the absent cells, each in the order of
+    ``perm``."""
+    if missing:
+        valued: list = []
+        nulls: list = []
+        absent: list = []
+        for a in range(0, len(perm), ORDER_STEP):
+            for i in perm[a:a + ORDER_STEP]:
+                v = values[i]
+                if v is None:
+                    nulls.append(i)
+                elif v is _ABSENT:
+                    absent.append(i)
+                else:
+                    valued.append(i)
+            run.step(min(len(perm), a + ORDER_STEP) - a)
+    else:
+        valued, nulls, absent = perm, [], []
+        run.step(len(perm))
+    key = values.__getitem__
+    if descending:
+        # Reversed, sorted stably, reversed again: the values descending,
+        # and rows with equal values still in their order.
+        valued.reverse()
+        valued = _sample_sort(valued, key, run)
+        valued.reverse()
+    else:
+        valued = _sample_sort(valued, key, run)
+    for tail in (nulls, absent):
+        for a in range(0, len(tail), ORDER_STEP):
+            valued.extend(tail[a:a + ORDER_STEP])
+        run.step()
+    return valued
+
+
+def order_view(view: "StoredView", keys: Any, *, rows: Any = None, cancel: Any = None, progress: Any = None) -> array:
+    """The positions of ``view``'s rows (or of ``rows``) ordered by
+    ``keys`` (see :meth:`cendat.contracts.TableView.order`).
+
+    How: for each key, least significant first, every row's key value is
+    read (:func:`_key_values`: a numeric column's integers are copied out of
+    their buffer, a dictionary column's values are shared, not copied, text
+    is decoded once), and the rows are stably sorted by it
+    (:func:`_sample_sort`); so a sort by several keys is a sort by the last,
+    then by each key before it. Every step handles at most
+    :data:`ORDER_STEP` rows in one call; the longest single call is the
+    sort of one bucket (about :data:`ORDER_STEP` rows, at most twice that)
+    or of one step's rows. ``cancel`` and ``close()`` are seen between
+    steps. While it runs, the values and positions it holds are counted in
+    the first owning result's ``held_bytes`` (estimated:
+    :data:`ORDER_ROW_BYTES` a row ordered, :data:`ORDER_VALUE_BYTES` a
+    number read and :data:`ORDER_TEXT_BYTES` and the text of a cell read);
+    the array returned is the caller's and is not counted."""
+    check_pacing(cancel, progress)
+    with view._guarded():
+        order_keys = _order_keys(view, keys)
+        n = view.n_rows
+        if rows is not None:
+            if (isinstance(rows, (str, bytes, bytearray, Mapping)) or not hasattr(rows, "__len__")
+                    or not hasattr(rows, "__getitem__")):
+                raise _bad("rows is a sequence of row positions (a list, a tuple, a range or an array).", type(rows).__name__)
+            if len(rows) > n:
+                raise _too_many("rows (more than the view has)", n)
+    m = n if rows is None else len(rows)
+    total = len(order_keys) * (n + 3 * m) + 2 * m
+    pacer = Pacer(cancel, progress, total, "order")
+    run = _Ordering(view, pacer)
+    with unwrapped():
+        try:
+            pacer.start()
+            run.step()
+            perm: list = []
+            for a in range(0, m, ORDER_STEP):
+                b = min(m, a + ORDER_STEP)
+                if rows is None:
+                    perm.extend(range(a, b))
+                else:
+                    perm.extend(_positions(rows[a:b], n, ORDER_STEP, "rows"))
+                run.step(b - a)
+            run.hold(ORDER_ROW_BYTES * m)
+            for j, descending in reversed(order_keys):
+                before = run.held
+                values, missing = _key_values(view, j, run)
+                perm = _order_by(perm, values, descending, missing, run)
+                run.drop(values)
+                run.hold(before - run.held)
+            out = array("I" if n <= 0xFFFFFFFF else "Q")
+            for a in range(0, len(perm), ORDER_STEP):
+                out.extend(perm[a:a + ORDER_STEP])
+                run.step(min(len(perm), a + ORDER_STEP) - a)
+            run.drop(perm)
+            pacer.finish()
+            return out
+        finally:
+            run.release()
 
 
 # --------------------------------------------------------------------------
@@ -2362,6 +3179,9 @@ class StoredResult(Leasable):
         #: (:meth:`_charged`), given back when the storage is released.
         self._account: Any = None
         self._charge = 0
+        #: Working storage of readers in progress that build something of
+        #: their own (an ordering), counted in :attr:`held_bytes`.
+        self._scratch = 0
 
     # -- state ---------------------------------------------------------------
 
@@ -2437,6 +3257,10 @@ class StoredResult(Leasable):
                 return 0
             self._account, self._charge = account, held
         return held
+
+    def _scratch_add(self, nbytes: int) -> None:
+        with self._lock:
+            self._scratch += nbytes
 
     def lease(self) -> ResultLease:
         with self._lock:
@@ -2605,13 +3429,15 @@ class StoredResult(Leasable):
 
     # -- saving --------------------------------------------------------------
 
-    def save(self, folder: Any, *, overwrite: bool = False, app_files: Any = None) -> Any:
+    def save(self, folder: Any, *, overwrite: bool = False, app_files: Any = None, cancel: Any = None,
+             progress: Any = None) -> Any:
         """Save the result (:func:`cendat.engine.archive.save_result`);
         ``app_files`` are a front end's own files, never interpreted and
-        never searched for a key."""
+        never searched for a key. ``cancel`` and ``progress`` as
+        :meth:`cendat.contracts.Result.save` says."""
         from .archive import save_result
 
-        return save_result(self, folder, overwrite=overwrite, app_files=app_files)
+        return save_result(self, folder, overwrite=overwrite, app_files=app_files, cancel=cancel, progress=progress)
 
     def estimate_archive_bytes(self) -> int:
         from .archive import estimate_archive_bytes

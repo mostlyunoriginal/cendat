@@ -228,10 +228,12 @@ def test_only_the_public_surface_of_the_contracts_is_imported(path):
 #: What a front end needs, and nothing else: since the interface package,
 #: also what exports and tabulation return and reading a saved query; the
 #: reader of its own files in a saved result, with their name rule; the
-#: transport over HTTP; and the catalog that reads the Census metadata.
+#: transport over HTTP; the catalog that reads the Census metadata; and the
+#: values a read by position and an ordering of a view take and return.
 EXPORTED = {
     "ArchiveInfo", "Budgets", "CancelToken", "Column", "Credential", "Engine", "EngineSettings", "EventCallback",
-    "ExportInfo", "FailureRecord", "Feature", "Fragment", "GeometrySet", "HttpTransport", "MetadataCatalog", "Page", "PartitionRetry", "PlanPolicy", "Result",
+    "ExportInfo", "FailureRecord", "Feature", "Fragment", "GeometrySet", "HttpTransport", "MetadataCatalog", "OrderKey",
+    "Page", "PartitionRetry", "PlanPolicy", "PositionPage", "Result",
     "ResultSet", "RetryEligibility", "RetrySelector", "Run", "RunSettings", "RunState", "TableView", "Tabulation",
     "app_name_problem", "archive_info", "load_query", "load_result", "read_app_files", "retry_eligibility",
 }  # fmt: skip

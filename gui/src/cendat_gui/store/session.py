@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any
 
 from cendat.contracts import Query, QueryError, QueryFileError
+from cendat.contracts import errors as E
 from cendat.engine import archive_info, load_result, read_app_files
 
 from . import atomic
@@ -329,13 +330,26 @@ class SessionStore:
         try:
             result = load_result(tab.archive_path)
         except QueryFileError as exc:
-            return None, f"The results kept for this tab could not be read ({issue_of(exc)[1]}). Run the query again."
+            return None, _archive_problem(exc)
         except OSError as exc:
             return None, f"The results kept for this tab could not be read ({type(exc).__name__}). Run the query again."
         if result.query.digest() != tab.state.archive:
             result.close()
             return None, "The results kept for this tab belong to another query. Run the query again."
         return result, None
+
+
+def _archive_problem(exc: QueryFileError) -> str:
+    """Why a tab's working archive was not used, told apart by the engine's
+    refusal code."""
+    code, message = issue_of(exc)
+    if code == E.FILE_NEWER_SCHEMA:
+        return "The results kept for this tab were saved by a newer version of cendat. Update the app, or run the query again."
+    if code == E.FILE_NOT_FOUND:
+        return "The results kept for this tab are missing. Run the query again."
+    if code == E.QUERY_TOO_LARGE:
+        return f"The results kept for this tab are larger than this version reads ({message}). Run the query again."
+    return f"The results kept for this tab could not be read ({message}). Run the query again."
 
 
 def _info(path: Path) -> tuple[Any, str | None]:
@@ -346,7 +360,7 @@ def _info(path: Path) -> tuple[Any, str | None]:
     try:
         info = archive_info(path)
     except QueryFileError as exc:
-        return None, f"{unreadable} ({issue_of(exc)[1]}). Run the query again."
+        return None, _archive_problem(exc)
     except OSError as exc:
         return None, f"{unreadable} ({type(exc).__name__}). Run the query again."
     if not info.inventory_matches:
