@@ -6,8 +6,9 @@ Usage (from the repository, with the app's environment):
 
 Writes one PNG per state and theme, at 1440 by 900: the home screen; a tab
 before running; a run in progress; a complete table; the table sorted; an
-incomplete result with its notice; the key dialog; the About dialog; and
-the query pane's states: empty, half-built with a reason, suggestions open
+incomplete result with its notice; the key dialog; the About dialog; the
+Settings dialog with no key stored, with a key in the (in-memory)
+keychain, and scrolled to its lower sections; and the query pane's states: empty, half-built with a reason, suggestions open
 under Variables, Within with two states (one opened to its counties), a
 name kept where available, the request plan opened, and the question a
 change of product asks (``--pane`` takes only those). It
@@ -28,7 +29,7 @@ from pathlib import Path
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtGui import QColor, QPainter  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QScrollArea  # noqa: E402
 
 from cendat_gui.context import for_demo  # noqa: E402
 from cendat_gui.shell.main_window import MainWindow  # noqa: E402
@@ -53,6 +54,13 @@ def pump(app: QApplication, predicate, timeout: float = BOUND, settle: float = 0
         app.processEvents()
         time.sleep(0.01)
     return True
+
+
+def run_when_checked(app: QApplication, window, tab) -> None:
+    """Run the tab once the check of its query has come back (Run waits
+    for it), so each picture shows one outcome whatever the timing."""
+    pump(app, lambda: tab.pane is None or not tab.pane.checking)
+    window.run_tab(tab)
 
 
 def table_ready(page) -> bool:
@@ -102,7 +110,7 @@ def shoot(app: QApplication, out: Path, theme: str, rows: int) -> list:
     save("02-before-running")
 
     slow_tab = ctx.tabs.open(slow.query, slow.name)
-    window.run_tab(slow_tab)
+    run_when_checked(app, window, slow_tab)
     pump(app, lambda: ctx.demo.gate.entered and slow_tab.controller.progress is not None
          and slow_tab.runlog.total_entries > 5, settle=0.3)
     save("03-running")
@@ -110,20 +118,25 @@ def shoot(app: QApplication, out: Path, theme: str, rows: int) -> list:
     pump(app, lambda: not slow_tab.running)
 
     ctx.tabs.activate(tab)
-    window.run_tab(tab)
+    run_when_checked(app, window, tab)
     page = window.views[tab.id].page
-    pump(app, lambda: not tab.running and table_ready(page), settle=0.3)
+    # A query the check refused does not run: the picture shows why.
+    pump(app, lambda: not tab.running and (table_ready(page) or not tab.has_result and tab.message is not None),
+         settle=0.3)
+    if not table_ready(page):
+        print(f"  (the large sample did not run: {tab.message})", file=sys.stderr, flush=True)
     save("04-complete-table")
 
-    table = page.panels["table"]
-    table.sort(4)
-    pump(app, lambda: not table.sorting and table_ready(page), settle=0.3)
-    table.sort(4)  # the other way: largest first
-    pump(app, lambda: not table.sorting and table_ready(page), settle=0.3)
-    save("05-sorted")
+    if table_ready(page):
+        table = page.panels["table"]
+        table.sort(4)
+        pump(app, lambda: not table.sorting and table_ready(page), settle=0.3)
+        table.sort(4)  # the other way: largest first
+        pump(app, lambda: not table.sorting and table_ready(page), settle=0.3)
+        save("05-sorted")
 
     inc_tab = ctx.tabs.open(incomplete.query, incomplete.name)
-    window.run_tab(inc_tab)
+    run_when_checked(app, window, inc_tab)
     inc_page = window.views[inc_tab.id].page
     pump(app, lambda: not inc_tab.running and table_ready(inc_page), settle=0.3)
     save("06-incomplete")
@@ -137,6 +150,31 @@ def shoot(app: QApplication, out: Path, theme: str, rows: int) -> list:
     pump(app, lambda: about.notices.toPlainText() != "Loading…", settle=0.2)
     save("08-about", with_dialog(window, about, theme))
     about.reject()
+
+    settings = window.open_settings()
+    pump(app, lambda: settings.isVisible(), settle=0.2)
+    save("09-settings-no-key", with_dialog(window, settings, theme))
+    settings.reject()
+    # The demo's fabricated key, checked by the demo and kept in its keychain
+    # held in memory (never the system's).
+    from cendat.testing import TEST_KEY
+
+    from cendat_gui.store.key import KEYCHAIN
+
+    kept = ctx.keys.set_key(TEST_KEY, remember=True)
+    ctx.jobs.watch("demo key", kept, lambda outcome: ctx.note_key_outcome(outcome.value))
+    pump(app, lambda: ctx.keys.where == KEYCHAIN and ctx.key_outcome is not None)
+    settings = window.open_settings()
+    pump(app, lambda: settings.isVisible(), settle=0.2)
+    save("10-settings-key-in-keychain", with_dialog(window, settings, theme))
+    scroll = settings.findChild(QScrollArea, "settingsScroll")
+    scroll.verticalScrollBar().setValue(scroll.verticalScrollBar().maximum())
+    pump(app, lambda: True, settle=0.2)
+    settings.attributes_check.setChecked(True)  # a ticked box beside the unticked radio buttons
+    pump(app, lambda: True, settle=0.2)
+    save("11-settings-lower-sections", with_dialog(window, settings, theme))
+    settings.attributes_check.setChecked(False)
+    settings.reject()
 
     window.begin_quit()
     pump(app, lambda: window.finished, 30.0)

@@ -885,7 +885,9 @@ class QueryPane(QWidget):
         self._say(self.why, why)
         check = model.check
         line = ""
-        if check.status == RUNNING:
+        if model.checking:
+            line = "Checking… Run waits for the check of the query against the product's metadata."
+        elif check.status == RUNNING:
             line = "Checking the query against the product's metadata…"
         elif check.status == FAILED:
             line = f"The query could not be checked against the metadata ({check.reason}); the run checks it again."

@@ -64,6 +64,15 @@ def palette(name: str) -> QPalette:
     return p
 
 
+def indicator_palette(name: str) -> QPalette:
+    """The palette of check boxes and radio buttons: the theme's, with the
+    window colour the style draws their indicators' ring from set to the
+    theme's ``ring``, so that an unticked one shows its ring."""
+    p = palette(name)
+    p.setColor(QPalette.ColorRole.Window, QColor(THEMES[name]["ring"]))
+    return p
+
+
 def fixed_family() -> Optional[str]:
     """The platform's fixed-width family, when this machine has it: the
     system's fixed font, else the first fixed-pitch family the font
@@ -114,6 +123,7 @@ QPushButton[role="danger"] {{ background: {t["badtint"]}; color: {t["bad"]}; bor
 QPushButton[role="plain"], QToolButton[role="plain"] {{ background: transparent; border-color: transparent; }}
 QPushButton[role="plain"]:hover, QToolButton[role="plain"]:hover {{ background: {t["hover"]}; }}
 QPushButton[role="link"] {{ background: transparent; border-color: transparent; color: {t["accent"]}; font-weight: 600; padding: 2px 4px; }}
+QPushButton[role="link"]:disabled {{ color: {t["muted"]}; font-weight: 400; }}
 QPushButton[role="item"] {{
   background: transparent; border: none; border-bottom: 1px solid {t["line"]}; border-radius: 0;
   text-align: left; padding: 9px 14px;
@@ -188,6 +198,7 @@ QWidget#resultsStrip {{ background: {t["chrome"]}; border-bottom: 1px solid {t["
 QWidget#progressBox {{ background: {t["surface"]}; border-bottom: 1px solid {t["line"]}; }}
 QWidget#emptyResults {{ background: {t["surface"]}; }}
 QSplitter::handle {{ background: {t["deep"]}; }}
+QScrollArea#settingsScroll, QWidget#settingsInner {{ background: {t["surface"]}; }}
 QScrollArea {{ border: none; }}
 
 /* notices */
@@ -291,6 +302,8 @@ def apply_theme(app: QApplication, appearance: str) -> str:
     app.setStyle("Fusion")
     app.setPalette(palette(name))
     app.setStyleSheet(stylesheet(name, fixed_family()))
+    for kind in ("QCheckBox", "QRadioButton"):  # after the style sheet, which would set them back
+        app.setPalette(indicator_palette(name), kind)
     STATE.appearance = appearance
     STATE.name = name
     if not STATE._connected:

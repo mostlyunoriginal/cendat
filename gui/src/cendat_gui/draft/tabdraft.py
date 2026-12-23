@@ -16,6 +16,14 @@ what has been read, the controller told of the query (only when it is a
 different one: a result stays current when an edit comes back to its
 query), and the check started.
 
+**Run waits for the check.** While the check of the query the pane holds
+now is in flight, the query cannot run (:meth:`TabDraft.cannot_run` says
+so): what the check finds decides what runs (issues at their fields, or
+names kept where available), so one query never has two outcomes by
+timing. A check that could not read the metadata does not hold Run back
+(the run checks again). A draft loaded from a sample, a file or the session
+is checked as soon as it is loaded.
+
 **Identity.** A check and a preview are jobs on the runner, owned by the
 tab (nothing is delivered to a tab that has closed); each carries the
 draft's revision and an operation number, and its outcome is dropped
@@ -46,6 +54,9 @@ ISSUES = "issues"
 FAILED = "failed"
 NO_KEY = "nokey"
 READY = "ready"
+
+#: Why Run waits while the check of the query is in flight.
+CHECKING = "Checking the query against the product's metadata; Run waits for it"
 
 
 @dataclass(frozen=True)
@@ -138,19 +149,28 @@ class TabDraft:
 
     @property
     def can_run(self) -> bool:
-        """The draft compiles (or a fixed query is held) and its last check
-        found nothing: a check still running, or one that could not read
-        the metadata, does not hold Run back (the run checks again)."""
+        """The draft compiles (or a fixed query is held), its check has come
+        back, and it found nothing: a check that could not read the
+        metadata does not hold Run back (the run checks again)."""
         return self.cannot_run() is None
+
+    @property
+    def checking(self) -> bool:
+        """The check of the query held now is in flight."""
+        query = self.query
+        return query is not None and self.check.status == RUNNING and self.check.digest == query.digest()
 
     def cannot_run(self) -> Optional[str]:
         """Why the tab's query cannot run now, in words, or None: the draft
-        does not compile (the first thing missing), or the engine's last
-        check of this query found problems (the first, at its field)."""
+        does not compile (the first thing missing), its check is in flight
+        (:data:`CHECKING`), or the engine's check of this query found
+        problems (the first, at its field)."""
         if self.query is None:
             from .words import needed
 
             return needed(self.compiled) or "The query is not complete."
+        if self.checking:
+            return CHECKING
         issues = self.issues()
         if issues:
             from ..errors import issue_at_field
@@ -467,4 +487,4 @@ class TabDraft:
             reads.forget((self.tab.id, part))
 
 
-__all__ = ["CheckState", "PreviewState", "TabDraft", "Change"]
+__all__ = ["CHECKING", "CheckState", "PreviewState", "TabDraft", "Change"]

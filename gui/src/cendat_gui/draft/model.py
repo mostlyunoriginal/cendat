@@ -260,7 +260,9 @@ class Draft:
 
     @property
     def empty(self) -> bool:
-        return self == Draft()
+        """Nothing is chosen yet (whatever the options: a new query can
+        begin with an option the settings turn on)."""
+        return self == Draft(options=self.options)
 
     @property
     def request(self) -> Optional[str]:

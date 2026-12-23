@@ -309,6 +309,21 @@ class TabController:
         self.dropped_events = 0
         self.cancelling = False
 
+    # -- run settings ----------------------------------------------------------
+
+    @property
+    def settings(self) -> RunSettings:
+        """The run settings the next start or retry is given."""
+        return self._settings
+
+    def use_settings(self, settings: RunSettings) -> None:
+        """Give ``settings`` to the runs started or retried from now on. A
+        run already going keeps the settings it was started with: they are
+        handed to the engine at the start and not read again."""
+        if not isinstance(settings, RunSettings):
+            raise TypeError("use_settings takes a RunSettings value")
+        self._settings = settings
+
     # -- the query -----------------------------------------------------------
 
     def edit(self, query: Any) -> int:
@@ -389,12 +404,15 @@ class TabController:
         if held is None or held.released:
             raise ControllerError("There is no result to retry.")
         launch = _Launch(next(self._launches), held.revision, retry_of=held, digest=held.digest)
+        settings = self._settings
         if self._executor is None:
-            self._begin(launch, lambda cb: self._engine.retry(held.result, which=which, on_event=cb))
+            self._begin(launch, lambda cb: self._engine.retry(held.result, which=which, settings=settings,
+                                                              on_event=cb))
             return
         reader = self.acquire()  # the result stays open until the engine has its lease
         self._begin_elsewhere(launch, "retry",
-                              lambda cb: self._engine.retry(reader.result, which=which, on_event=cb), reader)
+                              lambda cb: self._engine.retry(reader.result, which=which, settings=settings,
+                                                            on_event=cb), reader)
 
     @property
     def starting(self) -> bool:

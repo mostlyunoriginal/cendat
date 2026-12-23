@@ -17,6 +17,7 @@ DARK = {
     "accent": "#66dcc3", "strong": "#8ee9d5", "tint": "#203d40", "on": "#0a2824",
     "good": "#7bdac0", "warning": "#3d3223", "warn": "#ffd28a", "bad": "#ff9b8f", "badtint": "#432a2a",
     "zebra": "#1a212b", "mono": "#b1cbee", "sim": "#c9a7ff", "simtint": "#2c2540",
+    "ring": "#c8d2df",
 }
 
 LIGHT = {
@@ -26,8 +27,12 @@ LIGHT = {
     "accent": "#0f766e", "strong": "#0b5f59", "tint": "#dff3ef", "on": "#ffffff",
     "good": "#11795f", "warning": "#fff3dc", "warn": "#8a5300", "bad": "#b4232c", "badtint": "#fde8e8",
     "zebra": "#f9fafb", "mono": "#24508a", "sim": "#6b3fc0", "simtint": "#f1eafe",
+    "ring": "#7d8a98",
 }
 
+#: ``ring`` is not a prototype variable: it is what the platform style draws
+#: the ring of an unticked check box or radio button from (a little darker
+#: than this), so that one is visible on the theme's surfaces.
 THEMES = {"dark": DARK, "light": LIGHT}
 DEFAULT = "dark"
 

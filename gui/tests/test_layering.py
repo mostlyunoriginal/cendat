@@ -78,6 +78,7 @@ QT = (
     "cendat_gui.shell.dialogs",
     "cendat_gui.shell.dialogs.about",
     "cendat_gui.shell.dialogs.key_dialog",
+    "cendat_gui.shell.dialogs.settings_dialog",
     "cendat_gui.results",
     "cendat_gui.results.progress",
     "cendat_gui.results.table_panel",

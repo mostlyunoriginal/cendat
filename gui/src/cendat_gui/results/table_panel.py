@@ -2,8 +2,10 @@
 
 * The table is a :class:`~cendat_gui.table_model.Table` over a
   :class:`LabelledModel` (the table model, with headers that show each
-  column's label above its identifier, and a busy mark while it is being
-  sorted). Pages are fetched on the job runner's page lane, so slow work
+  column's label above its identifier, or the identifier alone as the
+  settings say, and a busy mark while it is being sorted). A change of
+  that setting is applied to an open table at once, through the model's
+  headers: the table and its rows are not made again. Pages are fetched on the job runner's page lane, so slow work
   elsewhere never holds up the rows on screen.
 * **Showing a result** takes a reader from the tab's controller (on the
   window's thread: a count under a lock) and builds the result's view as a
@@ -23,10 +25,11 @@
 
 from __future__ import annotations
 
+import functools
 import textwrap
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QStackedWidget, QWidget
 
 from ..controller import ControllerError
@@ -46,9 +49,15 @@ DESCENDING_MARK = " ▼"
 #: most this many lines (the whole label is in the tooltip).
 LABEL_WIDTH = 28
 LABEL_LINES = 2
+#: How many columns one pass fits to their headers (see
+#: :meth:`TablePanel._fit_visible`).
+FIT_PER_PASS = 12
 
 
+@functools.lru_cache(maxsize=4096)
 def header_label(text: str) -> str:
+    """A label wrapped for a header (kept: a header is asked for its text
+    often, by every repaint and size hint)."""
     lines = textwrap.wrap(text, LABEL_WIDTH) or [text]
     if len(lines) > LABEL_LINES:
         lines = lines[:LABEL_LINES]
@@ -61,6 +70,8 @@ class LabelledModel(TableModel):
 
     busy_section = -1
     sorted_by: Optional[tuple] = None  # (column, descending)
+    #: ``labels`` (label above identifier) or ``identifiers`` (identifier only).
+    headers = "labels"
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole) -> Any:  # noqa: N802
         view = self.view
@@ -68,7 +79,8 @@ class LabelledModel(TableModel):
             return super().headerData(section, orientation, role)
         column = view.columns[section]
         if role == Qt.ItemDataRole.DisplayRole:
-            text = f"{header_label(column.label)}\n{column.name}" if column.label else column.name
+            labelled = column.label and self.headers != "identifiers"
+            text = f"{header_label(column.label)}\n{column.name}" if labelled else column.name
             if section == self.busy_section:
                 text = BUSY_MARK + text
             elif self.sorted_by is not None and self.sorted_by[0] == section:
@@ -82,6 +94,15 @@ class LabelledModel(TableModel):
                 parts.append(column.concept)
             return plain_tip("\n".join(parts))
         return None
+
+    def set_headers(self, mode: str) -> bool:
+        """Show ``labels`` or ``identifiers`` in the headers; whether it
+        changed."""
+        if mode == self.headers:
+            return False
+        self.headers = mode
+        self.announce_header()
+        return True
 
     def announce_header(self, section: Optional[int] = None) -> None:
         count = self.columnCount()
@@ -99,6 +120,8 @@ class TablePanel(Panel):
         super().__init__(ctx, tab, parent)
         self.owner = Owner(f"table of tab {tab.id}")
         self.model = LabelledModel(self, executor=ctx.jobs.page_executor())
+        self.model.headers = ctx.settings.headers
+        self._stop_listening = ctx.listen_settings(self._settings_changed)
         self._shown: Any = None  # the Held object whose rows the table shows (or is about to)
         self._op = 0  # operation number: a completion of any other is stale
         self._sort: Optional[tuple] = None  # (job, op, view, held, column, descending)
@@ -106,6 +129,10 @@ class TablePanel(Panel):
         self._waiting_jobs: list = []
         self.dropped = 0
         self.sort_failures: list = []
+        self._fitted: set = set()  # columns fitted to their headers since the headers last changed
+        self._fit_queued = False
+        #: Passes of fitting that finished (tests).
+        self.fit_passes = 0
 
         col = box("v", spacing=None, parent=self)
         self.notice = Notice("incompleteNotice")
@@ -138,6 +165,11 @@ class TablePanel(Panel):
         header.setDefaultSectionSize(METRICS["column_width"])
         header.setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
         header.sectionClicked.connect(self.sort)
+        # Columns that come into view (by scrolling, or as the table grows)
+        # are fitted then.
+        bar = self.table.horizontalScrollBar()
+        bar.valueChanged.connect(lambda _value: self._fit_visible())
+        bar.rangeChanged.connect(lambda _low, _high: self._fit_visible())
         self.table.verticalHeader().setVisible(False)
         self.stack.addWidget(self.empty)
         self.stack.addWidget(self.table)
@@ -241,18 +273,52 @@ class TablePanel(Panel):
         self.view_job = self.ctx.jobs.submit("table view", work, done, owner=self.owner, cleanup=reader.release)
 
     def _fit_columns(self) -> None:
-        """Each column as wide as its header asks, within the theme's bounds
-        (the header only: reading the cells would mean loading rows)."""
+        """The headers changed (a new view, or the header setting): every
+        column is to be fitted again, those in view now."""
+        self._fitted = set()
+        self._fit_visible()
+
+    def _fit_visible(self) -> None:
+        """Each column in view not fitted yet is made as wide as its header
+        asks, within the theme's bounds (the header only: reading the cells
+        would mean loading rows). Columns that scroll into view later are
+        fitted then. At most :data:`FIT_PER_PASS` columns a pass, so the
+        work is bounded however wide the result; what is left in view is
+        fitted on the next pass of the event loop."""
+        count = self.model.columnCount()
+        if not count or self._fit_queued:
+            return
         header = self.table.horizontalHeader()
+        width = header.viewport().width()
         low, high = METRICS["column_width"] // 2, METRICS["column_max"]
-        for section in range(self.model.columnCount()):
-            header.resizeSection(section, max(low, min(header.sectionSizeHint(section), high)))
+        section = max(0, header.logicalIndexAt(0))
+        done = 0
+        while section < count and header.sectionViewportPosition(section) <= width:
+            if section not in self._fitted:
+                if done >= FIT_PER_PASS:
+                    self._fit_queued = True
+                    QTimer.singleShot(0, self, self._fit_again)  # not after the panel has gone
+                    return
+                header.resizeSection(section, max(low, min(header.sectionSizeHint(section), high)))
+                self._fitted.add(section)
+                done += 1
+            section += 1
+        self.fit_passes += 1
+
+    def _fit_again(self) -> None:
+        self._fit_queued = False
+        if not self.tab.closed and self.model.view is not None:
+            self._fit_visible()
 
     def _hide(self) -> None:
         self._op += 1
         self._drop_sort()
         self._shown = None
         self.model.set_source(None)
+
+    def _settings_changed(self, _before: Any, after: Any) -> None:
+        if self.model.set_headers(after.headers) and self.model.view is not None:
+            self._fit_columns()
 
     # -- sorting ------------------------------------------------------------------
 
@@ -325,6 +391,7 @@ class TablePanel(Panel):
 
     def dispose(self) -> None:
         self._op += 1
+        self._stop_listening()
         self.owner.close()
         self._drop_sort()
         self._shown = None

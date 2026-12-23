@@ -34,6 +34,7 @@ through the context's :class:`~cendat_gui.jobs.JobRunner`.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import secrets
 import threading
@@ -438,6 +439,15 @@ class Tabs:
     def run_settings(self) -> Any:
         return self.ctx.run_settings
 
+    def use_run_settings(self, settings: Any) -> None:
+        """Runs started from now on, in every open tab, use ``settings`` (the
+        tries a request gets changed). A run already going keeps the
+        settings it was started with: the controller hands them to the
+        engine at the start, and they are not read again."""
+        for tab in self.tabs:
+            if not tab.controller.closed:
+                tab.controller.use_settings(settings)
+
     def has_key(self) -> bool:
         return self.ctx.has_key()
 
@@ -466,10 +476,15 @@ class Tabs:
 
     def _load(self, tab: Tab, query: Any) -> None:
         """A query from a sample, a file or the recent list: the controller
-        holds it as given, the pane its draft (or the query read-only)."""
+        holds it as given, the pane its draft (or the query read-only).
+        No query: a new one, begun with the settings' default for margins
+        of error and annotations."""
         tab.pane.load_query(query)
         if query is not None and query != tab.controller.query:
             tab.controller.edit(query)
+        if query is None and self.ctx.settings.attributes and not tab.pane.draft.options.attributes:
+            draft = tab.pane.draft
+            tab.pane.edit(dataclasses.replace(draft, options=dataclasses.replace(draft.options, attributes=True)))
 
     # -- listeners ---------------------------------------------------------------
 
@@ -698,8 +713,15 @@ class Tabs:
     # -- restore and lazy loading ---------------------------------------------------
 
     def restore(self, on_done: Optional[Callable[[], Any]] = None) -> Any:
-        """Read the session as a job; the tabs appear when it is done."""
+        """Read the session as a job; the tabs appear when it is done. Every
+        tab of the last session comes back, with its result loaded lazily,
+        whatever the settings say; when they say a new tab opens at start
+        (``open_at_start`` is ``home``), a new tab is put in front of them:
+        an untouched, empty one the session holds already, else a new one
+        (so empty tabs do not pile up from start to start). Nothing is
+        removed either way."""
         session = self.ctx.session
+        fresh = self.ctx.settings.open_at_start == "home"
 
         def work(_token: Any) -> RestoredSession:
             return session.restore()
@@ -711,11 +733,27 @@ class Tabs:
                 log.warning("the session could not be restored: %s", self.restore_problem)
             elif outcome.value is not None and not self.closed:
                 self._apply_restore(outcome.value)
+            if fresh and not self.closed:
+                # In front: an untouched, empty tab the session already
+                # holds, or a new one; the restored tabs stay behind it.
+                empty = next((t for t in reversed(self.tabs) if self._untouched(t)), None)
+                if empty is None:
+                    self.open()
+                else:
+                    self.activate(empty)
             self._tell("restored", None)
             if on_done is not None:
                 on_done()
 
         return self.ctx.jobs.submit("restore", work, done)
+
+    @staticmethod
+    def _untouched(tab: Tab) -> bool:
+        """Nothing in the tab: no query, no draft content, no result kept
+        or held, not running."""
+        pane = tab.pane
+        return (tab.query is None and not tab.running and not tab.has_result and tab.restored is None
+                and tab.archive is None and pane is not None and pane.fixed is None and pane.draft.empty)
 
     def _apply_restore(self, restored: RestoredSession) -> None:
         self.restore_problem = restored.problem
@@ -889,7 +927,12 @@ class Tabs:
         return [t.state() for t in self.tabs]
 
     def write_session(self) -> None:
-        if self.closed:
+        """Write the session as the tabs are now (off this thread, newest
+        state wins). Never before the session on disk has been restored:
+        until then the file holds the last session's tabs, and writing what
+        this process has (perhaps nothing yet) would lose them. The restore
+        writes the session itself once it has merged them in."""
+        if self.closed or not self.restored:
             return
         try:
             self.ctx.session_writer.submit(self.states(), self.active.id if self.active else None)

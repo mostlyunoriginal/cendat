@@ -5,6 +5,12 @@ new-tab button), the toolbar (the app's actions), a notice line for the
 app's own news, the active tab (its home screen or its page), and the
 footer (requests in flight; where the app is).
 
+**Settings.** "Settings…" opens the settings dialog; the theme button is
+its quick toggle for the appearance. Both change the settings through the
+context; the window applies a change of appearance to the application
+(every open window and dialog), and each window's theme button follows the
+theme applied, whichever window or dialog changed it.
+
 **Threads.** The window drains a tab only through its controller's drain
 (:meth:`cendat_gui.tabs.Tabs.drain`), once per wake-up: one
 :class:`~cendat_gui.wakeup.Wakeup` per tab, and one for the job runner. No
@@ -29,7 +35,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -50,6 +56,7 @@ from ..theme.tokens import METRICS
 from ..wakeup import Wakeup
 from .dialogs.about import AboutDialog
 from .dialogs.key_dialog import KeyDialog
+from .dialogs.settings_dialog import SettingsDialog
 from .home import HomeScreen
 from .tab_page import TabPage
 from .widgets import Notice, box, button, label, plain_tip, repolish
@@ -116,6 +123,7 @@ class MainWindow(QMainWindow):
         self.wakeups: dict = {}
         self.key_dialog: Optional[KeyDialog] = None
         self.about_dialog: Optional[AboutDialog] = None
+        self.settings_dialog: Optional[SettingsDialog] = None
         self.quitting = False
         self.finished = False
         self._draining: Any = None
@@ -144,6 +152,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         ctx.tabs.listen(self._on_tabs)
+        self._stop_settings = ctx.listen_settings(self._settings_changed)
         problems = list(ctx.settings_problems)
         if ctx.library_problem:
             problems.append(ctx.library_problem)
@@ -186,6 +195,9 @@ class MainWindow(QMainWindow):
             "newTabTool": button("New tab", name="newTabTool"),
             "openQuery": button("Open query file…", name="openQuery"),
             "keyButton": button("Key…", name="keyButton", tip="Enter or replace the Census API key"),
+            "settingsButton": button("Settings…", name="settingsButton",
+                                     tip="The key, the limits on requests, the appearance, what opens at start, "
+                                         "and how data is shown"),
             "themeButton": button("", name="themeButton", tip="Switch between the dark and light themes"),
             "aboutButton": button("About", name="aboutButton"),
         }
@@ -193,12 +205,14 @@ class MainWindow(QMainWindow):
         b["newTabTool"].clicked.connect(self.new_tab)
         b["openQuery"].clicked.connect(self.open_query_file)
         b["keyButton"].clicked.connect(lambda: self.open_key_dialog())
+        b["settingsButton"].clicked.connect(lambda: self.open_settings())
         b["themeButton"].clicked.connect(self.toggle_theme)
         b["aboutButton"].clicked.connect(self.open_about)
         row.addWidget(b["newTabTool"])
         row.addWidget(b["openQuery"])
         row.addStretch(1)
         row.addWidget(b["keyButton"])
+        row.addWidget(b["settingsButton"])
         row.addWidget(b["themeButton"])
         row.addWidget(b["aboutButton"])
         self._theme_label()
@@ -394,7 +408,11 @@ class MainWindow(QMainWindow):
 
     # -- actions ----------------------------------------------------------------------------
 
-    def open_key_dialog(self, after: Any = None, reason: Optional[str] = None) -> KeyDialog:
+    def open_key_dialog(self, after: Any = None, reason: Optional[str] = None,
+                        parent: Optional[QWidget] = None) -> KeyDialog:
+        """The key dialog (``parent``: the dialog it opens over, if not the
+        window). Its last outcome is kept by the context when it closes:
+        the settings show it."""
         if self.key_dialog is not None and self.key_dialog.isVisible():
             return self.key_dialog
 
@@ -404,8 +422,22 @@ class MainWindow(QMainWindow):
             if after is not None and not after.closed and not after.running:
                 self.run_tab(after)
 
-        dialog = KeyDialog(self.ctx, self, on_ready=ready, reason=reason)
+        dialog = KeyDialog(self.ctx, parent or self, on_ready=ready, reason=reason)
         self.key_dialog = dialog
+        dialog.finished.connect(lambda _result, d=dialog: self.ctx.note_key_outcome(d.last_outcome))
+        dialog.open()
+        return dialog
+
+    def open_settings(self) -> SettingsDialog:
+        """The settings dialog; when it closes, the focus goes back to the
+        button that opened it."""
+        if self.settings_dialog is not None and self.settings_dialog.isVisible():
+            return self.settings_dialog
+        dialog = SettingsDialog(self.ctx, self, confirm=self.confirm,
+                                open_key_dialog=lambda over: self.open_key_dialog(parent=over))
+        self.settings_dialog = dialog
+        opener = self.toolbar_buttons["settingsButton"]
+        dialog.finished.connect(lambda _result: opener.setFocus(Qt.FocusReason.OtherFocusReason))
         dialog.open()
         return dialog
 
@@ -425,11 +457,28 @@ class MainWindow(QMainWindow):
 
     def toggle_theme(self) -> str:
         name = "light" if STATE.name == "dark" else "dark"
-        app = QApplication.instance()
-        apply_theme(app, name)
         self.ctx.change_settings(replace(self.ctx.settings, appearance=name))
+        if STATE.name != name:  # the setting said so already: the theme applied follows it
+            apply_theme(QApplication.instance(), name)
         self._theme_label()
         return name
+
+    def _settings_changed(self, before: Any, after: Any) -> None:
+        # Applying a theme restyles every widget of the application and holds
+        # this thread for about a tenth to a third of a second. That is
+        # accepted as the one exception to the window's few-millisecond
+        # budget: a change of theme is a single deliberate action (a click
+        # here or on the toolbar's toggle), never typing or scrolling.
+        if after.appearance != before.appearance:
+            apply_theme(QApplication.instance(), after.appearance)
+            self._theme_label()
+
+    def event(self, event: Any) -> bool:  # noqa: D102 - Qt's
+        if event.type() == QEvent.Type.ApplicationPaletteChange and hasattr(self, "toolbar_buttons"):
+            # Posted once a theme has been applied (from any window or
+            # dialog): the theme button shows the theme in use.
+            self._theme_label()
+        return super().event(event)
 
     def open_query_file(self) -> None:
         path = self.choose_file()
@@ -499,7 +548,7 @@ class MainWindow(QMainWindow):
         if self.quitting:
             return
         self.quitting = True
-        for dialog in (self.key_dialog, self.about_dialog):
+        for dialog in (self.key_dialog, self.settings_dialog, self.about_dialog):
             if dialog is not None and dialog.isVisible():
                 dialog.reject()  # the key dialog's check, if any, keeps nothing
         self.ctx.tabs.cancel_all()
@@ -533,6 +582,7 @@ class MainWindow(QMainWindow):
 
     def _finish_quit(self) -> None:
         self.finished = True
+        self._stop_settings()
         for view in self.views.values():
             view.dispose()
         self.close()

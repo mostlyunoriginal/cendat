@@ -1,8 +1,8 @@
 """What the window tests share: a recording engine double, a fake
 keychain, and a fixture that builds the app's context and window over the
 test kit's engine, offscreen, failing the test on any Qt warning, any
-exception raised in a slot, and any blocking engine call made on the
-window's thread."""
+exception raised in a slot, and any blocking engine or keychain call made
+on the window's thread."""
 
 from __future__ import annotations
 
@@ -50,6 +50,12 @@ class RecordingEngine:
         self.retry_gate.set()
         self.retry_entered = threading.Event()
         self.retry_runs: list = []
+        #: ``check`` waits at this gate (open unless a test clears it).
+        self.check_gate = threading.Event()
+        self.check_gate.set()
+        self.check_entered = threading.Event()
+        #: The run settings each ``start`` was given, in order.
+        self.started_settings: list = []
 
     def _note(self, name: str) -> None:
         with self.lock:
@@ -70,6 +76,8 @@ class RecordingEngine:
 
     def check(self, query: Any, **kwargs: Any) -> Any:
         self._note("check")
+        self.check_entered.set()
+        assert self.check_gate.wait(BOUND)
         return self.engine.check(query, **kwargs)
 
     @property
@@ -92,6 +100,7 @@ class RecordingEngine:
 
     def start(self, what: Any, **kwargs: Any) -> Any:
         self._note("start")
+        self.started_settings.append(kwargs.get("settings"))
         return self.engine.start(what, **kwargs)
 
     def retry(self, result: Any, **kwargs: Any) -> Any:
@@ -131,6 +140,42 @@ class RecordingCatalog:
         return call
 
 
+class RecordingKeychain:
+    """A keyring backend (the one given, or one held in memory), with the
+    thread of every call kept: a keychain call is blocking, and never made
+    on the window's thread."""
+
+    def __init__(self, backend: Any) -> None:
+        self.backend = backend
+        self.lock = threading.Lock()
+        self.threads: list = []
+
+    def _note(self, name: str) -> None:
+        with self.lock:
+            self.threads.append((name, threading.current_thread()))
+
+    def on_window_thread(self, main: threading.Thread) -> list:
+        with self.lock:
+            return [name for name, thread in self.threads if thread is main]
+
+    @property
+    def priority(self) -> Any:
+        self._note("priority")
+        return self.backend.priority
+
+    def set_password(self, service: str, username: str, password: str) -> None:
+        self._note("set_password")
+        self.backend.set_password(service, username, password)
+
+    def get_password(self, service: str, username: str) -> Any:
+        self._note("get_password")
+        return self.backend.get_password(service, username)
+
+    def delete_password(self, service: str, username: str) -> None:
+        self._note("delete_password")
+        self.backend.delete_password(service, username)
+
+
 class UnusableKeychain:
     """A keyring backend that says there is no keychain."""
 
@@ -158,6 +203,23 @@ def pump(app: QApplication, predicate: Any, timeout: float = BOUND) -> bool:
     return True
 
 
+def checked(tab: Any) -> Any:
+    """The check of the tab's query has come back (Run waits for it)."""
+    return lambda: tab.pane is None or not tab.pane.checking
+
+
+def run_checked(harness: "Harness", window: MainWindow, tab: Any) -> None:
+    """Run the tab once the check of its query has come back."""
+    harness.pump(checked(tab))
+    window.run_tab(tab)
+
+
+def click_run(harness: "Harness", page: Any) -> None:
+    """Press Run once it can be pressed (its check has come back)."""
+    harness.pump(lambda: page.run_button.isEnabled())
+    page.run_button.click()
+
+
 class Harness:
     """Builds contexts and windows; checks and closes them at the end."""
 
@@ -166,13 +228,14 @@ class Harness:
         self.made: list = []  # (ctx, window, engine)
         self.answers: list = []  # what confirm() was asked
         self.answer = True
+        self.keychains: list = []  # every context's keychain, with the threads of its calls
 
     def confirm(self, title: str, text: str) -> bool:
         self.answers.append((title, text))
         return self.answer
 
     def context(self, root: Any, scenario: Any, *, keyed: bool = True, backend: Any = None, check: Any = None,
-                credential: Any = None, session_ops: Any = None) -> Any:
+                credential: Any = None, session_ops: Any = None, keychain_time_limit: float = 5.0) -> Any:
         engines: list = []
 
         def factory(settings: Any) -> RecordingEngine:
@@ -192,9 +255,11 @@ class Harness:
             engines.append(engine)
             return engine
 
+        keychain = RecordingKeychain(backend if backend is not None else MemoryKeychain())
         ctx = context_module.create(root, engine_factory=factory, check_key=check or accept_test_key,
-                                    keychain_backend=backend if backend is not None else MemoryKeychain(),
-                                    engine_keyed=keyed, keychain_time_limit=5.0, session_ops=session_ops)
+                                    keychain_backend=keychain, engine_keyed=keyed,
+                                    keychain_time_limit=keychain_time_limit, session_ops=session_ops)
+        self.keychains.append(keychain)
         return ctx
 
     def window(self, ctx: Any, *, restore: bool = True) -> MainWindow:
@@ -224,6 +289,8 @@ class Harness:
         for ctx, window, engine in self.made:
             self.quit(window)
             problems += [f"{name} on the window's thread" for name in engine.on_window_thread(main)]
+        for keychain in self.keychains:
+            problems += [f"keychain {name} on the window's thread" for name in keychain.on_window_thread(main)]
         for _ctx, window, _engine in self.made:
             window.deleteLater()
         self.app.processEvents()

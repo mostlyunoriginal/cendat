@@ -383,6 +383,53 @@ def test_a_retry_keeps_the_old_result_until_the_new_one_is_ready(engines):
     ctl.close()
 
 
+class SettingsSeen(Recording):
+    """The engine, with the run settings of every start and retry kept."""
+
+    def __init__(self, engine):
+        super().__init__(engine)
+        self.seen = []
+
+    def start(self, what, *, settings=None, on_event=None):
+        self.seen.append(("start", settings))
+        return super().start(what, settings=settings, on_event=on_event)
+
+    def retry(self, result, *, which=RetrySelector(), settings=None, on_event=None):
+        self.seen.append(("retry", settings))
+        return super().retry(result, which=which, settings=settings, on_event=on_event)
+
+
+def test_new_run_settings_are_used_by_the_next_start_and_retry_and_not_by_a_running_run(engines):
+    from cendat.engine import RunSettings
+
+    gate = Gate("held", safety_net=False)
+    case = county_case()
+    case.on("data", Stall(gate), where={"state": "10"})
+    case.on("data", Fatal(), where={"state": "44"})
+    engine = SettingsSeen(engines(case))
+    first, later = RunSettings(retries=3), RunSettings(retries=6)
+    ctl = TabController(engine, Wakeups(), settings=first)
+    try:
+        ctl.start(case.query)
+        assert gate.wait_entered(BOUND)
+        ctl.use_settings(later)
+        assert ctl.settings is later
+        assert engine.seen == [("start", first)]  # the run going keeps what it started with
+    finally:
+        gate.release()
+    drain_until(ctl, finished(ctl))
+    assert ctl.last_state == RunState.INCOMPLETE
+    ctl.retry()  # a retry of an earlier result
+    assert engine.seen[-1] == ("retry", later)
+    drain_until(ctl, finished(ctl))
+    ctl.start(case.query)
+    assert engine.seen[-1] == ("start", later)
+    drain_until(ctl, finished(ctl))
+    with pytest.raises(TypeError):
+        ctl.use_settings({"retries": 1})
+    ctl.close()
+
+
 def test_a_retry_finishing_after_its_tab_closed(engines):
     gate = Gate("retry", safety_net=False)
     case = county_case()

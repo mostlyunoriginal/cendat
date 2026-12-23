@@ -23,7 +23,7 @@ from cendat_gui.store.key import SESSION  # noqa: E402
 from cendat_gui.tabs import CANCELLED, COMPLETE, INCOMPLETE, RUNNING  # noqa: E402
 from cendat_gui.theme.apply import STATE  # noqa: E402
 
-from .windowkit import BOUND, UnusableKeychain, harness, qapp  # noqa: E402, F401
+from .windowkit import BOUND, click_run, run_checked, UnusableKeychain, harness, qapp  # noqa: E402, F401
 
 OTHER_KEY = "Zx9" * 10 + "Q1"  # a well-formed key the fake check refuses
 
@@ -82,7 +82,7 @@ def test_open_a_sample_and_run_to_a_complete_table(harness, tmp_path):
     tab = open_query(window, ctx, case)
     page = page_of(window, tab)
     assert [c.code for c in page.query_pane.fields["product"].specs] == ["acs/acs5"]
-    page.run_button.click()
+    click_run(harness, page)
     assert tab.running and page.cancel_button.isVisible()
     harness.pump(settled(tab))
     harness.pump(shown(window, tab, 8))
@@ -103,7 +103,7 @@ def test_run_then_cancel(harness, tmp_path):
     tab = open_query(window, ctx, case)
     page = page_of(window, tab)
     try:
-        page.run_button.click()
+        click_run(harness, page)
         assert gate.wait_entered(BOUND)
         page.cancel_button.click()
         # The button answers at once, before the engine's end state arrives.
@@ -124,7 +124,7 @@ def test_an_incomplete_result_shows_the_notice_and_retry_completes_it(harness, t
     ctx, window = harness.launch(tmp_path, Scenario(case))
     tab = open_query(window, ctx, case)
     page = page_of(window, tab)
-    page.run_button.click()
+    click_run(harness, page)
     harness.pump(settled(tab))
     harness.pump(shown(window, tab, 3))
     table = table_of(window, tab)
@@ -149,9 +149,9 @@ def test_two_tabs_running_at_once(harness, tmp_path):
     tab_b = open_query(window, ctx, b, "B")
     tab_a = ctx.tabs.open(a.query, "A")
     try:
-        window.run_tab(tab_b)
+        run_checked(harness, window, tab_b)
         assert gate.wait_entered(BOUND)
-        window.run_tab(tab_a)
+        run_checked(harness, window, tab_a)
         harness.pump(settled(tab_a))
         assert tab_a.badge == COMPLETE and tab_b.running
         badge = window.tabbar.tabButton(window._index_of(tab_b), window.tabbar.ButtonPosition.LeftSide)
@@ -169,7 +169,7 @@ def test_closing_a_running_tab_asks_then_cancels(harness, tmp_path):
     ctx, window = harness.launch(tmp_path, Scenario(case))
     tab = open_query(window, ctx, case)
     try:
-        window.run_tab(tab)
+        run_checked(harness, window, tab)
         assert gate.wait_entered(BOUND)
         run = tab.controller.run
         harness.answer = False
@@ -192,7 +192,7 @@ def test_quit_with_a_run_active_then_relaunch(harness, tmp_path):
     ctx, window = harness.launch(tmp_path, Scenario(case))
     tab = open_query(window, ctx, case)
     try:
-        window.run_tab(tab)
+        run_checked(harness, window, tab)
         assert gate.wait_entered(BOUND)
         harness.answer = False
         window.close()
@@ -221,10 +221,10 @@ def test_relaunch_restores_tabs_and_loads_results_lazily(harness, tmp_path):
     b = county_case({"44": ["001", "003", "005"]}, name="b")
     ctx, window = harness.launch(tmp_path, Scenario(a, b))
     tab_a = open_query(window, ctx, a, "A")
-    window.run_tab(tab_a)
+    run_checked(harness, window, tab_a)
     harness.pump(settled(tab_a))
     tab_b = ctx.tabs.open(b.query, "B")
-    window.run_tab(tab_b)
+    run_checked(harness, window, tab_b)
     harness.pump(settled(tab_b))
     ctx.tabs.activate(tab_a)
     harness.quit(window)
@@ -248,7 +248,7 @@ def _ask_for_key(harness, tmp_path, backend=None):
     case = county_case()
     ctx, window = harness.launch(tmp_path, Scenario(case), keyed=False, backend=backend)
     tab = open_query(window, ctx, case)
-    page_of(window, tab).run_button.click()
+    click_run(harness, page_of(window, tab))
     dialog = window.key_dialog
     assert dialog is not None and dialog.isVisible() and not tab.running
     assert dialog.field.echoMode() == QLineEdit.EchoMode.Password
@@ -350,7 +350,7 @@ def test_rapid_sort_by_a_then_b_shows_only_b(harness, tmp_path, monkeypatch):
     case = county_case()
     ctx, window = harness.launch(tmp_path, Scenario(case))
     tab = open_query(window, ctx, case)
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(settled(tab))
     harness.pump(shown(window, tab, 8))
     table = table_of(window, tab)
@@ -388,7 +388,7 @@ def test_close_during_a_queued_page_load(harness, tmp_path):
     ctx.jobs.execute("hold the page lane", lambda: (held.set(), hold.wait(BOUND)), lane=PAGES)
     try:
         assert held.wait(BOUND)
-        window.run_tab(tab)
+        run_checked(harness, window, tab)
         harness.pump(settled(tab))
         harness.pump(lambda: table_of(window, tab).model.view is not None)
         model = table_of(window, tab).model
@@ -407,7 +407,7 @@ def test_retry_started_and_the_tab_closed_before_the_run_is_handed_over(harness,
     case.on("data", Fatal(), where={"state": "44"})
     ctx, window = harness.launch(tmp_path, Scenario(case))
     tab = open_query(window, ctx, case)
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(settled(tab))
     old = tab.controller.result
     engine = ctx.engine
@@ -446,12 +446,12 @@ def test_a_result_retired_while_the_table_reads_it(harness, tmp_path):
     window = harness.window(ctx)
     harness.pump(lambda: ctx.tabs.restored and ctx.tabs.tabs)
     tab = open_query(window, ctx, case)
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(settled(tab))
     harness.pump(shown(window, tab, 8))
     old = tab.controller.result
     tab.archive = None
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(settled(tab))
     harness.pump(lambda: table_of(window, tab).model.view is not None and tab.controller.result is not old)
     harness.pump(lambda: old.closed)  # retired while the table read it; closed once the table moved on
@@ -515,7 +515,7 @@ def _held_key_dialog(harness, tmp_path):
     window = harness.window(ctx)
     harness.pump(lambda: ctx.tabs.restored and ctx.tabs.tabs)
     tab = open_query(window, ctx, case)
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     dialog = window.key_dialog
     dialog.field.setText(TEST_KEY)
     dialog.save_button.click()
@@ -592,7 +592,7 @@ def _restored_incomplete_tab(harness, tmp_path, ops):
     scenario = Scenario(case)  # the refusal is used up by the first run
     ctx, window = harness.launch(tmp_path, scenario)
     tab = open_query(window, ctx, case)
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(settled(tab))
     harness.quit(window)
     ctx2 = harness.context(tmp_path, scenario, session_ops=ops)
@@ -625,7 +625,7 @@ def test_run_again_replaces_the_archive_after_the_old_result_is_closed(harness, 
         return real_close(self)
 
     monkeypatch.setattr(type(old), "close", recording_close)
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(lambda: not tab.running and not tab.controller.jobs() and ("aside", ) in [e[:1] for e in events])
     harness.pump(shown(window, tab, 8))
     closes = [e for e in events if e[0] == "close"]
@@ -643,7 +643,7 @@ def test_a_failed_swap_keeps_the_old_archive_and_the_new_result_on_screen(harnes
     ctx, window, tab = _restored_incomplete_tab(harness, tmp_path, _RecordingOps(events, fail=True))
     archive = tmp_path / "session" / tab.id / "archive"
     manifest = (archive / "manifest.json").read_bytes()
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(lambda: not tab.running and not tab.controller.jobs() and tab.message
                  and "could not be kept" in tab.message)
     harness.pump(shown(window, tab, 8))  # the new result, from memory
@@ -682,7 +682,7 @@ def test_text_from_outside_shows_literally_and_links_nothing(harness, tmp_path):
     case = _markup_case()
     ctx, window = harness.launch(tmp_path, Scenario(case))
     tab = open_query(window, ctx, case, MARKUP)
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(settled(tab))
     harness.pump(shown(window, tab, 2))
     ctx.tabs._say(tab, MARKUP, "warn")
@@ -748,7 +748,7 @@ def test_a_refused_key_offers_enter_a_key_then_the_retry(harness, tmp_path):
     ctx, window = harness.launch(tmp_path, Scenario(case), credential=Credential(OTHER_KEY))
     tab = open_query(window, ctx, case)
     page = page_of(window, tab)
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(settled(tab))
     assert tab.facts.retry == "after_new_key"
     assert page.message.text.text() == KEY_REFUSED and page.key_button.isVisible()
@@ -774,7 +774,7 @@ def test_no_key_at_all_offers_enter_a_key_and_then_runs(harness, tmp_path):
     ctx, window = harness.launch(tmp_path, Scenario(case), keyed=False)
     tab = open_query(window, ctx, case)
     page = page_of(window, tab)
-    page.run_button.click()
+    click_run(harness, page)
     window.key_dialog.cancel_button.click()  # not now
     assert page.message.text.text() == KEY_NEEDED and page.key_button.isVisible()
     assert not page.retry_button.isVisible()
@@ -828,7 +828,7 @@ def test_a_hidden_panel_is_refreshed_only_when_shown_and_then_once(harness, tmp_
     page = page_of(window, tab)
     log = page.panels["log"]
     before = log.refreshes
-    window.run_tab(tab)
+    run_checked(harness, window, tab)
     harness.pump(settled(tab))
     assert log.refreshes == before and log.dirty
     page.show_panel("log")
@@ -846,6 +846,7 @@ def test_a_press_and_release_straddling_a_refresh_make_one_action(harness, tmp_p
     ctx, window = harness.launch(tmp_path, Scenario(case))
     tab = open_query(window, ctx, case)
     page = page_of(window, tab)
+    harness.pump(lambda: page.run_button.isEnabled())  # once the check has come back
     QTest.mousePress(page.run_button, Qt.MouseButton.LeftButton)
     page.refresh()
     window.views[tab.id].refresh()

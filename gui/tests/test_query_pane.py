@@ -500,3 +500,38 @@ def test_chips_change_one_at_a_time_and_many_are_made_over_a_few_turns(harness, 
     harness.pump(lambda: not fb.settling and len(fb.widgets) == 8)
     assert fb.chip(("state", "10")) is chip and fb.made == made + 7  # only the new ones were made
     assert [w.spec.key[1] for w in fb.widgets] == ["10", "01", "02", "04", "05", "06", "08", "09"]
+
+
+@pytest.mark.parametrize("variables, vintages, outcome", [
+    (("B01001_001E",), (2023,), "clean"),
+    (("B99999_001E",), (2023,), "issue"),
+    (("B01001_003E",), (2022, 2023), "kept"),
+])
+def test_run_is_held_while_the_check_is_in_flight_and_then_acts_on_what_it_found(harness, tmp_path, variables,
+                                                                                  vintages, outcome):
+    ctx, window, tab, page = new_query(harness, tmp_path)
+    pane = page.query_pane
+    engine = ctx.engine
+    engine.check_gate.clear()
+    engine.check_entered.clear()
+    try:
+        d = Draft(dataset="acs/acs5", vintages=vintages, levels=(COUNTY,), variables=variables).add_state("10")
+        ctx.tabs.edit_draft(tab, d)
+        harness.pump(lambda: engine.check_entered.is_set() and tab.query is not None)
+        harness.pump(lambda: pane.check_line.text().startswith("Checking…"))
+        assert not page.run_button.isEnabled() and tab.pane.checking
+        page.run_button.click()  # disabled: nothing happens
+        assert not tab.running and ctx.engine.names().count("start") == 0
+    finally:
+        engine.check_gate.set()
+    harness.pump(lambda: not tab.pane.checking and tab.pane.check.status in (CLEAN, ISSUES))
+    harness.pump(lambda: not pane.check_line.text().startswith("Checking…"))
+    if outcome == "issue":
+        assert not page.run_button.isEnabled() and "B99999_001E" in pane.why.text()
+        return
+    harness.pump(lambda: page.run_button.isEnabled())
+    if outcome == "kept":
+        assert pane.kept.isVisible()
+    page.run_button.click()
+    harness.pump(lambda: not tab.running and tab.facts is not None)
+    assert tab.badge == COMPLETE

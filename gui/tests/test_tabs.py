@@ -67,18 +67,34 @@ def session_document(root):
     return json.loads((root / "session.json").read_text(encoding="utf-8"))
 
 
+def restored(ctx):
+    """The context as the window leaves it at start: its session restored
+    (nothing writes the session before that)."""
+    ctx.tabs.restore()
+    pump(ctx, lambda: ctx.tabs.restored)
+    return ctx
+
+
+def start(ctx, tab):
+    """Run the tab once the check of its query has come back (Run waits
+    for it)."""
+    pump(ctx, lambda: not tab.pane.checking)
+    ctx.tabs.run(tab)
+
+
 def settled(ctx, tab):
     return lambda: not tab.running and not tab.controller.jobs() and tab.archive is not None
 
 
 def run_to_end(ctx, tab):
-    ctx.tabs.run(tab)
+    start(ctx, tab)
     pump(ctx, settled(ctx, tab))
 
 
 def test_a_tab_is_in_the_session_from_the_moment_it_is_opened_and_survives_a_kill(tmp_path, contexts):
     case = county_case()
     first = contexts(tmp_path, Scenario(case))
+    restored(first)
     tab = first.tabs.open(case.query, "Counties")
     assert first.session_writer.flush(BOUND)
     assert [t["id"] for t in session_document(tmp_path)["tabs"]] == [tab.id]
@@ -95,6 +111,7 @@ def test_a_tab_is_in_the_session_from_the_moment_it_is_opened_and_survives_a_kil
 def test_a_run_saves_the_tabs_archive_and_a_relaunch_loads_it_lazily(tmp_path, contexts):
     case = county_case()
     ctx = contexts(tmp_path, Scenario(case))
+    restored(ctx)
     tab = ctx.tabs.open(case.query, "Counties")
     run_to_end(ctx, tab)
     assert tab.badge == COMPLETE and tab.facts.rows == 8
@@ -134,7 +151,7 @@ def test_cancel_keeps_the_partial_result_and_saves_it(tmp_path, contexts):
     ctx = contexts(tmp_path, Scenario(case))
     tab = ctx.tabs.open(case.query, "Counties")
     try:
-        ctx.tabs.run(tab)
+        start(ctx, tab)
         assert tab.badge == RUNNING
         assert gate.wait_entered(BOUND)
         ctx.tabs.cancel(tab)
@@ -163,7 +180,7 @@ def test_a_run_without_a_key_asks_for_one(tmp_path, contexts):
     ctx = contexts(tmp_path, Scenario(case), keyed=False)
     tab = ctx.tabs.open(case.query)
     with pytest.raises(NeedKey):
-        ctx.tabs.run(tab)
+        start(ctx, tab)
     assert not tab.running
 
 
@@ -207,12 +224,13 @@ def test_a_run_that_ends_while_its_tab_is_being_closed(tmp_path, contexts):
     gate = Gate("held", safety_net=False)
     case = county_case()
     ctx = contexts(tmp_path, Scenario(case))
+    restored(ctx)
     tab = ctx.tabs.open(case.query, "Counties")
     run_to_end(ctx, tab)
     folder = tmp_path / "session" / tab.id
     assert folder.is_dir()
     case.on("data", Stall(gate), where={"state": "44"})
-    ctx.tabs.run(tab)
+    start(ctx, tab)
     assert gate.wait_entered(BOUND)
     # The engine's send can reach the gate before the controller has the
     # run's handle (it is handed over from the executor): wait for it.
@@ -259,6 +277,7 @@ def test_restore_with_a_damaged_archive_keeps_the_query_and_says_so(tmp_path, co
 def test_restore_with_a_missing_archive_file(tmp_path, contexts):
     case = county_case()
     ctx = contexts(tmp_path, Scenario(case))
+    restored(ctx)
     tab = ctx.tabs.open(case.query, "Counties")
     run_to_end(ctx, tab)
     ctx.close()
@@ -278,8 +297,9 @@ def test_quit_with_a_run_active_comes_back_interrupted(tmp_path, contexts):
     case = county_case()
     case.on("data", Stall(gate, ignore_cancel=True), where={"state": "44"})
     ctx = contexts(tmp_path, Scenario(case))
+    restored(ctx)
     tab = ctx.tabs.open(case.query, "Counties")
-    ctx.tabs.run(tab)
+    start(ctx, tab)
     assert gate.wait_entered(BOUND)
     try:
         ctx.close(timeout=0.2)  # the held send outlasts the engine's limit
@@ -316,9 +336,9 @@ def test_two_tabs_run_at_once_through_one_engine(tmp_path, contexts):
     tab_a = ctx.tabs.open(a.query, "A")
     tab_b = ctx.tabs.open(b.query, "B")
     try:
-        ctx.tabs.run(tab_b)
+        start(ctx, tab_b)
         assert gate.wait_entered(BOUND)
-        ctx.tabs.run(tab_a)
+        start(ctx, tab_a)
         pump(ctx, settled(ctx, tab_a))
         assert tab_a.badge == COMPLETE and tab_b.running
     finally:
@@ -401,3 +421,160 @@ def test_run_is_refused_with_the_reason_when_the_draft_does_not_compile_or_its_c
         pump(ctx, lambda: not tab.running)
     finally:
         ctx.close(timeout=5)
+
+
+# --------------------------------------------------------------------------
+# Run waits for the check of the query it would run
+# --------------------------------------------------------------------------
+
+
+class CheckAtAGate:
+    """The engine, with ``check`` held at a gate (and, when ``fail`` is
+    set, failing as a check that could not read the metadata)."""
+
+    def __init__(self, engine):
+        self.engine = engine
+        self.gate = threading.Event()
+        self.gate.set()
+        self.entered = threading.Event()
+        self.fail = None
+
+    def check(self, query, **kwargs):
+        self.entered.set()
+        assert self.gate.wait(BOUND)
+        if self.fail is not None:
+            raise self.fail
+        return self.engine.check(query, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.engine, name)
+
+
+def _gated_service_context(root):
+    from cendat.engine import create_engine
+    from cendat.testing.fake_api import FakeCensusAPI
+    from cendat.testing.transport import FakeTransport
+    from cendat.testing.world import World
+
+    return context_module.create(
+        root, engine_factory=lambda settings: CheckAtAGate(create_engine(
+            Credential(TEST_KEY), settings=settings, transport=FakeTransport(FakeCensusAPI(World())))),
+        check_key=accept_test_key, keychain_backend=MemoryKeychain(), engine_keyed=True)
+
+
+def _drafts():
+    from cendat_gui.draft.model import Draft, LevelChoice
+
+    county = LevelChoice("county", ("state",), "050")
+
+    def draft(*variables, vintages=(2023,)):
+        return Draft(dataset="acs/acs5", vintages=vintages, levels=(county,), variables=variables).add_state("10")
+
+    return {
+        "clean": draft("B01001_001E"),
+        "issue": draft("B99999_001E"),
+        "gap": draft("B01001_003E", vintages=(2022, 2023)),  # not published for 2022
+    }
+
+
+@pytest.mark.parametrize("kind", ["clean", "issue", "gap"])
+def test_run_before_during_and_after_the_check_has_one_outcome(tmp_path, kind):
+    from cendat_gui.draft.tabdraft import CHECKING
+
+    ctx = _gated_service_context(tmp_path)
+    try:
+        engine = ctx.engine
+        tab = ctx.tabs.open()
+        ctx.tabs.choose(tab, None)
+        pump(ctx, lambda: True)
+        engine.gate.clear()
+        engine.entered.clear()
+        ctx.tabs.edit_draft(tab, _drafts()[kind])
+        pump(ctx, lambda: tab.query is not None)
+        # Before the check has started (queued, or just started): Run waits.
+        assert tab.pane.checking
+        assert ctx.tabs.run(tab) is False and not tab.running
+        assert tab.message == f"This query cannot run yet: {CHECKING}."
+        assert engine.entered.wait(BOUND)
+        # During it: the same.
+        assert ctx.tabs.run(tab) is False and not tab.running and tab.pane.checking
+        engine.gate.set()
+        pump(ctx, lambda: not tab.pane.checking and tab.pane.check.status != "running")
+        # After it: what the check found decides, once.
+        ran = ctx.tabs.run(tab)
+        if kind == "issue":
+            assert ran is False and tab.message.startswith("This query cannot run yet: B99999_001E")
+            return
+        assert ran is True
+        pump(ctx, lambda: not tab.running and tab.controller.last_state is not None)
+        assert tab.controller.last_state == RunState.COMPLETED
+        if kind == "gap":
+            assert tab.pane.compiled.kept  # kept where available, not refused by the engine
+            vintages = {t.product.vintage for t in tab.controller.query.targets
+                        if "B01001_003E" in getattr(t.measures, "names", ())}
+            assert vintages == {2023}
+    finally:
+        engine.gate.set()
+        ctx.close(timeout=5)
+
+
+def test_a_check_that_could_not_read_the_metadata_lets_run_go_as_compiled(tmp_path):
+    from cendat.contracts import Issue, MetadataUnavailableError
+
+    ctx = _gated_service_context(tmp_path)
+    try:
+        engine = ctx.engine
+        engine.fail = MetadataUnavailableError(Issue(code="metadata.unavailable", message="No metadata today."))
+        tab = ctx.tabs.open()
+        ctx.tabs.choose(tab, None)
+        ctx.tabs.edit_draft(tab, _drafts()["clean"])
+        pump(ctx, lambda: tab.pane.check.status == "failed")
+        assert not tab.pane.checking and tab.pane.can_run
+        engine.fail = None
+        assert ctx.tabs.run(tab) is True
+        pump(ctx, lambda: not tab.running and tab.controller.last_state is not None)
+        assert tab.controller.last_state == RunState.COMPLETED
+    finally:
+        ctx.close(timeout=5)
+
+
+def test_a_query_loaded_from_a_sample_is_checked_at_once_and_run_waits_for_it(tmp_path):
+    case = county_case()
+    ctx = make_context(tmp_path, Scenario(case))
+    try:
+        tab = ctx.tabs.open(case.query, "Loaded")
+        assert tab.pane.checking  # the check started on load
+        assert ctx.tabs.run(tab) is False and not tab.running
+        pump(ctx, lambda: not tab.pane.checking)
+        assert ctx.tabs.run(tab) is True
+        pump(ctx, settled(ctx, tab))
+    finally:
+        ctx.close(timeout=5)
+
+
+def test_nothing_writes_the_session_before_it_has_been_restored(tmp_path, contexts):
+    case = county_case()
+    first = restored(contexts(tmp_path, Scenario(case)))
+    a = first.tabs.open(case.query, "A")
+    b = first.tabs.open(case.query, "B")
+    first.close(timeout=5)
+    before = (tmp_path / "session.json").read_bytes()
+    assert [t["id"] for t in session_document(tmp_path)["tabs"]] == [a.id, b.id]
+
+    # Made over that session and closed at once, without restoring.
+    contexts(tmp_path, Scenario(case)).close(timeout=5)
+    assert (tmp_path / "session.json").read_bytes() == before
+    # A tab opened before the restore has finished, then closing: the same.
+    early = contexts(tmp_path, Scenario(case))
+    early.tabs.open(case.query, "Early")
+    early.close(timeout=5)
+    assert (tmp_path / "session.json").read_bytes() == before
+
+    # Restored, the two tabs are there, and a tab opened before the restore
+    # ended is kept beside them once the restore writes the session.
+    last = contexts(tmp_path, Scenario(case))
+    kept = last.tabs.open(case.query, "Opened while restoring")
+    restored(last)
+    assert {t.name for t in last.tabs.tabs} == {"A", "B", "Opened while restoring"}
+    assert last.session_writer.flush(BOUND)
+    assert kept.id in [t["id"] for t in session_document(tmp_path)["tabs"]]

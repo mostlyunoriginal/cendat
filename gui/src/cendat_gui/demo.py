@@ -31,7 +31,7 @@ import threading
 from typing import Any
 
 from cendat.engine import CatalogMetadata, Credential
-from cendat.contracts import GroupRecord
+from cendat.contracts import GroupRecord, VariableRecord, Variables
 from cendat.testing import TEST_KEY, Fatal, Gate, ReferenceEngine, Scenario, Stall, county_case, large_case
 from cendat.testing.world import World
 from cendat.testing.world_case import world_scenario
@@ -63,6 +63,25 @@ LABELS = {
 
 #: Titles of the world's tables, as the pane shows them.
 GROUP_TITLES = {"B01001": "Sex by age"}
+
+
+def sample_variables(cases: tuple, known: tuple) -> tuple:
+    """Catalog records of every variable the samples ask for, in every
+    vintage they ask for it, that the world's catalog lacks: the demo
+    checks a query's names against its own catalog, so a sample asking for
+    a name it does not list would be refused."""
+    have = {(v.product, v.name) for v in known}
+    out: dict = {}
+    for case in cases:
+        for target in case.query.targets:
+            if not isinstance(target.measures, Variables):
+                continue
+            for name in target.measures.names:
+                key = (target.product, name)
+                if key not in have and key not in out:
+                    out[key] = VariableRecord(product=target.product, name=name, label=LABELS.get(name, name),
+                                              declared_type="int")
+    return tuple(out.values())
 
 
 def labelled(case: Any) -> Any:
@@ -137,7 +156,8 @@ class Demo:
         world = world_scenario(World())
         groups = {(g, v.product) for v in world.variables for g in v.groups}
         self.scenario = Scenario(
-            *self.cases, products=world.products, levels=world.levels, variables=world.variables,
+            *self.cases, products=world.products, levels=world.levels,
+            variables=tuple(world.variables) + sample_variables(self.cases, tuple(world.variables)),
             groups=tuple(GroupRecord(product=p, name=g, description=GROUP_TITLES.get(g, f"Table {g}"))
                          for g, p in sorted(groups, key=lambda x: (x[1].dataset, x[1].vintage, x[0]))),
             source=world.source)
