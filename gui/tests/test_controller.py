@@ -579,3 +579,39 @@ def test_events_dropped_by_the_engine_are_counted(engines):
         gate.release()
     drain_until(ctl, finished(ctl))
     ctl.close()
+
+
+def test_a_result_is_stale_exactly_when_the_digest_of_the_query_differs(engines):
+    case = county_case()
+    other = county_case({"10": ["001"]}).query
+    ctl = TabController(engines(case), Wakeups())
+    ctl.start(case.query)
+    drain_until(ctl, finished(ctl))
+    assert not ctl.result_is_stale
+    ctl.edit(None)  # the draft no longer compiles: the result belongs to an earlier query
+    assert ctl.result_is_stale
+    ctl.edit(case.query)  # the same query again: current again
+    assert not ctl.result_is_stale
+    ctl.edit(other)
+    assert ctl.result_is_stale
+    ctl.edit(type(case.query).from_json(case.query.to_json()))  # an equal query, another object
+    assert not ctl.result_is_stale
+    ctl.close()
+
+
+def test_a_run_in_between_makes_its_own_query_current(engines):
+    case = county_case()
+    small = county_case({"10": ["001"]})
+    engine = ReferenceEngine(Scenario(case, small), Credential(TEST_KEY))
+    ctl = TabController(engine, Wakeups())
+    ctl.start(case.query)
+    drain_until(ctl, finished(ctl))
+    ctl.start(small.query)
+    drain_until(ctl, finished(ctl))
+    assert not ctl.result_is_stale
+    ctl.edit(case.query)  # the query of the result before: no longer the one on screen
+    assert ctl.result_is_stale
+    ctl.edit(small.query)
+    assert not ctl.result_is_stale
+    ctl.close()
+    engine.close(timeout=5)

@@ -158,11 +158,14 @@ class MessageQueue:
 
 class Held:
     """A published result and its bookkeeping. ``result`` is None once it is
-    released (closed); ``revision`` is the query revision it belongs to."""
+    released (closed); ``revision`` is the query revision it belongs to;
+    ``digest`` the digest of the query it was run for (what decides whether
+    it is current)."""
 
-    def __init__(self, result: Any, revision: int, state: RunState, launch: int) -> None:
+    def __init__(self, result: Any, revision: int, state: RunState, launch: int, digest: Optional[str] = None) -> None:
         self.result = result
         self.revision = revision
+        self.digest = digest
         self.state = state
         self.launch = launch
         self.readers = 0
@@ -210,6 +213,8 @@ class _Launch:
     number: int
     revision: int
     retry_of: Optional[Held] = None
+    #: The digest of the query the launch runs.
+    digest: Optional[str] = None
     run: Any = None
     run_id: Optional[str] = None
     collected: bool = False
@@ -292,6 +297,7 @@ class TabController:
         self._jobs_numbers = itertools.count(1)
         self.query: Any = None
         self.revision = 0
+        self._digest: Optional[str] = None
         self._launch: Optional[_Launch] = None
         self._held: Optional[Held] = None
         self._retired: list = []  # results no longer current, still read
@@ -311,13 +317,21 @@ class TabController:
         (:attr:`result_is_stale`)."""
         self._check_open()
         self.query = query
+        self._digest = None if query is None else query.digest()
         self.revision += 1
         return self.revision
 
     @property
     def result_is_stale(self) -> bool:
+        """The result on screen was run for another query than the tab's:
+        their digests differ, or the tab has no query now. An edit that
+        comes back to the result's query makes it current again."""
         held = self._held
-        return held is not None and held.revision != self.revision
+        if held is None:
+            return False
+        if held.digest is None:
+            return held.revision != self.revision
+        return self._digest != held.digest
 
     # -- reading state -------------------------------------------------------
 
@@ -357,7 +371,7 @@ class TabController:
             self.edit(query)
         if self.query is None:
             raise ControllerError("The tab has no query.")
-        launch = _Launch(next(self._launches), self.revision)
+        launch = _Launch(next(self._launches), self.revision, digest=self._digest)
         query, settings = self.query, self._settings
         call = lambda cb: self._engine.start(query, settings=settings, on_event=cb)  # noqa: E731
         if self._executor is None:
@@ -374,7 +388,7 @@ class TabController:
         held = self._held
         if held is None or held.released:
             raise ControllerError("There is no result to retry.")
-        launch = _Launch(next(self._launches), held.revision, retry_of=held)
+        launch = _Launch(next(self._launches), held.revision, retry_of=held, digest=held.digest)
         if self._executor is None:
             self._begin(launch, lambda cb: self._engine.retry(held.result, which=which, on_event=cb))
             return
@@ -594,7 +608,7 @@ class TabController:
         self.cancelling = False
         published = False
         if result is not None:
-            self._publish(Held(result, launch.revision, state, launch.number))
+            self._publish(Held(result, launch.revision, state, launch.number, launch.digest))
             published = True
         return state, published, error
 
@@ -676,7 +690,11 @@ class TabController:
             raise ControllerError("A run is active in this tab.")
         held = self._held
         state = held.state if held is not None else RunState.COMPLETED
-        self._publish(Held(result, self.revision if revision is None else revision, state, 0))
+        try:
+            digest = result.query.digest()
+        except Exception:  # noqa: BLE001 - a result without its query: by revision, as before
+            digest = None
+        self._publish(Held(result, self.revision if revision is None else revision, state, 0, digest))
 
     # -- jobs (sort, export, archive write) ----------------------------------
 

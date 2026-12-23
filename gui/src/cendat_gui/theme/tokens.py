@@ -66,6 +66,15 @@ METRICS = {
     "column_width": 132,
     "column_max": 240,
     "row_height": 26,
+    # The query pane (the prototype's .qf, .qchip, .qsugg, .qopt).
+    "chip_radius": 11,
+    "chip_height": 23,
+    "chip_gap": 4,
+    "field_pad": 10,
+    "suggest_max": 330,
+    "suggest_row": 40,
+    "county_list": 180,
+    "chip_close": 20,
 }
 
 FONTS = {

@@ -46,6 +46,8 @@ from typing import Any, Callable, Optional
 from cendat.contracts import CendatError, RunState
 
 from .controller import ControllerError, TabController
+from .draft.reads import Reads
+from .draft.tabdraft import TabDraft
 from .errors import describe, failure_text, needs_key
 from .jobs import Outcome, Owner
 from .runlog import RunLog
@@ -309,6 +311,9 @@ class Tab:
         self._waker: Optional[Callable[[], None]] = None
         self._wake_pending = False
         self.controller = controller_factory(self)
+        #: The query pane's model (:class:`~cendat_gui.draft.tabdraft.TabDraft`),
+        #: set by :class:`Tabs`.
+        self.pane: Any = None
 
     # -- wake-ups (any thread) -------------------------------------------------
 
@@ -386,7 +391,8 @@ class Tab:
         view = dict(self.view)
         view["screen"] = self.screen
         view["badge"] = self.badge
-        return TabState(id=self.id, name=self.name, mode=self.mode, view=view, query=self.query,
+        selection = self.pane.selection() if self.pane is not None else None
+        return TabState(id=self.id, name=self.name, mode=self.mode, selection=selection, view=view, query=self.query,
                         running=self.running, archive=self.archive)
 
     def __repr__(self) -> str:
@@ -415,6 +421,55 @@ class Tabs:
         #: of result that could hold the archive's files), until it is closed.
         self._from_archive: dict = {}
         self._from_archive_lock = threading.Lock()
+        #: The catalog reads of every tab's query pane (one cache).
+        self.reads = Reads(ctx.jobs, lambda: ctx.engine.catalog)
+
+    # -- what a tab's query pane is given (see cendat_gui.draft.tabdraft) ------------
+
+    @property
+    def engine(self) -> Any:
+        return self.ctx.engine
+
+    @property
+    def jobs(self) -> Any:
+        return self.ctx.jobs
+
+    @property
+    def run_settings(self) -> Any:
+        return self.ctx.run_settings
+
+    def has_key(self) -> bool:
+        return self.ctx.has_key()
+
+    def draft_changed(self, tab: Tab, write: bool = True) -> None:
+        """A tab's draft, or what is known about it, changed: the session is
+        written (for an edit) and the window told."""
+        if tab.closed:
+            return
+        if write:
+            self.write_session()
+        self._tell("changed", tab)
+
+    def set_query(self, tab: Tab, query: Any) -> None:
+        """The draft compiled to ``query`` (None: it no longer compiles)."""
+        if tab.closed or tab.controller.closed or query == tab.controller.query:
+            return
+        tab.controller.edit(query)
+
+    def edit_draft(self, tab: Tab, draft: Any, *, undo_text: Optional[str] = None) -> None:
+        """The one way to edit a tab's draft (see
+        :meth:`~cendat_gui.draft.tabdraft.TabDraft.edit`). Editing while a
+        run is active is allowed: the result on screen then belongs to the
+        earlier query."""
+        self._check_tab(tab)
+        tab.pane.edit(draft, undo_text=undo_text)
+
+    def _load(self, tab: Tab, query: Any) -> None:
+        """A query from a sample, a file or the recent list: the controller
+        holds it as given, the pane its draft (or the query read-only)."""
+        tab.pane.load_query(query)
+        if query is not None and query != tab.controller.query:
+            tab.controller.edit(query)
 
     # -- listeners ---------------------------------------------------------------
 
@@ -442,6 +497,7 @@ class Tabs:
     def _make(self, tab_id: str, name: str, *, screen: str = HOME, mode: str = "workbench") -> Tab:
         tab = Tab(tab_id, name, self._controller_for, mode=mode, screen=screen)
         tab.key_epoch = lambda: self.ctx.key_epoch
+        tab.pane = TabDraft(tab, self)
         return tab
 
     def open(self, query: Any = None, name: Optional[str] = None, *, activate: bool = True) -> Tab:
@@ -449,7 +505,7 @@ class Tabs:
         self._check_open()
         tab = self._make(new_tab_id(), name or "New tab", screen=PAGE if query is not None else HOME)
         if query is not None:
-            tab.controller.edit(query)
+            self._load(tab, query)
         self.tabs.append(tab)
         if activate or self.active is None:
             self.active = tab
@@ -464,7 +520,7 @@ class Tabs:
         self._check_tab(tab)
         if tab.running:
             raise ControllerError("A run is active in this tab: cancel it first.")
-        tab.controller.edit(query)
+        self._load(tab, query)
         tab.screen = PAGE
         if name:
             tab.name = name
@@ -497,6 +553,11 @@ class Tabs:
         message set, when the tab cannot run now. A refusal by the engine
         arrives through the drain: the tab ends failed with the reason."""
         self._check_tab(tab)
+        why = tab.pane.cannot_run() if tab.pane is not None else None
+        if why:
+            tab.pane.asked = True
+            self._say(tab, f"This query cannot run yet: {why.rstrip('.')}.", "warn")
+            return False
         if not self.ctx.has_key():
             tab.key_error_epoch = self.ctx.key_epoch
             self._say(tab, KEY_NEEDED, "bad")
@@ -669,6 +730,7 @@ class Tabs:
             tab.view = view
             if state.query is not None:
                 tab.controller.edit(state.query)
+            tab.pane.restore(state.selection, state.query)
             tab.archive = state.archive
             tab.badge = badge if badge in BADGES and badge != RUNNING else IDLE
             if rt.interrupted:
@@ -793,6 +855,7 @@ class Tabs:
         # it: its run, its controller's jobs (an archive save), and its own
         # jobs (a result being loaded).
         pending = [j.done for j in tab.controller.jobs()] + [h.done for h in tab.owner.handles()]
+        tab.pane.close()
         tab.owner.close()
         tab.controller.close()
         tab.attach_waker(None)
@@ -841,6 +904,7 @@ class Tabs:
             return
         self.write_session()
         self.closed = True
+        self.reads.close()
         for tab in self.tabs:
             tab.owner.close()
             tab.controller.close()

@@ -192,6 +192,52 @@ QTableCornerButton::section {{ background: {t["soft"]}; border: none; }}
 QListWidget#log {{ background: {t["surface"]}; border: none; font-family: {FONTS["mono"]}; font-size: {m["small"]}px; }}
 QListWidget#log::item {{ padding: 3px 8px; border-bottom: 1px solid {t["line"]}; }}
 
+/* the query pane: five fields, their chips and suggestions, the plan foot */
+QWidget#queryFields, QWidget#queryFieldsInner, QScrollArea#queryScroll {{ background: {t["panel"]}; }}
+QFrame[qf="true"] {{ background: {t["panel"]}; border-bottom: 1px solid {t["line"]}; }}
+QLabel[qfh="true"] {{ font-size: {m["small"] + 1}px; font-weight: 650; }}
+QFrame[qf="true"][state="unset"] QLabel[qfh="true"] {{ color: {t["muted"]}; }}
+QLabel[issue="true"] {{ color: {t["bad"]}; font-size: {m["small"]}px; }}
+QLabel[need="quiet"] {{ color: {t["muted"]}; font-size: {m["small"]}px; }}
+QLabel[need="urgent"] {{ color: {t["warn"]}; font-size: {m["small"]}px; }}
+QFrame#qchip {{
+  background: {t["tint"]}; border: 1px solid {t["accent"]}; border-radius: {m["chip_radius"]}px;
+  min-height: {m["chip_height"] - 2}px;
+}}
+QFrame#qchip[kind="variable"] {{ border-style: dashed; }}
+QFrame#qchip[kind="bad"] {{ background: {t["badtint"]}; border-color: {t["bad"]}; }}
+QFrame#qchip QLabel {{ background: transparent; font-size: {m["small"]}px; }}
+QFrame#qchip QLabel[mono="true"] {{ color: {t["mono"]}; }}
+QToolButton[role="chipx"] {{
+  background: transparent; border: none; border-radius: {m["chip_close"] // 2}px; padding: 0;
+  min-width: {m["chip_close"]}px; max-width: {m["chip_close"]}px; min-height: {m["chip_close"]}px; color: {t["muted"]};
+}}
+QToolButton[role="chipx"]:hover, QToolButton[role="chipx"]:focus {{ background: {t["hover"]}; color: {t["ink"]}; }}
+QPushButton[role="chip"] {{
+  background: {t["surface"]}; border: 1px solid {t["edge"]}; border-radius: {m["chip_height"] // 2 - 1}px;
+  padding: 0 {m["gap"] + 1}px; min-height: {m["chip_height"] - 2}px; max-height: {m["chip_height"] - 2}px;
+  font-size: {m["small"]}px;
+}}
+QPushButton[role="chip"]:hover {{ background: {t["hover"]}; }}
+QPushButton[role="chip"]:checked {{ background: {t["tint"]}; border-color: {t["accent"]}; color: {t["ink"]}; font-weight: 600; }}
+QPushButton[role="chip"]:focus {{ border-color: {t["accent"]}; }}
+QListWidget[role="suggest"] {{
+  background: {t["surface"]}; border: 1px solid {t["edge"]}; border-radius: 6px; padding: 3px 0;
+  max-height: {m["suggest_max"]}px; font-size: {m["small"] + 1}px;
+}}
+QListWidget[role="suggest"]::item {{ padding: 5px 9px; border-left: 3px solid transparent; color: {t["ink"]}; }}
+QListWidget[role="suggest"]::item:selected {{ background: {t["hover"]}; border-left-color: {t["accent"]}; color: {t["ink"]}; }}
+QListWidget[role="suggest"]::item:disabled {{ color: {t["muted"]}; }}
+QListWidget[role="counties"] {{ background: {t["field"]}; border: 1px solid {t["line"]}; border-radius: {m["radius"]}px;
+  max-height: {m["county_list"]}px; font-size: {m["small"]}px; }}
+QFrame#keptNotice {{ background: {t["soft"]}; border: 1px solid {t["line"]}; border-radius: 6px; }}
+QFrame#keptNotice QLabel {{ font-size: {m["small"]}px; background: transparent; }}
+QFrame#queryFoot {{ background: {t["surface"]}; border-top: 1px solid {t["line"]}; }}
+QPushButton[role="disclosure"] {{ background: transparent; border: none; text-align: left; padding: 2px 0; font-weight: 600; }}
+QPushButton[role="disclosure"]:focus {{ color: {t["accent"]}; }}
+QFrame#undoNotice {{ background: {t["tint"]}; border: 1px solid {t["accent"]}; border-radius: 6px; }}
+QFrame#undoNotice QLabel {{ background: transparent; }}
+
 QScrollBar:vertical {{ background: transparent; width: 10px; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; }}
 QScrollBar::handle {{ background: {t["edge"]}; border-radius: 4px; min-height: 24px; min-width: 24px; }}

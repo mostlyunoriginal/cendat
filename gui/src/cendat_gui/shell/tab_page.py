@@ -1,5 +1,9 @@
-"""One tab's page: the query pane on the left with the actions under it,
-the results on the right. Qt.
+"""One tab's page: the query pane on the left (the five fields, the request
+plan and the actions), the results on the right. Qt.
+
+The query pane is a panel made with the context and the tab
+(:class:`~cendat_gui.workbench.query_pane.QueryPane`); the page calls its
+``refresh`` after every drain of the tab, as it does the results' panels.
 
 The results side is the progress line, the tab's message, the results
 strip (one button per panel) and the panels. The panels come from
@@ -30,7 +34,7 @@ class TabPage(QWidget):
         self.tab = tab
         self._run = run
         self._ask_key = ask_key
-        self._revision = -1
+        self._focused = False
         self.setObjectName("tabPage")
         outer = box("h", spacing=None, parent=self)
         self.splitter = QSplitter()
@@ -51,22 +55,12 @@ class TabPage(QWidget):
         self.stale = label("", name="staleNote", small=True, muted=True)
         hrow.addWidget(self.stale)
         lcol.addWidget(head)
-        body = box("v", margin="pad", spacing="pad")
-        self.query_pane = QueryPane()
-        body.addWidget(self.query_pane)
-        actions = box("h", spacing="gap")
-        self.run_button = button("Run", name="runButton", role="primary")
-        self.cancel_button = button("Cancel", name="cancelButton", role="danger")
-        self.retry_button = button("Retry what failed", name="retryButton")
-        self.run_button.clicked.connect(lambda: self._run(self.tab))
-        self.cancel_button.clicked.connect(self._cancel)
-        self.retry_button.clicked.connect(lambda: self.ctx.tabs.retry(self.tab))
-        for b in (self.run_button, self.cancel_button, self.retry_button):
-            actions.addWidget(b)
-        actions.addStretch(1)
-        body.addLayout(actions)
-        body.addStretch(1)
-        lcol.addLayout(body)
+        self.query_pane = QueryPane(ctx, tab, run=run, ask_key=ask_key)
+        lcol.addWidget(self.query_pane, 1)
+        # Run, Cancel and Retry are the pane's foot.
+        self.run_button = self.query_pane.run_button
+        self.cancel_button = self.query_pane.cancel_button
+        self.retry_button = self.query_pane.retry_button
         left.setMinimumWidth(METRICS["query_pane"] - METRICS["pad_wide"] * 4)
 
         # Right: the results.
@@ -110,10 +104,22 @@ class TabPage(QWidget):
         self.splitter.addWidget(right)
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([METRICS["query_pane"], METRICS["window_width"] - METRICS["query_pane"]])
+        kept = tab.view.get("split") if isinstance(tab.view, dict) else None
+        left_width = kept if isinstance(kept, int) and not isinstance(kept, bool) and \
+            METRICS["query_pane"] // 2 <= kept <= METRICS["window_width"] * 2 else METRICS["query_pane"]
+        self.splitter.setSizes([left_width, METRICS["window_width"] - left_width])
+        # The divider is dragged; where it was left is kept in the tab's
+        # view state, so the session brings it back.
+        self.splitter.splitterMoved.connect(self._split_moved)
         first = next(iter(self.panels))
         self.show_panel(first)
         self.refresh()
+
+    def _split_moved(self, position: int, _index: int) -> None:
+        if self.tab.closed or self.tab.view.get("split") == position:
+            return
+        self.tab.view["split"] = position
+        self.ctx.tabs.write_session()
 
     def show_panel(self, key: str) -> None:
         panel = self.panels[key]
@@ -125,26 +131,17 @@ class TabPage(QWidget):
             panel.refresh(None)
         panel.shown()
 
-    def _cancel(self) -> None:
-        self.ctx.tabs.cancel(self.tab)
-        self.refresh()
+    def showEvent(self, event: Any) -> None:  # noqa: N802 - Qt's name
+        super().showEvent(event)
+        if not self._focused and self.tab.pane is not None and self.tab.pane.draft.empty \
+                and self.tab.pane.fixed is None:
+            self._focused = True
+            self.query_pane.focus_first()  # a new query: the focus in Product
 
     def refresh(self, update: Any = None) -> None:
         tab = self.tab
-        controller = tab.controller
-        if controller.revision != self._revision:
-            self._revision = controller.revision
-            self.query_pane.set_query(tab.query)
-        running = tab.running
-        self.run_button.setVisible(not running)
-        self.run_button.setText("Run again" if tab.stale else "Run")
-        self.run_button.setEnabled(tab.query is not None and not running)
-        self.cancel_button.setVisible(running)
-        cancelling = running and controller.cancelling
-        self.cancel_button.setEnabled(running and not cancelling)
-        self.cancel_button.setText("Cancelling…" if cancelling else "Cancel")
-        self.retry_button.setVisible(tab.can_retry)
-        self.stale.setText("Results are from an earlier version" if tab.stale else "")
+        self.query_pane.refresh(update)
+        self.stale.setText("Results are from an earlier version of the query" if tab.stale and tab.has_result else "")
         self.progress.refresh()
         if tab.needs_key:
             # Only a key can fix this: the notice says so and offers the fix;
@@ -170,5 +167,6 @@ class TabPage(QWidget):
                 panel.note(update)  # refreshed once, when shown
 
     def dispose(self) -> None:
+        self.query_pane.dispose()
         for panel in self.panels.values():
             panel.dispose()

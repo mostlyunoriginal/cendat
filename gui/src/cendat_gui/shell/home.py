@@ -1,7 +1,8 @@
 """A new tab's home screen. Qt.
 
-"Guided" (present, not yet available) and "Workbench"; under them the
-recent queries and the saved queries (read from the store as jobs; an
+"New query" (an empty query pane, the focus in its first field), "Guided"
+(present, not yet available) and "Workbench" (the same empty pane); under
+them the recent queries and the saved queries (read from the store as jobs; an
 empty list says so); "Open a query file…"; and the sample queries the
 context offers. Choosing any of them opens the tab's page with that query.
 """
@@ -95,6 +96,13 @@ class HomeScreen(QWidget):
         head = box("v", spacing="gap")
         head.addWidget(label("cendat", heading="1", name="homeTitle"))
         head.addWidget(label("Start a query: build one, open a recent or saved one, or try a sample.", muted=True))
+        start = box("h", spacing="gap")
+        self.new_query = button("New query", name="newQuery", role="primary",
+                                tip="An empty query: type a product, vintages, places and variables")
+        self.new_query.clicked.connect(lambda: self._choose(None, None))
+        start.addWidget(self.new_query)
+        start.addStretch(1)
+        head.addLayout(start)
         col.addLayout(head)
 
         modes = box("h", spacing="pad_wide")

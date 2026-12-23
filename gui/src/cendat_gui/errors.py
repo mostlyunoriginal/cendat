@@ -61,6 +61,60 @@ def issue_text(issue: Any) -> str:
     return f"In the {where}: {message}" if where else message
 
 
+#: The query pane's field for each field an issue names.
+PANE_FIELDS = {
+    "products": "product",
+    "vintages": "vintages",
+    "levels": "levels",
+    "geography": "within",
+    "scope": "within",
+    "within": "within",
+    "variables": "variables",
+    "groups": "variables",
+    "targets": "variables",
+    "options": "options",
+}
+
+
+def pane_field(issue: Any) -> str:
+    """The query pane's field an issue is shown at (``product``,
+    ``vintages``, ``levels``, ``within``, ``variables`` or ``options``)."""
+    return PANE_FIELDS.get(getattr(issue, "field", None) or "", "product")
+
+
+def issue_at_field(issue: Any) -> str:
+    """An issue said at its field: the field is where it is shown, so it is
+    not named; the value it concerns leads when it has one."""
+    message = (getattr(issue, "message", "") or "").strip() or "The engine refused this."
+    value = getattr(issue, "value", None)
+    if isinstance(value, str) and value and value not in message and len(value) <= 80:
+        return f"{value}: {message}"
+    return message
+
+
+def issues_by_field(issues: Any) -> dict:
+    """``{pane field: [text, ...]}`` for the engine's issues, each field's
+    in order, at most :data:`MAX_ISSUES` texts and a count of the rest."""
+    out: dict = {}
+    for issue in issues or ():
+        out.setdefault(pane_field(issue), []).append(issue_at_field(issue))
+    for field, texts in out.items():
+        if len(texts) > MAX_ISSUES:
+            more = len(texts) - MAX_ISSUES
+            out[field] = texts[:MAX_ISSUES] + [f"…and {more} more problem{'s' if more != 1 else ''}."]
+    return out
+
+
+def failure_at_field(exc: BaseException) -> str:
+    """Why something a field needs could not be had, said at that field:
+    an engine error's first issue without naming the field (it is shown
+    there), anything else as :func:`describe` says it."""
+    issues = tuple(getattr(exc, "issues", ()) or ()) if isinstance(exc, CendatError) else ()
+    if issues:
+        return (getattr(issues[0], "message", "") or "").strip() or "The engine refused this."
+    return describe(exc)
+
+
 def describe(exc: BaseException) -> str:
     """Text for the user, for an error the app expects (see the module
     docstring); a programming error gets :func:`unexpected`'s text."""

@@ -723,6 +723,61 @@ class CoreEngine(Engine):
                     preview.end()
         return plan
 
+    def check(self, query: Any, *, cancel: Optional[CancelToken] = None) -> tuple:
+        """Every problem of ``query`` found without the key (see
+        :meth:`cendat.engine.Engine.check`): the metadata's facts read as
+        :meth:`plan` reads them, every ``SelectionError`` issue kept, and the
+        scope's misfits beside them. A ``preview`` on the engine's register
+        from its first act until it returns or raises; nothing keyed is
+        sent, and no key is needed."""
+        from cendat.contracts import ScopeError, SelectionError, intents_for
+
+        self._check_open()
+        if not hasattr(query, "targets") or isinstance(query, Plan):
+            raise QueryError(_issue("query.bad_value", "check() takes a Query.", field="targets"))
+        token = CancelToken()
+        activity: Optional[Activity] = None
+        unlink = lambda: None  # noqa: E731
+        try:
+            (activity,) = self._supervisor.admit(
+                ("preview", f"cendat-check-{secrets.token_hex(4)}", token, threading.current_thread()))
+            activity.running()
+            unlink = cancel.on_cancel(token.cancel) if cancel is not None else unlink
+            try:
+                self._refuse_keyed_query(query)
+            except QueryError as exc:
+                return tuple(exc.issues)  # nothing is read for a query that holds the key
+            issues: list = []
+            facts = None
+            try:
+                facts = self._facts(query, cancel=token)
+            except SelectionError as exc:
+                issues.extend(exc.issues)
+            except OperationCancelled:
+                if token.cancelled and not self._supervisor.is_open:  # cancelled by close()
+                    raise _closed_engine() from None
+                raise OperationCancelled(_issue("operation.cancelled", "The check was cancelled.")) from None
+            if token.cancelled:
+                if not self._supervisor.is_open:
+                    raise _closed_engine()
+                raise OperationCancelled(_issue("operation.cancelled", "The check was cancelled."))
+            if facts is not None:
+                # As planning refuses metadata that repeats a key.
+                with self._lock:
+                    credential = self._credential
+                _Context(self, "check", facts, RunSettings(), credential, token, None).check_metadata(facts.columns)
+            try:
+                intents_for(query)
+            except ScopeError as exc:
+                issues.extend(exc.issues)
+            return tuple(issues)
+        finally:
+            try:
+                unlink()
+            finally:
+                if activity is not None:
+                    activity.end()
+
     def start(self, what: Any, *, settings: RunSettings = RunSettings(), on_event: Any = None) -> Run:
         """Start a run (see :meth:`cendat.engine.Engine.start`); returns its
         handle at once.

@@ -364,3 +364,40 @@ def test_places_are_said_for_every_kind_of_path():
     assert places_text("tract", (("state", "44"), ("county", "007")), ALL) == "tracts in county 007 in state 44"
     assert places_text("state", (), ("01", "02", "04", "05")) == "states 01, 02, 04 and 1 more"
     assert places_text("zcta", (), ALL) == "areas at the zcta level"
+
+
+def _service_context(root):
+    from cendat.engine import create_engine
+    from cendat.testing.fake_api import FakeCensusAPI
+    from cendat.testing.transport import FakeTransport
+    from cendat.testing.world import World
+
+    return context_module.create(
+        root, engine_factory=lambda settings: create_engine(Credential(TEST_KEY), settings=settings,
+                                                            transport=FakeTransport(FakeCensusAPI(World()))),
+        check_key=accept_test_key, keychain_backend=MemoryKeychain(), engine_keyed=True)
+
+
+def test_run_is_refused_with_the_reason_when_the_draft_does_not_compile_or_its_check_found_issues(tmp_path):
+    from cendat_gui.draft.model import Draft, LevelChoice
+    from cendat_gui.draft.tabdraft import CLEAN, ISSUES
+
+    ctx = _service_context(tmp_path)
+    try:
+        tab = ctx.tabs.open()
+        ctx.tabs.choose(tab, None)
+        assert ctx.tabs.run(tab) is False and not tab.running
+        assert tab.message == "This query cannot run yet: Choose a product."
+        county = LevelChoice("county", ("state",), "050")
+        bad = Draft(dataset="acs/acs5", vintages=(2023,), levels=(county,), variables=("B99999_001E",)).add_state("10")
+        ctx.tabs.edit_draft(tab, bad)
+        pump(ctx, lambda: tab.pane.check.status == ISSUES)
+        assert tab.query is not None  # it compiles; the engine's check found a problem
+        assert ctx.tabs.run(tab) is False and not tab.running
+        assert tab.message.startswith("This query cannot run yet: B99999_001E")
+        ctx.tabs.edit_draft(tab, bad.remove_variable("B99999_001E").add_variable("B01001_001E"))
+        pump(ctx, lambda: tab.pane.check.status == CLEAN)
+        assert ctx.tabs.run(tab) is True
+        pump(ctx, lambda: not tab.running)
+    finally:
+        ctx.close(timeout=5)

@@ -15,7 +15,7 @@ import pytest
 
 pytest.importorskip("PySide6.QtWidgets")
 
-from PySide6.QtCore import QtMsgType, qInstallMessageHandler  # noqa: E402
+from PySide6.QtCore import QEvent, QtMsgType, qInstallMessageHandler  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from cendat.engine import Credential  # noqa: E402
@@ -27,9 +27,12 @@ from cendat_gui.shell.main_window import MainWindow  # noqa: E402
 from cendat_gui.theme.apply import apply_theme  # noqa: E402
 
 BOUND = 15.0
+#: Give this as a context's scenario for the engine over the fake services
+#: (:func:`cendat.engine.create_engine` with the kit's fake Census API).
+SERVICE = "fake service"
 #: Engine calls that may block: never on the window's thread. ``start`` is
 #: made on the pool too (it resolves a plan before it returns).
-BLOCKING = ("start", "retry", "plan", "close", "set_credential", "catalog")
+BLOCKING = ("start", "retry", "plan", "check", "close", "set_credential", "catalog")
 #: What the offscreen platform says of itself when a dialog opens; not a
 #: problem of the app's (the only Qt message the tests let pass).
 OFFSCREEN_NOTES = ("This plugin does not support propagateSizeHints()", "This plugin does not support raise()")
@@ -63,7 +66,11 @@ class RecordingEngine:
     @property
     def catalog(self) -> Any:
         self._note("catalog")
-        return self.engine.catalog
+        return RecordingCatalog(self.engine.catalog, self._note)
+
+    def check(self, query: Any, **kwargs: Any) -> Any:
+        self._note("check")
+        return self.engine.check(query, **kwargs)
 
     @property
     def sends_in_flight(self) -> int:
@@ -98,6 +105,30 @@ class RecordingEngine:
     def close(self, timeout: float = 5.0) -> tuple:
         self._note("close")
         return self.engine.close(timeout)
+
+
+class RecordingCatalog:
+    """The engine's catalog, with the thread of every call kept (as
+    ``catalog``: a catalog read is blocking)."""
+
+    def __init__(self, catalog: Any, note: Any) -> None:
+        self._catalog = catalog
+        self._note = note
+
+    @property
+    def generation(self) -> int:
+        return self._catalog.generation
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(self._catalog, name)
+        if not callable(method):
+            return method
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            self._note("catalog")
+            return method(*args, **kwargs)
+
+        return call
 
 
 class UnusableKeychain:
@@ -146,7 +177,18 @@ class Harness:
 
         def factory(settings: Any) -> RecordingEngine:
             given = credential if credential is not None else (Credential(TEST_KEY) if keyed else None)
-            engine = RecordingEngine(ReferenceEngine(scenario, given, settings=settings))
+            if scenario == SERVICE:
+                # The production assembly over the test kit's fake services.
+                from cendat.engine import create_engine
+                from cendat.testing.fake_api import FakeCensusAPI
+                from cendat.testing.transport import FakeTransport
+                from cendat.testing.world import World
+
+                self.transport = FakeTransport(FakeCensusAPI(World()))
+                inner = create_engine(given, settings=settings, transport=self.transport)
+            else:
+                inner = ReferenceEngine(scenario, given, settings=settings)
+            engine = RecordingEngine(inner)
             engines.append(engine)
             return engine
 
@@ -185,6 +227,10 @@ class Harness:
         for _ctx, window, _engine in self.made:
             window.deleteLater()
         self.app.processEvents()
+        # processEvents() does not delete what deleteLater() asked for at
+        # this loop level: delete the windows now, so that the next test's
+        # style sheet is not applied to every window of the earlier ones.
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
         return problems
 
 

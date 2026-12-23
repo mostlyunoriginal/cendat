@@ -6,7 +6,11 @@ Usage (from the repository, with the app's environment):
 
 Writes one PNG per state and theme, at 1440 by 900: the home screen; a tab
 before running; a run in progress; a complete table; the table sorted; an
-incomplete result with its notice; the key dialog; the About dialog. It
+incomplete result with its notice; the key dialog; the About dialog; and
+the query pane's states: empty, half-built with a reason, suggestions open
+under Variables, Within with two states (one opened to its counties), a
+name kept where available, the request plan opened, and the question a
+change of product asks (``--pane`` takes only those). It
 uses ``--demo``'s context (the test kit's engine over the fake API, a
 fabricated key, a keychain held in memory, a throwaway folder): no network,
 no system keychain. Offscreen font rendering is crude: judge structure,
@@ -42,7 +46,7 @@ def pump(app: QApplication, predicate, timeout: float = BOUND, settle: float = 0
             break
         time.sleep(0.01)
     else:
-        print(f"  (gave up waiting after {timeout:g} s)", file=sys.stderr)
+        print(f"  (gave up waiting after {timeout:g} s)", file=sys.stderr, flush=True)
         return False
     end = time.monotonic() + settle
     while time.monotonic() < end:
@@ -84,7 +88,7 @@ def shoot(app: QApplication, out: Path, theme: str, rows: int) -> list:
         path = out / f"{theme}-{name}.png"
         (picture or window.grab()).save(str(path))
         written.append(path)
-        print(f"  {path.name}")
+        print(f"  {path.name}", flush=True)
 
     large, incomplete, slow, _quick = ctx.samples
     pump(app, lambda: ctx.tabs.restored and ctx.tabs.tabs)
@@ -141,11 +145,132 @@ def shoot(app: QApplication, out: Path, theme: str, rows: int) -> list:
     return written
 
 
+def shoot_pane(app: QApplication, out: Path, theme: str) -> list:
+    """The query pane's states, built by typing over the demo's catalog."""
+    from PySide6.QtCore import QEvent, Qt
+    from PySide6.QtGui import QKeyEvent
+
+    def press(widget, key, text: str = "") -> None:
+        for kind in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease):
+            QApplication.sendEvent(widget, QKeyEvent(kind, key, Qt.KeyboardModifier.NoModifier, text))
+
+    def type_text(widget, text: str) -> None:
+        for ch in text:
+            press(widget, 0, ch)
+
+    from cendat_gui.draft.model import Draft, LevelChoice
+
+    written = []
+    ctx = for_demo(large_rows=1000)
+    apply_theme(app, theme)
+    window = MainWindow(ctx, confirm=lambda *_: True, choose_file=lambda: "")
+    window.resize(METRICS["window_width"], METRICS["window_height"])
+    window.show()
+
+    def save(name: str, picture=None) -> None:
+        app.processEvents()
+        path = out / f"{theme}-{name}.png"
+        (picture or window.grab()).save(str(path))
+        written.append(path)
+        print(f"  {path.name}", flush=True)
+
+    pump(app, lambda: ctx.tabs.restored and ctx.tabs.tabs)
+    tab = ctx.tabs.active
+    view = window.views[tab.id]
+    view.home.new_query.click()
+    pump(app, lambda: view.page is not None, settle=0.2)
+    page = view.page
+    pane = page.query_pane
+    model = tab.pane
+    save("20-pane-empty")
+
+    # The product list cannot be read: said at Product, with "Try again".
+    from cendat.contracts import Issue, MetadataUnavailableError
+
+    catalog = ctx.engine.catalog
+    real_products = catalog.products
+
+    def unreadable(*_args, **_kwargs):
+        raise MetadataUnavailableError(Issue(code="metadata.unavailable",
+                                             message="The Census API's list of products could not be read."))
+
+    catalog.products = unreadable
+    ctx.tabs.reads._cache.clear()
+    failing = ctx.tabs.open()
+    ctx.tabs.choose(failing, None)
+    fview = window.views[failing.id]
+    pump(app, lambda: fview.page is not None and fview.page.query_pane.fields["product"].failure_row.isVisible(),
+         settle=0.2)
+    save("27-pane-product-list-failed")
+    catalog.products = real_products
+    fview.page.query_pane.fields["product"].retry.click()
+    pump(app, lambda: not fview.page.query_pane.fields["product"].failure_row.isVisible())
+    ctx.tabs.close(failing)
+    ctx.tabs.activate(tab)
+    pump(app, lambda: view.isVisible(), settle=0.1)
+
+    def typed(field: str, text: str, wanted) -> None:
+        fb = pane.fields[field]
+        fb.input.setFocus()
+        type_text(fb.input, text)
+        pump(app, lambda: fb.current() is not None and wanted(fb.current().value))
+        press(fb.input, Qt.Key.Key_Return)
+
+    typed("product", "acs5", lambda v: v == "acs/acs5")
+    typed("vintages", "2022", lambda v: v == (2022,))
+    typed("levels", "county", lambda v: v.name == "county")
+    pump(app, lambda: "Choose where" in pane.why.text(), settle=0.2)
+    save("21-pane-half-built")
+
+    typed("within", "Delaware", lambda v: v == ("state", "10"))
+    typed("within", "Rhode Island", lambda v: v == ("state", "44"))
+    chip = pane.fields["within"].chip(("state", "10"))
+    chip.button.click()
+    pump(app, lambda: pane.county_box.isVisible(), settle=0.2)
+    ticks = pane.county_list
+    ticks.item(1).setCheckState(Qt.CheckState.Unchecked)
+    pump(app, lambda: model.draft.scope.state("10").counties is not None, settle=0.2)
+    save("22-pane-state-open-under-its-chip")
+
+    chip.button.click()  # closed again
+    pump(app, lambda: not pane.county_box.isVisible())
+    fb = pane.fields["variables"]
+    fb.input.setFocus()
+    type_text(fb.input, "B01001")
+    pump(app, lambda: fb.list.isVisible() and bool(fb.suggestions), settle=0.2)
+    save("23-pane-variable-suggestions")
+    press(fb.input, Qt.Key.Key_Escape)
+    fb.input.clear()
+
+    typed("variables", "B01001_003E", lambda v: v == ("variable", "B01001_003E"))
+    pump(app, lambda: pane.kept.isVisible() and page.run_button.isEnabled(), settle=0.3)
+    pane.scroll.ensureWidgetVisible(pane.kept)
+    save("24-pane-kept-where-available")
+
+    pane.plan_button.click()
+    pump(app, lambda: "Making the plan sent" in pane.plan_detail.text(), settle=0.3)
+    save("25-pane-plan-open")
+    pane.plan_button.click()
+
+    typed("product", "test/large", lambda v: v == "test/large")
+    pump(app, lambda: pane.dialog is not None and pane.dialog.isVisible(), settle=0.3)
+    save("26-pane-product-change", with_dialog(window, pane.dialog, theme))
+    pane.dialog.keep_button.click()
+    pump(app, lambda: pane.dialog is None)
+
+    window.begin_quit()
+    pump(app, lambda: window.finished, 30.0)
+    window.deleteLater()
+    app.processEvents()
+    return written
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("out", help="folder for the PNG files")
     parser.add_argument("--rows", type=int, default=50_000, help="rows per vintage of the large demo query")
     parser.add_argument("--themes", nargs="+", default=["dark", "light"], choices=sorted(THEMES))
+    parser.add_argument("--pane", action="store_true", help="only the query pane's states")
     args = parser.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -154,7 +279,9 @@ def main(argv=None) -> int:
     written = []
     for theme in args.themes:
         print(theme)
-        written += shoot(app, out, theme, args.rows)
+        if not args.pane:
+            written += shoot(app, out, theme, args.rows)
+        written += shoot_pane(app, out, theme)
     print(f"{len(written)} pictures in {out}")
     return 0
 

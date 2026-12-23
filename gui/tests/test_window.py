@@ -81,7 +81,7 @@ def test_open_a_sample_and_run_to_a_complete_table(harness, tmp_path):
     ctx, window = harness.launch(tmp_path, Scenario(case))
     tab = open_query(window, ctx, case)
     page = page_of(window, tab)
-    assert page.query_pane.fields["product"].text() == "acs/acs5"
+    assert [c.code for c in page.query_pane.fields["product"].specs] == ["acs/acs5"]
     page.run_button.click()
     assert tab.running and page.cancel_button.isVisible()
     harness.pump(settled(tab))

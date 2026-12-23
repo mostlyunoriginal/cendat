@@ -10,8 +10,9 @@ from __future__ import annotations
 import html
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QBoxLayout, QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtWidgets import QBoxLayout, QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QVBoxLayout, QWidget, \
+    QWidgetItem
 
 from ..theme.tokens import METRICS
 
@@ -112,3 +113,106 @@ class Notice(QFrame):
     def add_button(self, widget: QWidget) -> QWidget:
         self.buttons.addWidget(widget)
         return widget
+
+
+class FlowLayout(QLayout):
+    """Widgets in rows that wrap at the layout's width (chips). Spacing
+    from the theme's metrics."""
+
+    def __init__(self, parent: Optional[QWidget] = None, spacing: str = "chip_gap") -> None:
+        super().__init__(parent)
+        self._items: list = []
+        self._heights: dict = {}  # width -> height, until the layout changes
+        self._gap = METRICS[spacing]
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: Any) -> None:  # noqa: N802 - Qt's name
+        self._items.append(item)
+        self._heights = {}
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> Any:  # noqa: N802 - Qt's name
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def takeAt(self, index: int) -> Any:  # noqa: N802 - Qt's name
+        self._heights = {}
+        return self._items.pop(index) if 0 <= index < len(self._items) else None
+
+    def place(self, widget: QWidget, index: int) -> None:
+        """Put ``widget`` at ``index`` (adding it when it is not here);
+        nothing moves when it is there already."""
+        at = next((i for i, item in enumerate(self._items) if item.widget() is widget), -1)
+        if at == index:
+            return
+        if at >= 0:
+            item = self._items.pop(at)
+        else:
+            self.addChildWidget(widget)
+            item = QWidgetItem(widget)
+        self._items.insert(min(index, len(self._items)), item)
+        self.invalidate()
+
+    def expandingDirections(self) -> Any:  # noqa: N802 - Qt's name
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt's name
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt's name
+        cached = self._heights.get(width)
+        if cached is not None:
+            return cached
+        m = self.contentsMargins()
+        inner = QRect(0, 0, width - m.left() - m.right(), 0)
+        height = self._heights[width] = self._place(inner, apply=False) + m.top() + m.bottom()
+        return height
+
+    def invalidate(self) -> None:
+        self._heights = {}
+        super().invalidate()
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802 - Qt's name
+        super().setGeometry(rect)
+        m = self.contentsMargins()
+        self._place(rect.adjusted(m.left(), m.top(), -m.right(), -m.bottom()), apply=True)
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt's name
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802 - Qt's name
+        """As narrow as one chip's close control: a row wraps, and a chip
+        wider than the row is cut to it, so the pane never grows sideways."""
+        m = self.contentsMargins()
+        height = max((item.sizeHint().height() for item in self._items), default=0)
+        return QSize(METRICS["chip_close"] + m.left() + m.right(), height + m.top() + m.bottom())
+
+    def _place(self, rect: QRect, apply: bool) -> int:
+        x, y, line = rect.x(), rect.y(), 0
+        right = rect.x() + max(rect.width(), 1)
+        for item in self._items:
+            if item.widget() is not None and item.widget().isHidden():
+                continue
+            if item.widget() is not None and item.widget().property("fullrow"):
+                # A widget of its own row, the row's whole width (a chip's
+                # opened part, under it).
+                if line > 0:
+                    x, y, line = rect.x(), y + line + self._gap, 0
+                width = max(rect.width(), 1)
+                w = item.widget()
+                height = w.heightForWidth(width) if w.hasHeightForWidth() else item.sizeHint().height()
+                height = max(height, item.minimumSize().height())
+                if apply:
+                    item.setGeometry(QRect(QPoint(x, y), QSize(width, height)))
+                y += height + self._gap
+                continue
+            hint = item.sizeHint()
+            width = min(hint.width(), max(rect.width(), 1))
+            if x + width > right and line > 0:
+                x, y, line = rect.x(), y + line + self._gap, 0
+            if apply:
+                item.setGeometry(QRect(QPoint(x, y), QSize(width, hint.height())))
+            x += width + self._gap
+            line = max(line, hint.height())
+        return y + line - rect.y()

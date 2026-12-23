@@ -170,6 +170,23 @@ class Engine(abc.ABC):
         """Resolve ``query`` and return its plan. Blocks."""
 
     @abc.abstractmethod
+    def check(self, query: Query, *, cancel: Optional[CancelToken] = None) -> tuple:
+        """Every problem the engine can find in ``query`` without the key,
+        all at once, as a tuple of :class:`~cendat.contracts.Issue` (empty
+        when there is none): what the metadata's facts report (an unknown
+        product, level, group or variable; an option a product cannot
+        meet), the scope's misfits (:func:`~cendat.contracts.applicable_clauses`),
+        and a query that holds a key the engine holds (``query.contains_key``,
+        the value never repeated). Blocks; reads metadata only and sends
+        nothing keyed, with a key set or without one. ``cancel`` ends it
+        with ``OperationCancelled``; a failure to read the metadata raises
+        as the metadata source raised it; ``RunStateError``
+        (``run.bad_state``) once the engine is closing. The problems
+        :meth:`plan` raises before its first keyed send are among those
+        reported here; a query with none can still fail later (a listing,
+        a limit of the run's settings)."""
+
+    @abc.abstractmethod
     def start(
         self,
         what: Any,

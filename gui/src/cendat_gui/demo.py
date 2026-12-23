@@ -17,6 +17,11 @@ The scenario's queries, offered on the home screen in place of the samples:
   the run is cancelled (or the app closes), so a run can be watched and
   cancelled;
 * **Quick**: total population of three counties.
+
+The query pane works on the demo's catalog: the products, levels,
+variables and groups of the test kit's world (acs/acs5 2022 and 2023, a
+microdata product, a large product and two more), and a query built there
+is answered from the world's facts, as the fake Census API answers it.
 """
 
 from __future__ import annotations
@@ -25,8 +30,11 @@ import dataclasses
 import threading
 from typing import Any
 
-from cendat.engine import Credential
+from cendat.engine import CatalogMetadata, Credential
+from cendat.contracts import GroupRecord
 from cendat.testing import TEST_KEY, Fatal, Gate, ReferenceEngine, Scenario, Stall, county_case, large_case
+from cendat.testing.world import World
+from cendat.testing.world_case import world_scenario
 
 from .samples import Sample
 
@@ -53,12 +61,62 @@ LABELS = {
 }
 
 
+#: Titles of the world's tables, as the pane shows them.
+GROUP_TITLES = {"B01001": "Sex by age"}
+
+
 def labelled(case: Any) -> Any:
     """The case with its columns' labels set from :data:`LABELS`."""
     case.columns = tuple(
         tuple(dataclasses.replace(c, label=LABELS.get(c.name, c.label)) for c in columns) for columns in case.columns
     )
     return case
+
+
+class _OneGeneration:
+    """The demo's catalog as the real catalog's reader asks for it: a
+    snapshot of one generation (the scenario's catalog never changes under
+    a call), and the identifier columns a product offers."""
+
+    def __init__(self, catalog: Any) -> None:
+        self._catalog = catalog
+
+    def snapshot(self) -> Any:
+        return self
+
+    def identifiers(self, product: Any, level: Any, *, cancel: Any = None) -> tuple:
+        names = {r.name for r in self._catalog.variables(product, cancel=cancel)}
+        return tuple(n for n in ("NAME", "GEO_ID") if n in names)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._catalog, name)
+
+
+class CheckedMetadata:
+    """The scenario's metadata source, with every name of a query checked
+    first against the demo's catalog as the real catalog checks it
+    (:class:`~cendat.engine.CatalogMetadata`): a product, level, group or
+    variable the catalog lacks is refused, as the service refuses it."""
+
+    def __init__(self, source: Any, catalog: Any) -> None:
+        self._source = source
+        self._catalog_source = CatalogMetadata(_OneGeneration(catalog), requires_key=source.requires_key)
+
+    def facts(self, query: Any, *, cancel: Any = None) -> Any:
+        self._catalog_source.facts(query, cancel=cancel)  # raises SelectionError with every problem
+        return self._source.facts(query, cancel=cancel)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._source, name)
+
+
+class DemoEngine(ReferenceEngine):
+    """The test kit's engine over the demo's scenario, its metadata checked
+    against the demo's catalog (:class:`CheckedMetadata`)."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._metadata = CheckedMetadata(self._metadata, self.catalog)
 
 
 class Demo:
@@ -76,7 +134,13 @@ class Demo:
             slow.on("data", *[Stall(self.gate) for _ in range(SLOW_HOLDS)], where={"state": state})
         quick = county_case({"10": ["001", "003", "005"]}, variables=("B01001_001E",), name="demo-quick")
         self.cases = tuple(labelled(case) for case in (large, incomplete, slow, quick))
-        self.scenario = Scenario(*self.cases)
+        world = world_scenario(World())
+        groups = {(g, v.product) for v in world.variables for g in v.groups}
+        self.scenario = Scenario(
+            *self.cases, products=world.products, levels=world.levels, variables=world.variables,
+            groups=tuple(GroupRecord(product=p, name=g, description=GROUP_TITLES.get(g, f"Table {g}"))
+                         for g, p in sorted(groups, key=lambda x: (x[1].dataset, x[1].vintage, x[0]))),
+            source=world.source)
         self.samples = (
             Sample("Large: tracts in two vintages", f"{2 * large_rows:,} rows · 8 measures · scroll and sort",
                    large.query, "Demo: large"),
@@ -89,7 +153,7 @@ class Demo:
 
     def engine(self, settings: Any = None) -> ReferenceEngine:
         kwargs = {} if settings is None else {"settings": settings}
-        return ReferenceEngine(self.scenario, Credential(TEST_KEY), **kwargs)
+        return DemoEngine(self.scenario, Credential(TEST_KEY), **kwargs)
 
     @staticmethod
     def check_key(credential: Credential) -> bool:
