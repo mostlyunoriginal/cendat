@@ -1743,7 +1743,37 @@ def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list
     column = segment.columns[j]
     if isinstance(column, IntColumn) and kind in ("int", "float"):
         return column.ints(a, b) if kind == "int" else _floats(column.ints(a, b))
+    if isinstance(column, DictColumn) and kind in ("int", "float"):
+        return _coded(column, column.codes[a:b], kind, j)
     return _typed(column.cells(a, b), kind, j)
+
+
+def _coded(column: DictColumn, codes: Any, kind: str, j: int) -> list:
+    """The cells of a dictionary column whose codes are ``codes``, as
+    ``kind``: each distinct value is converted once, as :func:`convert`
+    converts a cell, and every cell is its value's number. Only the values
+    that ``codes`` use are converted when they are fewer than the
+    dictionary's, so a short read never costs more than converting its
+    cells; a value that does not convert is an error only when one of
+    ``codes`` uses it, as it is when the cells are converted one by one."""
+    values = column.values
+    whole = len(codes) >= len(values)
+    used: Any = range(len(values)) if whole else list(dict.fromkeys(codes))
+    try:
+        if whole:
+            table: Any = _typed(list(values), kind, j)
+        else:
+            table = dict(zip(used, _typed([values[i] for i in used], kind, j)))
+    except ConversionError:
+        table, bad = {}, set()
+        for i in used:
+            try:
+                table[i] = _typed([values[i]], kind, j)[0]
+            except ConversionError:
+                bad.add(i)
+        if not bad.isdisjoint(codes):
+            raise _conversion_failed(kind, j) from None
+    return list(map(table.__getitem__, codes))
 
 
 def _floats(ints: list) -> list:
@@ -1753,13 +1783,49 @@ def _floats(ints: list) -> list:
     return [None if v is None else float(v) for v in ints]
 
 
+def _conversion_failed(kind: str, j: int) -> ConversionError:
+    return ConversionError(Issue(code="convert.failed", message=f"A cell of column {j:d} is not a {shown_text(kind)}, which the column's type says it is."))
+
+
+#: The longest text of a 64-bit whole number written canonically
+#: (``str(INT64_MIN)``).
+_INT64_CHARS = 20
+
+
+def _int_cells(cells: list) -> list:
+    """``convert(cells, "int")``, the same values and the same errors, at a
+    third of the cost for text written canonically. ``int()`` reads a cell
+    of at most :data:`_INT64_CHARS` characters; its value is kept only when
+    it is in 64 bits and writes back as exactly the cell's text, which is
+    then a whole number in the store's grammar and has that value. Every
+    other cell (``"+7"``, ``"007"``, ``"-0"``, a space, an underscore, a
+    digit of another script, anything too long) is read by
+    :func:`_int_value`, as :func:`convert` reads it."""
+    out = []
+    append = out.append
+    for c in cells:
+        if c is None:
+            append(None)
+            continue
+        v = None
+        if len(c) <= _INT64_CHARS:
+            try:
+                v = int(c)
+            except ValueError:
+                pass
+        if v is None or not INT64_MIN <= v <= INT64_MAX or str(v) != c:
+            v = _int_value(c)
+        append(v)
+    return out
+
+
 def _typed(cells: list, kind: Optional[str], j: int) -> list:
     if kind not in ("int", "float"):
         return cells
     try:
-        return convert(cells, kind)
+        return _int_cells(cells) if kind == "int" else convert(cells, kind)
     except (ValueError, OverflowError):
-        raise ConversionError(Issue(code="convert.failed", message=f"A cell of column {j:d} is not a {shown_text(kind)}, which the column's type says it is.")) from None
+        raise _conversion_failed(kind, j) from None
 
 
 def _read_at(segment: Segment, j: int, rows: Sequence, kind: Optional[str]) -> list:
@@ -1767,6 +1833,9 @@ def _read_at(segment: Segment, j: int, rows: Sequence, kind: Optional[str]) -> l
     column = segment.columns[j]
     if isinstance(column, IntColumn) and kind in ("int", "float"):
         return column.ints_at(rows) if kind == "int" else _floats(column.ints_at(rows))
+    if isinstance(column, DictColumn) and kind in ("int", "float"):
+        codes = column.codes
+        return _coded(column, [codes[r] for r in rows], kind, j)
     return _typed(column.at(rows), kind, j)
 
 
@@ -2866,10 +2935,22 @@ def _key_cells(segment: Segment, j: int, a: int, b: int, kind: Optional[str], ca
             values = [None if v == null else v for v in values]
         return values, (b - a) * ORDER_VALUE_BYTES
     if isinstance(column, DictColumn):
+        codes = column.codes[a:b]
+        if not numeric:
+            return list(map(column.values.__getitem__, codes)), 0
         table = cache.get(id(column))
         if table is None:
-            table = cache[id(column)] = _typed(list(column.values), kind, j) if numeric else column.values
-        return list(map(table.__getitem__, column.codes[a:b])), 0
+            # Every value converted once for the whole ordering; a value
+            # that does not convert may belong to rows outside the set, so
+            # then each span converts only what its codes use (:func:`_coded`).
+            try:
+                table = _typed(list(column.values), kind, j)
+            except ConversionError:
+                table = False
+            cache[id(column)] = table
+        if table is False:
+            return _coded(column, codes, kind, j), 0
+        return list(map(table.__getitem__, codes)), 0
     cells = _typed(column.cells(a, b), kind, j)
     rows = max(1, len(column))
     return cells, (b - a) * (ORDER_VALUE_BYTES if numeric else ORDER_TEXT_BYTES + column.nbytes // rows)

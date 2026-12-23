@@ -39,6 +39,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   each such listing is a `plan.lookup_failed` warning, counted in `plan.summary().lookups_failed`,
   and a key the service refused, or demanded when none is loaded, raises `CredentialError`.
   The error of an incomplete result now counts the listings of places that could not be read.
+- A typed read of a result fetched in many replies no longer parses every cell again:
+  a column held as a dictionary of values converts each value once, and other text is read as whole numbers faster.
+  At 500,000 rows and 20 columns, 13 of them numbers, `to_polars(concat=True)` takes 0.57 s instead of 3.4 s
+  and `to_pandas(concat=True)` 0.69 s instead of 3.9 s, about what `typed=False` takes;
+  a weighted `tabulate` takes 0.15 s instead of 0.85 s.
+  The values and types are unchanged.
 
 ## 0.9.0 (unreleased)
 

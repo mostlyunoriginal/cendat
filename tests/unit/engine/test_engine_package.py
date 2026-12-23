@@ -213,6 +213,95 @@ def test_the_boundary_check_finds_a_wrong_import_in_any_form(tmp_path, where, li
     assert bool(_boundary_problems(root)) is wrong, _cendat_names(path, root)
 
 
+# --------------------------------------------------------------------------
+# The conversion package is imported late as the package, never a module of it
+# --------------------------------------------------------------------------
+
+CONVERT = "cendat.convert"
+
+
+def _late_convert_children(root):
+    """Every import inside a function, in the package at ``root``, that
+    names a module of ``cendat.convert`` rather than the package (``import
+    cendat.convert._polars``, ``from cendat.convert._common import values``,
+    ``from cendat.convert import _pandas``), as ``file:line imports name``.
+    Two threads converting for the first time then take the import locks
+    of the same modules in the same order, which keeps them from
+    deadlocking in the import system."""
+    folder = root / "convert"
+    children = {p.stem for p in folder.glob("*.py") if p.stem != "__init__"}
+    children |= {p.parent.name for p in folder.glob("*/__init__.py")}
+    problems = []
+    for path in sorted(root.rglob("*.py")):
+        where = path.relative_to(root).as_posix()
+        package = _package_of(path, root).split(".")
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        inside = _in_functions(tree)
+        for node in ast.walk(tree):
+            if id(node) not in inside:
+                continue
+            named = []
+            if isinstance(node, ast.Import):
+                named = [alias.name for alias in node.names if alias.name.startswith(CONVERT + ".")]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level:
+                    base = ".".join(package[: len(package) - (node.level - 1)] + ([node.module] if node.module else []))
+                else:
+                    base = node.module or ""
+                if base.startswith(CONVERT + "."):
+                    named = [base]
+                elif base == CONVERT:
+                    named = [f"{base}.{alias.name}" for alias in node.names if alias.name in children]
+            problems += [f"{where}:{node.lineno} imports {name}" for name in named]
+    return problems
+
+
+def test_the_conversion_package_is_imported_inside_a_function_only_as_the_package():
+    assert (SRC / "convert" / "_polars.py").is_file()
+    assert _late_convert_children(SRC) == []
+
+
+@pytest.mark.parametrize(
+    "where, line, wrong",
+    [
+        ("engine/x.py", "from cendat.convert import to_polars", False),
+        ("engine/x.py", "import cendat.convert", False),
+        ("engine/x.py", "from cendat import convert", False),
+        ("engine/x.py", "from .. import convert", False),
+        ("engine/x.py", "from cendat.contracts.convert import not_available", False),
+        ("engine/x.py", "import cendat.convert._polars", True),
+        ("engine/x.py", "import cendat.convert._pandas as P", True),
+        ("engine/x.py", "from cendat.convert._common import values", True),
+        ("engine/x.py", "from cendat.convert import _pandas", True),
+        ("engine/x.py", "from cendat.convert import to_pandas, _common", True),
+        ("engine/x.py", "from ..convert import _polars", True),
+        ("engine/x.py", "from ..convert._polars import to_polars", True),
+        ("contracts/x.py", "from cendat.convert._polars import to_polars", True),
+        ("convert/x.py", "from . import _common", True),
+        ("convert/x.py", "from ._common import values", True),
+        ("x.py", "from .convert import _polars", True),
+        ("x.py", "from .convert import to_polars", False),
+    ],
+)
+def test_the_late_import_check_finds_a_module_of_the_conversion_package(tmp_path, where, line, wrong):
+    """Inside a function a module of the conversion package is refused, with
+    the file and line; at module level the check says nothing (the import
+    direction is checked above)."""
+    root = tmp_path / "cendat"
+    for name in ("__init__", "_common", "_polars", "_pandas"):
+        (root / "convert").mkdir(parents=True, exist_ok=True)
+        (root / "convert" / f"{name}.py").write_text("", encoding="utf-8")
+    path = root / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("from __future__ import annotations\n\n\ndef f():\n    " + line + "\n", encoding="utf-8")
+    problems = _late_convert_children(root)
+    assert bool(problems) is wrong, problems
+    if wrong:
+        assert all(p.startswith(f"{where}:5 imports cendat.convert") for p in problems), problems
+    path.write_text("from __future__ import annotations\n\nif True:\n    " + line + "\n", encoding="utf-8")
+    assert _late_convert_children(root) == []
+
+
 def test_the_engine_runs_without_the_test_kit_in_a_fresh_interpreter():
     modules = sorted(p.stem for p in ENGINE if p.stem != "__init__")
     code = ("import importlib, sys\n"
