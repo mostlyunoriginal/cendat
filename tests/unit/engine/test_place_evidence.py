@@ -368,3 +368,78 @@ def test_one_evidence_read_of_each_replacement_piece(short, monkeypatch):
         # the surviving piece again for the independent extent check.
         assert sorted(reads.values()) == [1, 2]
         assert reads[result[0].pieces[0].work] == 2
+
+
+def test_engine_loads_without_sqlite():
+    import subprocess
+    import sys
+
+    code = "import sys\nsys.modules['sqlite3'] = None\nfrom cendat.engine import ledger"
+    subprocess.run([sys.executable, "-B", "-c", code], check=True, capture_output=True)
+
+
+@pytest.mark.parametrize("failure", ["missing", "connect", "write", "cancel"])
+def test_unavailable_temporary_index_fails_retry_and_preserves_the_parent(failure, monkeypatch):
+    import sys
+
+    from cendat.contracts import CendatError
+
+    addresses = [("1", "1", f"{n:04}") for n in range(1025)]
+    case = FailingData(O.Tree(L3, addresses + [tuple("121")]), [{"state": "1"}])
+    case.armed, case.failing = True, {tuple("12")}
+    with _engine(case) as engine:
+        first = engine.start(case.query, settings=ONCE).result(timeout=WAIT)
+        case.failing = set()
+        case.faults = D.Faults(listings={("county", ("1",)): ("1",)})
+        # Cancellation while listing keeps the entire earlier result,
+        # including the proof of any previously omitted branch.
+        parent = engine.retry(first).result(timeout=WAIT) if failure == "cancel" else first
+        before = parent.coverage
+        original = D.result_places(parent, L3)
+        gate = Gate()
+        closed = []
+        with monkeypatch.context() as patch:
+            if failure == "missing":
+                patch.setitem(sys.modules, "sqlite3", None)
+                with _engine(small := D.TreeCase(tree("111"), [{}])) as other:
+                    assert other.start(small.query).result(timeout=WAIT).complete
+            else:
+                import sqlite3
+
+                connect = sqlite3.connect
+
+                class Full(sqlite3.Connection):
+                    def close(self):
+                        super().close()
+                        closed.append(True)
+
+                    def execute(self, sql, *args):
+                        if sql.lower().startswith("insert"):
+                            raise sqlite3.OperationalError("private disk detail")
+                        return super().execute(sql, *args)
+
+                def unavailable(*args, **kw):
+                    if failure == "write":
+                        return connect(*args, factory=Full, **kw)
+                    raise sqlite3.OperationalError("private folder detail")
+
+                patch.setattr(sqlite3, "connect", unavailable)
+            if failure == "cancel":
+                patch.setattr(case, "next_outcome", lambda *a, **kw: Stall(gate))
+            run = engine.retry(parent)
+            if failure == "cancel":
+                assert gate.wait_entered(5)
+                run.cancel()
+            with pytest.raises(CendatError) as caught:
+                run.result(timeout=WAIT)
+            assert run.state == RunState.FAILED
+            assert caught.value.codes == ("engine.temporary_storage",)
+            assert caught.value.issues[0].retryable
+            assert "SQLite" in str(caught.value) and "detail" not in str(caught.value)
+            if failure == "write":
+                assert closed == [True]
+        assert parent.coverage == before and D.result_places(parent, L3) == original
+        assert len(original) == (1 if failure == "cancel" else len(addresses))
+        case.armed = False
+        result = engine.retry(parent).result(timeout=WAIT)
+        assert result.complete and result[0].n_rows == len(addresses) + 1

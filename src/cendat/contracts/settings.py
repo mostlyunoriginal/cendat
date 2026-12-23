@@ -103,8 +103,9 @@ class Budgets:
     * ``bytes_in_flight``: the bodies of table replies that have arrived
       and are not yet settled (a reply's until its rows are committed or
       let go, a chunk's until its join is settled), and the workspace of
-      comparing evidence, sealing stored rows and joining chunks, each reserved before it is
-      used;
+      comparing evidence, sealing stored rows and joining chunks, each
+      reserved before use. A large comparison may use a private temporary
+      file containing only geography codes, removed when the comparison ends.
     * ``retained_bytes`` counts stored rows and their piece index, rows
       awaiting commitment, fragments kept for inspection, data witnesses, boundary features
       and what a retry carries from its parent in full. Rows are reserved

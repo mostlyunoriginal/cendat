@@ -41,8 +41,7 @@ they always did.
 from __future__ import annotations
 
 import dataclasses
-import sqlite3
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
@@ -403,6 +402,43 @@ def _address_rows(columns: Sequence, pieces: Sequence, level: Any, checkpoint: A
                 yield address
 
 
+class ComparisonStorageError(CendatError):
+    """The temporary index needed to compare geography codes is unavailable."""
+
+
+@contextmanager
+def _temporary_index() -> Iterator[Any]:
+    """Open a private database only when the comparison spills to disk."""
+    try:
+        import sqlite3
+    except ImportError:
+        raise ComparisonStorageError(Issue(
+            code="engine.temporary_storage", retryable=True,
+            message="Comparing this many geography codes requires SQLite. Use a Python build with SQLite support and try again.",
+        )) from None
+
+    def unavailable() -> ComparisonStorageError:
+        return ComparisonStorageError(Issue(
+            code="engine.temporary_storage", retryable=True,
+            message="The temporary SQLite index for geography codes could not be used. "
+                    "Check that the temporary folder is writable and has enough free space, then try again.",
+        ))
+
+    try:
+        connection = sqlite3.connect("")
+    except (sqlite3.Error, OSError):
+        raise unavailable() from None
+    try:
+        with closing(connection) as db:
+            db.execute("pragma cache_size=-256")
+            db.execute("pragma journal_mode=off")
+            db.execute("create table places(t integer, a text, flags integer, primary key(t,a)) without rowid")
+            yield db
+    except sqlite3.Error:
+        # File reads outside SQLite keep their own errors.
+        raise unavailable() from None
+
+
 class _Places:
     """Exact membership in arbitrary row order, with a bounded cache.
 
@@ -411,39 +447,21 @@ class _Places:
     of the service's rows is assumed. Codes cannot contain a slash.
     """
 
-    def __init__(self, account: Any, count: int, width: int) -> None:
-        self.db = None
-        self.held = None
+    def __init__(self, db: Any) -> None:
+        self.db = db
         self.small: dict = {}
-        if not count:
-            return
+
+    @classmethod
+    @contextmanager
+    def open(cls, account: Any, count: int, width: int) -> Iterator["_Places"]:
+        """Reserve the workspace before opening the index and release it even if opening fails."""
         spill = count > 1024
         amount = (512 * 1024 if spill else count * (256 + 96 * width)) + min(count, PACE_ROWS) * width * 96
-        if account:
-            self.held = account.reserve({"bytes_in_flight": amount})
-            if not self.held:
-                raise B.plan_refusal(self.held, what="Comparing place evidence")
-        if spill:
-            try:
-                self.db = sqlite3.connect("")
-                self.db.execute("pragma cache_size=-256")
-                self.db.execute("pragma journal_mode=off")
-                self.db.execute("create table places(t integer, a text, flags integer, primary key(t,a)) without rowid")
-            except BaseException:
-                self.close()
-                raise
-
-    def __enter__(self) -> "_Places":
-        return self
-
-    def __exit__(self, *args: Any) -> None:
-        self.close()
-
-    def close(self) -> None:
-        if self.db:
-            self.db.close()
-        if self.held:
-            self.held.close()
+        held = account.reserve({"bytes_in_flight": amount}) if count and account else nullcontext()
+        if not held:
+            raise B.plan_refusal(held, what="Comparing place evidence")
+        with held, _temporary_index() if spill else nullcontext() as db:
+            yield cls(db)
 
     def add(self, target: int, address: tuple, flags: int) -> None:
         if self.db:
@@ -475,8 +493,8 @@ class ReplacementRows(_Places):
     separate until the surviving sources are known.
     """
 
-    def __init__(self, account: Any, count: int, width: int) -> None:
-        super().__init__(account, count, width)
+    def __init__(self, db: Any) -> None:
+        super().__init__(db)
         self.groups: dict = {}
 
     def covers_previous(self, target: Any, columns: tuple, new: Sequence, previous: Sequence, fragments: Sequence,
@@ -620,7 +638,7 @@ def place_evidence(query: Any, intents: Sequence, discoveries: Sequence, partiti
     width = max((len(t.level.hierarchy) for t in targets), default=1)
     gaps = {}
     residual = []
-    with _Places(account, count, width) as index:
+    with _Places.open(account, count, width) as index:
         def project(i: int, a: tuple, run: str, row: bool) -> None:
             t = targets[i]
             if wanted:
@@ -1431,7 +1449,7 @@ def _rows_in_extent(p: Partition, segments: Sequence, geo: Sequence, width: int,
     account = live[2] if live is not None else None
     # Small leaves can check uniqueness directly. Bound a large leaf's
     # working set even when the service orders its rows arbitrarily.
-    with _Places(account, count, width) if count > 4096 else nullcontext() as index:
+    with _Places.open(account, count, width) if count > 4096 else nullcontext() as index:
         for point in _addresses(segments, geo):
             if point is None:
                 return f"partition {p.id} holds a row without a complete geography"

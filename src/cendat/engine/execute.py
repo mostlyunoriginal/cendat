@@ -1731,7 +1731,7 @@ class _Execution:
                 count += sum(p.n_rows for p in new) + sum(p.n_rows for p in prior) + sum(f.n_rows for f in chunks)
             matching.append((pid, i, decision, prior, chunks, new, replacing))
         width = max(len(t.level.hierarchy) for t in self.query.targets)
-        compared = stack.enter_context(L.ReplacementRows(self.account, count, width))
+        compared = stack.enter_context(L.ReplacementRows.open(self.account, count, width))
         for pid, i, decision, prior, chunks, new, replacing in matching:
             if decision.work not in self.states:
                 # The old producer still stands (also after a failed send).

@@ -53,6 +53,10 @@ if TYPE_CHECKING:
     from .core import CoreEngine
 
 
+# A fallback result cannot stand in for evidence we could not check or keep.
+_PROOF_ERRORS = (PlanLimitError, L.ComparisonStorageError)
+
+
 def admission_problems(facts: QueryFacts, parent: Any, lease: ResultLease, metadata: Any, policy: Any) -> list:
     """The facts an earlier result was made from that are not the present
     ones, one message each naming the fact: for each target its level's
@@ -162,7 +166,10 @@ class _Driver:
                     self._enter_resolving()
                 self._run_fresh(self._read_facts())
         except _CancelledBeforePlan as stop:
-            self._finish_cancelled_before_plan(stop)
+            try:
+                self._finish_cancelled_before_plan(stop)
+            except _PROOF_ERRORS as error:
+                control.abort(error)
         except CendatError as error:
             if control.state == RunState.EXECUTING or control.state.terminal:
                 raise
@@ -684,7 +691,7 @@ class _Driver:
             execution.interrupt(exc)
         try:
             result, state = self._assemble(execution)
-        except PlanLimitError as exc:
+        except _PROOF_ERRORS as exc:
             # Never substitute a placeholder for proof we could not store.
             _nothing_published(execution)
             control.abort(exc)
@@ -698,14 +705,14 @@ class _Driver:
         now = self.engine.clock.now
         try:
             return execution.assemble(self.started_at, now())
-        except PlanLimitError:
+        except _PROOF_ERRORS:
             raise
         except BaseException as exc:  # noqa: BLE001
             self.engine._log_internal(f"cendat: run {self.control.run_id} could not assemble its result; "
                                       "assembling it again with every measure as text", exc)
         try:
             return execution.assemble(self.started_at, now(), safe=True)
-        except PlanLimitError:
+        except _PROOF_ERRORS:
             raise
         except BaseException as exc:  # noqa: BLE001
             self.engine._log_internal(f"cendat: run {self.control.run_id} could not assemble its result as text", exc)
@@ -713,7 +720,7 @@ class _Driver:
             try:
                 execution.previous.restore(execution)
                 return execution.assemble(self.started_at, now(), safe=True)
-            except PlanLimitError:
+            except _PROOF_ERRORS:
                 raise
             except BaseException as exc:  # noqa: BLE001
                 self.engine._log_internal(f"cendat: run {self.control.run_id} could not restore earlier work", exc)

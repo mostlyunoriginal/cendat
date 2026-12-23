@@ -137,6 +137,7 @@ RUN_BAD_STATE = "run.bad_state"
 OPERATION_CANCELLED = "operation.cancelled"
 TRANSPORT_POLICY = "transport.policy"
 ENGINE_INTERNAL = "engine.internal"
+ENGINE_TEMPORARY_STORAGE = "engine.temporary_storage"
 SETTINGS_OUT_OF_RANGE = "settings.out_of_range"
 
 #: Kinds of recorded failure: what a ``FailureRecord`` or a failed attempt
