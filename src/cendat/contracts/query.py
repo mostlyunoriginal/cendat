@@ -592,8 +592,10 @@ class Query:
         return load_query(path)
 
     def to_python(self) -> str:
-        """The Python script that rebuilds and runs the query
-        (:func:`~.queryfile.query_to_python`; declared)."""
+        """The Python script that rebuilds the query from a literal of its
+        JSON and runs it, reading the key from the environment variable
+        ``CENSUS_API_KEY`` (:func:`~.queryfile.query_to_python`). The script
+        never holds a key."""
         from .queryfile import query_to_python
 
         return query_to_python(self)

@@ -37,25 +37,29 @@ and runs it.
   ``app`` is searched for a key**: the caller is responsible for what it
   puts there. The file may then be larger than a query alone by the size
   of ``app`` (:data:`APP_ALLOWANCE` more).
-* :func:`query_to_python` is declared: the script that rebuilds the query
-  with literals and runs it, reading the key from ``CENSUS_API_KEY``. It
-  arrives with its own work package and raises ``convert.not_available``
-  until then.
+* :func:`query_to_python` writes the Python script that rebuilds the query
+  and runs it (see its docstring). The query is in it as a literal of its
+  JSON, written by :mod:`._pyliteral`; nothing in a query is ever written
+  as code. The key is read from ``CENSUS_API_KEY`` when the script runs
+  and is never in the script: a query holds none.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import secrets
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 
 from . import errors as E
 from ._json import MAX_DEPTH, load_document, too_deep
-from .convert import not_available
-from .query import MAX_JSON_BYTES, Query
+from ._pyliteral import python_literal
+from .query import MAX_JSON_BYTES, QUERY_SCHEMA, Query
+from .selection import selection_from_query
 
 #: The top-level member of a query file that belongs to a front end, and
 #: the most it may hold, as compact UTF-8 JSON.
@@ -293,8 +297,97 @@ def _check_is_query_json(data: bytes, path: Any) -> None:
         raise _file_error(E.FILE_NOT_A_QUERY, "The file holds JSON, but not a query.", path)
 
 
+#: A version written in a script's header: what a release or a development
+#: build of the package is called. Anything else is left out.
+_PLAIN_VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+!_-]{0,63}")
+
+_SCRIPT_HEAD = (
+    "# A cendat query, and the Python that runs it.",
+    "# Written by {writer}.",
+    "# The query is kept as the JSON of query schema {schema}, which",
+    "# Query.from_json reads back exactly as it was saved.",
+    "# The Census API key is read from the environment variable CENSUS_API_KEY",
+    "# when the script runs; a key is never written here.",
+)
+
+_SCRIPT_IMPORTS = (
+    "import os",
+    "",
+    "from cendat import CenDatHelper, Query",
+)
+
+_RUN_EDITABLE = (
+    'with CenDatHelper.from_query(query, key=os.environ.get("CENSUS_API_KEY")) as helper:',
+    "    result = helper.get_data()",
+)
+
+_RUN_ON_THE_ENGINE = (
+    "# A helper's selection cannot ask for this query (for example, it asks two",
+    "# levels of one product for different variables, or groups beside",
+    "# variables), so the helper's engine runs it as it is. A result that lacks",
+    "# anything raises IncompleteResultError, as get_data() does.",
+    'with CenDatHelper(key=os.environ.get("CENSUS_API_KEY")) as helper:',
+    "    result = helper.engine.start(query).result().raise_for_incomplete(geometry=True)",
+)
+
+_SCRIPT_TAIL = (
+    "# Next, for example, every set of the result in one data frame:",
+    "# frame = result.to_polars(concat=True)",
+)
+
+
+def _writer() -> str:
+    """The package and its version, for a script's header. The contracts
+    do not import the package root: its version is read from the root
+    already loaded (a submodule is loaded only after its package), and left
+    out when it is not plain text of a version's characters."""
+    root = sys.modules.get(__name__.split(".")[0])
+    version = getattr(root, "__version__", None)
+    if isinstance(version, str) and _PLAIN_VERSION.fullmatch(version):
+        return f"cendat {version}"
+    return "cendat"
+
+
+def _editable(query: Query) -> bool:
+    """Whether a helper's selection can say ``query``: decided here, when
+    the script is written, never by the script."""
+    try:
+        selection_from_query(query)
+    except E.SelectionError as exc:
+        if exc.codes == (E.SELECTION_NOT_EDITABLE,):
+            return False
+        raise  # pragma: no cover - selection_from_query raises nothing else for a Query
+    return True
+
+
 def query_to_python(query: Query) -> str:
-    """The Python script that rebuilds ``query`` and runs it (declared)."""
+    """The Python script that rebuilds ``query`` and runs it, as text.
+
+    The script imports ``os`` and, from ``cendat``, ``CenDatHelper`` and
+    ``Query``; rebuilds the query with ``Query.from_json`` from a literal of
+    :meth:`~.query.Query.to_json` (so it has the query's digest); and runs
+    it with the key ``os.environ.get("CENSUS_API_KEY")`` (None when the
+    variable is not set), in a ``with`` block that closes the helper (the
+    result outlives it). A query a helper's selection can say runs as
+    ``CenDatHelper.from_query(query, key=...)`` and ``helper.get_data()``;
+    any other (for example two levels of one product asked for different
+    variables, or groups beside variables) on the helper's engine,
+    ``helper.engine.start(query).result().raise_for_incomplete(geometry=True)``,
+    so that a result lacking anything raises ``IncompleteResultError``, as
+    ``get_data()`` does. Comments say what the script is, which version
+    of ``cendat`` wrote it, where the key comes from, and the next step.
+
+    Nothing in the query becomes code: the literal is written value by
+    value (:mod:`._pyliteral`), one key a line, lists of codes wrapped,
+    lines within 100 characters but for one long value. The same query
+    gives the same text; it ends with one newline and uses ``"\\n"`` alone.
+    Anything but a :class:`~.query.Query` is ``QueryError``."""
     if not isinstance(query, Query):
         raise _not_a_query("query_to_python()", query)
-    raise not_available("Generating Python for a query")
+    lines = [line.format(writer=_writer(), schema=QUERY_SCHEMA) for line in _SCRIPT_HEAD]
+    lines += ["", *_SCRIPT_IMPORTS, "", "query = Query.from_json("]
+    lines += python_literal(query.to_json(), indent=1)
+    lines += [")", ""]
+    lines += _RUN_EDITABLE if _editable(query) else _RUN_ON_THE_ENGINE
+    lines += ["", *_SCRIPT_TAIL]
+    return "\n".join(lines) + "\n"

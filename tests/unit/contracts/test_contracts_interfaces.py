@@ -13,7 +13,6 @@ from cendat.contracts import (
     Budgets,
     Clause,
     Column,
-    ConversionError,
     EngineSettings,
     ExportInfo,
     FailureRecord,
@@ -467,11 +466,13 @@ def test_a_query_file_must_exist_be_a_plain_file_and_be_small(tmp_path, monkeypa
     assert info.value.codes == ("query.too_large",)
 
 
-def test_generating_python_is_declared():
+def test_a_query_is_written_as_python_that_rebuilds_it():
+    import ast
+
     q = query(target())
-    with pytest.raises(ConversionError) as info:
-        q.to_python()
-    assert info.value.codes == ("convert.not_available",)
+    script = q.to_python()
+    assert isinstance(script, str) and "Query.from_json(" in script
+    assert Query.from_json(ast.literal_eval(script[script.index("{") : script.rindex("}") + 1])) == q
     from cendat.contracts import query_to_python
 
     with pytest.raises(QueryError):

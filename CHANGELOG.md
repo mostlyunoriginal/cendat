@@ -30,6 +30,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   It is for `isinstance` checks and cannot be constructed:
   a result comes from `get_data` or `load_result`.
 - `cendat.__version__` gives the package's version.
+- `Query.to_python()` gives a Python script that rebuilds the query and runs it.
+  The script reads the key from `CENSUS_API_KEY` and never holds a key.
 
 ## 0.9.0 (unreleased)
 

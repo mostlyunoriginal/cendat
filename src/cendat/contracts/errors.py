@@ -128,9 +128,8 @@ CONVERT_TYPE_MISMATCH = "convert.type_mismatch"
 #: A notice of a tabulation: a set it was asked to consider lacks a column
 #: named, and is left out.
 CONVERT_SET_LEFT_OUT = "convert.set_left_out"
-#: A conversion or generation that is declared and not available in this
-#: version: the data frames with boundaries (``to_geopandas``) and Python
-#: code made from a query (``Query.to_python``).
+#: A conversion that is declared and not available in this version: the
+#: data frames with boundaries (``to_geopandas``).
 CONVERT_NOT_AVAILABLE = "convert.not_available"
 TYPE_FALLBACK_TEXT = "type.fallback_text"
 #: A measure declared a whole number whose cells include decimal numbers
