@@ -407,7 +407,9 @@ def test_work_at_the_number_of_planned_items_adds_nothing_and_attempts_every_pla
 def test_a_plan_the_settings_cannot_afford_is_refused_before_anything_is_sent(h, limit):
     query = case_query("batches")
     plan = h.engine.plan(query)
-    need = {"work": len(plan.work), "partitions": len(plan.partitions), "attempts": plan.estimates.requests_exact}[limit]
+    # Reusing the plan still requires room for three leaves and seven named counties.
+    assert len(plan.partitions) == 3 and sum(len(p.expect) for p in plan.partitions) == 7
+    need = {"work": len(plan.work), "partitions": 10, "attempts": plan.estimates.requests_exact}[limit]
     run = h.engine.start(plan, settings=RunSettings(budgets=Budgets(**{limit: need - 1})))
     assert run.wait(WAIT) and run.state == RunState.FAILED
     with pytest.raises(PlanLimitError) as info:

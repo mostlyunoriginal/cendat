@@ -428,7 +428,7 @@ def plan_refusal(refused: Refused, *, what: str = "The plan") -> PlanLimitError:
     return PlanLimitError(issue)
 
 
-def admit_plan(account: Account, plan: Any, retries: int) -> None:
+def admit_plan(account: Account, plan: Any, retries: int, *, listings: int = 0) -> None:
     """Charge an execution's plan to the run's account before anything of
     it is sent: its partitions (the whole ledger it plans over) and its
     planned work, and check that its first sends fit what is left of
@@ -438,6 +438,12 @@ def admit_plan(account: Account, plan: Any, retries: int) -> None:
     limit when the plan does not fit; nothing is charged then."""
     sends = plan.estimates.requests_exact
     refused = account.fits({"attempts": sends})
+    if refused is None:
+        # The walk and the partition ledger are separately bounded. A
+        # named place becomes a child partition on a split, so summing
+        # the two counts would charge those children a second time.
+        cost = listings + sum(1 + len(p.expect) for p in plan.partitions if p.split_from is None)
+        refused = account.fits({"partitions": cost})
     if refused is None:
         refused = account.charge({"partitions": len(plan.partitions), "work": len(plan.work)})
     if refused is not None:

@@ -56,11 +56,12 @@ if TYPE_CHECKING:
 class _LeasedSet:
     """A parent set's columns and pieces, read through the retry's lease."""
 
-    __slots__ = ("columns", "segments")
+    __slots__ = ("columns", "segments", "fragments")
 
-    def __init__(self, columns: Any, segments: list) -> None:
+    def __init__(self, columns: Any, segments: list, fragments: list) -> None:
         self.columns = columns
         self.segments = segments
+        self.fragments = fragments
 
 
 def admission_problems(facts: QueryFacts, parent: Any, lease: ResultLease, metadata: Any, policy: Any) -> list:
@@ -289,7 +290,7 @@ class _Driver:
         else:
             plan, resolution = self.plan, self.resolution
         control.planned(plan)
-        self._admit(plan)
+        self._admit(plan, resolution.discoveries)
         execution = _Execution(
             self,
             plan=plan,
@@ -315,7 +316,7 @@ class _Driver:
         # A saved result is evidence, not authority. What is owed comes from
         # the query and the parent's evidence, and the plan is re-made from
         # the query with the retry's own facts: the intents are the query's,
-        # the columns the facts', every target with data owed is listed and
+        # the columns the facts', each target requiring a send is listed and
         # walked afresh, and the parent's claims are reused only for roots
         # identical to fresh ones. A parent whose ledger is not that
         # computation, or whose claims the facts no longer match, is
@@ -366,19 +367,25 @@ class _Driver:
             notices.append(_issue("retry.not_retryable", f"The listing of {shown_text(d.listed)} under {shown_text(where)} is left "
                                                          f"as it is: trying again cannot change '{shown_text(reason)}'."))
 
+        # A successful segment or fragment can belong to an unresolved
+        # leaf. Keep it until this retry actually replaces the leaf.
+        pieces = {pc.id: list(lease.segments_of(pc.id)) for pc in parent.coverage.partitions if pc.is_leaf}
+        chunks: dict = {}
+        for chunk in lease.fragments():
+            chunks.setdefault(chunk.partition, []).append(chunk)
+
         def stopped(lookups: Sequence = ()) -> _CancelledBeforePlan:
             # Nothing is lost: the parent's ledger, listings, history, rows
             # and plan provenance, with the lookups sent so far.
-            segments = {pid: list(lease.segments_of(pid)) for pid in needs.carried}
             features = {}
             for i in range(n):
                 held = lease.features(i)
                 if held is not None and intents[i].geometry:
                     features[i] = held
-            self._charge_carried(segments, features)
+            self._charge_carried(pieces, chunks, features)
             prior = list(carried.work) + [ws.record() for ws in lookups]
             stop = _CancelledBeforePlan(True, [])
-            stop.retry_state = (carried, prior, segments, {}, features, notices, intents, columns, list(earlier),  # type: ignore[attr-defined]
+            stop.retry_state = (carried, prior, pieces, chunks, features, notices, intents, columns, list(earlier),  # type: ignore[attr-defined]
                                 tuple(parent.coverage.discoveries))
             return stop
 
@@ -438,7 +445,7 @@ class _Driver:
             new = replace(fresh, id=partition_id(number))
             number += 1
             kept.append(new)
-            if selected is None:
+            if selected is None and self.which.what != "geometry":
                 data.add(new.id)
             # With partitions named, a newly listed place is recorded, not
             # attempted: visible, and a further retry fetches it.
@@ -450,31 +457,24 @@ class _Driver:
         by_kept = {p.id: p for p in partitions}
         prior = [r for r in carried.work if r.work.kind == "lookup" or (r.work.partitions and set(r.work.partitions) <= set(by_kept))]
         prior += [ws.record() for ws in lookups]
-        # The listings: those of every target walked afresh, and the parent's
-        # for the rest. A fresh listing that leaves out a code the parent's
-        # rows show is contradicted; those rows stay in the parent, and the
-        # new result keeps what showed it (the code and the parent's run),
-        # never as a value of a request.
-        fresh_discoveries = tuple(d for w in walks for d in w.discoveries)
-        if fresh_discoveries:
-            earlier_rows = [_LeasedSet(lease.columns(i), [piece for pc in parent.coverage.partitions
-                                                          if pc.is_leaf and pc.partition.target == i
-                                                          for piece in lease.segments_of(pc.id)]) for i in range(n)]
-            shown = L.shown_codes(earlier_rows, query, fresh_discoveries, listings=False)
-            marked = []
-            for d in fresh_discoveries:
-                codes = L.contradicted(d, shown)
-                if codes and d.outcome in ("found", "empty"):
-                    d = replace(d, outcome="conflict", reason="listing_conflict",
-                                evidence=tuple((c, parent.run_id) for c in codes))
-                marked.append(d)
-            fresh_discoveries = tuple(marked)
-        discoveries = fresh_discoveries + tuple(d for d in parent.coverage.discoveries if d.target not in walked)
-        segments = {pid: list(lease.segments_of(pid)) for pid in needs.carried if pid in by_kept}
+        discoveries = tuple(d for w in walks for d in w.discoveries) + tuple(
+            d for d in parent.coverage.discoveries if d.target not in walked)
+        # A carried listing may have been contradicted only by another
+        # target's rows, now being replaced. Preserve that proof too.
+        if walked and discoveries:
+            rows = [[] for _ in range(n)]
+            fragments_by_set = [[] for _ in range(n)]
+            for p in earlier:
+                rows[p.target].extend(pieces.get(p.id, ()))
+                fragments_by_set[p.target].extend(chunks.get(p.id, ()))
+            held = [_LeasedSet(lease.columns(i), rows[i], fragments_by_set[i]) for i in range(n)]
+            discoveries = L.inherit_evidence(parent, held, discoveries, walked)
+        segments = {pid: group for pid, group in pieces.items() if pid in by_kept and pid not in data}
+        fragments = {pid: group for pid, group in chunks.items() if pid in by_kept and pid not in data}
         features = self._carried_features(intents, lease, segments)
         # Rows and boundaries are charged for what is carried, after
         # matching.
-        self._charge_carried(segments, features)
+        self._charge_carried(segments, fragments, features)
         refused = self.ctx.account.fits({"partitions": len(partitions)})
         if refused is not None:
             raise B.plan_refusal(refused, what="The retry")
@@ -507,7 +507,7 @@ class _Driver:
         )
         plan = self.ctx._redacted_plan(plan)
         control.planned(plan)
-        self._admit(plan)
+        self._admit(plan, discoveries)
         execution = _Execution(
             self,
             plan=plan,
@@ -516,7 +516,7 @@ class _Driver:
             partitions=list(plan.partitions),
             prior=prior,
             segments=segments,
-            fragments={},
+            fragments=fragments,
             features=features,
             notices=notices,
             holders=lease.holders,
@@ -556,11 +556,11 @@ class _Driver:
             raise RunStateError(_issue("retry.incompatible", f"This result cannot be retried: {clipped(problems[0][:300])}. "
                                        "It can still be read; run its query again instead."))
 
-    def _charge_carried(self, segments: dict, features: dict) -> None:
+    def _charge_carried(self, segments: dict, fragments: dict, features: dict) -> None:
         """Charge the rows, boundaries and retained bytes a retry carries,
         together, or tell the caller every limit to raise and the smallest
         value that fits."""
-        carried = held_bytes(segments, features)
+        carried = held_bytes(segments, fragments, features)
         rows = sum(piece.n_rows for pieces in segments.values() for piece in pieces)
         counts = {("features", i): len(held) for i, held in features.items() if held}
         account = self.ctx.account
@@ -623,13 +623,13 @@ class _Driver:
                     lacking.add(code)
         return tuple(c for c in p.codes if c in lacking) or None
 
-    def _admit(self, plan: Plan) -> None:
+    def _admit(self, plan: Plan, discoveries: Sequence) -> None:
         """Charge the plan to the run's account before any of it is sent
         (:func:`cendat.engine.budget.admit_plan`): a plan the run's limits
         cannot afford is refused with ``PlanLimitError`` naming the limit,
         and the run ends ``FAILED``. From here each send also counts against
         the plan's ceiling on sends."""
-        B.admit_plan(self.ctx.account, plan, self.settings.retries)
+        B.admit_plan(self.ctx.account, plan, self.settings.retries, listings=len(discoveries))
         self.ctx.executing = True
 
     # -- endings -------------------------------------------------------------

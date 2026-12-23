@@ -256,7 +256,7 @@ def agrees(recorded: Discovery, replayed: Discovery) -> bool:
     failure)."""
     same = (recorded.prefix, recorded.listed, recorded.clauses, recorded.serves, recorded.target, recorded.found) == (
         replayed.prefix, replayed.listed, replayed.clauses, replayed.serves, replayed.target, replayed.found)
-    if not same:
+    if not same or recorded.level != replayed.level or recorded.parents != replayed.parents:
         return False
     if recorded.outcome == "conflict":
         return replayed.outcome in ("found", "empty")

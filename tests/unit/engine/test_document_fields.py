@@ -12,11 +12,11 @@ from cendat.testing import Fatal, ReferenceEngine, Retryable, Scenario, county_c
 
 #: Object fields written only when they are set, and so optional on reading:
 #: a work record's ``found`` and ``run``, a coverage's ``discoveries``, a
-#: listing's ``evidence``, a work item's ``fragments``, a view
+#: listing's ``evidence`` and ``history``, a work item's ``fragments``, a view
 #: column's ``conflicts``, a failure's ``cause``, ``target_index`` and
 #: ``partition_ids``, a column's ``added_for`` and a TIGERweb query's
 #: ``out_fields``. No other field of any document may be left out.
-OPTIONAL = {"found", "run", "discoveries", "evidence", "fragments", "conflicts", "cause", "target_index",
+OPTIONAL = {"found", "run", "discoveries", "evidence", "history", "fragments", "conflicts", "cause", "target_index",
             "partition_ids", "added_for", "out_fields"}
 #: A listing of a walk (an entry of a coverage's ``discoveries``) always
 #: writes the codes it found: there ``found`` is required.
@@ -115,7 +115,11 @@ def test_every_written_field_is_required_and_only_the_listed_ones_are_optional(d
                     continue
                 with pytest.raises(QueryFileError) as info:
                     cls.from_json(doc)
-                assert "file.missing_field" in info.value.codes, (cls.__name__, path, key)
+                if cls is Coverage and not path and key == "schema":
+                    # The previous development format had no schema number.
+                    assert info.value.codes == ("file.malformed",) and "development" in str(info.value)
+                else:
+                    assert "file.missing_field" in info.value.codes, (cls.__name__, path, key)
                 checked += 1
     assert checked > 150
     # A join never names kept fragments now, so "fragments" is not written.

@@ -88,8 +88,8 @@ def states(outcome="found", found=("10",), work="w000001", **kw):
     dict(outcome="found", found=()),
     dict(outcome="failed", reason="not.a.code"),
     dict(outcome="found", work="not a work id"),
-    dict(outcome="conflict", reason="listing_conflict", evidence=(("10", "r-0000000a"),)),  # evidence of a code it found
-    dict(outcome="found", evidence=(("44", "r-0000000a"),)),  # evidence only on a conflict
+    dict(outcome="conflict", reason="listing_conflict", evidence=(("10", "r-0000000a", "rows"),)),  # evidence of a code it found
+    dict(outcome="found", evidence=(("44", "r-0000000a", "rows"),)),  # evidence only on a conflict
 ])
 def test_a_listing_that_breaks_its_own_rules_cannot_be_built(kw):
     base = dict(outcome="found", found=("10",), work="w000001")
@@ -99,8 +99,8 @@ def test_a_listing_that_breaks_its_own_rules_cannot_be_built(kw):
 
 
 def test_a_contradicted_listing_keeps_its_answer_and_its_evidence():
-    d = states(outcome="conflict", reason="listing_conflict", evidence=(("44", "r-0000000a"),))
-    assert d.owed and d.found == ("10",) and d.evidence == (("44", "r-0000000a"),)
+    d = states(outcome="conflict", reason="listing_conflict", evidence=(("44", "r-0000000a", "rows"),))
+    assert d.owed and d.found == ("10",) and d.evidence == (("44", "r-0000000a", "rows"),)
     empty = states(outcome="conflict", found=(), reason="listing_conflict")
     assert empty.found == () and empty.owed
     from cendat.contracts._json import Reader

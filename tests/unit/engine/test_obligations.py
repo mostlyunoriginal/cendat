@@ -42,7 +42,6 @@ from cendat.engine.archive import save_result
 from cendat.engine.store import Segment, StoredSet
 from cendat.testing import TEST_KEY, Drop, Fatal, ReferenceEngine, Rows, Scenario, county_case
 
-from .fixtures.archives import make_golden_archives as G
 from .fixtures.archives.editing import Edit
 from .helpers import ACS5
 
@@ -359,21 +358,11 @@ def test_a_saved_result_edited_to_owe_boundaries_is_refused_and_a_retry_never_as
     assert {i.code for i in info.value.issues} == {"file.damaged"}
 
 
-def test_a_null_plan_digest_makes_a_retry_run_the_query_afresh_sending_only_what_it_plans(tmp_path):
+def test_a_resolved_complete_result_without_a_plan_digest_is_damaged(tmp_path):
     folder = _edited(tmp_path, "complete_geometry", lambda e: e.manifest.update(plan_digest=None))
-    e = G.engine(fault=False, prefix="0000000f")
-    try:
-        parent = load_result(folder)
-        run = e.retry(parent)
-        child = run.result(timeout=30)
-        sent = [(s.kind, dict(s.path).get("state")) for s in e.sent if s.run_id == run.id]
-        # The whole query, once: data and boundaries for each of its two states, nothing else.
-        assert sorted(sent) == [("data", "10"), ("data", "44"), ("geometry_page", "10"), ("geometry_page", "44")]
-        assert child.complete and child.parent_run_id == parent.run_id
-        parent.close()
-        child.close()
-    finally:
-        e.close()
+    with pytest.raises(QueryFileError) as info:
+        load_result(folder)
+    assert info.value.codes == ("file.damaged",)
 
 
 def test_a_typed_read_of_a_cell_that_is_not_its_type_raises_the_conversion_error():

@@ -629,9 +629,9 @@ def test_a_listing_is_asked_once_for_a_prefix():
 
 def test_a_contradicted_listing_reads_back_with_its_evidence():
     d = Discovery(level="county", parents=("state",), prefix=(), listed="state", clauses=(0,), outcome="conflict",
-                  found=("10",), reason="listing_conflict", work="w000001", evidence=(("44", "r-0000000000000001"),))
+                  found=("10",), reason="listing_conflict", work="w000001", evidence=(("44", "r-0000000000000001", "rows"),))
     w = ScopeWalk(level="county", parents=("state",), discoveries=(d,))
-    assert w.to_json()["discoveries"][0]["evidence"] == [["44", "r-0000000000000001"]]
+    assert w.to_json()["discoveries"][0]["evidence"] == [["44", "r-0000000000000001", "rows"]]
     assert ScopeWalk.from_json(w.to_json()) == w
 
 

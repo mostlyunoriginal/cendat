@@ -93,7 +93,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional, Sequence
 
 from . import errors as E
-from ._json import BAD, Reader, load_document
+from ._json import BAD, Reader, check_schema, load_document
 from .ids import ALL, RUN_ID_RE, WORK_ID_RE, code_sort_key, is_code, is_level_name
 from .query import Clause
 from .records import LevelRecord
@@ -276,11 +276,11 @@ class Discovery:
     prefix are not known to be all there are. ``work`` is the id of the
     lookup that decided it, or None when nothing was sent (``unlistable``,
     ``pending``) or the walk was made without an engine. ``evidence``, on a
-    ``conflict`` only, records what showed the contradiction when the rows
-    that showed it are not held with the discovery (they belong to an
-    earlier result): ``(code, run id)`` pairs, the code left out and the run
-    whose rows showed it. It is diagnostic only: never a value of a request,
-    a lookup path or an input of a walk.
+    ``conflict`` only, records earlier proof of omitted children as
+    (code, run id, kind). ``history`` preserves evidence below a prefix
+    the latest walk could not reach, or at a failed listing. Each entry
+    gives the codes relative to this prefix followed by run id and kind.
+    Neither field supplies a walk, lookup path or request.
     """
 
     level: str
@@ -295,6 +295,7 @@ class Discovery:
     target: int = 0
     work: Optional[str] = None
     evidence: tuple = ()
+    history: tuple = ()
 
     def __post_init__(self) -> None:
         _require(is_level_name(self.level), "Discovery.level is a level name")
@@ -323,11 +324,20 @@ class Discovery:
         _require(self.work is None or self.outcome not in ("pending", "unlistable"),
                  "a listing that was not sent names no lookup")
         evidence = tuple(tuple(e) for e in _tuple(self.evidence, "Discovery.evidence"))
-        _require(all(len(e) == 2 and is_code(e[0]) and isinstance(e[1], str) and RUN_ID_RE.fullmatch(e[1]) is not None
-                     for e in evidence), "Discovery.evidence holds (code, run id) pairs")
+        history = tuple(tuple(e) for e in _tuple(self.history, "Discovery.history"))
+        for entry in evidence + history:
+            _require(3 <= len(entry) <= len(parents) - len(prefix) + 2
+                     and all(is_code(code) for code in entry[:-2])
+                     and isinstance(entry[-2], str) and RUN_ID_RE.fullmatch(entry[-2]) is not None
+                     and entry[-1] in ("rows", "listing", "carried"),
+                     "a listing's evidence gives an address, run id and kind")
         _require(not evidence or self.outcome == "conflict", "only a contradicted listing keeps evidence of it")
-        _require(all(e[0] not in found for e in evidence), "the evidence of a contradiction names codes the listing left out")
-        object.__setattr__(self, "evidence", tuple(sorted(set(evidence), key=lambda e: (code_sort_key(e[0]), e[1]))))
+        _require(all(len(e) == 3 and e[0] not in found for e in evidence),
+                 "the evidence of a contradiction names codes the listing left out")
+        _require(all(len(e) > 3 or self.outcome in ("failed", "unlistable", "pending") for e in history),
+                 "history at the listed level requires an unanswered listing")
+        object.__setattr__(self, "evidence", tuple(sorted(set(evidence), key=lambda e: (code_sort_key(e[0]), e[1:]))))
+        object.__setattr__(self, "history", tuple(sorted(set(history))))
         object.__setattr__(self, "parents", parents)
         object.__setattr__(self, "prefix", prefix)
         object.__setattr__(self, "clauses", _indexes(self.clauses, "Discovery.clauses"))
@@ -369,6 +379,8 @@ class Discovery:
         }
         if self.evidence:
             out["evidence"] = [list(e) for e in self.evidence]
+        if self.history:
+            out["history"] = [list(e) for e in self.history]
         return out
 
 
@@ -434,6 +446,7 @@ class ScopeWalk:
         return {
             "level": self.level,
             "parents": list(self.parents),
+            "schema": 1,
             "leaves": [x.to_json() for x in self.leaves],
             "discoveries": [d.to_json() for d in self.discoveries],
             "target": self.target,
@@ -444,8 +457,13 @@ class ScopeWalk:
         """Read a walk from JSON text, bytes or a mapping (untrusted).
         Problems raise :class:`~.errors.QueryFileError`."""
         document = load_document(data, limit_bytes=MAX_WALK_JSON_BYTES, what="scope walk")
+        if "schema" not in document:
+            raise E.QueryFileError(E.Issue(code=E.FILE_MALFORMED, field="file", path=("schema",),
+                                          message="This unversioned scope walk was written by a development version of "
+                                                  "cendat. This version cannot read it. Run the query again."))
+        check_schema(document, current=1, migrations={}, what="scope walk")
         r = Reader()
-        return r.finish(read_scope_walk(r, document, ()))
+        return r.finish(read_scope_walk(r, {k: v for k, v in document.items() if k != "schema"}, ()))
 
 
 # --------------------------------------------------------------------------
@@ -477,7 +495,7 @@ def read_leaf(r: Reader, value: Any, path: tuple) -> Any:
 
 def read_discovery(r: Reader, value: Any, path: tuple) -> Any:
     o = r.obj(value, path, ("level", "parents", "prefix", "listed", "clauses", "outcome", "found", "reason", "serves", "target",
-                            "work"), ("evidence",))
+                            "work"), ("evidence", "history"))
     if o is BAD:
         return BAD
     return r.build(
@@ -495,6 +513,7 @@ def read_discovery(r: Reader, value: Any, path: tuple) -> Any:
         target=r.integer(o["target"], path + ("target",)),
         work=r.text(o["work"], path + ("work",), nullable=True),
         evidence=r.array(o.get("evidence", []), path + ("evidence",), lambda v, p: _read_codes(r, v, p)),
+        history=r.array(o.get("history", []), path + ("history",), lambda v, p: _read_codes(r, v, p)),
     )
 
 
@@ -579,6 +598,34 @@ class _Walk:
         prefix: every remaining parent may be a wildcard, and an active
         clause covers the whole remaining subtree."""
         return self.may_stop[k] and any(all(x is ALL for x in v[k:]) for _, v in active)
+
+    def explicit_cost(self, active: list, k: int = 0, *, covered: bool = False) -> int:
+        """A lower bound from explicit products alone. Count each leaf
+        once, even under a covering wildcard, and each full address once.
+        Children with identical applicable clauses have identical cost:
+        multiply instead of constructing their Cartesian product."""
+        if k == self.m:
+            return int(not covered) + len({c for _, v in active if v[k] is not ALL for c in v[k]})
+        stop = not covered and self.can_stop(k, active)
+        total = int(stop)
+        named: dict = {}
+        open_ = []
+        for i, (_, v) in enumerate(active):
+            if v[k] is ALL:
+                open_.append(i)
+            else:
+                for code in v[k]:
+                    named.setdefault(code, []).append(i)
+        counts: dict = {}
+        for indices in named.values():
+            key = tuple(indices)
+            counts[key] = counts.get(key, 0) + 1
+        for indices, count in counts.items():
+            below = [active[i] for i in indices] + [active[i] for i in open_]
+            total += count * self.explicit_cost(below, k + 1, covered=covered or stop)
+            if total > self.budget:
+                break
+        return total
 
     def visit(self, prefix: tuple, active: list, listed: tuple) -> None:
         k = len(prefix)
@@ -705,6 +752,18 @@ class _Walk:
             self.expectations_below(prefix + (code,), below, expect, still)
 
 
+def explicit_cost(level: LevelRecord, clauses: Sequence, budget: int) -> int:
+    """A lower bound on the walk's cost before its first lookup.
+
+    The clauses are the indexed pairs accepted by walk(). Stop counting
+    once the result exceeds the remaining partition budget.
+    """
+    rules = _rules(level, clauses)
+    if not rules:
+        return 0
+    return _Walk(level, rules, lambda *_: (), budget, 0).explicit_cost(rules)
+
+
 def walk(level: LevelRecord, clauses: Sequence, lookup: Callable[[str, tuple], Any], *, budget: int,
          target: int = 0) -> ScopeWalk:
     """Walk the geography of one target level (see the module docstring).
@@ -733,6 +792,8 @@ def walk(level: LevelRecord, clauses: Sequence, lookup: Callable[[str, tuple], A
     for _, v in rules:
         if all(x is not ALL for x in v) and _product_size(v, budget) > budget:
             raise _too_large(budget, "counted before any listing")
+    if rules and state.explicit_cost(rules) > budget:
+        raise _too_large(budget, "counted before any listing")
     if rules:
         state.visit((), list(rules), ())
     return ScopeWalk(level=state.name, parents=state.parents, leaves=tuple(state.leaves),

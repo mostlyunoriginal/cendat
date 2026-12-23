@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from typing import Any, Optional, Sequence
 
 from . import errors as E
-from ._json import BAD, Reader, load_document
+from ._json import BAD, Reader, check_schema, load_document
 from .ids import RUN_ID_RE, WORK_ID_RE, is_code
 from .ledger_rules import (
     DATA_WORK_KINDS,
@@ -429,6 +429,7 @@ class Coverage:
 
     def to_json(self) -> dict:
         out = {
+            "schema": 1,
             "intents": [i.to_json() for i in self.intents],
             "partitions": [p.to_json() for p in self.partitions],
             "work": [w.to_json() for w in self.work],
@@ -443,8 +444,13 @@ class Coverage:
         Structural problems raise :class:`~.errors.QueryFileError`; a record
         that is well-formed but inconsistent is reported the same way."""
         document = load_document(data, limit_bytes=MAX_COVERAGE_JSON_BYTES, what="coverage")
+        if "schema" not in document:
+            raise E.QueryFileError(E.Issue(code=E.FILE_MALFORMED, field="file", path=("schema",),
+                                          message="This unversioned coverage was written by a development version of "
+                                                  "cendat. This version cannot read it. Run the query again."))
+        check_schema(document, current=1, migrations={}, what="coverage")
         r = Reader()
-        return r.finish(read_coverage(r, document, ()))
+        return r.finish(read_coverage(r, {k: v for k, v in document.items() if k != "schema"}, ()))
 
     def summary(self) -> CoverageSummary:
         owed = len(self.owed_discoveries())
@@ -930,7 +936,8 @@ def discovery_failure(discovery: Discovery, query: Query, lookup: Optional[WorkR
     }[discovery.outcome]
     reason = f"The codes of {E.shown_text(discovery.listed)} under {E.shown_text(where)} {what}."
     if discovery.evidence:
-        shown = ", ".join(f"{E.shown_text(code)} (rows of run {E.shown_text(run)})" for code, run in discovery.evidence[:5])
+        shown = ", ".join(f"{E.shown_text(code)} ({kind} from run {E.shown_text(run)})"
+                          for code, run, kind in discovery.evidence[:5])
         reason += f" Left out: {shown}."
     target = query.targets[discovery.target] if discovery.target < len(query.targets) else None
     return FailureRecord(stage="discovery", kind=kind, reason=reason, retryable=discovery.outcome != "unlistable",

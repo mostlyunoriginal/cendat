@@ -581,7 +581,7 @@ def test_a_directory_where_a_data_file_should_be_is_damage(saved):
 def test_archive_info_reads_the_manifest_only(saved):
     os.remove(saved / "sets" / "0000.bin")
     info = archive_info(saved)
-    assert info.schema == 3 and info.path == str(saved) and info.bytes_on_disk > 0
+    assert info.schema == 4 and info.path == str(saved) and info.bytes_on_disk > 0
     assert info.created_at.utcoffset().total_seconds() == 0
 
 

@@ -447,7 +447,7 @@ def test_plan_cross_references():
         dict(work=(w[3], w[0], w[1], w[2])),  # a join before what it depends on
         dict(warnings=("text",)),
         dict(estimates=None),
-        dict(schema=2),
+        dict(schema=3),
         dict(query="q"),
         dict(policy=None),
         dict(lookups_sent=-1),
@@ -461,7 +461,7 @@ def test_plan_cross_references():
     "mutate, code",
     [
         (lambda d: d.update(extra=1), "file.unknown_field"),
-        (lambda d: d.update(schema=2), "file.newer_schema"),
+        (lambda d: d.update(schema=3), "file.newer_schema"),
         (lambda d: d["work"][0]["request"].update(url="https://evil.example/"), "file.unknown_field"),
         (lambda d: d["work"][0]["request"]["for"].__setitem__(0, "key"), "transport.policy"),
         (lambda d: d["work"][0]["request"].update(get=["NAME&key=1"]), "transport.policy"),

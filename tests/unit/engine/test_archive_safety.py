@@ -103,7 +103,7 @@ def synthetic(tmp_path, name="s", texts=None):
     now = datetime(2027, 1, 1, tzinfo=timezone.utc)
     # Its 300 rows repeat three places, as microdata rows may.
     resolution = Resolution(wildcards=(("state",),), unique_rows=(False,), geometry=(True,))
-    result = StoredResult(run_id="r-00000000000000ab", parent_run_id=None, query=q, plan_digest=None,
+    result = StoredResult(run_id="r-00000000000000ab", parent_run_id=None, query=q, plan_digest="sha256:" + "0" * 64,
                           catalog_generation=1, started_at=now, finished_at=now,
                           sets=(StoredSet(target=q.targets[0], columns=cols, segments=[seg]),), coverage=coverage,
                           resolution=resolution)

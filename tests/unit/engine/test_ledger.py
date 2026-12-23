@@ -384,8 +384,8 @@ def test_a_listing_still_owed_is_walked_again_unless_it_cannot_be_made():
     cov = with_an_owed_listing(ledger_with_everything())
     needs = L.retry_needs(cov, RetrySelector())
     assert needs.walk == (0, 1) and needs.left_discoveries == ()
-    # Boundaries only: nothing is listed.
-    assert L.retry_needs(cov, RetrySelector(what="geometry")).walk == ()
+    # Only the target needing boundaries is walked for a geometry retry.
+    assert L.retry_needs(cov, RetrySelector(what="geometry")).walk == (0,)
     # Partitions named: only their targets are walked.
     assert L.retry_needs(cov, RetrySelector(partitions=("p000004",))).walk == (0,)
     unlistable = with_an_owed_listing(ledger_with_everything(), "unlistable")

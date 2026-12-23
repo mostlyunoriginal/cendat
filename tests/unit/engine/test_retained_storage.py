@@ -643,8 +643,9 @@ def test_a_retry_is_charged_what_it_carries_once_matched_and_not_its_parents_fra
     charged = []
     real = D._Driver._charge_carried
 
-    def recording(self, segments, features):
-        real(self, segments, features)
+    def recording(self, segments, fragments, features):
+        assert not fragments
+        real(self, segments, fragments, features)
         charged.append((S.held_bytes(segments, features), self.ctx.account.used("retained_bytes"), self.control.state))
 
     monkeypatch.setattr(D._Driver, "_charge_carried", recording)

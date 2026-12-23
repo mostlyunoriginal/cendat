@@ -1004,9 +1004,8 @@ def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceed
     (the retry walked its target afresh and fetches such a root whole); a
     boundary request likewise, for a leaf with rows lacking a boundary or
     whose data was outstanding (boundaries are planned before the data is
-    known); a lookup lists a level of a target whose data was outstanding
-    (a leaf unresolved, or a listing still owed): the retry walks it
-    afresh."""
+    known). A lookup walks a target with an unresolved leaf, a listing
+    still owed or an outstanding boundary for a selected, answered leaf."""
     chosen_ids = None if which.partitions is None else _descendants(before, which.partitions)
     fresh = _fresh_roots(before, after) if which.what in ("all", "data") else []
     owed = {}
@@ -1052,7 +1051,9 @@ def check_retry_sends(before, sends, expected, *, which=RetrySelector(), proceed
             for te in fits:
                 data_cover[te.target] |= asked[te.target]
         elif sent.kind == "lookup":
-            under = [te for te in touched if owed[te.target][4] or any(pc.data == "unresolved" for pc, _ in owed[te.target][2])]
+            under = [te for te in touched if owed[te.target][4]
+                     or any(pc.data == "unresolved" for pc, _ in owed[te.target][2])
+                     or any(pc.data == "answered" for pc, _ in owed[te.target][3])]
             expect(under, "retry-sends", f"set {touched[0].target}: a retry listed a branch with nothing outstanding ({sent.path})")
             for te in touched:
                 lookup_cover[te.target] |= asked[te.target]

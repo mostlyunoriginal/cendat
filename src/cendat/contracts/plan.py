@@ -69,7 +69,7 @@ from .query import (
     read_query,
 )
 
-PLAN_SCHEMA = 1
+PLAN_SCHEMA = 2
 #: The most a URL budget may be: the live service accepted a URL of 7,498
 #: bytes and refused one of 7,830 (measured 2026-12-21; HTTP 520 or 400 with
 #: an HTML page), so a budget leaves room below that.
@@ -1222,6 +1222,10 @@ class Plan:
     def from_json(cls, data: Any) -> "Plan":
         """Read an untrusted plan document, for display and comparison only."""
         document = load_document(data, limit_bytes=MAX_PLAN_JSON_BYTES, what="plan")
+        if type(document.get("schema")) is int and document["schema"] == 1:
+            raise E.QueryFileError(E.Issue(code=E.FILE_MALFORMED, field="file", path=("schema",), value="1",
+                                          message="This plan was saved by a development version of cendat "
+                                                  "(plan schema 1, never released). Make a new plan from its query."))
         document = check_schema(document, current=PLAN_SCHEMA, migrations=PLAN_MIGRATIONS, what="plan")
         r = Reader()
         return r.finish(_read_plan(r, document))
@@ -1468,4 +1472,3 @@ def _read_plan(r: Reader, value: Any) -> Any:
         lookups_sent=r.integer(o["lookups_sent"], ("lookups_sent",)),
         resolve_sends=r.integer(o["resolve_sends"], ("resolve_sends",)),
     )
-

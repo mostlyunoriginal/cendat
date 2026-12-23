@@ -44,7 +44,7 @@ from cendat.contracts import (
     leaf_partitions,
 )
 from cendat.contracts.errors import clipped
-from cendat.contracts.scope_walk import walk
+from cendat.contracts.scope_walk import explicit_cost, walk
 
 from . import attempts as A
 from . import budget as B
@@ -334,11 +334,21 @@ class _Context:
         budget = self.settings.budgets.partitions
         lookups: list = []
         walks: list = []
+        # One physical lookup (including its retries or failure) for every
+        # identical request. Each walk still records its own discovery.
+        shared: dict = {}
         used = 0
         n = first_work
-        for intent in intents:
-            if targets is not None and intent.target not in targets:
-                continue
+        active = [i for i in intents if targets is None or i.target in targets]
+        if len(active) > 1:
+            # The limit covers all targets together. The first target must
+            # not send a listing if the named places alone cannot fit.
+            left = budget
+            for i in active:
+                left -= explicit_cost(facts.targets[i.target].level, [(ci, query.scope[ci]) for ci in i.clauses], left)
+                if left < 0:
+                    raise B.plan_refusal(B.Refused("partitions", budget - left, budget), what="The query")
+        for intent in active:
             made: dict = {}
 
             def answer(level: str, path: tuple, target_index: int = intent.target, made: dict = made) -> Any:
@@ -351,9 +361,12 @@ class _Context:
                     # Decided from the metadata: no level of that name has
                     # these parents. Nothing is sent.
                     return _not_listable()
-                ws = self.lookup_at(n, target_index, path, level)
-                n += 1
-                lookups.append(ws)
+                key = (query.targets[target_index].product, level, path)
+                if key not in shared:
+                    shared[key] = self.lookup_at(n, target_index, path, level)
+                    n += 1
+                    lookups.append(shared[key])
+                ws = shared[key]
                 made[tuple(c for _, c in path)] = ws.work.id
                 if ws.state == "cancelled":
                     raise _CancelledBeforePlan(True, lookups)

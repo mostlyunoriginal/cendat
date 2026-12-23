@@ -4,6 +4,10 @@
 :mod:`cendat.engine`); a front end saves through ``Result.save``. The rest
 of this module is internal to engines.
 
+The loader checks consistency, not authenticity. In particular, a file
+rewritten consistently to remove a conflict and all the evidence for it
+cannot be distinguished from one in which it never occurred.
+
 An archive is a folder::
 
     manifest.json        what a person (or :func:`archive_info`) wants
@@ -59,7 +63,7 @@ Nothing else belongs in an archive folder.
 
 **Versions.** The manifest's ``schema`` is the version of this whole format
 (manifest fields, file layout, buffer encodings); this module writes
-:data:`ARCHIVE_SCHEMA` (3: the ledger in its own file, with the listings of
+:data:`ARCHIVE_SCHEMA` (4: evidence across retries and the ledger in its own file, with the listings of
 the walk of each target's geography as records of their own; each set's
 layout at the end of its data file; and the ``app`` folder). A reader given
 an archive whose schema is
@@ -68,7 +72,7 @@ an archive whose schema is
 * **older** migrates the manifest one version at a time with the functions
   registered in :data:`ARCHIVE_MIGRATIONS` (``{version: function(manifest)
   -> manifest of version + 1}``), then reads it; an older schema with no
-  registered migration is refused with ``file.malformed``. Schemas 1 and 2
+  registered migration is refused with ``file.malformed``. Schemas 1 through 3
   were written only by development versions (:data:`DEVELOPMENT_SCHEMAS`),
   never released: they are refused with a message that says so, and no
   migration is registered;
@@ -215,13 +219,13 @@ from .store import (
     unwrapped,
 )
 
-ARCHIVE_SCHEMA = 3
+ARCHIVE_SCHEMA = 4
 #: Migrations of older manifests: ``{version: function(manifest) ->
 #: manifest of version + 1}``.
 ARCHIVE_MIGRATIONS: dict = {}
 #: Schemas written only by development versions, never released: refused
 #: with a message that says so.
-DEVELOPMENT_SCHEMAS = frozenset({1, 2})
+DEVELOPMENT_SCHEMAS = frozenset({1, 2, 3})
 ARCHIVE_KIND = "cendat-result"
 MANIFEST = "manifest.json"
 LEDGER = "ledger.jsonl"
@@ -2009,6 +2013,8 @@ def _parse_manifest(document: dict) -> _Manifest:
     m.ledger = {k: _count(ledger[k], f"ledger.{k}") for k in _LEDGER_COUNTS}
     _parse_time(document["created_at"], "created_at")
     m.run_id, m.parent_run_id, m.plan_digest = _ids(document)
+    if m.plan_digest is None and m.resolution.finished:
+        raise _damaged("A resolved result has no plan digest.")
     m.started_at = _parse_time(document["started_at"], "started_at")
     m.finished_at = _parse_time(document["finished_at"], "finished_at")
     m.catalog_generation = _count(document["catalog_generation"], "catalog_generation")
@@ -2497,4 +2503,3 @@ def archive_info(folder: Any) -> ArchiveInfo:
         unlisted_files=tuple(unlisted),
         app_files=tuple((name[len(APP) + 1:], size) for name, (size, _digest) in known.items() if name.startswith(APP + "/")),
     )
-

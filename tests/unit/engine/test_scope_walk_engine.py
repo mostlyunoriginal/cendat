@@ -229,7 +229,7 @@ def test_a_mark_with_neither_a_row_nor_evidence_is_refused():
         marked = dataclasses.replace(d, outcome="conflict", reason="listing_conflict")
         shown = L.shown_codes(r.sets, r.query, (marked,))
         assert any("nothing shows a code it left out" in m for m in L.conflict_problems((marked,), shown))
-        with_evidence = dataclasses.replace(marked, evidence=(("007", r.run_id),))
+        with_evidence = dataclasses.replace(marked, evidence=(("007", r.run_id, "rows"),))
         assert L.conflict_problems((with_evidence,), shown) == []
 
 
@@ -350,7 +350,7 @@ def test_a_retry_after_one_failed_batch_of_many_sends_one_batch_and_a_second_ret
         assert again.result(timeout=WAIT).complete and _sends(e, again.id) == []
 
 
-def test_a_retry_of_boundaries_only_lists_nothing_and_sends_no_data():
+def test_a_retry_of_boundaries_only_lists_again_and_sends_no_data():
     case = county_case({"10": ["001", "003"], "44": ["001"]}, geometry=True, without_features=("0500000US44001",))
     case.levels = ((),)  # the states are listed
     case.query = dataclasses.replace(case.query, scope=(Clause(where=()),))
@@ -360,8 +360,10 @@ def test_a_retry_of_boundaries_only_lists_nothing_and_sends_no_data():
         retry = e.retry(first, which=RetrySelector(what="geometry"))
         second = retry.result(timeout=WAIT)
         kinds = {s.kind for s in _sends(e, retry.id)}
-        assert kinds and kinds <= {"geometry_count", "geometry_page"}
-        assert second.coverage.discoveries == first.coverage.discoveries
+        assert kinds == {"lookup", "geometry_page"}
+        (d,) = second.coverage.discoveries
+        (earlier,) = first.coverage.discoveries
+        assert d.work != earlier.work and dataclasses.replace(d, work=earlier.work) == earlier
 
 
 class FailingData(D.TreeCase):
@@ -423,7 +425,7 @@ def test_a_root_the_fresh_walk_does_not_make_is_not_carried_and_its_listing_is_c
         retry = e.retry(first)
         second = retry.result(timeout=WAIT)
         (d,) = second.coverage.discoveries
-        assert (d.outcome, d.found, d.evidence) == ("conflict", ("001",), (("003", first.run_id),))
+        assert (d.outcome, d.found, d.evidence) == ("conflict", ("001",), (("003", first.run_id, "rows"),))
         assert [f.kind for f in second.failures] == ["listing_conflict"] and "003" in second.failures[0].reason
         assert not second.complete and D.result_places(second, L3) == [("44", "001", "000100")]
         second.save(folder)
@@ -442,6 +444,7 @@ def test_a_root_the_fresh_walk_does_not_make_is_not_carried_and_its_listing_is_c
             sent = _sends(e, retry.id)
             assert [s.kind for s in sent if s.kind == "lookup"] == ["lookup"]
             assert all(("county", "003") not in s.path and (s.codes in (None, ALL) or "003" not in s.codes) for s in sent)
+            assert not third.complete and third.coverage.discoveries[0].outcome == "conflict"
             third.close()
 
 
@@ -472,7 +475,7 @@ def test_a_forged_archive_with_a_listing_and_rows_for_a_place_that_does_not_exis
     is listed afresh, no request carries 999, the root for 44/999 is not
     carried, the new result holds only the rows the fresh walk asked for,
     and the listing is marked contradicted, its evidence naming the forged
-    run, which a further retry, listing afresh, leaves behind."""
+    run, which remains evidence on every further short listing."""
     forged_world = O.Tree(L3, [("44", "001", "000100"), ("44", "999", "000100")])
     real_world = O.Tree(L3, [("44", "001", "000100")])
     forger = FailingData(forged_world, [{"state": "44"}])
@@ -495,10 +498,11 @@ def test_a_forged_archive_with_a_listing_and_rows_for_a_place_that_does_not_exis
         assert [pc.partition.path for pc in after.coverage.partitions] == [(("state", "44"), ("county", "001"))]
         assert D.result_places(after, L3) == [("44", "001", "000100")]
         (d,) = after.coverage.discoveries
-        assert (d.outcome, d.found, d.evidence) == ("conflict", ("001",), (("999", forged_run),))
+        assert (d.outcome, d.found, d.evidence) == ("conflict", ("001",), (("999", forged_run, "rows"),))
         again = e.retry(after)
         last = again.result(timeout=WAIT)
-        assert [s.kind for s in _sends(e, again.id)] == ["lookup"] and last.complete
+        assert [s.kind for s in _sends(e, again.id)] == ["lookup"] and not last.complete
+        assert last.coverage.discoveries[0].evidence == (("999", forged_run, "carried"),)
         assert D.result_places(last, L3) == [("44", "001", "000100")]
 
 
@@ -596,7 +600,7 @@ def test_a_coverage_of_intents_and_listings_reads_back(tmp_path):
         r = e.start(case.query).result(timeout=WAIT)
         r.save(tmp_path / "a")
     manifest = json.loads((tmp_path / "a" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["schema"] == 3 and manifest["ledger"]["discoveries"] == len(r.coverage.discoveries) > 0
+    assert manifest["schema"] == 4 and manifest["ledger"]["discoveries"] == len(r.coverage.discoveries) > 0
     lines = (tmp_path / "a" / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
     assert sum(1 for x in lines if x.startswith('{"discovery":')) == len(r.coverage.discoveries)
     with load_result(tmp_path / "a") as loaded:

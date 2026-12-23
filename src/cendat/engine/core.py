@@ -134,8 +134,7 @@ match, is not narrowed into a different retrieval: the run ends
 ``FAILED`` with ``retry.incompatible`` ("run its query again"), nothing
 sent. Every partition it would request must also lie inside a clause of
 the query and every column be one the query asks for, in order. A parent
-with no plan (cancelled before its plan was fixed, or a saved result
-without a plan digest) is run afresh: the whole query, nothing else.
+whose resolution was cancelled before it reached a plan runs afresh.
 Chunks kept from the parent as fragments are for inspection only, never
 joined again: a partition whose join did not stand is fetched again whole. A refused key in the parent's latest run stops the whole retry until
 the key is replaced. Whether it was replaced is known only for a run this
@@ -751,6 +750,11 @@ class CoreEngine(Engine):
 
     def retry(self, result: Any, *, which: RetrySelector = RetrySelector(), settings: Optional[RunSettings] = None,
               on_event: Any = None) -> Run:
+        """Retry selected work. Request values come from the validated
+        query, the engine's present facts and fresh discovery, never from
+        saved execution evidence. Even a boundary-only retry walks the
+        affected targets again, without fetching data.
+        """
         self._check_open()
         if not isinstance(which, RetrySelector):
             raise QueryError(_issue("settings.out_of_range", "which is a RetrySelector.", field="settings"))
@@ -769,12 +773,13 @@ class CoreEngine(Engine):
         if not isinstance(inherited, PlanPolicy):
             inherited = PlanPolicy(version=version) if isinstance(version, int) and version >= 1 else PlanPolicy()
         policy = settings.plan if settings.plan_given else inherited
-        if version != policy.version or capability != self._metadata.capability_version:
+        current = PlanPolicy().version
+        if version != current or version != policy.version or capability != self._metadata.capability_version:
             raise RunStateError(
                 _issue(
                     "retry.incompatible",
                     f"This result was made by planner policy {quoted(version)} and capability map {quoted(capability)}; "
-                    f"this retry would plan by {quoted(policy.version)} and {quoted(self._metadata.capability_version)}. Run its query again instead.",
+                    f"this retry would plan by {quoted(policy.version if version == current else current)} and {quoted(self._metadata.capability_version)}. Run its query again instead.",
                 )
             )
         settings = dataclasses.replace(settings, plan=policy)
@@ -787,7 +792,7 @@ class CoreEngine(Engine):
         owner: list = []  # _launch says here that the lease is now its own
         try:
             needs = None
-            if result.plan_digest is not None:
+            if result.resolution.finished:
                 # Worked out here so that a selector naming partitions the
                 # result does not hold is refused at once; the run works it
                 # out again, fetching too what the re-made plan does not
