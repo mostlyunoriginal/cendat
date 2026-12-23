@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import Any
 
 from . import errors as E
-from ._json import load_document
+from ._json import MAX_DEPTH, load_document, too_deep
 from .convert import not_available
 from .query import MAX_JSON_BYTES, Query
 
@@ -268,14 +268,27 @@ def _not_json_constant(name: str) -> Any:
 
 
 def _check_is_query_json(data: bytes, path: Any) -> None:
-    """Refuse bytes that are not one JSON document (``file.not_json``) or
-    JSON that is not a query document (``file.not_a_query``); anything else
-    is left to the query's own reader, which gives the other codes."""
+    """Refuse bytes that are not text (``file.not_json``), text nested more
+    deeply than any stored document may be (``file.malformed``, decided
+    before the parser is asked, so the code is the same on every build of
+    the interpreter), text that is not one JSON document (``file.not_json``)
+    and JSON that is not a query document (``file.not_a_query``), in that
+    order; anything else is left to the query's own reader, which gives the
+    other codes."""
+    not_json = "The file is not a JSON document, so it is not a query file."
+    too_deep_text = f"The file is nested more deeply than a query file can be (at most {MAX_DEPTH} levels)."
     try:
         text = str(data, "utf-8")
+    except UnicodeDecodeError:
+        raise _file_error(E.FILE_NOT_JSON, not_json, path) from None
+    if too_deep(text):
+        raise _file_error(E.FILE_MALFORMED, too_deep_text, path)
+    try:
         value = json.loads(text, parse_constant=_not_json_constant)
-    except (UnicodeDecodeError, ValueError, RecursionError):
-        raise _file_error(E.FILE_NOT_JSON, "The file is not a JSON document, so it is not a query file.", path) from None
+    except RecursionError:  # a guard: text within the bound does not recurse this far
+        raise _file_error(E.FILE_MALFORMED, too_deep_text, path) from None
+    except ValueError:
+        raise _file_error(E.FILE_NOT_JSON, not_json, path) from None
     if not isinstance(value, dict) or not any(name in value for name in _QUERY_MEMBERS):
         raise _file_error(E.FILE_NOT_A_QUERY, "The file holds JSON, but not a query.", path)
 

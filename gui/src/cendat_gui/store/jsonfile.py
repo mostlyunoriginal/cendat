@@ -8,7 +8,9 @@ so it is read as a file from a stranger:
   parsed (the read itself is bounded too, so a file that grows while it is
   read cannot exceed the limit);
 * the JSON is strict: no ``NaN`` or ``Infinity``, no member given twice,
-  UTF-8 only, and a document nested too deeply is refused, not a crash;
+  UTF-8 only, and a document nested more deeply than the engine's bound
+  (:data:`cendat.contracts.MAX_JSON_DEPTH`) is refused before it is parsed,
+  with the same error on every build of Python, not a crash;
 * the top level is an object with an integer ``schema``; a newer schema is
   refused with a message that says to update the app, an older one that
   cannot be read is refused with a message that says what to do;
@@ -28,6 +30,8 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from cendat.contracts import nested_too_deep
 
 _O_BINARY = getattr(os, "O_BINARY", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)  # a FIFO must not block the open
@@ -110,9 +114,11 @@ def parse(data: bytes, *, what: str, path: Any = None) -> dict:
         raise StoreError(f"The {_what(what, path)} is not UTF-8 text; it is damaged.", path=path) from None
     if text.startswith("\ufeff"):
         text = text[1:]
+    if nested_too_deep(text):  # decided before parsing, so alike on every build of Python
+        raise StoreError(f"The {_what(what, path)} is nested too deeply; it is damaged.", path=path)
     try:
         document = json.loads(text, parse_constant=_no_constant, object_pairs_hook=_pairs)
-    except RecursionError:
+    except RecursionError:  # a guard: text within the bound does not recurse this far
         raise StoreError(f"The {_what(what, path)} is nested too deeply; it is damaged.", path=path) from None
     except ValueError as exc:
         reason = str(exc).splitlines()[0][:120] if str(exc) else type(exc).__name__

@@ -12,7 +12,9 @@ read-only view; no value holds a list, a dict or a set. ``Selection``,
 
 from __future__ import annotations
 
+from ._json import MAX_DEPTH as MAX_JSON_DEPTH
 from ._json import FrozenMap, canonical_json, digest_of, load_document
+from ._json import too_deep as nested_too_deep
 from .boundaries import (
     BoundaryBatch,
     BoundaryFeature,
@@ -281,6 +283,8 @@ __all__ = [
     "LevelRef",
     "Listing",
     "load_document",
+    "MAX_JSON_DEPTH",
+    "nested_too_deep",
     "load_query",
     "obligation_problems",
     "obligations",

@@ -2,16 +2,20 @@
 
 Documents read back with ``from_json`` are untrusted. :func:`load_document`
 accepts JSON text, bytes or an already-parsed mapping and rejects duplicate
-object keys, non-finite numbers, non-UTF-8 bytes, nesting too deep for the
-parser and anything over a size limit. :class:`Reader` then walks the parsed
-value, collecting every structural problem as an :class:`~.errors.Issue`
-before :class:`~.errors.QueryFileError` is raised once.
+object keys, non-finite numbers, non-UTF-8 bytes, nesting deeper than
+:data:`MAX_DEPTH` (checked before the parser is asked, so the refusal does
+not depend on the interpreter's stack) and anything over a size limit.
+:class:`Reader` then walks the parsed value, collecting every structural
+problem as an :class:`~.errors.Issue` before :class:`~.errors.QueryFileError`
+is raised once.
 """
 
 from __future__ import annotations
 
+import array
 import bisect
 import hashlib
+import itertools
 import json
 import math
 import re
@@ -83,13 +87,75 @@ def _finite_float(text: str) -> float:
     return number
 
 
-#: How deeply a mapping given to :func:`load_document` may nest.
+#: How deeply a document given to :func:`load_document` may nest: the
+#: number of levels of containers below the top-level one, the same for
+#: JSON text and for a mapping.
 MAX_DEPTH = 500
 #: The longest whole number a mapping may hold: about 4,000 digits, below
 #: the length at which Python refuses to read one from JSON text.
 MAX_INT_BITS = 13_000
 _SURROGATE_ESCAPE = re.compile(r"\\u[dD][89a-fA-F][0-9a-fA-F]{2}")
 _SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+# Everything but quotes and brackets goes; then brackets become signed
+# bytes, an opener 1 and a closer -1.
+_NOT_STRUCTURE = bytes(b for b in range(256) if b not in b'"[]{}')
+_BRACKET_TABLE = bytes.maketrans(b"[{]}", b"\x01\x01\xff\xff")
+_PAIR = b"\x01\xff"
+#: How many times, at most, innermost pairs are struck out before the
+#: brackets that remain are counted one by one; an honest document is
+#: settled by then.
+_PAIR_PASSES = 16
+
+
+def too_deep(text: str, max_depth: int = MAX_DEPTH) -> bool:
+    """Whether JSON text nests containers more than ``max_depth`` levels
+    below the top-level one, counting ``[`` and ``{`` outside strings.
+
+    The scan needs no stack and works with the string and bytes methods,
+    which run in C (a file at a query file's size limit takes some tens of
+    milliseconds at most), so it can be asked before the parser, whose own
+    limit depends on the interpreter's build and the thread's stack. Escapes are
+    honoured: in a string every backslash begins an escape, so pairs of
+    backslashes and then escaped quotes are struck out, after which the
+    quotes left alternate in and out of strings. Brackets inside a string,
+    terminated or not, never count; a closer with no opener lowers the
+    count, which the parser refuses anyway.
+    """
+    bound = max_depth + 1  # the top-level container is level zero
+    if text.count("[") + text.count("{") <= bound:
+        return False
+    if "\\" in text:
+        text = text.replace("\\\\", "").replace('\\"', "")
+    marks = text.encode("utf-8", "surrogatepass").translate(None, _NOT_STRUCTURE)
+    # Two quotes side by side enclose nothing that counts, or end one string
+    # and begin the next; striking them out leaves every bracket on the side
+    # of the quotes it was on. Most strings hold no bracket and go here.
+    marks = marks.replace(b'""', b"")
+    if b'"' in marks:  # what is left alternates out of and into strings
+        marks = b"".join(marks.split(b'"')[::2])  # an unterminated string's tail is odd too
+    brackets = marks.translate(_BRACKET_TABLE)
+    if brackets.count(1) <= bound:
+        return False
+    # Striking out an adjacent opener and closer leaves every other running
+    # count as it was, and the opener struck out was one deeper than what
+    # stood before it. So after ``passes`` rounds the depth lies between the
+    # deepest count left (the top level's zero included) and that plus
+    # ``passes``; only when the bound falls in between is every bracket of
+    # the original counted.
+    reduced, passes = brackets, 0
+    while passes < _PAIR_PASSES and _PAIR in reduced:
+        shorter = reduced.replace(_PAIR, b"")
+        reduced, passes, settled = shorter, passes + 1, len(shorter) * 8 > len(reduced) * 7
+        if settled:  # little was struck out: more rounds would cost more than counting
+            break
+    left = max(itertools.accumulate(array.array("b", reduced), initial=0))
+    if left > bound:
+        return True
+    if left + passes <= bound:
+        return False
+    return max(itertools.accumulate(array.array("b", brackets))) > bound
 
 
 _CONTROL = re.compile("[\x00-\x1f]")
@@ -157,7 +223,7 @@ def _copy_mapping(data: Mapping, limit_bytes: int, what: str) -> dict:
     while stack:
         source, out, depth = stack.pop()
         if depth > MAX_DEPTH:
-            raise _file_error(f"The {what} is nested too deeply.")
+            raise _file_error(f"The {what} is nested more deeply than a {what} can be (at most {MAX_DEPTH} levels).")
         if isinstance(out, dict):
             grow(2)  # the braces
             for n, (key, value) in enumerate(source.items()):
@@ -232,6 +298,8 @@ def load_document(data: Any, *, limit_bytes: int, what: str) -> dict:
         )
     if not E.is_utf8_text(data):
         raise _file_error(f"The {what} holds text that is not valid Unicode.")
+    if too_deep(data):
+        raise _file_error(f"The {what} is nested more deeply than a {what} can be (at most {MAX_DEPTH} levels).")
     try:
         value = json.loads(
             data,
@@ -241,8 +309,8 @@ def load_document(data: Any, *, limit_bytes: int, what: str) -> dict:
         )
     except E.QueryFileError:
         raise
-    except RecursionError:
-        raise _file_error(f"The {what} is nested too deeply.") from None
+    except RecursionError:  # a guard: text within the bound does not recurse this far
+        raise _file_error(f"The {what} is nested more deeply than a {what} can be (at most {MAX_DEPTH} levels).") from None
     except ValueError as exc:
         raise _file_error(f"The {what} is not well-formed JSON.", value=str(exc)) from None
     if not isinstance(value, dict):
