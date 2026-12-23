@@ -128,6 +128,10 @@ class _Driver:
         self.lease = lease
         self.release_credential: Any = lambda: None
         self.activity: Any = None
+        #: The run on the clock's register of who may let time pass
+        #: (:class:`~cendat.engine.clock.Participant`), joined by the engine
+        #: before the thread is started.
+        self.me: Any = None
         self.started_at = engine.clock.now()
         self.ctx: Optional[_Context] = None
 
@@ -135,6 +139,8 @@ class _Driver:
         if self.activity is not None:
             self.activity.running()
         try:
+            if self.me is not None:
+                self.me.bind()
             try:
                 self._body()
             except BaseException as exc:  # noqa: BLE001 - a run never dies without a terminal state
@@ -145,6 +151,13 @@ class _Driver:
                 self.release_credential()
             except BaseException:  # noqa: BLE001
                 pass
+            try:
+                if self.ctx is not None:
+                    self.ctx.close()
+            except BaseException:  # noqa: BLE001
+                pass
+            if self.me is not None:
+                self.me.leave()
             if self.activity is not None:
                 self.activity.end()  # the thread's last act
 

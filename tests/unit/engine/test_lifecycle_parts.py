@@ -12,6 +12,7 @@ import pytest
 
 from cendat.contracts import RunState, RunStateError
 from cendat.engine import CancelToken
+from cendat.engine import clock as clock_module
 from cendat.engine import core as core_module
 from cendat.engine import inflight as inflight_module
 from cendat.engine.clock import VirtualClock
@@ -218,7 +219,7 @@ def test_an_attempt_record_keeps_what_came_first():
 def test_a_send_whose_preparation_raises_hands_the_exception_to_its_run():
     clock = VirtualClock()
     s, token = Supervisor(1), CancelToken()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
     error = ValueError("the observer broke")
 
@@ -226,15 +227,15 @@ def test_a_send_whose_preparation_raises_hands_the_exception_to_its_run():
         def observe(self):
             raise error
 
-    assert inflight_module.carry(activity, Call(), cancel=token, clock=clock, deadline=10.0, watch=watch) == ("raised", error)
-    watch.stop_when_idle()
+    assert inflight_module.send_one(activity, Call(), cancel=token, timers=timers, deadline=10.0) == ("raised", error)
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
 def test_a_send_given_up_before_its_preparation_raised_is_told_once():
     clock = VirtualClock()
     s, token = Supervisor(1), CancelToken()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
     entered, go, told = threading.Event(), threading.Event(), []
     error = ValueError("the observer broke")
@@ -253,19 +254,19 @@ def test_a_send_given_up_before_its_preparation_raised_is_told_once():
 
     t = threading.Thread(target=cancel_then_go)
     t.start()
-    assert inflight_module.carry(activity, Call(), cancel=token, clock=clock, deadline=10.0, watch=watch,
+    assert inflight_module.send_one(activity, Call(), cancel=token, timers=timers, deadline=10.0,
                                  late=told.append) == ("cancelled", None)
     t.join(WAIT)
     assert s.wait_until(lambda state, acts: not any(a.kind == "send" for a in acts), WAIT)
     assert told == [error]
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
 def test_a_wait_that_fails_after_its_arming_is_disarmed_by_the_function_it_got(monkeypatch):
     clock = VirtualClock()
     s, token = Supervisor(1), CancelToken()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
     real_thread = threading.Thread
 
@@ -277,11 +278,11 @@ def test_a_wait_that_fails_after_its_arming_is_disarmed_by_the_function_it_got(m
 
     monkeypatch.setattr(threading, "Thread", NoStart)
     with pytest.raises(RuntimeError):
-        inflight_module.carry(activity, lambda: "reply", cancel=token, clock=clock, deadline=10.0, watch=watch)
+        inflight_module.send_one(activity, lambda: "reply", cancel=token, timers=timers, deadline=10.0)
     monkeypatch.setattr(threading, "Thread", real_thread)
-    assert watch._waits == {} and token._callbacks == [] and s.count("send") == 0
-    watch.forget(threading.Event())  # nothing armed with it: nothing to do
-    watch.stop_when_idle()
+    assert timers.entries() == () and token._callbacks == [] and s.count("send") == 0
+    timers.forget(threading.Event())  # nothing armed for it: nothing to do
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
@@ -506,27 +507,27 @@ def test_a_wait_for_a_change_needs_no_cancel():
 def _carrying(cancel=None, limit=1):
     clock = VirtualClock()
     s = Supervisor(limit)
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=cancel)
-    return clock, s, watch, activity
+    return clock, s, timers, activity
 
 
-def _finish(s, watch):
-    watch.stop_when_idle()
+def _finish(s, timers):
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
 def test_carry_without_a_cancel_token():
-    clock, s, watch, activity = _carrying()
-    assert inflight_module.carry(activity, lambda: "reply", cancel=None, clock=clock, deadline=10.0, watch=watch) == ("reply", "reply")
-    _finish(s, watch)
+    clock, s, timers, activity = _carrying()
+    assert inflight_module.send_one(activity, lambda: "reply", cancel=None, timers=timers, deadline=10.0) == ("reply", "reply")
+    _finish(s, timers)
     inflight_module.AttemptCancel(None).off(lambda: None)  # nothing to unsubscribe from
 
 
 def test_carry_whose_wake_cannot_be_made_ends_its_send(monkeypatch):
     import types
 
-    clock, s, watch, activity = _carrying(CancelToken())
+    clock, s, timers, activity = _carrying(CancelToken())
 
     def no_event():
         raise MemoryError()
@@ -535,20 +536,21 @@ def test_carry_whose_wake_cannot_be_made_ends_its_send(monkeypatch):
     proxy.Event = no_event
     monkeypatch.setattr(inflight_module, "threading", proxy)
     with pytest.raises(RuntimeError) as info:
-        inflight_module.carry(activity, lambda: "reply", cancel=activity.cancel, clock=clock, deadline=10.0, watch=watch)
+        inflight_module.send_one(activity, lambda: "reply", cancel=activity.cancel, timers=timers, deadline=10.0)
     monkeypatch.undo()
     assert "nothing was sent" in str(info.value) and activity.ended
-    _finish(s, watch)
+    _finish(s, timers)
 
 
 def test_carry_whose_cleanup_raises_still_accounts_for_its_send(monkeypatch):
     token = CancelToken()
-    clock, s, watch, activity = _carrying(token)
+    clock, s, timers, activity = _carrying(token)
 
-    def disarm():
-        raise RuntimeError("cannot disarm")
+    class Undroppable:
+        def drop(self):
+            raise RuntimeError("cannot disarm")
 
-    monkeypatch.setattr(inflight_module.Watch, "arm", lambda self, *a: disarm)
+    monkeypatch.setattr(clock_module.Timers, "arm", lambda self, *a, **kw: Undroppable())
     real_thread = threading.Thread
 
     class NoStart(real_thread):
@@ -557,15 +559,15 @@ def test_carry_whose_cleanup_raises_still_accounts_for_its_send(monkeypatch):
 
     monkeypatch.setattr(threading, "Thread", NoStart)
     with pytest.raises(RuntimeError):
-        inflight_module.carry(activity, lambda: "reply", cancel=token, clock=clock, deadline=10.0, watch=watch)
+        inflight_module.send_one(activity, lambda: "reply", cancel=token, timers=timers, deadline=10.0)
     monkeypatch.undo()
     assert activity.ended and s.count("send") == 0
-    _finish(s, watch)
+    _finish(s, timers)
 
 
 def test_a_late_send_whose_telling_raises_still_ends():
     token = CancelToken()
-    clock, s, watch, activity = _carrying(token)
+    clock, s, timers, activity = _carrying(token)
     entered, go = threading.Event(), threading.Event()
 
     def call():
@@ -584,9 +586,9 @@ def test_a_late_send_whose_telling_raises_still_ends():
 
     t = threading.Thread(target=cancel_then_go)
     t.start()
-    assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=10.0, watch=watch, late=late) == ("cancelled", None)
+    assert inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=10.0, late=late) == ("cancelled", None)
     t.join(WAIT)
-    _finish(s, watch)
+    _finish(s, timers)
 
 
 def test_a_run_whose_clock_fails_after_its_reply_was_recorded_leaves_nothing_lingering():
@@ -602,7 +604,7 @@ def test_a_run_whose_clock_fails_after_its_reply_was_recorded_leaves_nothing_lin
 
     clock = Fails()
     s, token = Supervisor(1), CancelToken()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
 
     def call():
@@ -619,7 +621,7 @@ def test_a_run_whose_clock_fails_after_its_reply_was_recorded_leaves_nothing_lin
 
     with unittest.mock.patch.object(inflight_module._Attempt, "complete", complete):
         try:
-            inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=10.0, watch=watch)
+            inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=10.0)
         except OSError:
             pass  # the clock failed before the run looked at the record
     assert s.wait_until(lambda state, acts: activity not in acts, WAIT) and not activity.lingering
@@ -627,7 +629,7 @@ def test_a_run_whose_clock_fails_after_its_reply_was_recorded_leaves_nothing_lin
     attempt.complete(("reply", "x"))
     attempt.give_up()  # an outcome is recorded: nothing to give up
     assert attempt.given_up is None
-    _finish(s, watch)
+    _finish(s, timers)
 
 
 # --------------------------------------------------------------------------
@@ -809,18 +811,18 @@ def test_a_timer_that_stops_on_a_failure_can_start_again(monkeypatch, failure):
         monkeypatch.setattr(threading, "excepthook", lambda args: None)
     clock = Breaks()
     s = Supervisor(1)
-    watch = inflight_module.Watch(clock, s)
-    disarm = watch.arm(100.0, None, threading.Event())
+    timers = s.timers(clock)
+    disarm = timers.arm(100.0, threading.Event())
     assert broke.wait(WAIT)
-    assert s.wait_until(lambda state, acts: not acts and not watch.running, WAIT)
-    disarm()
+    assert s.wait_until(lambda state, acts: not acts and not timers.running, WAIT)
+    disarm.drop()
     wake = threading.Event()
     clock.advance(1.0)
-    later = watch.arm(0.5, None, wake)  # past due: a new timer notices it
+    later = timers.arm(0.5, wake)  # past due: a new timer notices it
     assert wake.wait(WAIT)
-    later()
-    watch.stop_when_idle()
-    assert s.wait_until(lambda state, acts: not acts, WAIT) and not watch.running
+    later.drop()
+    timers.close()
+    assert s.wait_until(lambda state, acts: not acts, WAIT) and not timers.running
 
 
 def test_a_cancel_callback_that_raises_does_not_stop_the_others_on_the_helper(make):

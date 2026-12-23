@@ -4,8 +4,9 @@
 its metadata facts (:class:`~cendat.engine.metadata.QueryFacts`), its key,
 its cancel token, its events and the account of its counted limits
 (:class:`~cendat.engine.budget.Account`). It sends every request through
-:mod:`cendat.engine.attempts` (:meth:`_Context.send`), checking each reply
-for a key the engine holds, and records each attempt. It resolves a query (:meth:`_Context.resolve`):
+:mod:`cendat.engine.attempts` (:meth:`_Context.send` describes one,
+:meth:`_Context.ask` waits for it), checking each reply for a key the engine
+holds, and records each attempt. It resolves a query (:meth:`_Context.resolve`):
 one metadata request per product the query names (none for a source that
 reads the metadata itself: :func:`~cendat.engine.metadata.reads_metadata`), then each target's
 geography walked by :func:`cendat.contracts.scope_walk.walk`, its listings
@@ -53,6 +54,7 @@ from . import checks as C
 from . import credential as K
 from . import planner as P
 from .credential import CancelToken, Credential
+from .inflight import Mailbox
 from .run import redacted_plan
 from .metadata import IDENTIFIERS, QueryFacts, reads_metadata
 from .work import (
@@ -197,6 +199,20 @@ class _Context:
         #: counted once when it arrives, whatever its kind and outcome: the
         #: byte count of the run's progress.
         self.received_bytes = 0
+        self._mailbox: Optional[Mailbox] = None
+
+    @property
+    def mailbox(self) -> Mailbox:
+        """The one thing the run's thread (or the preview's caller) parks on:
+        made, on that thread, for the first request."""
+        if self._mailbox is None:
+            self._mailbox = Mailbox(self.engine._timers, self.cancel, f"run {self.run_id}")
+        return self._mailbox
+
+    def close(self) -> None:
+        """Nothing it sent or waits for is left behind."""
+        if self._mailbox is not None:
+            self._mailbox.close()
 
     def use_facts(self, facts: QueryFacts) -> None:
         """Take ``facts`` as the run's, once: their generation
@@ -282,12 +298,18 @@ class _Context:
         return {"attempts": 1, B.PLANNED_SENDS: 1} if self.executing else {"attempts": 1}
 
     def send(self, ws: Optional[_WorkState], kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None,
-             request: Any = None, check: Any = None, url_budget: Optional[int] = None) -> tuple:
+             request: Any = None, check: Any = None, url_budget: Optional[int] = None) -> A.Sending:
+        """One request of the run (:class:`cendat.engine.attempts.Sending`):
+        every one is described here, and nothing is sent yet. A run executing
+        its work issues it among the others; :meth:`ask` waits for it."""
+        return A.Sending(ws, kind, target, path, codes, chunk, request=request, check=check, url_budget=url_budget)
+
+    def ask(self, sending: A.Sending) -> tuple:
         """Attempt a request until it gives an answer, fails for good, runs
         out of retries or meets a limit (:func:`cendat.engine.attempts.send`):
         ``("ok", value, started)``, ``("failed", failure, started)``,
         ``("toolong", failure, started)`` or ``("limit", refused, started)``."""
-        return A.send(self, ws, kind, target, path, codes, chunk, request=request, check=check, url_budget=url_budget)
+        return A.send(self, sending)
 
     # -- resolving -----------------------------------------------------------
 
@@ -310,7 +332,7 @@ class _Context:
             target = next(i for i, t in enumerate(query.targets) if t.product == product)
             request = Request(endpoint="geography", product=product)
             try:
-                status, outcome, _ = self.send(None, "metadata", target, (), None, request=request)
+                status, outcome, _ = self.ask(self.send(None, "metadata", target, (), None, request=request))
             except _Cancelled:
                 raise _CancelledBeforePlan(False, []) from None
             if status == "limit":
@@ -437,7 +459,8 @@ class _Context:
             return checked if isinstance(checked, C.ReplyProblem) else (checked, reply)
 
         try:
-            status, outcome, started = self.send(ws, "lookup", target_index, path, None, request=ws.work.request, check=check)
+            status, outcome, started = self.ask(self.send(ws, "lookup", target_index, path, None, request=ws.work.request,
+                                                            check=check))
         except _Cancelled:
             ws.state = "cancelled"
             ws.failure = _failure(ws, "cancelled", "The run was cancelled during this lookup.", redact=self.redact)

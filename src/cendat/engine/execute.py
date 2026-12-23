@@ -90,6 +90,7 @@ from cendat.contracts.plan import REPLY_BATCH_ROWS
 from cendat.contracts.coverage import UNRESOLVED_WORK_STATES, failure_records
 from cendat.contracts.ledger_rules import check_addresses, is_primary
 
+from . import attempts as A
 from . import budget as B
 from . import checks as C
 from . import ledger as L
@@ -449,9 +450,68 @@ class _Step:
                               redact=run.ctx.redact)
 
 
+def _give_back(result: Optional[tuple]) -> None:
+    """Close the intake a data request's result holds, if it has one: its
+    body, its reserved rows and its staged storage."""
+    if result is not None and result[0] == "ok" and isinstance(result[1], tuple):
+        intake = result[1][1]
+        if intake is not None:
+            intake.close()
+
+
+class _InHand:
+    """A work item in hand: its steps (a generator that yields each send it
+    needs, a :class:`~cendat.engine.attempts.Sending`, and is resumed with it
+    once it has its result), the send it waits for, and the exception to
+    raise where it waits, if its attempt ended so. What a reply was checked
+    into is the send's until the steps take it; steps stopped before that
+    (an exception raised at their wait, or :meth:`_Execution._put_down`
+    closing them) give it back."""
+
+    __slots__ = ("ws", "steps", "sending", "failure")
+
+    def __init__(self, ws: _WorkState, steps: Any) -> None:
+        self.ws = ws
+        self.steps = steps
+        self.sending: Optional[A.Sending] = None
+        self.failure: Optional[BaseException] = None
+
+    def go_on(self) -> A.Sending:
+        """Run the steps to the next send they need (``StopIteration`` at
+        their end). An exception of the attempt is raised where they wait, as
+        if they had made it themselves. Nothing here keeps the send's result
+        or the exception while they run."""
+        if self.failure is not None:
+            return self.steps.throw(self._failed())
+        return self.steps.send(self.sending)
+
+    def _failed(self) -> BaseException:
+        failure, self.failure = self.failure, None
+        return failure
+
+
 class _Execution:
     """The work of one run after its plan is fixed, and the assembly of its
-    result."""
+    result.
+
+    **The run's thread is a coordinator.** It takes works from the queue in
+    plan order, at most :attr:`WIDTH` in hand at once. Each runs its own
+    steps until it needs a send; the coordinator begins it and turns to
+    whatever its mailbox hands over next (:mod:`cendat.engine.inflight`): an
+    attempt no longer out, which it settles, or a wait that is over, whose
+    next attempt it begins. A send that has its result resumes the steps of
+    its work. It never blocks on a send or a backoff.
+
+    It alone writes the run: the bytes received, the attempt records, the
+    ledger, the storage and every event, in one order, with times that never
+    go back."""
+
+    #: How many works are in hand at once. One: a coordinator waits for a
+    #: place to send outside its mailbox (``CoreEngine._take_place``), which
+    #: is right only while nothing else of its own can happen meanwhile.
+    #: :class:`_Step`'s snapshot assumes one work in hand as well: its restore
+    #: truncates lists that several works would share.
+    WIDTH = 1
 
     def __init__(self, driver: _Driver, *, plan: Optional[Plan], intents: tuple, columns: tuple, partitions: list,
                  prior: list, segments: dict, fragments: dict, features: dict, notices: list,
@@ -469,7 +529,9 @@ class _Execution:
         self.control = driver.control
         self.lease = driver.lease
         self.prior_chunks = {f.partition for f in self.lease.fragments()} if self.lease is not None else set()
-        self.current: Optional[_WorkState] = None  # the work in hand
+        #: The works in hand, by id, in the order started.
+        self.hand: dict = {}
+        self.current: Optional[_WorkState] = None  # the work in hand whose steps or attempt run now
         self.previous: Optional[_Step] = None
         self.interrupted = False
         self.quiet = False  # set when an event cannot be emitted while interrupted
@@ -724,29 +786,87 @@ class _Execution:
 
     def _run(self) -> None:
         try:
-            while self.queue:
-                self.current = self.queue.popleft()
-                if not self.current.finished:
-                    self.previous = _Step(self, self.current)
-                    self._do(self.current)
-            self.current = None
+            self._work(self.queue, self._do)
             if self.geometry_queue:
                 self.control.phase("reconciling")
-            while self.geometry_queue:
-                self.current = self.geometry_queue.popleft()
-                if not self.current.finished:
-                    self.previous = _Step(self, self.current)
-                    self._geometry(self.current)
-            self.current = None
+            self._work(self.geometry_queue, self._ask_geometry)
         except _Cancelled:
             self.cancelled = True
-            self.current = None
+            self._put_down(cancelled=True)
             self._keep_arrived_chunks()
             for ws in self.states.values():
                 if not ws.finished:
                     self._end(ws, "cancelled", reason="The run was cancelled before this work finished.")
         except BaseException as exc:  # noqa: BLE001 - keep what arrived
             self.interrupt(exc)
+
+    def _work(self, queue: deque, steps: Any) -> None:
+        """Do the works of ``queue`` in its order, the ones added to it
+        meanwhile included. ``steps(ws)`` gives a work's steps (None: there
+        is nothing more to do)."""
+        while queue or self.hand:
+            while queue and len(self.hand) < self.WIDTH:
+                ws = queue.popleft()
+                if not ws.finished:
+                    self.current = ws
+                    self.previous = _Step(self, ws)
+                    hand = _InHand(ws, steps(ws))
+                    if hand.steps is not None:
+                        self.hand[ws.work.id] = hand
+                        self._resume(hand)
+                    self.current = None
+            if self.hand:
+                ready = self._hear()
+                if ready is not None:
+                    self._resume(ready)
+                self.current = None
+
+    def _hear(self) -> Optional[_InHand]:
+        """Park for the next thing that happens and deal with it: the work
+        whose steps can go on, or None."""
+        what, sending, *told = self.ctx.mailbox.next()
+        hand = self.hand[sending.ws.work.id]
+        self.current = hand.ws
+        return hand if self._attempted(hand, A.begin if what == "due" else A.settle, *told) else None
+
+    def _resume(self, hand: _InHand) -> None:
+        """Run a work's steps until they wait for a send that is out, or
+        end."""
+        while True:
+            try:
+                hand.sending = hand.go_on()
+            except StopIteration:
+                del self.hand[hand.ws.work.id]
+                return
+            if not self._attempted(hand, A.begin):
+                return
+
+    def _attempted(self, hand: _InHand, half: Any, *told: Any) -> bool:
+        """Do one half of an attempt (:func:`~cendat.engine.attempts.begin` or
+        :func:`~cendat.engine.attempts.settle`) of the send ``hand`` waits
+        for: whether its steps can go on. They cannot while the attempt is
+        out, or while another waits for its time."""
+        sending = hand.sending
+        try:
+            outcome = half(self.ctx, sending, *told)
+            if outcome is None:
+                return False
+            if outcome.status == "retry":
+                self.ctx.mailbox.later(sending, outcome.wait)
+                return False
+            sending.result = outcome.status, outcome.value, outcome.started
+        except BaseException as exc:  # noqa: BLE001 - raised where the steps wait
+            hand.failure = exc
+        return True
+
+    def _put_down(self, *, cancelled: bool = False) -> None:
+        """The run stops: every attempt still out is decided and accounted
+        for, every wait dropped, and nothing is in hand."""
+        self.current = None
+        A.unwind(self.ctx, cancelled=cancelled)
+        hands, self.hand = list(self.hand.values()), {}
+        for hand in hands:
+            hand.steps.close()
 
     def _note_conflicts(self) -> None:
         """One ``geometry.conflicting_feature`` notice per target whose
@@ -759,34 +879,39 @@ class _Execution:
                                     "their rows have no boundary.", value=str(n)))
 
     def interrupt(self, exc: BaseException) -> None:
-        """Wind the work up after an internal error: the work in hand fails
-        with kind ``exception``, what was not started is ``not_attempted``,
-        and everything that arrived is kept."""
+        """Wind the work up after an internal error: the work whose steps or
+        attempt raised it fails with kind ``exception`` (when none was
+        running, every work in hand does), what else was not finished is
+        ``not_attempted``, and everything that arrived is kept."""
         self.interrupted = True
         if not isinstance(exc, _Internal):
             self.ctx.engine._log_internal(f"cendat: run {self.control.run_id} interrupted by an internal error", exc)
-        current, self.current = self.current, None
-        if current is not None and current.children and not current.finished:
-            # All children were published before the interruption. They
-            # will be ended below as work that was never attempted.
-            self._end(current, "expanded")
+        stopped = [self.current] if self.current is not None else [hand.ws for hand in self.hand.values()]
+        self._put_down()
+        for ws in stopped:
+            if ws.children and not ws.finished:
+                # All children were published before the interruption. They
+                # will be ended below as work that was never attempted.
+                self._end(ws, "expanded")
         # The interrupted join is still eligible to keep its arrived
         # chunks until it is marked failed below.
         try:
             self._keep_arrived_chunks()
         except BaseException:  # noqa: BLE001 - winding up never fails for want of a fragment
             pass
-        if current is not None and not current.finished:
-            current.attempts.append(
-                Attempt(n=len(current.attempts) + 1, at=self.control.elapsed(), seconds=0.0, outcome="fatal", kind="exception")
-            )
-            self._end(current, "failed", kind="exception", reason=f"An internal error interrupted this work: {_describe(exc)}.")
+        for ws in stopped:
+            if not ws.finished:
+                ws.attempts.append(
+                    Attempt(n=len(ws.attempts) + 1, at=self.control.elapsed(), seconds=0.0, outcome="fatal", kind="exception")
+                )
+                self._end(ws, "failed", kind="exception", reason=f"An internal error interrupted this work: {_describe(exc)}.")
         for ws in self.states.values():
             if not ws.finished:
                 self._end(ws, "not_attempted", reason="Not attempted: an internal error stopped the run.")
         self._drop_chunks()
 
-    def _do(self, ws: _WorkState) -> None:
+    def _do(self, ws: _WorkState) -> Any:
+        """The steps of a data work: a generator (see :class:`_InHand`)."""
         w = ws.work
         if w.kind == "join":
             self._join(ws)
@@ -835,8 +960,16 @@ class _Execution:
                 return problem
             return list(header), intake, reply
 
-        status, outcome, started = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request,
-                                                 check=check, url_budget=self.policy.url_budget)
+        sending = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request, check=check,
+                                url_budget=self.policy.url_budget)
+        try:
+            yield sending
+        except BaseException:
+            # Stopped where it waits. A reply already checked and not taken
+            # is still these steps' to give back.
+            _give_back(sending.take())
+            raise
+        status, outcome, started = sending.take()
         if status == "limit":
             self._limited(ws, outcome)
             return
@@ -1503,7 +1636,9 @@ class _Execution:
 
     # -- geometry ------------------------------------------------------------
 
-    def _geometry(self, ws: _WorkState) -> None:
+    def _ask_geometry(self, ws: _WorkState) -> Any:
+        """The steps of a boundary work: a generator (see
+        :class:`_InHand`)."""
         w = ws.work
         p = self.by_id[w.partitions[0]]
         # The codes the request names: the partition's, or fewer for a retry
@@ -1519,7 +1654,11 @@ class _Execution:
                 return C.ReplyProblem("malformed_reply", "The boundary reply is not a collection of features.")
             return pairs, reply
 
-        status, outcome, started = self.ctx.send(ws, "geometry", p.target, p.path, codes, None, request=w.request, check=check)
+        sent = yield self.ctx.send(ws, "geometry", p.target, p.path, codes, None, request=w.request, check=check)
+        self._geometry(ws, p, *sent.take())
+
+    def _geometry(self, ws: _WorkState, p: Partition, status: str, outcome: Any, started: float) -> None:
+        """Settle a boundary work by what its request came to."""
         if status == "limit":
             self._limited(ws, outcome)
             return

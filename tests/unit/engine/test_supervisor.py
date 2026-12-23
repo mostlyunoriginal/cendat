@@ -844,42 +844,52 @@ def test_wait_empty_never_waits_for_the_callers_own_activity_or_a_preview_it_del
 
 
 def test_the_timer_wakes_a_wait_at_its_deadline_on_a_real_clock_and_on_cancel():
-    from cendat.engine.inflight import Watch
+    from cendat.engine.inflight import send_one
     from cendat.engine.supervisor import Supervisor
 
     s = Supervisor(1)
-    watch = Watch(Clock(), s)
+    timers = s.timers(Clock())
     wake = threading.Event()
-    watch.arm(Clock().monotonic() - 1.0, None, wake)  # already due
+    timers.arm(Clock().monotonic() - 1.0, wake)  # already due
     assert wake.wait(WAIT)
-    token, woken = CancelToken(), threading.Event()
-    disarm = watch.arm(Clock().monotonic() + 3600.0, token, woken)
-    token.cancel_deferred()  # the flag only: no callback runs
-    assert woken.wait(WAIT)
-    disarm()
-    watch.stop_when_idle()
-    assert s.wait_until(lambda state, acts: not acts, WAIT) and not watch.running
+    # The flag of a cancel is noticed by the send's owner though no callback
+    # of the token runs.
+    token, gate = CancelToken(), threading.Event()
+    activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
+
+    def held():
+        token.cancel_deferred()  # the flag only
+        return gate.wait(WAIT)
+
+    try:
+        assert send_one(activity, held, cancel=token, timers=timers,
+                        deadline=Clock().monotonic() + 3600.0) == ("cancelled", None)
+        assert not gate.is_set()
+    finally:
+        gate.set()
+    timers.close()
+    assert s.wait_until(lambda state, acts: not acts, WAIT) and not timers.running
 
 
 def test_carry_returns_a_reply_an_error_or_gives_up():
-    from cendat.engine.inflight import Watch, carry
+    from cendat.engine.inflight import send_one
     from cendat.engine.supervisor import Supervisor
 
     s = Supervisor(4)
     clock = VirtualClock()
-    watch = Watch(clock, s)
+    timers = s.timers(clock)
     token = CancelToken()
 
     def send(name):
         return s.admit_send(name, run_id="r", cancel=token)
 
-    assert carry(send("a"), lambda: "reply", cancel=token, clock=clock, deadline=10.0, watch=watch) == ("reply", "reply")
+    assert send_one(send("a"), lambda: "reply", cancel=token, timers=timers, deadline=10.0) == ("reply", "reply")
     error = ValueError("broken")
 
     def broken():
         raise error
 
-    assert carry(send("b"), broken, cancel=token, clock=clock, deadline=10.0, watch=watch) == ("raised", error)
+    assert send_one(send("b"), broken, cancel=token, timers=timers, deadline=10.0) == ("raised", error)
     gate, entered, released = threading.Event(), threading.Event(), []
     activity = send("c")
 
@@ -893,13 +903,13 @@ def test_carry_returns_a_reply_an_error_or_gives_up():
 
     mover = threading.Thread(target=past_the_deadline)
     mover.start()
-    assert carry(activity, held, cancel=token, clock=clock, deadline=10.0, watch=watch,
+    assert send_one(activity, held, cancel=token, timers=timers, deadline=10.0,
                  release=lambda: released.append(1)) == ("deadline", None)
     mover.join(WAIT)
     assert activity.lingering and not activity.ended and released == []
     gate.set()
     assert s.wait_until(lambda state, acts: not any(a.kind == "send" for a in acts), WAIT) and released == [1]
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 

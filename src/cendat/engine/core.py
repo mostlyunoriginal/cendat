@@ -16,7 +16,10 @@ budget per work item; boundaries are fetched and reconciled after the data
 (:mod:`cendat.engine.execute`; one run start to finish:
 :mod:`cendat.engine.driver`). Waits go through the injected clock (a
 :class:`~cendat.engine.clock.VirtualClock` by default, so retries never
-sleep), never on a timer.
+take no time). No thread of the engine sleeps: a run's thread
+parks on one mailbox (:mod:`cendat.engine.inflight`), woken by the outcomes
+of its attempts, by the engine's one timer (:mod:`cendat.engine.clock`) and
+by its cancel.
 
 **The metadata.** What the metadata says about a query (its columns,
 wildcard parents, identifier layout, boundary capability, identifiers, the
@@ -85,14 +88,14 @@ not a reply and are not counted; they are measured as their JSON table
 until it returns or raises, and that register's count of sends is what the
 engine's shared limit (``EngineSettings.max_in_flight``) is checked
 against: an attempt waits for a place while every one is held. The send
-runs on a thread of its own (:func:`cendat.engine.inflight.carry`) while
-the run waits for it. A run that is cancelled stops waiting at once (the
+runs on a thread of its own, and its outcome is posted to the run's
+mailbox (:class:`cendat.engine.inflight.Mailbox`). A run that is cancelled stops waiting at once (the
 attempt is ``cancelled``); a send that has been on the wire for the run's
 ``RunSettings.deadline`` on the engine's clock is given up on as a timeout
 (``connection_error``, retried by the work's ordinary rules). Either way
 the send *lingers*: it keeps its place, and is reported by ``close()``,
 until it really returns; what it returns then is discarded. One timer per
-engine (:class:`cendat.engine.inflight.Watch`) notices the deadlines.
+engine (:class:`cendat.engine.clock.Timers`) wakes the run at a deadline.
 
 **Replies** come from the transport as :class:`~cendat.contracts.Reply`
 values (a reply repeating a held key is already refused there), and go
@@ -276,7 +279,7 @@ from .store import (
     lease_result,
 )
 from .driver import _Driver
-from .inflight import AttemptCancel, SendNotHandedOver, Watch, carry
+from .inflight import AttemptCancel, Mailbox, SendNotHandedOver, send_one
 from .metadata import MetadataSource, QueryFacts
 from .resolve import _Context, _evidence, _Resolution, key_error
 from .supervisor import Activity, Handoff, Supervisor, SupervisorClosing
@@ -372,8 +375,9 @@ class CoreEngine(Engine):
         #: What the engine was given to own and closes once nothing of it is
         #: outstanding (the transport ``create_engine`` made), each once.
         self._closes = list(closes)
-        #: Notices a send's deadline on the engine's clock.
-        self._watch = Watch(clock, self._supervisor)
+        #: The one queue of timed waits (deadlines and backoffs) on the
+        #: engine's clock, shared with a catalog on the same register.
+        self._timers = self._supervisor.timers(clock)
         self._runs: dict = {}  # run id -> (control, its run activity)
         self._plans: list = []
         self._redactor = Redactor()
@@ -543,20 +547,21 @@ class CoreEngine(Engine):
             release = self._redactor.hold(key)
             settings = RunSettings()
             attempt = AttemptCancel(token)
-            try:
-                activity = self._take_place(KEY_CHECK_NAME, None, attempt)
-            except _Cancelled:
-                return KeyCheck("unchecked", "The check was cancelled before it was sent.")
-            started = self._clock.monotonic()
-            context = SendContext(credential=key, timeout=min(settings.timeout, timeout), deadline=timeout,
-                                  max_reply_bytes=KEY_CHECK_BYTES, cancel=attempt, held=self._redactor.credentials,
-                                  trace=SendTrace(run=KEY_CHECK_RUN, attempt=1, kind="data"))
-            transport = self._transport
-            try:
-                verdict, value = self._carry(activity, lambda: transport.send(KEY_CHECK_REQUEST, context), token,
-                                             started + timeout, key, token=attempt)
-            except RuntimeError:
-                return KeyCheck("unchecked", "The check could not be sent.")
+            with self._timers.joined("a key check"):
+                try:
+                    activity = self._take_place(KEY_CHECK_NAME, None, attempt)
+                except _Cancelled:
+                    return KeyCheck("unchecked", "The check was cancelled before it was sent.")
+                started = self._clock.monotonic()
+                context = SendContext(credential=key, timeout=min(settings.timeout, timeout), deadline=timeout,
+                                      max_reply_bytes=KEY_CHECK_BYTES, cancel=attempt, held=self._redactor.credentials,
+                                      trace=SendTrace(run=KEY_CHECK_RUN, attempt=1, kind="data"))
+                transport = self._transport
+                try:
+                    verdict, value = self._carry(activity, lambda: transport.send(KEY_CHECK_REQUEST, context), token,
+                                                 started + timeout, key, token=attempt)
+                except RuntimeError:
+                    return KeyCheck("unchecked", "The check could not be sent.")
         finally:
             _quietly(release)
             _quietly(unlink)
@@ -661,6 +666,8 @@ class CoreEngine(Engine):
         preview: Optional[Activity] = None
         dispatcher: Optional[EventDispatcher] = None
         unlink = release_credential = lambda: None  # noqa: E731
+        me: Any = None
+        ctx: Optional[_Context] = None
         try:
             from cendat.contracts import PhaseChanged, PlanReady, RunStarted
 
@@ -671,6 +678,8 @@ class CoreEngine(Engine):
                 ("preview", f"cendat-plan-{run_id}", token, threading.current_thread()), run_id=run_id
             )
             preview.running()
+            me = self._timers.join(preview.name)
+            me.bind()
             unlink = cancel.on_cancel(token.cancel) if cancel is not None else unlink
             self._refuse_keyed_query(query)
             credential = self._snapshot_credential()
@@ -752,7 +761,17 @@ class CoreEngine(Engine):
             # unsubscribe that raises).
             try:
                 try:
-                    unlink()
+                    try:
+                        unlink()
+                    finally:
+                        # Before the wait for its events: nothing it does from
+                        # here holds a virtual clock back.
+                        try:
+                            if ctx is not None:
+                                ctx.close()
+                        finally:
+                            if me is not None:
+                                me.leave()
                 finally:
                     try:
                         release_credential()
@@ -1027,6 +1046,7 @@ class CoreEngine(Engine):
             # launch ends what it registered and gives back what it held.
             activity = admitted[0]
             driver.activity = activity
+            driver.me = self._timers.join(activity.name)
             handoff = Handoff()
             if len(admitted) > 1:
                 dispatcher.on_enter(admitted[1].running)
@@ -1048,6 +1068,8 @@ class CoreEngine(Engine):
                 _quietly(dispatcher.close)
                 _quietly(driver.release_credential)
                 _release(lease)
+                if driver.me is not None:
+                    driver.me.leave()
             finally:
                 for entry in admitted:
                     entry.end()
@@ -1098,6 +1120,7 @@ class CoreEngine(Engine):
             # started one delivers RunFinished and ends.
             _quietly(control.dispatcher.close)
             driver._release_lease()
+            _quietly(driver.me.leave)
             try:
                 driver.release_credential()
             finally:
@@ -1109,7 +1132,9 @@ class CoreEngine(Engine):
         included). Raises ``_Cancelled`` when the run is cancelled meanwhile
         or the engine is closing. The wait is woken by the change itself (a
         send ending, close() beginning) or by the cancel, never missed: the
-        register's version is read before each look."""
+        register's version is read before each look. It is the one wait of an
+        owner outside its mailbox, right only while an owner has at most one
+        attempt out (see :mod:`cendat.engine.inflight`)."""
         supervisor = self._supervisor
         while True:
             if cancel.cancelled:
@@ -1121,16 +1146,35 @@ class CoreEngine(Engine):
                 raise _Cancelled() from None
             if activity is not None:
                 return activity
-            supervisor.wait_for_change(since, cancel)
+            with self._timers.parked(lambda: cancel.cancelled or supervisor.changed_since(since), "a place to send"):
+                supervisor.wait_for_change(since, cancel)
 
     def _carry(self, activity: Activity, call: Any, cancel: Any, deadline: float, credential: Optional[Credential], *,
                token: Any = None) -> tuple:
-        """Put one send on the wire (:func:`cendat.engine.inflight.carry`):
-        its credential stays held for redaction until the send truly ends.
-        Owns ``activity`` from its entry: a failure before ``carry`` has it
-        (holding the credential) ends it and raises
+        """Make one attempt and wait for it
+        (:func:`cendat.engine.inflight.send_one`), its credential held as
+        :meth:`_put` holds it: for a caller with a single request. Owns
+        ``activity`` from its entry."""
+        release, late = self._send_hooks(activity, credential)
+        return send_one(activity, call, cancel=cancel, timers=self._timers, deadline=deadline, release=release, late=late,
+                        token=token)
+
+    def _put(self, box: Mailbox, item: Any, activity: Activity, call: Any, deadline: float,
+             credential: Optional[Credential], *, token: Any) -> None:
+        """Put one send on the wire for ``item``
+        (:meth:`cendat.engine.inflight.Mailbox.launch`): its credential stays
+        held for redaction until the send truly ends. Owns ``activity`` from
+        its entry: a failure before the mailbox has it (holding the
+        credential) ends it and raises
         :class:`~cendat.engine.inflight.SendNotHandedOver` (nothing was
         sent)."""
+        release, late = self._send_hooks(activity, credential)
+        box.launch(item, activity, call, deadline, token=token, release=release, late=late)
+
+    def _send_hooks(self, activity: Activity, credential: Optional[Credential]) -> tuple:
+        """The release of a send's hold on ``credential``, taken here, and
+        what tells how it ended when its owner had given it up. A failure
+        ends ``activity``."""
         try:
             release = self._redactor.hold(credential)
         except BaseException:  # noqa: BLE001 - the send is accounted for; the library's error
@@ -1156,8 +1200,7 @@ class CoreEngine(Engine):
             finally:
                 activity.end()
             raise SendNotHandedOver(False) from None
-        return carry(activity, call, cancel=cancel, clock=self._clock, deadline=deadline, watch=self._watch,
-                     release=release, late=late, token=token)
+        return release, late
 
     def close(self, timeout: float = 5.0) -> tuple:
         """Cancel every run and preview and wait, up to ``timeout`` seconds (a
@@ -1247,7 +1290,6 @@ class CoreEngine(Engine):
             if helper is not None and not handed:
                 helper.end()
             raise
-        self._watch.stop_when_idle()
 
         def remaining() -> float:
             return max(0.0, deadline - clock.monotonic())

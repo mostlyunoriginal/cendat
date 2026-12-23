@@ -709,7 +709,7 @@ class _Fetch:
     the callers waiting for it (``wakes``), and how many callers wait."""
 
     __slots__ = ("key", "name", "generation", "done", "value", "error", "token", "waiters", "activity", "handoff",
-                 "wakes")
+                 "wakes", "me")
 
     def __init__(self, key: tuple, name: str, generation: _Generation) -> None:
         self.key = key
@@ -723,6 +723,7 @@ class _Fetch:
         self.activity: Any = None
         self.handoff = Handoff()
         self.wakes: set = set()
+        self.me: Any = None  # the fetch among those a virtual clock waits for (Participant)
 
 
 def _label(key: tuple) -> str:
@@ -1106,6 +1107,9 @@ class MetadataCatalog(_Reader):
         except RunStateError as exc:
             self._abandon(fetch, exc)
             return
+        # From before its thread is started until its waiters are woken, the
+        # fetch holds a virtual clock back, but while it waits itself.
+        fetch.me = self._supervisor.timers(self._clock).join(fetch.name)
         try:
             life.start(thread)
         except Exception:  # noqa: BLE001 - its waiters get the library's error
@@ -1123,6 +1127,8 @@ class MetadataCatalog(_Reader):
         finally:
             if fetch.activity is not None:
                 fetch.activity.end()
+            if fetch.me is not None:
+                fetch.me.leave()
 
     def _carry(self, fetch: _Fetch, work: Callable[[_Fetch], Any]) -> None:
         """The fetch's own thread: take the fetch over, read, keep a definite
@@ -1134,6 +1140,7 @@ class MetadataCatalog(_Reader):
         try:
             if not fetch.handoff.take():
                 return
+            fetch.me.bind()
             self._carry_taken(fetch, work)
         except BaseException:  # noqa: BLE001 - the waiters are answered whatever happened
             if fetch.handoff.take_back():
@@ -1148,6 +1155,8 @@ class MetadataCatalog(_Reader):
                 finally:
                     if fetch.activity is not None:
                         fetch.activity.end()
+        finally:
+            fetch.me.leave()  # its waiters have been woken
 
     def _carry_taken(self, fetch: _Fetch, work: Callable[[_Fetch], Any]) -> None:
         """The body of a fetch its thread has taken over."""
@@ -1190,36 +1199,44 @@ class MetadataCatalog(_Reader):
         seconds), then looks at its token first: a caller that cancelled
         before its wait ended gets ``OperationCancelled``, even when the
         answer has arrived (the fetch goes on, and its answer is remembered
-        for the next caller); a cancel after that look changes nothing."""
-        if cancel is not None:
-            subscribe = getattr(cancel, "on_cancel", None)
-            if callable(subscribe):
-                wake = threading.Event()
-                with self._lock:
-                    if not fetch.done.is_set():
-                        fetch.wakes.add(wake)
-                    else:
-                        wake.set()
-                unsubscribe = subscribe(wake.set)
-                try:
-                    while not wake.wait(_INTERRUPTIBLE):
-                        pass
-                finally:
-                    with self._lock:
-                        fetch.wakes.discard(wake)
-                    if callable(unsubscribe):
-                        unsubscribe()
-            else:
-                while not fetch.done.wait(_POLL) and not cancel.cancelled:
-                    pass
-            if cancel.cancelled:
-                raise cancelled_error("The catalog call was cancelled; the metadata is still being read for others.")
-        else:
-            while not fetch.done.wait(_INTERRUPTIBLE):
-                pass
+        for the next caller); a cancel after that look changes nothing. A run
+        or a preview that waits here lets a virtual clock move: the fetch it
+        waits for may be waiting to try again."""
+        with self._supervisor.timers(self._clock).parked(
+                lambda: fetch.done.is_set() or (cancel is not None and cancel.cancelled), f"the fetch {fetch.name}"):
+            self._until_settled(fetch, cancel)
+        if cancel is not None and cancel.cancelled:
+            raise cancelled_error("The catalog call was cancelled; the metadata is still being read for others.")
         if fetch.error is not None:
             raise _fresh(fetch.error)
         return fetch.value
+
+    def _until_settled(self, fetch: _Fetch, cancel: Any) -> None:
+        """Wait until ``fetch`` is settled or ``cancel`` is cancelled."""
+        if cancel is None:
+            while not fetch.done.wait(_INTERRUPTIBLE):
+                pass
+            return
+        subscribe = getattr(cancel, "on_cancel", None)
+        if not callable(subscribe):
+            while not fetch.done.wait(_POLL) and not cancel.cancelled:
+                pass
+            return
+        wake = threading.Event()
+        with self._lock:
+            if not fetch.done.is_set():
+                fetch.wakes.add(wake)
+            else:
+                wake.set()
+        unsubscribe = subscribe(wake.set)
+        try:
+            while not wake.wait(_INTERRUPTIBLE):
+                pass
+        finally:
+            with self._lock:
+                fetch.wakes.discard(wake)
+            if callable(unsubscribe):
+                unsubscribe()
 
     # -- sending -------------------------------------------------------------------
 
@@ -1248,6 +1265,7 @@ class MetadataCatalog(_Reader):
             while place is None:
                 if token.cancelled:
                     raise cancelled_error("The metadata fetch was cancelled.")
+                since = supervisor.version
                 try:
                     # The one moment no Python code can protect: an
                     # interruption after admit_send has registered the send
@@ -1257,7 +1275,9 @@ class MetadataCatalog(_Reader):
                 except SupervisorClosing:
                     raise cancelled_error("The metadata fetch was cancelled: the engine is closing.") from None
                 if place is None:
-                    supervisor.wait_changed(_PLACE_POLL)
+                    with supervisor.timers(self._clock).parked(
+                            lambda: token.cancelled or supervisor.changed_since(since), "a place to send"):
+                        supervisor.wait_changed(_PLACE_POLL)
             place.running()
             return self._transport.send(request, context)
         finally:
@@ -1294,7 +1314,7 @@ class MetadataCatalog(_Reader):
                                    f"{clipped(reason)}.",
                                    product=product, retryable=True, status=reply.status)
             delay = min(MAX_RETRY_WAIT, wait) if wait is not None else self._backoff(attempt)
-            if self._clock.sleep(delay, token):
+            if self._supervisor.timers(self._clock).wait(delay, token):
                 raise cancelled_error("The metadata fetch was cancelled.")
         raise AssertionError("unreachable")  # pragma: no cover
 

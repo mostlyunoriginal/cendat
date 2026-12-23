@@ -76,13 +76,9 @@ class HoldingClock:
     def now(self):
         return datetime.now(timezone.utc)
 
-    def sleep(self, seconds, cancel=None):
-        if seconds < 1:
-            return bool(cancel is not None and cancel.cancelled)
-        self.waiting.set()
-        if cancel is None:
-            return False
-        return cancel.wait(BOUND)
+    def asked(self, seconds, cancel=None):
+        if seconds >= 1:
+            self.waiting.set()
 
 
 def drain_until(ctl, predicate, timeout=BOUND):

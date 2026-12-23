@@ -48,9 +48,9 @@ The kinds:
   passed its deadline) stays on the register, *lingering*, until it really
   returns; it keeps its place under the engine's limit on sends in flight
   meanwhile. Only :meth:`Supervisor.admit_send` registers one;
-* ``timer``: the engine's one timer, ``cendat-timer``, which notices a
-  send's deadline on the engine's clock
-  (:class:`~cendat.engine.inflight.Watch`);
+* ``timer``: the engine's one timer, ``cendat-timer``, which wakes whoever
+  waits for a time on the engine's clock, a send's deadline or a backoff
+  (:class:`~cendat.engine.clock.Timers`);
 * ``helper``: a thread the engine starts for cancel callbacks.
 * ``fetch``: one metadata fetch of the catalog, carried by a thread of its
   own and shared by every caller who asks for that endpoint
@@ -90,11 +90,10 @@ closer (:meth:`Supervisor.closer`); another closer does not wait for the
 activity that thread carries (a delivery thread whose callback is closing
 the engine), and names it.
 
-**A known limit.** A send's deadline is measured on the engine's clock, and
-a run's backoff between attempts is a sleep on that same clock: with one
-virtual clock shared by several runs (as in tests), one run's backoff
-advances time for another run's live send, which may then pass its
-deadline sooner than real time would have it.
+**The timers.** Whoever shares a register and a clock shares one queue of
+timed waits (:meth:`Supervisor.timers`, :class:`~cendat.engine.clock.Timers`).
+Closing drops every entry of it and ends its thread; what waited there is
+ended by its cancel, which the closer sets.
 """
 
 from __future__ import annotations
@@ -315,6 +314,8 @@ class Supervisor:
         self._wakes: set = set()
         #: Changes with every change a wait may be waiting for.
         self._version = 0
+        #: The queues of timed waits, one for each clock.
+        self._timers: list = []
 
     # -- reading ---------------------------------------------------------------
 
@@ -380,6 +381,22 @@ class Supervisor:
         if self._state == CLOSING and not self._register and not self._ending and not self._lives:
             self._state = CLOSED
             self._changed_now()
+
+    # -- the timers ----------------------------------------------------------------
+
+    def timers(self, clock: Any) -> Any:
+        """The one queue of timed waits on ``clock``
+        (:class:`~cendat.engine.clock.Timers`) of everything on this
+        register: made when first asked for."""
+        from .clock import Timers
+
+        with self._lock:
+            for timers in self._timers:
+                if timers.clock is clock:
+                    return timers
+            timers = Timers(clock, self, closed=self._state != OPEN)
+            self._timers.append(timers)
+            return timers
 
     # -- the threads' lives ------------------------------------------------------
 
@@ -543,8 +560,8 @@ class Supervisor:
         (a name) is given and some token returned is not cancelled yet, a
         ``helper`` activity registered for the closer's cancel callbacks:
         the supervisor cannot reach ``closed`` before the closer has ended
-        it (started its thread, or found nothing to run). Returns
-        ``(tokens, helper activity or None)``."""
+        it (started its thread, or found nothing to run). Every timed wait
+        is then dropped. Returns ``(tokens, helper activity or None)``."""
         with self._changed:
             if self._state == OPEN:
                 self._state = CLOSING
@@ -559,7 +576,10 @@ class Supervisor:
             reserved = None
             if helper is not None and self._state == CLOSING and any(not t.cancelled for t in tokens):
                 reserved = self._add("helper", helper, None, None, None)
-            return tuple(tokens), reserved
+            queues = tuple(self._timers)
+        for timers in queues:  # outside the lock
+            timers.close()
+        return tuple(tokens), reserved
 
     @contextlib.contextmanager
     def closer(self, thread: Optional[threading.Thread] = None) -> Iterator[None]:
@@ -644,13 +664,20 @@ class Supervisor:
         with self._lock:
             return self._version
 
-    def wait_for_change(self, since: int, cancel: Any = None, timeout: Optional[float] = None) -> None:
+    def changed_since(self, since: int) -> bool:
+        """Whether something has changed since :attr:`version` was ``since``:
+        a flag read, without the lock, for a virtual clock to look at."""
+        return self._version != since
+
+    def wait_for_change(self, since: int, cancel: Any = None, timeout: Optional[float] = None, *,
+                        wake: Optional[threading.Event] = None) -> None:
         """Wait until something has changed since :attr:`version` was
         ``since`` (at once if it already has), or ``cancel`` (a token with
         ``on_cancel``, or None) is cancelled, or ``timeout`` seconds (by
         default :attr:`TICK`: a net only; the change and the cancel each
-        wake the wait themselves)."""
-        wake = threading.Event()
+        wake the wait themselves). ``wake``: the event to wait on, for a
+        caller that something else can wake too."""
+        wake = wake if wake is not None else threading.Event()
         with self._lock:
             if self._version != since:
                 return

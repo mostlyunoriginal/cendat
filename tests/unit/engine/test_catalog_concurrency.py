@@ -132,15 +132,17 @@ def test_a_caller_cancelled_before_it_asks_sends_nothing():
 
 
 class _HeldClock(Clock):
-    """A clock whose retry wait the test controls: a sleep says it has begun
-    (``sleeping``) and ends only when its token is cancelled."""
+    """A clock that stands still, so a retry wait ends only when its token is
+    cancelled; it says (``sleeping``) when one is asked of it."""
 
     def __init__(self):
         self.sleeping = threading.Event()
 
-    def sleep(self, seconds, cancel=None):
+    def monotonic(self):
+        return 0.0
+
+    def asked(self, seconds, cancel=None):
         self.sleeping.set()
-        return cancel.wait(WAIT)
 
 
 def test_close_during_a_fetch_reports_it_by_name_and_the_fetch_makes_no_further_send():
@@ -153,7 +155,8 @@ def test_close_during_a_fetch_reports_it_by_name_and_the_fetch_makes_no_further_
     caller.start()
     assert clock.sleeping.wait(WAIT)  # the fetch is waiting to try again
     tokens = supervisor.begin_close()
-    assert supervisor.wait_empty(lambda: 0.0) == (NAME,)
+    left = supervisor.wait_empty(lambda: 0.0)
+    assert NAME in left and set(left) <= {NAME, "cendat-timer"}  # the timer may still be ending
     for token in tokens:
         token.cancel()
     assert supervisor.wait_until(lambda state, acts: state == "closed" and not acts, WAIT)

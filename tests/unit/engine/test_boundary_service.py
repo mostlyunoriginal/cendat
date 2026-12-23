@@ -940,9 +940,8 @@ class _SleepWatch:
     def now(self):
         return self.clock.now()
 
-    def sleep(self, seconds, cancel=None):
+    def asked(self, seconds, cancel=None):
         self.sleeping.set()
-        return self.clock.sleep(seconds, cancel)
 
 
 def test_a_cancel_during_the_wait_before_a_resend_ends_the_fetch(no_ticks):

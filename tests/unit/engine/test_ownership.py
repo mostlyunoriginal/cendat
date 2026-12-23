@@ -36,6 +36,7 @@ from cendat.contracts import (
     event_problems,
 )
 from cendat.engine import CancelToken, Credential
+from cendat.engine import clock as clock_module
 from cendat.engine import core as core_module
 from cendat.engine import inflight as inflight_module
 from cendat.engine import supervisor as supervisor_module
@@ -225,7 +226,7 @@ def _bare(limit=4):
 def test_a_reply_recorded_in_time_is_the_reply_even_if_the_clock_moved_while_the_run_was_deciding():
     clock = _PausingClock()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     clock.thread = threading.current_thread()  # the run's thread: its reading is held
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
 
@@ -243,48 +244,48 @@ def test_a_reply_recorded_in_time_is_the_reply_even_if_the_clock_moved_while_the
     mover = threading.Thread(target=move_the_clock)
     mover.start()
     try:
-        assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=1.0, watch=watch) == ("reply", "reply")
+        assert inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=1.0) == ("reply", "reply")
     finally:
         clock.go.set()
         mover.join(WAIT)
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
 def test_a_reply_completed_exactly_at_its_deadline_is_the_reply():
     clock = VirtualClock()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
 
     def call():
         clock.advance(1.0)  # the reply completes at the deadline: equality goes to the reply
         return "reply"
 
-    assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=1.0, watch=watch) == ("reply", "reply")
-    watch.stop_when_idle()
+    assert inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=1.0) == ("reply", "reply")
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
 def test_a_cancel_before_the_reply_was_recorded_wins_over_the_reply():
     clock = VirtualClock()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
 
     def call():
         token.cancel()
         return "reply"
 
-    assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=10.0, watch=watch) == ("cancelled", None)
-    watch.stop_when_idle()
+    assert inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=10.0) == ("cancelled", None)
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
 def test_an_exception_after_the_run_gave_up_is_always_told_once(monkeypatch):
     clock = VirtualClock()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
     entered, marking, told = threading.Event(), threading.Event(), []
     real_mark = s._mark_lingering
@@ -311,7 +312,7 @@ def test_an_exception_after_the_run_gave_up_is_always_told_once(monkeypatch):
     mover = threading.Thread(target=past_the_deadline)
     mover.start()
     try:
-        assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=1.0, watch=watch,
+        assert inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=1.0,
                                      late=told.append) == ("deadline", None)
     finally:
         entered.set()
@@ -319,14 +320,14 @@ def test_an_exception_after_the_run_gave_up_is_always_told_once(monkeypatch):
         mover.join(WAIT)
     assert s.wait_until(lambda state, acts: activity not in acts, WAIT)
     assert told == [error]
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
 def test_a_raising_send_releases_its_hold_then_ends_once():
     clock = VirtualClock()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     order, real_end = [], s._end
 
     def end(a):
@@ -340,13 +341,13 @@ def test_a_raising_send_releases_its_hold_then_ends_once():
     def call():
         raise error
 
-    verdict = inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=10.0, watch=watch,
+    verdict = inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=10.0,
                     release=lambda: order.append(("released", activity.name)))
     assert verdict == ("raised", error)
     assert s.wait_until(lambda state, acts: activity not in acts, WAIT)
     assert [x for x in order if x[1] == activity.name] == [("released", activity.name), ("end", activity.name)]
     assert s.count("send") == 0
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
@@ -402,14 +403,14 @@ def test_a_send_whose_hand_over_fails_at_any_step_gives_back_its_place(make, mon
 
         monkeypatch.setattr(CancelToken, "on_cancel", on_cancel)
     if step == "arming":
-        real_arm = inflight_module.Watch.arm
+        real_arm = clock_module.Timers.arm
 
         def arm(self, *a, **kw):
             if _first_from_a_run_thread(once):
                 raise RuntimeError("can't arm")
             return real_arm(self, *a, **kw)
 
-        monkeypatch.setattr(inflight_module.Watch, "arm", arm)
+        monkeypatch.setattr(clock_module.Timers, "arm", arm)
     try:
         first = ended(e.start(case.query))
         assert first.state == RunState.FAILED and not once  # the failure was met
@@ -571,7 +572,7 @@ def test_a_timer_whose_thread_cannot_be_made_leaves_nothing_registered_and_can_s
     finally:
         gate.release()
     assert _no_sends(e)
-    assert e.supervisor.wait_until(lambda state, acts: not acts, WAIT) and not e._watch.running
+    assert e.supervisor.wait_until(lambda state, acts: not acts, WAIT) and not e._timers.running
     assert e.close(WAIT) == ()
 
 
@@ -690,19 +691,19 @@ def test_the_timer_reads_its_clock_outside_its_lock():
             return super().monotonic()
 
     s = Supervisor(1)
-    watch = inflight_module.Watch(SlowClock(), s)
-    disarm = watch.arm(100.0, None, threading.Event())
-    stopper = threading.Thread(target=watch.stop_when_idle)
+    timers = s.timers(SlowClock())
+    disarm = timers.arm(100.0, threading.Event())
+    stopper = threading.Thread(target=timers.close)
     try:
         assert entered.wait(WAIT)  # the timer is inside its clock
         stopper.start()
         stopper.join(WAIT)
-        assert not stopper.is_alive(), "stop_when_idle() waited for the timer's clock"
+        assert not stopper.is_alive(), "close() waited for the timer's clock"
     finally:
         go.set()
-        disarm()
+        disarm.drop()
         stopper.join(WAIT)
-    assert s.wait_until(lambda state, acts: not acts, WAIT) and not watch.running
+    assert s.wait_until(lambda state, acts: not acts, WAIT) and not timers.running
 
 
 def test_a_logging_handler_that_raises_does_not_replace_the_report(make):
@@ -898,43 +899,40 @@ def test_a_send_whose_transport_raises_gives_its_place_back(make, monkeypatch):
 # --------------------------------------------------------------------------
 
 
-def _asleep(watch, idle):
+def _asleep(timers, idle):
     """Wait until the timer's thread says it is asleep: with nothing armed
-    (``idle``), or towards a real-clock deadline. It says so under its lock
+    (``idle``), or towards an entry. It says so under its lock
     and holds the lock until it waits, so a wait armed after this sees it
     asleep."""
-    if idle:
-        return _until(lambda: watch._asleep == "idle")
-    return _until(lambda: isinstance(watch._asleep, float))
+    return _until(lambda: timers._asleep == ("idle" if idle else "entry"))
 
 
 def test_a_wait_armed_while_the_timer_sleeps_with_nothing_armed_wakes_it():
     s = Supervisor(1)
-    watch = inflight_module.Watch(Clock(), s)
-    watch.IDLE = 3600.0  # unless woken, it sleeps for an hour with nothing armed
+    timers = s.timers(Clock())
+    timers.IDLE = 3600.0  # unless woken, it sleeps for an hour with nothing armed
     first = threading.Event()
-    watch.arm(Clock().monotonic() - 1.0, None, first)  # due at once: then nothing is armed
-    assert first.wait(WAIT) and _asleep(watch, idle=True)
+    timers.arm(Clock().monotonic() - 1.0, first)  # due at once: then nothing is armed
+    assert first.wait(WAIT) and _asleep(timers, idle=True)
     wake = threading.Event()
-    watch.arm(Clock().monotonic() - 1.0, None, wake)  # already due
+    timers.arm(Clock().monotonic() - 1.0, wake)  # already due
     assert wake.wait(WAIT), "the timer slept through a new wait"
-    watch.stop_when_idle()
-    assert s.wait_until(lambda state, acts: not acts, WAIT) and not watch.running
+    timers.close()
+    assert s.wait_until(lambda state, acts: not acts, WAIT) and not timers.running
 
 
 def test_a_nearer_deadline_wakes_a_timer_sleeping_towards_a_later_one():
     s = Supervisor(1)
-    watch = inflight_module.Watch(Clock(), s)
-    watch.TICK = 3600.0  # it sleeps towards its deadline, an hour away
-    disarm = watch.arm(Clock().monotonic() + 3600.0, None, threading.Event())
-    assert _asleep(watch, idle=False)
+    timers = s.timers(Clock())
+    disarm = timers.arm(Clock().monotonic() + 3600.0, threading.Event())  # it sleeps towards it
+    assert _asleep(timers, idle=False)
     wake = threading.Event()
-    later = watch.arm(Clock().monotonic() - 1.0, None, wake)
+    later = timers.arm(Clock().monotonic() - 1.0, wake)
     assert wake.wait(WAIT), "the timer slept past a nearer deadline"
-    disarm()
-    later()
-    watch.stop_when_idle()
-    assert s.wait_until(lambda state, acts: not acts, WAIT) and not watch.running
+    disarm.drop()
+    later.drop()
+    timers.close()
+    assert s.wait_until(lambda state, acts: not acts, WAIT) and not timers.running
 
 
 def test_a_timer_whose_clock_raises_can_start_again():
@@ -949,19 +947,19 @@ def test_a_timer_whose_clock_raises_can_start_again():
 
     clock = FailsOnce()
     s = Supervisor(1)
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     first = threading.Event()
-    disarm = watch.arm(100.0, None, first)
+    disarm = timers.arm(100.0, first)
     assert failed.wait(WAIT)
     assert s.wait_until(lambda state, acts: not acts, WAIT)
-    assert _until(lambda: not watch.running)
+    assert _until(lambda: not timers.running)
     clock.advance(1.0)
     wake = threading.Event()
-    watch.arm(0.5, None, wake)  # past due: a new timer notices it
+    timers.arm(0.5, wake)  # past due: a new timer notices it
     assert wake.wait(WAIT) and not first.is_set()
-    disarm()
-    watch.stop_when_idle()
-    assert s.wait_until(lambda state, acts: not acts, WAIT) and not watch.running
+    disarm.drop()
+    timers.close()
+    assert s.wait_until(lambda state, acts: not acts, WAIT) and not timers.running
 
 
 def test_the_key_never_reaches_the_late_log_of_a_send(make, monkeypatch, caplog):
@@ -1019,7 +1017,7 @@ def _held_start(after):
 def test_the_error_of_a_send_that_could_not_be_started_says_nothing_was_sent(monkeypatch):
     clock = VirtualClock()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
     real_thread = threading.Thread
 
@@ -1031,10 +1029,10 @@ def test_the_error_of_a_send_that_could_not_be_started_says_nothing_was_sent(mon
 
     monkeypatch.setattr(threading, "Thread", NoStart)
     with pytest.raises(RuntimeError) as info:
-        inflight_module.carry(activity, lambda: "reply", cancel=token, clock=clock, deadline=10.0, watch=watch)
+        inflight_module.send_one(activity, lambda: "reply", cancel=token, timers=timers, deadline=10.0)
     assert "nothing was sent" in str(info.value) and activity.ended and s.count("send") == 0
     monkeypatch.setattr(threading, "Thread", real_thread)
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
@@ -1042,7 +1040,7 @@ def test_the_error_of_a_send_whose_start_was_interrupted_after_its_thread_took_i
         monkeypatch):
     clock = VirtualClock()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
     entered, go = threading.Event(), threading.Event()
 
@@ -1054,7 +1052,7 @@ def test_the_error_of_a_send_whose_start_was_interrupted_after_its_thread_took_i
     monkeypatch.setattr(threading, "Thread", _held_start(lambda: entered.wait(WAIT)))
     try:
         with pytest.raises(RuntimeError) as info:
-            inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=10.0, watch=watch)
+            inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=10.0)
         text = str(info.value)
         assert "may be on the wire" in text and "nothing was sent" not in text
         # It keeps its place until it returns.
@@ -1062,7 +1060,7 @@ def test_the_error_of_a_send_whose_start_was_interrupted_after_its_thread_took_i
     finally:
         go.set()
     assert s.wait_until(lambda state, acts: activity not in acts, WAIT) and s.count("send") == 0
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
@@ -1081,7 +1079,7 @@ def test_a_clock_that_raises_while_the_run_waits_gives_the_send_up_first():
 
     clock = FailsForTheRun()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
     go, told = threading.Event(), []
 
@@ -1092,7 +1090,7 @@ def test_a_clock_that_raises_while_the_run_waits_gives_the_send_up_first():
 
     try:
         with pytest.raises(OSError):
-            inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=10.0, watch=watch,
+            inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=10.0,
                                   late=told.append)
         # Given up first: it lingers, holding its place, until it returns.
         assert activity.lingering and not activity.ended and s.count("send") == 1
@@ -1100,5 +1098,5 @@ def test_a_clock_that_raises_while_the_run_waits_gives_the_send_up_first():
         go.set()
     assert s.wait_until(lambda state, acts: activity not in acts, WAIT)
     assert told == [None] and s.count("send") == 0  # its end is told, once
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)

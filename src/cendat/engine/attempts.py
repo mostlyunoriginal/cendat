@@ -1,18 +1,25 @@
-"""One attempt of a send, and the attempts of one-at-a-time execution.
-Internal to engines.
+"""One attempt of a send, and the attempts of one request. Internal to
+engines.
 
-:func:`attempt` makes exactly one attempt of a request: it takes the
-attempt's count from the run's account (:mod:`cendat.engine.budget`) and
-then a place under the engine's limit on sends in flight, sends through the
-engine's transport, counts the bytes that arrived, records the attempt, and
-says what happened (an :class:`Outcome`) and, when another attempt may cure
-it, how long to wait before it. It never sleeps and keeps nothing between
-calls, so it can be driven from any thread, one attempt at a time.
+A :class:`Sending` is one request of a run and how far its attempts have
+come. An attempt is made in two halves, both on its owner's thread, with the
+send's own thread between them:
 
-:func:`send` is the loop today's execution runs over it: up to
-``1 + retries`` attempts of one request, waiting on the engine's clock
-between them. Metadata, lookups, data, confirmations and boundary pages all
-go through it.
+* :func:`begin` takes the attempt's count from the run's account
+  (:mod:`cendat.engine.budget`) and then a place under the engine's limit on
+  sends in flight, and issues the send on the owner's mailbox
+  (:class:`~cendat.engine.inflight.Mailbox`). It never waits for the send;
+* :func:`settle` takes what the attempt came to, counts the bytes that
+  arrived, checks the reply, records the attempt, and says what happened (an
+  :class:`Outcome`) and, when another attempt may cure it, how long to wait
+  before it.
+
+A run executing its work begins and settles attempts as their outcomes
+arrive. Whoever has one request and nothing else to do meanwhile (metadata, a
+lookup, for a run that resolves or a preview) uses :func:`send`: up to
+``1 + retries`` attempts of it, parked on the same mailbox for each outcome
+and each wait. When an owner unwinds with something out, :func:`unwind`
+accounts for it.
 """
 
 from __future__ import annotations
@@ -68,12 +75,53 @@ class Outcome:
     * ``limit``: a counted limit left no room for the attempt; ``value`` is
       the :class:`~cendat.engine.budget.Refused` naming it. Nothing was sent.
 
-    ``started`` is when the attempt began, on the engine's clock."""
+    ``started`` is when the attempt began, on the engine's clock (for an
+    attempt that sent nothing, when that was decided)."""
 
     status: str
     value: Any
     started: float
     wait: Optional[float] = None
+
+
+class Sending:
+    """One request, for the work state ``ws`` (None: a metadata read), and
+    how far its attempts have come: ``n`` attempts begun, the last at
+    ``started``; ``reservation`` is that attempt's count in the run's account
+    while it is out. ``kind``, ``target``, ``path``, ``codes`` and ``chunk``
+    say what it is for. ``check`` (when given) is applied to an answer (a
+    ``table``, ``document`` or ``empty`` :class:`~cendat.contracts.Reply`):
+    it returns what the caller gets in place of the reply, or a
+    :class:`~cendat.engine.checks.ReplyProblem`. A retryable problem is
+    retried like a timeout; any other problem fails the work at once. A data
+    request whose URL is longer than ``url_budget`` is not sent."""
+
+    __slots__ = ("ws", "kind", "target", "path", "codes", "chunk", "request", "check", "url_budget", "n", "started",
+                 "reservation", "result")
+
+    def __init__(self, ws: Any, kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None, *,
+                 request: Any = None, check: Any = None, url_budget: Optional[int] = None) -> None:
+        self.ws, self.kind, self.target, self.path, self.codes, self.chunk = ws, kind, target, path, codes, chunk
+        self.request, self.check, self.url_budget = request, check, url_budget
+        self.n = 0
+        self.started = 0.0
+        self.reservation: Any = None
+        #: What it came to, ``(status, value, started)``, for whoever waits
+        #: for it to :meth:`take`.
+        self.result: Any = None
+
+    def take(self) -> tuple:
+        """What it came to, once: nothing else keeps the reply alive while
+        its work settles."""
+        result, self.result = self.result, None
+        return result
+
+    def let_go(self) -> None:
+        """Its attempt is no longer out: a send never dispatched gives its
+        count back."""
+        reservation, self.reservation = self.reservation, None
+        if reservation is not None:
+            reservation.close()
 
 
 class _Call:
@@ -136,63 +184,53 @@ def _over_budget(ctx: Any, request: Any, url_budget: Optional[int]) -> bool:
     return encoded_length(request, key_length=length) > url_budget
 
 
-def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None, *,
-            request: Any = None, check: Any = None, n: int = 1, url_budget: Optional[int] = None) -> Outcome:
-    """Make exactly one attempt of ``request`` for the work state ``ws``
-    (None: a metadata read) of the run whose context is ``ctx``; ``n`` is
-    the attempt's number among the attempts of this request (it decides the
-    wait before another, and whether another may be made: at most
-    ``1 + retries``). Returns an :class:`Outcome`; never sleeps.
+def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
+    """Issue the next attempt of ``sending`` for the run whose context is
+    ``ctx``, on ``ctx.mailbox``. None: it is out, and the mailbox will hand
+    its outcome over for :func:`settle`. An :class:`Outcome`: it ended here,
+    nothing sent.
 
     In order: a data request whose URL with the key in use passes
-    ``url_budget`` is ``toolong``, nothing sent; the attempt takes its
-    expansion's reserved first send or reserves one from the run's
-    account (``attempts``, and during execution the plan's
-    ``planned_sends``) before it takes a place, and is ``limit``
-    when it does not fit; it then takes a place under the engine's limit on
-    sends in flight, and the transport carries the send. Every reply body
-    that arrives is counted once (``ctx.received_bytes``), whatever its kind
-    and outcome, and a failed attempt records its reply's bytes (None when
-    no body arrived); an attempt that succeeds is recorded by the caller,
-    with the same reply's bytes.
+    ``url_budget`` is ``toolong``; the attempt takes its expansion's reserved
+    first send or reserves one from the run's account (``attempts``, and
+    during execution the plan's ``planned_sends``) before it takes a place,
+    and is ``limit`` when it does not fit; it then takes a place under the
+    engine's limit on sends in flight, and the transport carries the send.
 
-    ``check`` (when given) is applied to an answer (a ``table``,
-    ``document`` or ``empty`` :class:`~cendat.contracts.Reply`): it returns
-    what the caller gets in place of the reply, or a
-    :class:`~cendat.engine.checks.ReplyProblem`. A retryable problem is
-    retried like a timeout; any other problem fails the work at once.
-
-    Raises ``_Cancelled`` at a checkpoint or when the send is cancelled
-    (the send keeps its place until it returns), and ``_Internal`` when the
-    transport raises :class:`~cendat.engine.work.SendDefect` or the send
-    cannot be handed to its thread
-    (:class:`~cendat.engine.inflight.SendNotHandedOver`: nothing was sent,
-    or, when its start was interrupted after its thread took it, it may be
-    on the wire)."""
-    if _over_budget(ctx, request, url_budget):
+    Raises ``_Cancelled`` at a checkpoint, or while it waits for a place, and
+    ``_Internal`` when the send cannot be handed to its thread
+    (:class:`~cendat.engine.inflight.SendNotHandedOver`: nothing was sent, or,
+    when its start was interrupted after its thread took it, it may be on the
+    wire)."""
+    ws, request = sending.ws, sending.request
+    sending.n += 1
+    if _over_budget(ctx, request, sending.url_budget):
         return Outcome("toolong", _OVER_BUDGET, ctx.clock.monotonic())
     ctx.checkpoint()
-    budget = 1 + ctx.settings.retries
-    last = n >= budget
-    attempt_no = len(ws.attempts) + 1 if ws is not None else n
+    attempt_no = len(ws.attempts) + 1 if ws is not None else sending.n
     counted = ctx.account.reserve_send(ws.work.id if ws is not None else None, ctx.send_quantities())
     if not counted:
         return Outcome("limit", counted, ctx.clock.monotonic())
-    with counted:
+    # From here the attempt's count is the sending's: settle() or unwind()
+    # lets it go, once the attempt is decided. Dispatch commits it under the
+    # attempt's lock.
+    sending.reservation = counted
+    try:
+        box = ctx.mailbox
         name = send_name(ctx.run_id, ws, request, attempt_no)
         # The attempt's own cancel: set when the run's is, or when the
         # attempt is given up; it is what the transport is given.
         token = AttemptCancel(ctx.cancel)
         # A place under the engine's limit is a send on its register, taken
         # before Transport.send is entered and held until it returns. From
-        # here until _carry has it, this function owns it.
+        # here until _put has it, this function owns it.
         activity = ctx.engine._take_place(name, ctx.run_id, token)
         try:
             ctx.checkpoint()
-            started = ctx.clock.monotonic()
+            sending.started = started = ctx.clock.monotonic()
             if ws is not None:
                 ctx.engine._log(
-                    SentRequest(ctx.run_id, ws.work.id, ws.work.kind, target, path, codes,
+                    SentRequest(ctx.run_id, ws.work.id, ws.work.kind, sending.target, sending.path, sending.codes,
                                 tuple(request.get) if request is not None else (), tuple(ws.work.partitions))
                 )
             context = SendContext(
@@ -205,23 +243,44 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
                 trace=SendTrace(run=ctx.run_id, work=None if ws is None else ws.work.id, attempt=attempt_no,
                                 kind="metadata" if ws is None else ws.work.kind),
             )
-            # Dispatch commits this reservation under the attempt lock.
-            # On any earlier exit the surrounding context gives it back.
-            call = _Call(ctx.engine._transport, request, context, ctx.observe, (kind, target, path, codes, chunk), counted)
+            call = _Call(ctx.engine._transport, request, context, ctx.observe,
+                         (sending.kind, sending.target, sending.path, sending.codes, sending.chunk), counted)
         except BaseException:
             activity.end()  # never sent
             raise
         try:
-            # _carry owns the activity from its entry: it ends it, or hands
-            # it to the send's thread.
-            verdict, value = ctx.engine._carry(activity, call, ctx.cancel, started + ctx.settings.deadline,
-                                               ctx.credential, token=token)
+            # _put owns the activity from its entry: it ends it, or hands it
+            # to the send's thread.
+            ctx.engine._put(box, sending, activity, call, started + ctx.settings.deadline, ctx.credential, token=token)
         except RuntimeError as exc:
             # The send could not be handed to its thread: either nothing was
             # sent (it has ended), or its start was interrupted after its
             # thread took it, and it may be on the wire, lingering in its
             # place until it returns. The error's text says which.
             raise _Internal(str(exc)) from None
+    except BaseException:
+        sending.let_go()
+        raise
+    return None
+
+
+def settle(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
+    """What the attempt of ``sending`` that is no longer out came to, given
+    its verdict (:meth:`cendat.engine.inflight.Mailbox.next`).
+
+    Every reply body that arrives is counted once (``ctx.received_bytes``),
+    whatever its kind and outcome, and a failed attempt records its reply's
+    bytes (None when no body arrived); an attempt that succeeds is recorded
+    by the caller, with the same reply's bytes. ``sending.n`` decides the
+    wait before another attempt, and whether another may be made (at most
+    ``1 + retries``).
+
+    Raises ``_Cancelled`` when the attempt was cancelled (the send keeps its
+    place until it returns), and ``_Internal`` when the transport raised
+    :class:`~cendat.engine.work.SendDefect`."""
+    sending.let_go()
+    ws, n, started, check = sending.ws, sending.n, sending.started, sending.check
+    last = n >= 1 + ctx.settings.retries
     if verdict == "raised":
         if isinstance(value, SendDefect):
             raise _Internal(str(value)) from None
@@ -268,6 +327,9 @@ def attempt(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, 
         return Outcome("ok", reply, started)
     checked = check(reply)
     if not isinstance(checked, C.ReplyProblem):
+        # What the check made may hold reserved bytes and staged rows: from
+        # here the sending keeps it until whoever waits for it takes it.
+        sending.result = "ok", checked, started
         return Outcome("ok", checked, started)
     if not checked.retryable:
         ctx.attempt(ws, "fatal", status=reply.status, kind=checked.kind, nbytes=nbytes, started=started)
@@ -286,19 +348,45 @@ def _retry(ctx: Any, ws: Any, n: int, kind: str, failure: Any, status: Optional[
     return Outcome("retry", failure, started, delay)
 
 
-def send(ctx: Any, ws: Any, kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None, *,
-         request: Any = None, check: Any = None, url_budget: Optional[int] = None) -> tuple:
-    """Attempt a request (:func:`attempt`) until it gives an answer, fails
-    for good, runs out of retries or meets a limit, waiting on the engine's
-    clock between attempts: ``(status, value, started)`` with the status of
-    the last :class:`Outcome` (never ``retry``). Raises ``_Cancelled`` when
-    the run is cancelled, waiting included."""
-    n = 0
+def attempt(ctx: Any, sending: Sending) -> Outcome:
+    """One attempt of ``sending``, begun, waited for and settled: for an
+    owner with nothing else out."""
+    outcome = begin(ctx, sending)
+    if outcome is not None:
+        return outcome
+    try:
+        _, _, verdict, value = ctx.mailbox.next()
+    except BaseException:
+        unwind(ctx)
+        raise
+    return settle(ctx, sending, verdict, value)
+
+
+def send(ctx: Any, sending: Sending) -> tuple:
+    """Attempt ``sending`` until it gives an answer, fails for good, runs out
+    of retries or meets a limit, parked between attempts: ``(status, value,
+    started)`` with the status of the last :class:`Outcome` (never
+    ``retry``). Raises ``_Cancelled`` when the run is cancelled, waiting
+    included."""
     while True:
-        n += 1
-        outcome = attempt(ctx, ws, kind, target, path, codes, chunk, request=request, check=check, n=n,
-                          url_budget=url_budget)
+        outcome = attempt(ctx, sending)
         if outcome.status != "retry":
+            sending.take()  # it is returned here instead
             return outcome.status, outcome.value, outcome.started
-        if ctx.clock.sleep(outcome.wait, ctx.cancel):
-            raise _Cancelled()
+        ctx.mailbox.later(sending, outcome.wait)
+        ctx.mailbox.next()
+
+
+def unwind(ctx: Any, *, cancelled: bool = False) -> None:
+    """The owner stops with attempts out: give each up, or discard its
+    outcome when it had come. A discarded reply's bytes are counted, as every
+    body's that arrived, and nothing else of it is kept. ``cancelled``: the
+    run was cancelled, and each attempt given up is recorded so."""
+    if ctx._mailbox is None:
+        return  # it never sent
+    for sending, verdict, value in ctx._mailbox.stop():
+        sending.let_go()
+        if verdict == "reply":
+            ctx.received_bytes += value.bytes
+        elif verdict != "raised" and cancelled:
+            ctx.attempt(sending.ws, "cancelled", started=sending.started)

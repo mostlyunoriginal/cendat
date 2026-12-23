@@ -923,9 +923,8 @@ def test_cancel_during_execution_keeps_completed_work(make):
 
 def test_cancel_during_a_retry_wait(make):
     class CancellingClock(VirtualClock):
-        def sleep(self, seconds, cancel=None):
+        def asked(self, seconds, cancel=None):
             cancel.cancel()
-            return True
 
     case = county_case(DE_RI)
     case.on("data", Retryable())

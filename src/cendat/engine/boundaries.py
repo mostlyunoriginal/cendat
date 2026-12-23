@@ -78,11 +78,12 @@ not settle when it stopped (a budget spent, the deadline passed) ends as
 
 from __future__ import annotations
 
+import contextlib
 import json
 import random
 import threading
 import time
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from cendat.contracts import (
     BoundaryBatch,
@@ -395,6 +396,7 @@ class _Job:
         self.error: Optional[BaseException] = None
         self.activity: Any = None
         self.handoff = Handoff()
+        self.me: Any = None  # the fetch among those a virtual clock waits for (Participant)
 
     def check(self) -> None:
         if self.token.cancelled:
@@ -585,7 +587,11 @@ class BoundaryService:
             thread = threading.Thread(target=life.wrap(self._carry), args=(job, work), name=name, daemon=True)
         except Exception as exc:  # noqa: BLE001 - no thread could be made
             raise RunStateError(Issue(code="run.bad_state", message="The boundary fetch could not be started.")) from exc
+        timers = self._supervisor.timers(self._clock)
         (job.activity,) = self._supervisor.admit((FETCH_KIND, name, job.token, thread))
+        # From before its thread is started until its caller is woken, the
+        # fetch holds a virtual clock back, but while it waits itself.
+        job.me = timers.join(name)
         try:
             life.start(thread)
         except BaseException as exc:
@@ -600,17 +606,20 @@ class BoundaryService:
             taken_back = job.handoff.take_back()
             if taken_back:
                 job.activity.end()
+                job.me.leave()
             if thread.ident is None and not thread.is_alive():
                 life.mark_returned()
             if isinstance(exc, Exception):
                 raise RunStateError(Issue(code="run.bad_state", message="The boundary fetch could not be started.")) from exc
             raise
-        return self._wait(job, cancel)
+        with timers.parked(lambda: job.done.is_set() or (cancel is not None and cancel.cancelled), f"the fetch {name}"):
+            return self._wait(job, cancel)
 
     def _carry(self, job: _Job, work: Callable[[], Any]) -> None:
         if not job.handoff.take():
             return
         try:
+            job.me.bind()
             job.activity.running()
             job.value = work()
         except _Cancelled:
@@ -622,7 +631,10 @@ class BoundaryService:
         finally:
             job.done.set()
             job.wake.set()
-            job.activity.end()
+            try:
+                job.activity.end()
+            finally:
+                job.me.leave()
 
     def _wait(self, job: _Job, cancel: Any) -> Any:
         """The job's outcome; a cancel stops the wait at once and the job at
@@ -679,6 +691,20 @@ class BoundaryService:
                 for wake in wakes:
                     wake.set()
 
+    @contextlib.contextmanager
+    def _woken_at_its_deadline(self, job: _Job, wake: threading.Event) -> Iterator[Callable[[], bool]]:
+        """While inside, the job's own deadline (when it has one) sets
+        ``wake`` on the service's clock; gives what says whether it did."""
+        entry = None
+        if job.ends_at is not None:
+            timers = self._supervisor.timers(self._clock)
+            entry = timers.arm(job.ends_at, wake, participant=timers.current())
+        try:
+            yield lambda: entry is not None and entry.state == "due"
+        finally:
+            if entry is not None:
+                entry.drop()
+
     def _until(self, job: _Job, pending: "_Pending") -> None:
         """Wait until ``pending`` is settled, woken by its reader or by the
         job's cancel (never by a tick; the job's deadline bounds the wait),
@@ -689,13 +715,16 @@ class BoundaryService:
                 wake.set()
             else:
                 pending.wakes.add(wake)
+        parked = self._supervisor.timers(self._clock).parked
         unlink = job.token.on_cancel(wake.set)
         try:
-            while not wake.is_set():
-                left = job.left()
-                if left is not None and left <= 0:
-                    break
-                wake.wait(_INTERRUPTIBLE if left is None else min(_INTERRUPTIBLE, left))
+            with self._woken_at_its_deadline(job, wake) as passed:
+                while not wake.is_set():
+                    left = job.left()
+                    if left is not None and left <= 0:
+                        break
+                    with parked(lambda: wake.is_set() or job.token.cancelled or passed(), "another fetch's read"):
+                        wake.wait(_INTERRUPTIBLE if left is None else min(_INTERRUPTIBLE, left))
         finally:
             unlink()
             with self._lock:
@@ -780,10 +809,16 @@ class BoundaryService:
                 except SupervisorClosing:
                     raise _Cancelled() from None
                 if place is None:
-                    # Woken by a place freed, the register closing, or the cancel.
+                    # Woken by a place freed, the register closing, the
+                    # cancel, or the job's own deadline.
                     left = job.left()
-                    self._supervisor.wait_for_change(since, job.token,
-                                                     _INTERRUPTIBLE if left is None else max(0.0, min(_INTERRUPTIBLE, left)))
+                    wake = threading.Event()
+                    with self._woken_at_its_deadline(job, wake) as passed, self._supervisor.timers(self._clock).parked(
+                            lambda: job.token.cancelled or self._supervisor.changed_since(since) or passed(),
+                            "a place to send"):
+                        self._supervisor.wait_for_change(
+                            since, job.token, _INTERRUPTIBLE if left is None else max(0.0, min(_INTERRUPTIBLE, left)),
+                            wake=wake)
             place.running()
             return self._transport.send(request, context)
         finally:
@@ -821,7 +856,7 @@ class BoundaryService:
             left = job.left()
             if left is not None and delay >= left:
                 raise _Stop("the fetch's deadline passed before it was settled")
-            if self._clock.sleep(delay, job.token):
+            if self._supervisor.timers(self._clock).wait(delay, job.token):
                 raise _Cancelled()
         raise AssertionError("unreachable")  # pragma: no cover
 

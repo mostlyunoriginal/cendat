@@ -26,6 +26,7 @@ import requests
 
 from cendat.contracts import CendatError, EngineSettings, RunSettings, RunState
 from cendat.engine import CancelToken
+from cendat.engine import clock as clock_module
 from cendat.engine import core as core_module
 from cendat.engine import inflight as inflight_module
 from cendat.engine import supervisor as supervisor_module
@@ -205,7 +206,7 @@ def test_an_attempt_whose_start_is_paused_while_the_engine_closes_is_never_sent(
 
     monkeypatch.setattr(threading, "Thread", Paused)
     arms = []
-    real_arm = inflight_module.Watch.arm
+    real_arm = clock_module.Timers.arm
 
     def arm(self, *a, **kw):
         disarm = real_arm(self, *a, **kw)
@@ -216,7 +217,7 @@ def test_an_attempt_whose_start_is_paused_while_the_engine_closes_is_never_sent(
                 go.wait(WAIT)
         return disarm
 
-    monkeypatch.setattr(inflight_module.Watch, "arm", arm)
+    monkeypatch.setattr(clock_module.Timers, "arm", arm)
     run = e.start(case.query, settings=_settings(which))
     closer = []
     try:
@@ -388,7 +389,7 @@ def _bare(limit=4):
 def test_a_reply_recorded_in_time_is_not_overridden_by_a_later_cancel():
     clock = _HeldDecision()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
 
     def call():
@@ -407,11 +408,11 @@ def test_a_reply_recorded_in_time_is_not_overridden_by_a_later_cancel():
     t = threading.Thread(target=later)
     t.start()
     try:
-        assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=1.0, watch=watch) == ("reply", "reply")
+        assert inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=1.0) == ("reply", "reply")
     finally:
         clock.go.set()
         t.join(WAIT)
-    watch.stop_when_idle()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
@@ -426,7 +427,7 @@ def test_a_completion_whose_moment_cannot_be_read_takes_the_runs_reading():
 
     clock = Unreadable()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
 
     def call():
@@ -434,8 +435,8 @@ def test_a_completion_whose_moment_cannot_be_read_takes_the_runs_reading():
         returning.set()  # ... and the moment it completed cannot be read
         return "late"
 
-    assert inflight_module.carry(activity, call, cancel=token, clock=clock, deadline=1.0, watch=watch) == ("deadline", None)
-    watch.stop_when_idle()
+    assert inflight_module.send_one(activity, call, cancel=token, timers=timers, deadline=1.0) == ("deadline", None)
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
@@ -443,7 +444,7 @@ def test_a_completion_whose_moment_cannot_be_read_takes_the_runs_reading():
 def test_a_subscription_or_an_arming_that_fails_after_it_took_effect_is_undone(monkeypatch, step):
     clock = VirtualClock()
     s, token = _bare()
-    watch = inflight_module.Watch(clock, s)
+    timers = s.timers(clock)
     activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
     sent = []
     if step == "subscribed":
@@ -455,20 +456,20 @@ def test_a_subscription_or_an_arming_that_fails_after_it_took_effect_is_undone(m
 
         monkeypatch.setattr(CancelToken, "on_cancel", on_cancel)
     else:
-        real = inflight_module.Watch.arm
+        real = clock_module.Timers.arm
 
         def arm(self, *a, **kw):
             real(self, *a, **kw)
             raise MemoryError()
 
-        monkeypatch.setattr(inflight_module.Watch, "arm", arm)
+        monkeypatch.setattr(clock_module.Timers, "arm", arm)
     with pytest.raises(RuntimeError) as info:
-        inflight_module.carry(activity, lambda: sent.append(1), cancel=token, clock=clock, deadline=10.0, watch=watch)
+        inflight_module.send_one(activity, lambda: sent.append(1), cancel=token, timers=timers, deadline=10.0)
     assert "nothing was sent" in str(info.value) and activity.ended and s.count("send") == 0 and sent == []
     # Nothing of the attempt is left subscribed to the run's token or armed
     # on the timer.
-    assert token._callbacks == [] and watch._waits == {}
-    watch.stop_when_idle()
+    assert token._callbacks == [] and timers.entries() == ()
+    timers.close()
     assert s.wait_until(lambda state, acts: not acts, WAIT)
 
 
@@ -530,7 +531,7 @@ def _inject(monkeypatch, e, point, fire):
     elif point == "send: subscribed":
         monkeypatch.setattr(credential_module.CancelToken, "on_cancel", after(credential_module.CancelToken.on_cancel))
     elif point == "send: armed":
-        monkeypatch.setattr(inflight_module.Watch, "arm", after(inflight_module.Watch.arm))
+        monkeypatch.setattr(clock_module.Timers, "arm", after(clock_module.Timers.arm))
     elif point == "register: inserted":
         class Raising(dict):
             def __setitem__(self, k, v):
@@ -586,24 +587,24 @@ def test_a_failure_at_any_step_before_the_hand_over_leaves_nothing_registered(ma
 @pytest.mark.parametrize("kind", ["error", "memory", "interrupt"])
 def test_a_timer_whose_hand_over_cannot_be_made_is_not_running_and_a_later_alarm_fires(monkeypatch, kind):
     s = Supervisor(1)
-    watch = inflight_module.Watch(Clock(), s)
+    timers = s.timers(Clock())
     fire = _Once(kind)
-    real = inflight_module.Handoff
+    real = clock_module.Handoff
 
     def handoff():
         fire()
         return real()
 
-    monkeypatch.setattr(inflight_module, "Handoff", handoff)
+    monkeypatch.setattr(clock_module, "Handoff", handoff)
     first = threading.Event()
-    disarm = watch.arm(Clock().monotonic() + 3600.0, None, first)
-    assert fire.fired and not watch.running and s.snapshot() == ()
-    disarm()
+    disarm = timers.arm(Clock().monotonic() + 3600.0, first)
+    assert fire.fired and not timers.running and s.snapshot() == ()
+    disarm.drop()
     wake = threading.Event()
-    watch.arm(Clock().monotonic() - 1.0, None, wake)  # due: a new timer notices it
+    timers.arm(Clock().monotonic() - 1.0, wake)  # due: a new timer notices it
     assert wake.wait(WAIT)
-    watch.stop_when_idle()
-    assert s.wait_until(lambda state, acts: not acts, WAIT) and not watch.running
+    timers.close()
+    assert s.wait_until(lambda state, acts: not acts, WAIT) and not timers.running
 
 
 @pytest.mark.parametrize("kind", ["error", "memory", "interrupt"])
@@ -636,7 +637,7 @@ def test_a_cancel_helper_whose_hand_over_cannot_be_made_leaves_close_truthful(ma
 
 def test_a_timer_whose_start_is_interrupted_after_its_thread_took_over_stays_its_threads(monkeypatch):
     s = Supervisor(1)
-    watch = inflight_module.Watch(Clock(), s)
+    timers = s.timers(Clock())
     real_thread = threading.Thread
     raised = []
 
@@ -650,19 +651,19 @@ def test_a_timer_whose_start_is_interrupted_after_its_thread_took_over_stays_its
                 raise Interrupt()
 
     monkeypatch.setattr(threading, "Thread", Interrupted)
-    disarm = watch.arm(Clock().monotonic() + 3600.0, None, threading.Event())
+    disarm = timers.arm(Clock().monotonic() + 3600.0, threading.Event())
     monkeypatch.setattr(threading, "Thread", real_thread)
     assert raised
     # The thread has it: the timer is still running, and still registered.
     (timer,) = s.snapshot()
-    assert timer.kind == "timer" and timer.state == "running" and watch.running
+    assert timer.kind == "timer" and timer.state == "running" and timers.running
     wake = threading.Event()
-    later = watch.arm(Clock().monotonic() - 1.0, None, wake)
+    later = timers.arm(Clock().monotonic() - 1.0, wake)
     assert wake.wait(WAIT)
-    disarm()
-    later()
-    watch.stop_when_idle()
-    assert s.wait_until(lambda state, acts: not acts, WAIT) and not watch.running
+    disarm.drop()
+    later.drop()
+    timers.close()
+    assert s.wait_until(lambda state, acts: not acts, WAIT) and not timers.running
 
 
 def test_a_cancel_helper_whose_start_is_interrupted_after_its_thread_took_over_stays_its_threads(make, monkeypatch):
@@ -971,7 +972,7 @@ def no_ticks(monkeypatch):
     completes within the outer limit below was woken by its change."""
     monkeypatch.setattr(Supervisor, "TICK", 3600.0)
     monkeypatch.setattr(inflight_module, "_RECHECK", 3600.0)
-    monkeypatch.setattr(inflight_module.Watch, "TICK", 3600.0)
+    monkeypatch.setattr(clock_module.Timers, "NET", 3600.0)
 
 
 def _waiting_for_a_place(monkeypatch):
