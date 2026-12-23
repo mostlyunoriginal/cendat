@@ -44,6 +44,14 @@ from .recorded import (
 SNAPSHOTS = Path(__file__).resolve().parent / "snapshots" / "plans"
 
 
+def read_snapshot(path: Path) -> str:
+    """A stored snapshot as text with ``\\n`` line ends, however the checkout
+    wrote them (git may give a Windows checkout ``\\r\\n``): read with
+    universal newlines. Snapshots are written with ``\\n`` only."""
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
 @pytest.fixture
 def replayed():
     made = Replay()
@@ -135,8 +143,7 @@ def test_the_plan_of_a_real_shape_matches_its_snapshot(name, replayed, request):
             f.write(actual)
         return
     assert path.exists(), f"No snapshot {path.name}: run with --update-snapshots and read it."
-    with open(path, encoding="utf-8", newline="\n") as f:
-        expected = f.read()
+    expected = read_snapshot(path)
     if actual != expected:
         diff = "".join(difflib.unified_diff(expected.splitlines(keepends=True), actual.splitlines(keepends=True),
                                             fromfile=f"snapshot/{path.name}", tofile="actual"))
@@ -156,3 +163,13 @@ def test_a_real_shape_fetches_exactly_what_it_planned(name, replayed):
     assert sorted(replayed.data_urls()) == sorted(planned_urls(plan))
     assert [tuple(c.name for c in s.columns) for s in result.sets] == [tuple(c) for c in plan.columns]
     assert all(s.n_rows > 0 for s in result.sets)
+
+
+def test_a_snapshot_reads_the_same_with_windows_line_ends(tmp_path):
+    original = SNAPSHOTS / "counties_of_one_state.json"
+    lf = original.read_bytes().replace(b"\r\n", b"\n")
+    assert b"\n" in lf and b"\r" not in lf
+    as_lf, as_crlf = tmp_path / "lf.json", tmp_path / "crlf.json"
+    as_lf.write_bytes(lf)
+    as_crlf.write_bytes(lf.replace(b"\n", b"\r\n"))
+    assert read_snapshot(as_crlf) == read_snapshot(as_lf) == lf.decode("utf-8")
