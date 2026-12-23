@@ -88,18 +88,30 @@ def _within(name, *packages):
 CALLED_LATE = ("cendat.convert", "cendat.tabulate")
 
 
+#: The modules of the 1.0 helper: the helper itself imports the engine, the
+#: contracts and its two companions; the reporter and the group description
+#: import only the contracts.
+HELPER = "helper.py"
+HELPER_COMPANIONS = ("report.py", "describe.py")
+
+
 def _boundary_problems(root):
     """Every import across a boundary in the package at ``root``: the
     contracts import only the contracts; the engine only the contracts and
     itself; either may import the conversion and tabulation modules, inside
     a function only; those modules import only the contracts (and their
-    own package); nothing outside the test kit imports the test kit."""
+    own package); the helper imports the engine, the contracts, the
+    reporter and the group description, which import only the contracts;
+    nothing imports the helper but the package's ``__init__``; nothing
+    outside the test kit imports the test kit."""
     problems = []
     for path in sorted(root.rglob("*.py")):
         where = path.relative_to(root).as_posix()
         for name, late in _cendat_imports(path, root):
             called_late = late and _within(name, *CALLED_LATE)
-            if where.startswith("contracts/") and not (_within(name, "cendat.contracts") or called_late):
+            if _within(name, "cendat.helper") and where not in (HELPER, "__init__.py"):
+                problems.append(f"{where} imports {name}")
+            elif where.startswith("contracts/") and not (_within(name, "cendat.contracts") or called_late):
                 problems.append(f"{where} imports {name}")
             elif where.startswith("engine/") and not (_within(name, "cendat.contracts", "cendat.engine") or called_late):
                 problems.append(f"{where} imports {name}")
@@ -107,13 +119,18 @@ def _boundary_problems(root):
                 problems.append(f"{where} imports {name}")
             elif where == "tabulate.py" and not _within(name, "cendat.contracts"):
                 problems.append(f"{where} imports {name}")
+            elif where == HELPER and not _within(name, "cendat.contracts", "cendat.engine", "cendat.report", "cendat.describe"):
+                problems.append(f"{where} imports {name}")
+            elif where in HELPER_COMPANIONS and not _within(name, "cendat.contracts"):
+                problems.append(f"{where} imports {name}")
             elif not where.startswith("testing/") and _within(name, "cendat.testing"):
                 problems.append(f"{where} imports {name}")
     return problems
 
 
 def test_imports_point_one_way_contracts_then_engine_then_the_test_kit():
-    assert {p.relative_to(SRC).parts[0] for p in EVERY_MODULE} >= {"contracts", "engine", "testing", "convert", "tabulate.py"}
+    assert {p.relative_to(SRC).parts[0] for p in EVERY_MODULE} >= {"contracts", "engine", "testing", "convert", "tabulate.py",
+                                                                    HELPER, *HELPER_COMPANIONS}
     assert _boundary_problems(SRC) == []
 
 
@@ -168,6 +185,24 @@ def test_the_conversion_modules_are_imported_late_and_import_only_the_contracts(
         ("CenDatHelper.py", "from .engine import Credential", False),
         ("testing/x.py", "from .scenario import Case", False),
         ("testing/x.py", "from cendat.engine.core import CoreEngine", False),
+        ("helper.py", "from cendat.engine import create_engine", False),
+        ("helper.py", "from .report import ConsoleReporter", False),
+        ("helper.py", "from .describe import GroupDescription", False),
+        ("helper.py", "from cendat.contracts import Selection", False),
+        ("helper.py", "from cendat.testing import TEST_KEY", True),
+        ("helper.py", "from .CenDatHelper import CenDatHelper", True),
+        ("helper.py", "from cendat.convert import to_polars", True),
+        ("report.py", "from cendat.contracts import RunFinished", False),
+        ("report.py", "from cendat.engine import Run", True),
+        ("report.py", "from .helper import CenDatHelper", True),
+        ("describe.py", "from cendat.engine.store import StoredView", True),
+        ("engine/x.py", "from cendat.helper import CenDatHelper", True),
+        ("engine/x.py", "from cendat.report import ConsoleReporter", True),
+        ("engine/x.py", "from .. import report", True),
+        ("contracts/x.py", "from ..helper import CenDatHelper", True),
+        ("convert/x.py", "import cendat.helper", True),
+        ("CenDatHelper.py", "from .helper import CenDatHelper", True),
+        ("__init__.py", "from .helper import CenDatHelper", False),
     ],
 )
 def test_the_boundary_check_finds_a_wrong_import_in_any_form(tmp_path, where, line, wrong):
