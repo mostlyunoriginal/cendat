@@ -5,11 +5,9 @@ and the reporter's lines for rarer events."""
 import io
 import logging
 import pickle
-import threading
 
 import pytest
 
-import cendat.helper as helper_module
 from cendat.contracts import (
     Clause,
     EventsDropped,
@@ -116,29 +114,6 @@ def test_an_engine_that_fails_to_close_is_logged_not_raised(owned, caplog):
     assert any("closing the helper's engine failed" in r.getMessage() for r in caplog.records)
     del engine.close
     real(5)
-
-
-def test_which_threads_count_as_the_engines():
-    class NoRegister:
-        pass
-
-    class Failing:
-        def lives(self):
-            raise RuntimeError("no register")
-
-    class WithFailing:
-        supervisor = Failing()
-
-    answers = []
-
-    def look():
-        answers.append((helper_module._on_engine_thread(NoRegister()), helper_module._on_engine_thread(WithFailing())))
-
-    assert helper_module._on_engine_thread(NoRegister()) is False
-    t = threading.Thread(target=look, name="cendat-run-test")
-    t.start()
-    t.join(WAIT)
-    assert answers == [(True, True)]
 
 
 def test_ctrl_c_during_get_data_cancels_the_run_waits_for_it_and_reraises(helper, owned):

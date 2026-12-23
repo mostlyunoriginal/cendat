@@ -136,11 +136,20 @@ def test_codes_reads_the_only_selected_product(helper):
     assert helper.codes(record.level).names == ("10", "44", "72")
 
 
+def test_codes_with_no_product_selected_or_named_says_so(helper):
+    with pytest.raises(SelectionError) as caught:
+        helper.codes("040")
+    assert caught.value.codes == ("selection.no_products",)
+    assert str(caught.value) == "No product is selected: select one with set_products(), or name one with product=..."
+    assert caught.value.issues[0].field == "products"
+
+
 def test_codes_reads_the_product_named(helper):
     helper.set_years([2022, 2023]).set_products("acs/acs5")
     with pytest.raises(SelectionError) as caught:
         helper.codes("040")
-    assert caught.value.codes == ("selection.no_products",) and "product=" in str(caught.value)
+    assert caught.value.codes == ("selection.product_required",)
+    assert str(caught.value).startswith("2 products are selected: name the one to read with product=")
     for product in (ACS5_2022, "acs/acs5@2022", helper.products[0], "Test product acs/acs5 (2022/acs/acs5)"):
         assert helper.codes("040", product=product).names == ("10", "44", "72")
     with pytest.raises(QueryError):

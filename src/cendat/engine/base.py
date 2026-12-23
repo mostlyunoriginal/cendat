@@ -8,6 +8,7 @@ source, catalog and transport it was built with.
 from __future__ import annotations
 
 import abc
+import threading
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -84,6 +85,10 @@ class Engine(abc.ABC):
       :class:`cendat.engine.store.Leasable`), never by a runtime protocol
       check, whose answer differs between Python versions.
     * :meth:`close` cancels the engine's runs and releases what it holds.
+    * :meth:`holds_key` says whether a text holds a key the engine holds,
+      and :meth:`owns_thread` whether a thread is one the engine started:
+      the two questions a front end asks before it shows a value or closes
+      the engine from a callback.
 
     Every started run reaches exactly one terminal state, whatever goes
     wrong inside the engine.
@@ -125,6 +130,45 @@ class Engine(abc.ABC):
     def set_credential(self, credential: Optional[Credential]) -> None:
         """Replace or clear the key. Affects later runs only (and the
         catalog's next listing of codes)."""
+
+    @abc.abstractmethod
+    def holds_key(self, text: Any) -> bool:
+        """Whether ``text`` (text, or bytes) contains a key this engine
+        holds now: its own key, or a key that a run, preview or key check
+        still in progress uses (a key replaced while a run uses it is held
+        until that run ends). Exactly the keys its redaction removes from
+        text, found in any letter case and under the encodings that
+        redaction undoes. A key the engine no longer holds is not looked
+        for, as it is no longer removed from text either: once the engine
+        is closed and its runs have ended it holds none, and the answer is
+        False. Anything that is not text or bytes holds no key (False).
+
+        It logs nothing and never returns or shows the key or any part of
+        it: the answer is the only thing it gives. It never raises: when
+        the search itself fails (a text too large for memory), the answer
+        is True."""
+
+    @property
+    @abc.abstractmethod
+    def has_credential(self) -> bool:
+        """Whether the engine holds a key of its own at this moment: the
+        one a run started now would send. False once :meth:`close` has
+        begun. A cheap read, safe from any thread."""
+
+    @abc.abstractmethod
+    def owns_thread(self, thread: Optional[threading.Thread] = None) -> bool:
+        """Whether ``thread`` (the calling thread when None) is one this
+        engine started and that has not yet ended: a run's thread, an event
+        delivery (where every ``on_event`` callback runs), a send, the timer
+        that watches the sends' deadlines, the thread that runs cancel
+        callbacks, a fetch of its catalog. A thread another engine started,
+        and any thread the caller made (whatever its name), is not. Raises
+        ``TypeError`` for anything that is not a thread or None. Answers
+        after :meth:`close` too.
+
+        What it is for: code that may be called back from an engine thread
+        and wants to close the engine hands the close to a thread of its
+        own, so that ``close()`` does not wait on the thread it runs on."""
 
     @property
     @abc.abstractmethod

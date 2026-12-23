@@ -450,6 +450,39 @@ class CoreEngine(Engine):
         """The credentials in use, for redacting text."""
         return self._redactor
 
+    @property
+    def has_credential(self) -> bool:
+        """Whether the engine holds a key of its own now: see
+        :attr:`cendat.engine.Engine.has_credential`."""
+        return self._credential_now() is not None
+
+    def holds_key(self, text: Any) -> bool:
+        """Whether ``text`` holds a key this engine holds: see
+        :meth:`cendat.engine.Engine.holds_key`. The keys are those its
+        redactor holds now (the engine's own key, and every key a run,
+        preview or key check still in progress holds), found as
+        :meth:`~cendat.engine.credential.Redactor.occurs_in` finds them."""
+        try:
+            return bool(self._redactor.occurs_in(text))
+        except Exception:  # noqa: BLE001 - never raises: a text that cannot be searched counts as holding a key
+            return True
+
+    def owns_thread(self, thread: Optional[threading.Thread] = None) -> bool:
+        """Whether ``thread`` (the calling thread when None) is one this
+        engine started and that has not ended: see
+        :meth:`cendat.engine.Engine.owns_thread`. The engine's threads are
+        those on its register's list of thread lives
+        (:meth:`~cendat.engine.supervisor.Supervisor.lives`): every thread
+        it starts, and every thread its catalog starts when the catalog
+        shares its register (as :func:`~cendat.engine.factory.create_engine`
+        makes it), is put there by the call that starts it, and leaves once
+        it has returned."""
+        if thread is None:
+            thread = threading.current_thread()
+        elif not isinstance(thread, threading.Thread):
+            raise TypeError("thread is a threading.Thread or None")
+        return any(life.thread is thread for life in self._supervisor.lives())
+
     def catalog_scan(self, *, cancel: Optional[CancelToken] = None) -> Any:
         """A short-lived reader of the catalog's metadata for bulk consumers
         (:class:`~cendat.engine.catalog_scan.CatalogScan`): see

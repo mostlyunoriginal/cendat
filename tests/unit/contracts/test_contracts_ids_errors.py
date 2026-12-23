@@ -226,6 +226,7 @@ def test_issue_codes_are_a_closed_list():
         "query.empty_scope",
         "query.bad_pattern",
         "selection.no_products",
+        "selection.product_required",
         "selection.no_levels",
         "selection.no_measures",
         "selection.no_scope",

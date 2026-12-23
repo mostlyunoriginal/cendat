@@ -34,8 +34,9 @@ returns a :class:`~cendat.contracts.Result` or raises. ``strict`` says what
 an incomplete result does: ``"all"`` (the default) raises
 ``IncompleteResultError`` for anything missing, data or boundaries, with the
 result on the exception; ``"data"`` only for missing data; ``"none"`` never.
-An error in the request itself always raises. ``start`` returns the run's
-handle at once; ``plan`` returns the preview.
+An error in the request itself always raises, and a key the service refused
+is one: ``CredentialError``, with the result on the exception. ``start``
+returns the run's handle at once; ``plan`` returns the preview.
 
 **The engine.** With ``engine=None`` the helper makes one
 (:func:`cendat.engine.create_engine`) the first time it needs it, and owns
@@ -132,21 +133,16 @@ def _closed_error() -> RunStateError:
 # --------------------------------------------------------------------------
 
 
-def _on_engine_thread(engine: Any) -> bool:
+def _on_engine_thread(engine: Engine) -> bool:
     """Whether the calling thread is one of ``engine``'s own (a run, an
     event delivery, a send, its timer): an engine is never closed from
-    there."""
-    # The engine interface does not say which threads are its own: read the
-    # register the engine made here keeps, else go by the thread's name.
-    me = threading.current_thread()
-    supervisor = getattr(engine, "supervisor", None)
-    if supervisor is not None:
-        try:
-            if any(getattr(life, "thread", None) is me for life in supervisor.lives()):
-                return True
-        except Exception:  # noqa: BLE001 - fall back on the thread's name
-            pass
-    return me.name.startswith("cendat-")
+    there. An engine whose answer raises is treated as though it were, so
+    the close is made from a thread of the helper's own, which is safe from
+    anywhere."""
+    try:
+        return bool(engine.owns_thread())
+    except Exception:  # noqa: BLE001 - closing elsewhere is safe whatever the answer
+        return True
 
 
 class _Shared:
@@ -204,15 +200,8 @@ class _Shared:
         credential = self._credential
         if credential is not None and credential.occurs_in(text):
             return True
-        # The engine interface has no key check of its own: use the redactor
-        # of the engine made here, when the engine has one.
-        redactor = getattr(self._engine, "redactor", None)
-        if redactor is not None:
-            try:
-                return bool(redactor.occurs_in(text))
-            except Exception:  # noqa: BLE001 - an engine that cannot say holds nothing we know of
-                return False
-        return False
+        engine = self._engine
+        return engine is not None and bool(engine.holds_key(text))
 
     def join(self) -> None:
         with self._lock:
@@ -700,11 +689,14 @@ class CenDatHelper:
             selected = self._selection.products
             if len(selected) == 1:
                 return selected[0]
-            # No issue code says "several products are selected: name one";
-            # selection.no_products stands in for it, with a message that says so.
-            message = ("No product is selected: name one with product=..." if not selected else
-                       f"{len(selected)} products are selected: name the one to read with product=...")
-            raise SelectionError(_issue(E.SELECTION_NO_PRODUCTS, message, field="products", path=("products",)))
+            if not selected:
+                raise SelectionError(_issue(E.SELECTION_NO_PRODUCTS, "No product is selected: select one with "
+                                            "set_products(), or name one with product=...", field="products",
+                                            path=("products",)))
+            raise SelectionError(_issue(E.SELECTION_PRODUCT_REQUIRED,
+                                        f"{len(selected)} products are selected: name the one to read with "
+                                        "product=... (a product record, a ProductRef or 'dataset@vintage').",
+                                        field="products", path=("products",)))
         if isinstance(product, ProductRecord):
             return product.ref
         if isinstance(product, ProductRef):
@@ -1113,6 +1105,18 @@ class CenDatHelper:
         that does not exist, a scope that does not fit, no key) always
         raises.
 
+        **A key that does not work is an error in the request**, whatever
+        ``strict`` is: when the service refused the key (or, with none
+        held by the engine, demanded one) for any request of the run,
+        ``get_data`` raises ``CredentialError`` (``credential.invalid`` for
+        a refused key, ``credential.missing`` when the engine held none),
+        saying how much of the request was not fetched and what to do (load
+        a key the API accepts with :meth:`load_key`). The result is not
+        lost: it is on the exception as ``.result``, holding whatever
+        arrived before the refusal, and can be read, saved, or retried once
+        a working key is loaded. ``start`` is unchanged: its run never raises for what its
+        result holds, and a refused key is in the result's failures.
+
         ``max_workers`` is the most requests of this run in flight at once,
         ``retries`` how many times a failed request is sent again
         (``retries=0`` sends each once), ``timeout`` the seconds a request
@@ -1130,6 +1134,7 @@ class CenDatHelper:
         settings = self._settings(max_workers, retries, timeout)
         engine = self.engine
         relay = _Relay(self._reporter, verbose) if self._reporter is not None else None
+        keyed = engine.has_credential  # read just before the start: a key set in between is an accepted window
         run = engine.start(query, settings=settings, on_event=relay)
         logger.info("cendat: run %s started: %d target(s)", run.id, len(query.targets))
         if relay is not None:
@@ -1144,6 +1149,9 @@ class CenDatHelper:
             if relay is not None and run.state.terminal:
                 relay.finished.wait(REPORT_WAIT)
             logger.info("cendat: run %s ended %s", run.id, run.state.name)
+        refused = _key_refused(result, keyed)
+        if refused is not None:
+            raise refused
         if strict == "all":
             return result.raise_for_incomplete(geometry=True)
         if strict == "data":
@@ -1163,6 +1171,52 @@ def _credential(key: Any) -> Credential:
         raise CredentialError(_issue(E.CREDENTIAL_INVALID, "An API key is text of letters and digits; an empty key is "
                                      "not one. To remove the key use clear_key().", field="key"))
     return Credential(key)
+
+
+#: The failure kind of a request whose key the service refused, or for
+#: which it demanded one (its answer is the same refusal either way).
+_KEY_REFUSED = "invalid_key"
+
+
+def _key_refused(result: Result, keyed: bool) -> Optional[CredentialError]:
+    """The ``CredentialError`` ``get_data`` raises when ``result`` holds a
+    failure that the service's refusal of the key made (its ``kind``, or
+    its ``cause`` for work that failed or was not attempted because of it),
+    with ``result`` on it as ``.result``; else None. ``keyed`` says whether
+    the engine held a key when the run started: a refused key
+    (``credential.invalid``) or a key the service demanded
+    (``credential.missing``). The message never holds the key."""
+    if not any(f.kind == _KEY_REFUSED or f.cause == _KEY_REFUSED for f in result.failures):
+        return None
+    how_much = _not_fetched(result.coverage.summary())
+    remedy = "Load a key the API accepts with load_key(...) and run again; what did arrive is on this error's .result."
+    if keyed:
+        issue = _issue(E.CREDENTIAL_INVALID, f"The Census API refused the API key: {how_much}. " + remedy, field="key")
+    else:
+        issue = _issue(E.CREDENTIAL_MISSING, f"The Census API requires an API key and none is loaded: {how_much}. "
+                       + remedy, field="key")
+    error = CredentialError(issue)
+    error.result = result
+    return error
+
+
+def _not_fetched(summary: Any) -> str:
+    """How much of a request was not fetched, from its coverage summary."""
+    parts = summary.answered + summary.empty + summary.unresolved
+    if parts == 0:
+        text = "nothing was fetched"
+    elif summary.unresolved == parts:
+        text = f"nothing was fetched ({_count(parts, 'part')} of the request)"
+    else:
+        text = (f"{summary.unresolved:,} of the {_count(parts, 'part')} of the request "
+                f"{'was' if summary.unresolved == 1 else 'were'} not fetched ({_count(summary.rows, 'row')} arrived)")
+    if summary.discoveries_owed:
+        text += f", and {_count(summary.discoveries_owed, 'listing')} of places it needs could not be read"
+    return text
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n:,} {noun}" + ("" if n == 1 else "s")
 
 
 def _years(years: Any) -> tuple:

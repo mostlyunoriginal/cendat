@@ -75,6 +75,9 @@ QUERY_FILE_CODES = (
 
 # The selection is incomplete or names something that does not exist.
 SELECTION_NO_PRODUCTS = "selection.no_products"
+#: A call that reads one product (such as listing codes) was given none
+#: while several are selected: it needs to be told which.
+SELECTION_PRODUCT_REQUIRED = "selection.product_required"
 SELECTION_NO_LEVELS = "selection.no_levels"
 SELECTION_NO_MEASURES = "selection.no_measures"
 SELECTION_NO_SCOPE = "selection.no_scope"
@@ -669,7 +672,9 @@ class MetadataUnavailableError(CendatError):
 
 
 class CredentialError(CendatError):
-    """A request needs a key and none is loaded, or a key is malformed."""
+    """A request needs a key and none is loaded, a key is malformed, or the
+    service refused the key. When a run of ``get_data`` ended that way, the
+    helper sets ``.result`` on it: the result of the run."""
 
 
 class PlanLimitError(CendatError):
