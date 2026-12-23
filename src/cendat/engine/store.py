@@ -66,7 +66,7 @@ import threading
 import time
 from array import array
 from collections.abc import Mapping
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 from cendat.contracts import (
     MAX_POSITIONS,
@@ -829,10 +829,12 @@ class Pacer:
     back. An exception from ``progress`` ends the operation and is raised as
     it was (through :func:`unwrapped`).
 
-    While :meth:`installed`, reads of storage on this thread
-    (:meth:`Piece.cells`, :func:`geography_problems`) step it too, every
-    :data:`PACE_ROWS` rows, adding ``row_weight`` for each row: so work
-    done by code that knows nothing of pacing is cancellable and counted."""
+    While :meth:`installed`, :func:`current_pacer` gives it to the work on
+    this thread that reads stored rows (:func:`geography_problems`, a set's
+    identifiers, and the ledger's checks of rows), which steps it every
+    :data:`PACE_ROWS` rows or so through :meth:`rows`, adding
+    ``row_weight`` for each row read: so that reading is cancellable and
+    counted."""
 
     __slots__ = ("cancel", "progress", "total", "done", "what", "row_weight", "_last", "_reported")
 
@@ -896,29 +898,8 @@ _PACE: contextvars.ContextVar = contextvars.ContextVar("cendat_pacer", default=N
 
 
 def current_pacer() -> Optional[Pacer]:
+    """The pacer of the save or load running in this context, or None."""
     return _PACE.get()
-
-
-class _PacedCells(list):
-    """A column's cells, read for a paced operation: iterating them steps
-    the pacer every :data:`PACE_ROWS` cells. Otherwise a list."""
-
-    __slots__ = ("_pacer",)
-
-    def __init__(self, cells: list, pacer: Pacer) -> None:
-        super().__init__(cells)
-        self._pacer = pacer
-
-    def __iter__(self) -> Iterator[Any]:
-        return itertools.chain.from_iterable(self._steps())
-
-    def _steps(self) -> Iterator[list]:
-        pacer = self._pacer
-        n = len(self)
-        for a in range(0, n, PACE_ROWS):
-            b = min(n, a + PACE_ROWS)
-            pacer.rows(b - a)
-            yield list.__getitem__(self, slice(a, b))
 
 
 # --------------------------------------------------------------------------
@@ -1178,14 +1159,8 @@ class Piece:
         return self.first + self.n_rows
 
     def cells(self, j: int) -> list:
-        """Every cell of column ``j`` in this piece. During a paced save or
-        load (:class:`Pacer`) the list steps the pacer as it is iterated."""
-        cells = self.segment.columns[j].cells(self.first, self.first + self.n_rows)
-        pacer = _PACE.get()
-        if pacer is None:
-            return cells
-        pacer.step()
-        return _PacedCells(cells, pacer)
+        """Every cell of column ``j`` in this piece."""
+        return self.segment.columns[j].cells(self.first, self.first + self.n_rows)
 
     def type_errors(self, j: int, kind: str) -> int:
         return self.segment.type_errors(j, kind, self.first, self.first + self.n_rows)
@@ -1645,9 +1620,16 @@ def _count_bytes(items: Sequence, *, full: bool) -> int:
 
 def _read(segment: Segment, j: int, a: int, b: int, kind: Optional[str]) -> list:
     column = segment.columns[j]
-    if kind == "int" and isinstance(column, IntColumn):
-        return column.ints(a, b)
+    if isinstance(column, IntColumn) and kind in ("int", "float"):
+        return column.ints(a, b) if kind == "int" else _floats(column.ints(a, b))
     return _typed(column.cells(a, b), kind, j)
+
+
+def _floats(ints: list) -> list:
+    """Integers (and None) as floats: a view's decimal column read from a
+    set that holds it as integers. ``float(int(t)) == float(t)`` for every
+    canonical integer text ``t``, both rounded once."""
+    return [None if v is None else float(v) for v in ints]
 
 
 def _typed(cells: list, kind: Optional[str], j: int) -> list:
@@ -1662,8 +1644,8 @@ def _typed(cells: list, kind: Optional[str], j: int) -> list:
 def _read_at(segment: Segment, j: int, rows: Sequence, kind: Optional[str]) -> list:
     """The cells of column ``j`` at segment rows ``rows``, in that order."""
     column = segment.columns[j]
-    if kind == "int" and isinstance(column, IntColumn):
-        return column.ints_at(rows)
+    if isinstance(column, IntColumn) and kind in ("int", "float"):
+        return column.ints_at(rows) if kind == "int" else _floats(column.ints_at(rows))
     return _typed(column.at(rows), kind, j)
 
 
@@ -2253,6 +2235,15 @@ class StoredSet:
             yield self.page(start, start + size, columns=columns, typed=typed)
 
 
+def _stacked_type(kinds: set) -> str:
+    """The effective type of a view's column from its sets' effective
+    types: the one type they share; a decimal for integers with decimals;
+    otherwise text."""
+    if len(kinds) == 1:
+        return next(iter(kinds))
+    return "float" if kinds == {"int", "float"} else "string"
+
+
 #: The column metadata a view compares across the sets it stacks.
 _METADATA = ("role", "label", "concept", "group", "declared_type", "attribute_of", "value_labels")
 
@@ -2277,7 +2268,17 @@ class StoredView:
     and ``desc`` (renamed with ``_ctx`` if a data column already has the
     name), then the union of the sets' columns by name and occurrence, in
     first-seen order. A column whose effective type differs between sets is
-    text here; a set that lacks a column reads as ``None`` in it.
+    a decimal (``float``) here when it is an integer in some sets and a
+    decimal in the others, and text otherwise; a set that lacks a column
+    reads as ``None`` in it.
+
+    Every typed read of the view (:meth:`page`, :meth:`column`,
+    :meth:`batches`, :meth:`take`, :meth:`to_records`, :meth:`to_csv`, and
+    the keys :meth:`order` compares) gives such a column's cells as floats,
+    the integer sets' rows too; an integer beyond 2**53 becomes the nearest
+    float, like any other (read ``typed=False`` for its digits). Untyped
+    reads give the text received, and each set's own reads keep its own
+    type. The column's ``conflicts`` still names ``declared_type``.
 
     Telling things apart: a ``None`` cell is a genuine null where
     :meth:`present` is True and an absent column where it is False; a set
@@ -2320,7 +2321,7 @@ class StoredView:
         ]
         for key in keys:
             c = first[key]
-            effective = c.effective_type if len(types[key]) == 1 else "string"
+            effective = _stacked_type(types[key])
             differ = conflicts[key]
 
             def kept(name: str, empty: Any = None) -> Any:
@@ -2736,7 +2737,10 @@ def _key_cells(segment: Segment, j: int, a: int, b: int, kind: Optional[str], ca
     numeric = kind in ("int", "float")
     if isinstance(column, IntColumn) and numeric:
         values = column.data[a:b].tolist()
-        if column.null in values:
+        if kind == "float":  # a view's decimal column: compared as the floats it hands out
+            null = column.null
+            values = [None if v == null else float(v) for v in values]
+        elif column.null in values:
             null = column.null
             values = [None if v == null else v for v in values]
         return values, (b - a) * ORDER_VALUE_BYTES
@@ -3414,11 +3418,19 @@ class StoredResult(Leasable):
 
     def to_polars(self, *, concat: Any = False, typed: bool = True, schema_overrides: Any = None, context: bool = True,
                   sentinels: str = "keep", sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False) -> Any:
-        raise not_available("Result.to_polars()")
+        """Polars frames of the rows (:func:`cendat.convert.to_polars`)."""
+        from cendat.convert import to_polars
+
+        return to_polars(self, concat=concat, typed=typed, schema_overrides=schema_overrides, context=context,
+                         sentinels=sentinels, sets=sets, allow_incomplete=allow_incomplete)
 
     def to_pandas(self, *, concat: Any = False, typed: bool = True, dtypes: Any = None, context: bool = True,
                   sentinels: str = "keep", sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False) -> Any:
-        raise not_available("Result.to_pandas()")
+        """pandas frames of the rows (:func:`cendat.convert.to_pandas`)."""
+        from cendat.convert import to_pandas
+
+        return to_pandas(self, concat=concat, typed=typed, dtypes=dtypes, context=context, sentinels=sentinels,
+                         sets=sets, allow_incomplete=allow_incomplete)
 
     def to_geopandas(self, *, concat: Any = True, how: str = "left", typed: bool = True, dtypes: Any = None,
                      context: bool = True, sentinels: str = "keep", sets: Optional[Sequence[int]] = None,
@@ -3426,9 +3438,15 @@ class StoredResult(Leasable):
         raise not_available("Result.to_geopandas()")
 
     def tabulate(self, *variables: str, strat_by: Optional[str] = None, weight_var: Optional[str] = None,
-                 weight_div: Optional[float] = None, where: Any = None, logic: str = "all", digits: int = 1,
-                 sets: Optional[Sequence[int]] = None) -> Any:
-        raise not_available("Result.tabulate()")
+                 weight_div: Optional[float] = None, where: Any = None, logic: Any = "all", digits: int = 1,
+                 sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False, cancel: Any = None,
+                 progress: Optional[Callable[[int, int], Any]] = None) -> Any:
+        """A frequency table of ``variables`` (:func:`cendat.tabulate.tabulate`)."""
+        from cendat.tabulate import tabulate
+
+        return tabulate(self, *variables, strat_by=strat_by, weight_var=weight_var, weight_div=weight_div, where=where,
+                        logic=logic, digits=digits, sets=sets, allow_incomplete=allow_incomplete, cancel=cancel,
+                        progress=progress)
 
     # -- saving --------------------------------------------------------------
 

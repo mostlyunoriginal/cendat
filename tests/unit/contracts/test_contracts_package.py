@@ -32,21 +32,32 @@ def test_the_package_has_the_expected_modules():
     } <= names
 
 
+#: What a contract may import inside a function only, when it is called: the
+#: conversion and tabulation modules (which import the contracts alone).
+CALLED_LATE = ("cendat.convert", "cendat.tabulate")
+
+
+def _late(name):
+    return any(name == m or name.startswith(m + ".") for m in CALLED_LATE)
+
+
 @pytest.mark.parametrize("path", MODULES, ids=lambda p: p.name)
 def test_imports_only_the_standard_library_and_itself(path):
     tree = ast.parse(path.read_text(encoding="utf-8"))
+    inside = {id(n) for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) for n in ast.walk(f)}
     stdlib = set(sys.stdlib_module_names)
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
-                assert top in stdlib, f"{path.name} imports {alias.name}"
+                assert top in stdlib or (_late(alias.name) and id(node) in inside), f"{path.name} imports {alias.name}"
         elif isinstance(node, ast.ImportFrom):
             if node.level > 0:
                 assert node.level == 1, f"{path.name} imports from outside the package"
                 continue
             top = (node.module or "").split(".")[0]
-            assert top in stdlib or node.module.startswith("cendat.contracts"), f"{path.name} imports {node.module}"
+            assert (top in stdlib or node.module.startswith("cendat.contracts")
+                    or (_late(node.module) and id(node) in inside)), f"{path.name} imports {node.module}"
 
 
 @pytest.mark.parametrize("path", MODULES, ids=lambda p: p.name)

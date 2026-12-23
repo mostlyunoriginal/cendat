@@ -30,10 +30,11 @@ the number of distinct categories, never with the number of rows.
   choose one with ``sets=``. Sets of several vintages are pooled, unless
   ``vintage`` is a variable or ``strat_by``.
 * **Values** are read in the effective type the result records for the
-  column (as ``result.view`` stacks the chosen sets: a column whose type
-  differs between them is text). Integers and decimals are ordered as
-  numbers, text as text (by code point). A null in a variable or in
-  ``strat_by`` is a category of its own, sorted last.
+  column (as ``result.view`` stacks the chosen sets: a column that is an
+  integer in some of them and a decimal in the others is a decimal; any
+  other difference of type makes it text). Integers and decimals are
+  ordered as numbers, text as text (by code point). A null in a variable
+  or in ``strat_by`` is a category of its own, sorted last.
 * **Counts.** Without a weight each row counts 1 (counts are integers).
   With ``weight_var`` a row counts its weight; a row whose weight is null is
   left out and counted in ``excluded`` as ``("null_weight", k)`` (that pair
@@ -121,9 +122,8 @@ PROGRESS_INTERVAL = 0.05
 #: The most decimal places ``digits`` may ask for.
 MAX_DIGITS = 20
 #: The code of the notice that names a set left out for lacking a column:
-#: ``convert.set_left_out`` where the error codes declare it, otherwise
-#: ``convert.failed``.
-LEFT_OUT_CODE = getattr(E, "CONVERT_SET_LEFT_OUT", E.CONVERT_FAILED)
+#: ``convert.set_left_out``.
+LEFT_OUT_CODE = E.CONVERT_SET_LEFT_OUT
 #: The most characters of a text cell :func:`format_tabulation` shows (then
 #: an ellipsis), as 0.9's table did.
 SHOWN_CHARS = 30
@@ -619,8 +619,8 @@ def _package(name: str) -> Any:
     except ImportError:
         raise E.ConversionError(E.Issue(
             code=E.CONVERT_MISSING_PACKAGE,
-            message=f"This conversion needs {name}, which is not installed; install it with "
-                    f"pip install \"cendat[{name}]\".")) from None
+            message=f"This conversion needs {name}, which is not installed. "
+                    f'Install it with: pip install "cendat[{name}]"')) from None
 
 
 def _kinds(tabulation: Tabulation) -> list:

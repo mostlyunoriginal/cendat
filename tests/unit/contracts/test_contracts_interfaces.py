@@ -396,11 +396,9 @@ def test_record_keys_and_spreadsheet_cells():
 def test_tabulation_and_export_values():
     t = Tabulation(columns=("SEX", "n", "pct", "cumn", "cumpct"), rows=[("1", 3, 60.0, 3, 60.0)], excluded=[("null_weight", 2)])
     assert t.rows == (("1", 3, 60.0, 3, 60.0),) and t.excluded == (("null_weight", 2),)
-    for convert in (t.to_polars, t.to_pandas):
-        with pytest.raises(ConversionError) as info:
-            convert()
-        assert info.value.codes == ("convert.not_available",)
+    assert str(t).startswith("shape: (1, 5)")
     for bad in (dict(columns=("SEX",), rows=()), dict(columns=("SEX", "n", "pct", "cumn", "cumpct"), rows=[("1",)]),
+                dict(columns=("SEX", "SEX", "n", "pct", "cumn", "cumpct"), rows=()),
                 dict(columns=("n", "pct", "cumn", "cumpct"), rows=(), excluded=[("other", 1)]),
                 dict(columns=("n", "pct", "cumn", "cumpct"), rows=(), notices=("x",))):
         with pytest.raises(ValueError):

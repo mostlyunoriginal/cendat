@@ -577,6 +577,24 @@ def test_the_frame_follows_the_view_when_it_gives_another_type(pl, pd):
     assert views[-1].reads == [(4, 0, 2)]
 
 
+@pytest.mark.parametrize("order", [(0, 1), (1, 0)])
+def test_the_real_view_stacks_an_integer_set_with_a_float_set_as_floats(pl, pd, order):
+    """The view types integer-with-float as float; the frames follow it,
+    the integer set's rows as floats, cell for cell the records'."""
+    r = mixes()
+    sets = list(order)
+    assert _view_type(r, "MIX", sets) == "float"
+    want = [rec["MIX"] for rec in r.to_records(sets=sets)]
+    assert sorted(x for x in want if x is not None) == [1.0, 2.5]
+    assert all(type(x) is float for x in want if x is not None)
+    frame = to_polars(r, concat=True, sets=sets)
+    assert frame["MIX"].dtype == pl.Float64 and frame["MIX"].to_list() == want
+    pframe = to_pandas(r, concat=True, sets=sets)
+    assert str(pframe["MIX"].dtype) == "Float64" and pandas_columns(pframe, pd)["MIX"] == want
+    # each set alone keeps its own type
+    assert [str(f["MIX"].dtype) for f in to_polars(r, sets=sets)] == [("Int64", "Float64")[k] for k in sets]
+
+
 def test_a_column_the_view_makes_text_keeps_its_sentinels_as_text(pl, pd):
     a = make_set((measure(0, "E", "int"), geo(1, "state")), [("-666666666", "01"), ("5", "02")], ACS23, STATE)
     b = make_set((measure(0, "E", "string"), geo(1, "state")), [("-666666666", "03")], ACS22, STATE)

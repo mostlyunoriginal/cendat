@@ -122,8 +122,12 @@ RESULT_INCOMPLETE = "result.incomplete"
 CONVERT_MISSING_PACKAGE = "convert.missing_package"
 CONVERT_FAILED = "convert.failed"
 CONVERT_TYPE_MISMATCH = "convert.type_mismatch"
-#: A conversion or generation that is declared and arrives with its own
-#: work package.
+#: A notice of a tabulation: a set it was asked to consider lacks a column
+#: named, and is left out.
+CONVERT_SET_LEFT_OUT = "convert.set_left_out"
+#: A conversion or generation that is declared and not available in this
+#: version: the data frames with boundaries (``to_geopandas``) and Python
+#: code made from a query (``Query.to_python``).
 CONVERT_NOT_AVAILABLE = "convert.not_available"
 TYPE_FALLBACK_TEXT = "type.fallback_text"
 RETRY_INCOMPATIBLE = "retry.incompatible"
@@ -231,6 +235,7 @@ NOTICE_CODES = frozenset(
         RETRY_NOT_RETRYABLE,
         PLAN_TOO_LARGE,
         PLAN_REQUEST_TOO_LONG,
+        CONVERT_SET_LEFT_OUT,
     }
 )
 

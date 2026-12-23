@@ -2,11 +2,16 @@
 tabulation; and the values they return.
 
 The signatures are fixed here (:class:`ResultExports` for a result,
-:class:`ViewExports` for a combined view). Two need no optional package and
-are implemented by every result: :meth:`ResultExports.to_records` and
-:meth:`ResultExports.to_csv`. The data-frame conversions and tabulation
-arrive with their own work package; until then they raise
-:class:`~.errors.ConversionError` with ``convert.not_available``
+:class:`ViewExports` for a combined view). Records and CSV need no optional
+package. The data frames are made by :mod:`cendat.convert`
+(:func:`cendat.convert.to_polars`, :func:`cendat.convert.to_pandas`) and
+the frequency table by :mod:`cendat.tabulate`; a result's methods call
+them with the same arguments, and so do :class:`Tabulation`'s. Those
+modules are imported only when one is called, so loading the contracts or
+an engine loads neither of them, nor polars or pandas; a missing package
+raises :class:`~.errors.ConversionError` with ``convert.missing_package``,
+naming the extra to install. Frames with boundaries (``to_geopandas``) are
+declared and not available yet: they raise ``convert.not_available``
 (:func:`not_available`).
 
 **Rules shared by every export.**
@@ -61,12 +66,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Iterator, Optional, Protocol, Sequence
+from typing import Any, Callable, Iterator, Optional, Protocol, Sequence
 
 from . import errors as E
 
 CONCAT = (False, True, "union", "strict")
-SENTINELS = ("keep", "null")
+#: The values of a conversion's ``sentinels`` argument: keep the Bureau's
+#: "no figure" codes, or make them null.
+SENTINEL_MODES = ("keep", "null")
 JOINS = ("left", "inner")
 #: Why rows were left out of a tabulation, as :attr:`Tabulation.excluded`
 #: counts them.
@@ -174,7 +181,10 @@ class Tabulation:
     ``notices`` (sets left out, and other remarks), ``excluded`` (``(reason,
     count)`` pairs among :data:`EXCLUDED_REASONS`), ``sets`` (the result
     sets used) and ``digits`` (for display only; values are not rounded).
-    Not to be confused with a reply's :class:`~.plan.ReplyTable`."""
+    Column names are all different. ``str()`` of it is the text table
+    :func:`cendat.tabulate.format_tabulation` writes; :meth:`to_polars`
+    and :meth:`to_pandas` make a data frame of it. Not to be confused with
+    a reply's :class:`~.plan.ReplyTable`."""
 
     columns: tuple
     rows: tuple
@@ -187,6 +197,9 @@ class Tabulation:
         columns = tuple(self.columns)
         if not all(isinstance(c, str) for c in columns) or columns[-len(TABULATION_COLUMNS):] != TABULATION_COLUMNS:
             raise ValueError(f"Tabulation.columns are the variables, then {TABULATION_COLUMNS}")
+        if len(set(columns)) != len(columns):
+            # a frame is made from a mapping of name to column: one would be lost
+            raise ValueError("Tabulation.columns are all different")
         rows = tuple(tuple(r) for r in self.rows)
         if any(len(r) != len(columns) for r in rows):
             raise ValueError("every row of a tabulation is as wide as its columns")
@@ -202,10 +215,23 @@ class Tabulation:
         object.__setattr__(self, "sets", tuple(self.sets))
 
     def to_polars(self) -> Any:
-        raise not_available("Tabulation.to_polars()")
+        """The table as a polars frame
+        (:func:`cendat.tabulate.tabulation_to_polars`)."""
+        from cendat.tabulate import tabulation_to_polars
+
+        return tabulation_to_polars(self)
 
     def to_pandas(self) -> Any:
-        raise not_available("Tabulation.to_pandas()")
+        """The table as a pandas frame
+        (:func:`cendat.tabulate.tabulation_to_pandas`)."""
+        from cendat.tabulate import tabulation_to_pandas
+
+        return tabulation_to_pandas(self)
+
+    def __str__(self) -> str:
+        from cendat.tabulate import format_tabulation
+
+        return format_tabulation(self)
 
 
 class ViewExports(Protocol):
@@ -246,12 +272,14 @@ class ResultExports(Protocol):
 
     def to_polars(self, *, concat: Any = False, typed: bool = True, schema_overrides: Any = None, context: bool = True,
                   sentinels: str = "keep", sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False) -> Any:
-        """One polars frame per set, or one stacked frame (``concat``)."""
+        """One polars frame per set, or one stacked frame (``concat``):
+        :func:`cendat.convert.to_polars`."""
         ...
 
     def to_pandas(self, *, concat: Any = False, typed: bool = True, dtypes: Any = None, context: bool = True,
                   sentinels: str = "keep", sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False) -> Any:
-        """One pandas frame per set, or one stacked frame (``concat``)."""
+        """One pandas frame per set, or one stacked frame (``concat``):
+        :func:`cendat.convert.to_pandas`."""
         ...
 
     def to_geopandas(self, *, concat: Any = True, how: str = "left", typed: bool = True, dtypes: Any = None,
@@ -261,8 +289,12 @@ class ResultExports(Protocol):
         ...
 
     def tabulate(self, *variables: str, strat_by: Optional[str] = None, weight_var: Optional[str] = None,
-                 weight_div: Optional[float] = None, where: Any = None, logic: str = "all", digits: int = 1,
-                 sets: Optional[Sequence[int]] = None) -> Tabulation:
-        """A frequency table of ``variables``; ``sets`` chooses which
-        result sets it uses (None: every set that has the columns named)."""
+                 weight_div: Optional[float] = None, where: Any = None, logic: Any = "all", digits: int = 1,
+                 sets: Optional[Sequence[int]] = None, allow_incomplete: bool = False, cancel: Any = None,
+                 progress: Optional[Callable[[int, int], Any]] = None) -> Tabulation:
+        """A frequency table of ``variables`` (:func:`cendat.tabulate.tabulate`,
+        which states the rules); ``sets`` chooses which result sets it
+        considers (None: every set; those lacking a column named are left
+        out). ``logic`` is ``"all"`` or ``"any"`` (or the built-ins ``all``
+        and ``any``); ``cancel`` and ``progress`` pace it."""
         ...

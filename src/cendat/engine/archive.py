@@ -2090,10 +2090,17 @@ _LEDGER_READERS = {
 }
 
 
+#: Ledger records read between two steps of a load's pacer.
+LEDGER_STEP = 1024
+
+
 def _ledger_parts(data: Any, size: int) -> tuple:
     """The records of a verified ledger file, read one at a time (each line
     found within :data:`MAX_LEDGER_LINE` bytes of its start), by kind, and
-    the number of column lists."""
+    the number of column lists. A load's pacer (:func:`current_pacer`) is
+    stepped every :data:`LEDGER_STEP` records, so a cancel stops the
+    reading of a long ledger."""
+    pacer = current_pacer()
     lists: list = []
     tuples: dict = {}
     parts: dict = {kind: [] for kind in _LEDGER_KINDS}
@@ -2101,6 +2108,8 @@ def _ledger_parts(data: Any, size: int) -> tuple:
     pos = 0
     k = 0
     while pos < size:
+        if pacer is not None and k % LEDGER_STEP == 0:
+            pacer.step()
         end = data.find(b"\n", pos, min(size, pos + MAX_LEDGER_LINE + 1))
         if end < 0:
             if size - pos > MAX_LEDGER_LINE:

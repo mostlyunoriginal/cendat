@@ -29,13 +29,20 @@ alone.
 
 Outcomes are derived, never stored by hand. A leaf's data outcome comes from
 its own current work, the latest run's (see :func:`decide_leaves`).
+
+The checks that read stored rows (:func:`shown_codes`,
+:func:`geometry_facts`, :func:`rows_problems`) step the pacer of a save or
+a load running in their context (:func:`cendat.engine.store.current_pacer`)
+every :data:`~cendat.engine.store.PACE_ROWS` rows they read, so that a
+cancel stops them and their reading is counted; with no pacer they read as
+they always did.
 """
 
 from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
 
 from cendat.contracts import (
     ALL,
@@ -75,6 +82,8 @@ from cendat.contracts.scope_walk import Discovery
 from cendat.contracts.retry import NOT_RETRYABLE as _NOT_RETRYABLE
 from cendat.contracts.retry import retry_eligibility
 from cendat.contracts.patterns import PatternIndex
+
+from .store import PACE_ROWS, current_pacer
 
 DATA_KINDS = ("data", "confirm", "join")
 GEOMETRY_KINDS = ("geometry_count", "geometry_page", "geometry_join")
@@ -336,6 +345,49 @@ def owed_by(result: Any) -> Optional[Obligations]:
 
 
 # --------------------------------------------------------------------------
+# Reading stored rows, paced
+# --------------------------------------------------------------------------
+
+
+def _rows_of(segments: Sequence, columns: Sequence) -> Iterator[tuple]:
+    """The cells of ``columns`` of every row of ``segments`` (pieces, or
+    anything whose ``cells(column)`` gives a column's cells), one tuple a
+    row, in order. While a save or a load is paced, a step of its pacer
+    before each piece and after every :data:`PACE_ROWS` rows, counting a
+    read of each column of each row."""
+    pacer = current_pacer()
+    for seg in segments:
+        cells = [seg.cells(j) for j in columns]
+        if pacer is None or not cells:
+            yield from zip(*cells)
+            continue
+        pacer.step()
+        n = len(cells[0])
+        width = len(cells)
+        for a in range(0, n, PACE_ROWS):
+            b = min(n, a + PACE_ROWS)
+            pacer.rows((b - a) * width)
+            yield from zip(*[c[a:b] for c in cells])
+
+
+def _cells_of(segments: Sequence, j: int) -> Iterator[Any]:
+    """Every cell of column ``j`` of ``segments``, in order, paced as
+    :func:`_rows_of` paces."""
+    pacer = current_pacer()
+    for seg in segments:
+        cells = seg.cells(j)
+        if pacer is None:
+            yield from cells
+            continue
+        pacer.step()
+        n = len(cells)
+        for a in range(0, n, PACE_ROWS):
+            b = min(n, a + PACE_ROWS)
+            pacer.rows(b - a)
+            yield from cells[a:b]
+
+
+# --------------------------------------------------------------------------
 # Listings the data contradicts
 # --------------------------------------------------------------------------
 
@@ -375,13 +427,11 @@ def shown_codes(sets: Sequence, query: Any, discoveries: Sequence[Discovery], *,
         if len(idx) < depth:
             continue
         depths = sorted({len(x) for x in prefixes})
-        for seg in s.segments:
-            cells = [seg.cells(j) for j in idx]
-            for address in zip(*cells):
-                for k in depths:
-                    key = address[:k]
-                    if key in prefixes and address[k] is not None:
-                        out.setdefault((i, key), set()).add(address[k])
+        for address in _rows_of(s.segments, idx):
+            for k in depths:
+                key = address[:k]
+                if key in prefixes and address[k] is not None:
+                    out.setdefault((i, key), set()).add(address[k])
     return out
 
 
@@ -742,9 +792,10 @@ def geometry_facts(intents: Sequence[Intent], partitions: Iterable[Partition], r
         held = features.get(leaf.target) or {}
         gcol = geoid_columns.get(leaf.target)
         missing = []
-        for seg in mine:
-            ids = seg.cells(gcol) if gcol is not None else [None] * seg.n_rows
-            missing.extend(x for x in ids if x is None or x not in held)
+        if gcol is None:
+            missing.extend([None] * sum(seg.n_rows for seg in mine))
+        else:
+            missing.extend(x for x in _cells_of(mine, gcol) if x is None or x not in held)
         facts[leaf.id] = GeometryFacts(rows_without=len(missing), missing_geoids=tuple(x for x in missing if x is not None), kind=kind)
     return facts
 
@@ -924,7 +975,7 @@ def _rows_problems(result: Any) -> tuple:
             if problem is not None:
                 out.append((p.id, problem))
             if pc.geometry == "answered" and held is not None and geoid is not None:
-                ids = [g for seg in mine for g in seg.cells(geoid)]
+                ids = list(_cells_of(mine, geoid))
                 lacking = sum(1 for g in ids if g is None or g not in features[i])
                 if lacking:
                     out.append((p.id, f"partition {p.id} has answered geometry, but {lacking} of its rows have no boundary"))
@@ -1054,10 +1105,8 @@ def _fragment_problems(f: Any, i: int, target: Any, by_id: Mapping, records: Map
 def _addresses(segments: Sequence, geo: Sequence) -> Any:
     """The full address of every row of ``segments`` (None for a row whose
     geography is incomplete)."""
-    for seg in segments:
-        cells = [seg.cells(j) for j in geo]
-        for point in zip(*cells):
-            yield None if any(c is None for c in point) else point
+    for point in _rows_of(segments, geo):
+        yield None if any(c is None for c in point) else point
 
 
 def _rows_in_extent(p: Partition, segments: Sequence, geo: Sequence, width: int, *, unique: bool = False,

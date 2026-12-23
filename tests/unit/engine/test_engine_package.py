@@ -46,40 +46,66 @@ def _package_of(path, root):
     return ".".join(("cendat",) + path.relative_to(root).parent.parts)
 
 
-def _cendat_names(path, root=None):
-    """Every name of ``cendat`` that ``path`` imports, absolute: ``import
-    a.b`` gives ``a.b``; ``from m import n`` gives ``m.n`` (``m`` when ``n``
-    is ``*``), with a relative ``m`` resolved against the file's package."""
+def _in_functions(tree):
+    """The ids of the nodes inside a function's body: imports made only
+    when it is called."""
+    return {id(n) for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) for n in ast.walk(f)}
+
+
+def _cendat_imports(path, root=None):
+    """Every name of ``cendat`` that ``path`` imports, absolute, with
+    whether the import is inside a function: ``import a.b`` gives ``a.b``;
+    ``from m import n`` gives ``m.n`` (``m`` when ``n`` is ``*``), with a
+    relative ``m`` resolved against the file's package."""
     root = SRC if root is None else root
     package = _package_of(path, root).split(".")
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    inside = _in_functions(tree)
     names = []
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            names += [alias.name for alias in node.names]
+            names += [(alias.name, id(node) in inside) for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
             if node.level:
                 base = ".".join(package[: len(package) - (node.level - 1)] + ([node.module] if node.module else []))
             else:
                 base = node.module or ""
-            names += [base if alias.name == "*" else f"{base}.{alias.name}" for alias in node.names]
-    return [n for n in names if n == "cendat" or n.startswith("cendat.")]
+            names += [(base if alias.name == "*" else f"{base}.{alias.name}", id(node) in inside) for alias in node.names]
+    return [(n, late) for n, late in names if n == "cendat" or n.startswith("cendat.")]
+
+
+def _cendat_names(path, root=None):
+    return [n for n, _ in _cendat_imports(path, root)]
 
 
 def _within(name, *packages):
     return any(name == p or name.startswith(p + ".") for p in packages)
 
 
+#: The modules that make data frames and frequency tables of a result:
+#: the contracts and the engine import them inside a function only, so
+#: loading either loads neither of them (nor polars, nor pandas).
+CALLED_LATE = ("cendat.convert", "cendat.tabulate")
+
+
 def _boundary_problems(root):
     """Every import across a boundary in the package at ``root``: the
     contracts import only the contracts; the engine only the contracts and
-    itself; nothing outside the test kit imports the test kit."""
+    itself; either may import the conversion and tabulation modules, inside
+    a function only; those modules import only the contracts (and their
+    own package); nothing outside the test kit imports the test kit."""
     problems = []
     for path in sorted(root.rglob("*.py")):
         where = path.relative_to(root).as_posix()
-        for name in _cendat_names(path, root):
-            if where.startswith("contracts/") and not _within(name, "cendat.contracts"):
+        for name, late in _cendat_imports(path, root):
+            called_late = late and _within(name, *CALLED_LATE)
+            if where.startswith("contracts/") and not (_within(name, "cendat.contracts") or called_late):
                 problems.append(f"{where} imports {name}")
-            elif where.startswith("engine/") and not _within(name, "cendat.contracts", "cendat.engine"):
+            elif where.startswith("engine/") and not (_within(name, "cendat.contracts", "cendat.engine") or called_late):
+                problems.append(f"{where} imports {name}")
+            elif where.startswith("convert/") and not _within(name, "cendat.contracts", "cendat.convert"):
+                problems.append(f"{where} imports {name}")
+            elif where == "tabulate.py" and not _within(name, "cendat.contracts"):
                 problems.append(f"{where} imports {name}")
             elif not where.startswith("testing/") and _within(name, "cendat.testing"):
                 problems.append(f"{where} imports {name}")
@@ -87,8 +113,41 @@ def _boundary_problems(root):
 
 
 def test_imports_point_one_way_contracts_then_engine_then_the_test_kit():
-    assert {p.relative_to(SRC).parts[0] for p in EVERY_MODULE} >= {"contracts", "engine", "testing"}
+    assert {p.relative_to(SRC).parts[0] for p in EVERY_MODULE} >= {"contracts", "engine", "testing", "convert", "tabulate.py"}
     assert _boundary_problems(SRC) == []
+
+
+@pytest.mark.parametrize(
+    "where, line, wrong",
+    [
+        ("engine/x.py", "from cendat.convert import to_polars", False),
+        ("engine/x.py", "from cendat.tabulate import tabulate", False),
+        ("engine/x.py", "import cendat.convert", False),
+        ("engine/x.py", "from cendat import testing", True),
+        ("engine/x.py", "from cendat import CenDatHelper", True),
+        ("contracts/x.py", "from cendat.tabulate import format_tabulation", False),
+        ("contracts/x.py", "from cendat.engine import store", True),
+        ("convert/x.py", "from cendat.engine.store import StoredView", True),
+        ("convert/x.py", "from cendat.tabulate import tabulate", True),
+        ("convert/x.py", "from cendat.contracts import Column", False),
+        ("convert/x.py", "from . import _common", False),
+        ("tabulate.py", "from cendat.engine import store", True),
+        ("tabulate.py", "import cendat.testing", True),
+        ("tabulate.py", "from cendat.convert import to_polars", True),
+        ("tabulate.py", "from cendat.contracts.filters import parse_where", False),
+    ],
+)
+def test_the_conversion_modules_are_imported_late_and_import_only_the_contracts(tmp_path, where, line, wrong):
+    """Inside a function, where the engine and the contracts may import the
+    conversion and tabulation modules; at module level they may not."""
+    root = tmp_path / "cendat"
+    path = root / where
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("from __future__ import annotations\n\n\ndef f():\n    " + line + "\n", encoding="utf-8")
+    assert bool(_boundary_problems(root)) is wrong, _cendat_imports(path, root)
+    if where.startswith(("engine/", "contracts/")) and not wrong:
+        path.write_text("from __future__ import annotations\n\nif True:\n    " + line + "\n", encoding="utf-8")
+        assert _boundary_problems(root), "a module-level import of a conversion module is refused"
 
 
 @pytest.mark.parametrize(
@@ -134,16 +193,28 @@ HTTP_MODULES = {"http.py"}
 
 @pytest.mark.parametrize("path", ENGINE, ids=lambda p: p.name)
 def test_the_engine_imports_only_the_standard_library_and_the_contracts(path):
-    """And ``requests``, in the transport alone."""
+    """And ``requests``, in the transport alone; and, inside a function
+    only, the conversion and tabulation modules."""
     stdlib = set(sys.stdlib_module_names)
-    for module, level in _imports(path):
-        if level:
-            assert level == 1, f"{path.name} imports from outside its package"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    inside = _in_functions(tree)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            modules = [(alias.name, 0) for alias in node.names]
+        elif isinstance(node, ast.ImportFrom):
+            modules = [(node.module or "", node.level)]
+        else:
             continue
-        top = module.split(".")[0]
-        if path.name in HTTP_MODULES and top == "requests":
-            continue
-        assert top in stdlib or module == "cendat.contracts" or module.startswith("cendat.contracts."), f"{path.name} imports {module}"
+        for module, level in modules:
+            if level:
+                assert level == 1, f"{path.name} imports from outside its package"
+                continue
+            top = module.split(".")[0]
+            if path.name in HTTP_MODULES and top == "requests":
+                continue
+            if id(node) in inside and _within(module, *CALLED_LATE):
+                continue
+            assert top in stdlib or module == "cendat.contracts" or module.startswith("cendat.contracts."), f"{path.name} imports {module}"
 
 
 @pytest.mark.parametrize("path", TESTING, ids=lambda p: p.name)

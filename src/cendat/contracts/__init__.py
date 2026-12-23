@@ -106,6 +106,7 @@ from .patterns import (
     patterns_disjoint,
 )
 from .retry import RETRY_ANSWERS, DiscoveryRetry, PartitionRetry, RetryEligibility, query_columns, retry_eligibility, retry_scope_problems
+from .sentinels import SENTINELS, Sentinel, is_sentinel, sentinels_for
 from .scope_walk import DISCOVERY_OUTCOMES, DISCOVERY_SERVES, OWED_OUTCOMES, Discovery, Leaf, ScopeWalk, walk
 from .filters import (
     ColumnRef,
@@ -274,6 +275,7 @@ __all__ = [
     "is_name",
     "is_pattern",
     "is_prefix_pattern",
+    "is_sentinel",
     "Issue",
     "ISSUE_CODES",
     "MAX_POSITIONS",
@@ -361,6 +363,9 @@ __all__ = [
     "SelectionError",
     "SendContext",
     "SendFacts",
+    "Sentinel",
+    "SENTINELS",
+    "sentinels_for",
     "signature_problems",
     "split_kind",
     "split_problems",

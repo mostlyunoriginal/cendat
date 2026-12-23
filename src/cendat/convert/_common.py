@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-from cendat.contracts.convert import CONCAT, SENTINELS, column_keys, incomplete_error
+from cendat.contracts.convert import CONCAT, SENTINEL_MODES, column_keys, incomplete_error
 from cendat.contracts.errors import (
     CONVERT_FAILED,
     CONVERT_MISSING_PACKAGE,
@@ -178,8 +178,8 @@ def prepare(result: Any, *, concat: Any, typed: Any, overrides: Any, override_na
     typed = _flag(typed, "typed")
     context = _flag(context, "context")
     allow_incomplete = _flag(allow_incomplete, "allow_incomplete")
-    if not isinstance(sentinels, str) or sentinels not in SENTINELS:
-        raise failed(f"sentinels is one of {', '.join(repr(s) for s in SENTINELS)}.", sentinels)
+    if not isinstance(sentinels, str) or sentinels not in SENTINEL_MODES:
+        raise failed(f"sentinels is one of {', '.join(repr(s) for s in SENTINEL_MODES)}.", sentinels)
     if overrides is None:
         overrides = {}
     elif not hasattr(overrides, "items") or not hasattr(overrides, "keys"):

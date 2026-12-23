@@ -464,12 +464,12 @@ def test_exports_follow_the_reader_close_rules(tmp_path):
     assert os.listdir(tmp_path) == []
 
 
-def test_frames_and_tabulation_are_declared_and_not_yet_available():
+def test_only_frames_with_boundaries_are_declared_and_not_yet_available():
     r = result_of([make_set()])
-    for call in (r.to_polars, r.to_pandas, r.to_geopandas, lambda: r.tabulate("POP", sets=[0])):
-        with pytest.raises(ConversionError) as info:
-            call()
-        assert info.value.codes == ("convert.not_available",)
+    with pytest.raises(ConversionError) as info:
+        r.to_geopandas()
+    assert info.value.codes == ("convert.not_available",)
+    assert r.tabulate("POP", sets=[0]).sets == (0,)
 
 
 def test_a_result_a_run_returned_exports_its_rows(make, tmp_path):
