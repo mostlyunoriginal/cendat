@@ -130,6 +130,9 @@ CONVERT_SET_LEFT_OUT = "convert.set_left_out"
 #: code made from a query (``Query.to_python``).
 CONVERT_NOT_AVAILABLE = "convert.not_available"
 TYPE_FALLBACK_TEXT = "type.fallback_text"
+#: A measure declared a whole number whose cells include decimal numbers
+#: (and are all numbers) is read as decimal numbers.
+TYPE_WIDENED = "type.widened"
 RETRY_INCOMPATIBLE = "retry.incompatible"
 RETRY_NOT_RETRYABLE = "retry.not_retryable"
 RETRY_ROWS_OMITTED = "retry.rows_omitted"
@@ -234,6 +237,7 @@ NOTICE_CODES = frozenset(
         GEOMETRY_COUNT_MISMATCH,
         GEOMETRY_CONFLICTING_FEATURE,
         TYPE_FALLBACK_TEXT,
+        TYPE_WIDENED,
         RETRY_NOT_RETRYABLE,
         RETRY_ROWS_OMITTED,
         PLAN_TOO_LARGE,

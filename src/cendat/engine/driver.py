@@ -374,7 +374,7 @@ class _Driver:
         # out again (what it leaves, and columns read as text) are not.
         notices = []
         for x in parent.notices:
-            if x.code not in ("retry.not_retryable", "retry.rows_omitted", "type.fallback_text") and not _names_a_limit(x) and x not in notices:
+            if x.code not in ("retry.not_retryable", "retry.rows_omitted", "type.fallback_text", "type.widened") and not _names_a_limit(x) and x not in notices:
                 notices.append(x)
         for pid, reason in needs.left:
             if reason == "invalid_key":

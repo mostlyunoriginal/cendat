@@ -234,7 +234,7 @@ def test_effective_types_fall_back_to_text_and_say_how_many_cells():
                               partition="p000001", work="w000001")]
     cols, fallbacks = effective_columns(COLUMNS, segs)
     assert cols[0].effective_type == "string" and cols[1].effective_type == "string"
-    assert fallbacks == (("POP", 1), ("RATE", 1))
+    assert fallbacks == (("POP", 1, 0), ("RATE", 1, 0))
     good, none = effective_columns(COLUMNS, [Segment.from_rows(rows("10", 2), range(7), partition="p000001", work="w000001")])
     assert none == () and good[0].effective_type == "int" and good[1].effective_type == "float"
     untyped = (Column(index=0, name="POP", declared_type="int", effective_type="string"),)
@@ -441,7 +441,7 @@ def test_a_declared_integer_measure_with_a_5000_digit_cell_falls_back_to_text():
     seg = Segment.from_rows([(huge, "0.5", "C", "0500000US10001", "C", "10", "001"), *rows("10", 2, start=2)], range(7),
                             partition="p000001", work="w000001")
     columns, fallbacks = effective_columns(COLUMNS, [seg])
-    assert columns[0].effective_type == "string" and fallbacks == (("POP", 1),)
+    assert columns[0].effective_type == "string" and fallbacks == (("POP", 0, 1),)  # a whole number too large to read
     long_zero = Segment.from_rows([("0" * 5000 + "12", "0.5", "C", "0500000US10001", "C", "10", "001")], range(7),
                                   partition="p000001", work="w000001")
     columns, fallbacks = effective_columns(COLUMNS, [long_zero])
@@ -579,3 +579,159 @@ def test_saving_and_estimating_are_reads_too():
     for call in (lambda: r.estimate_archive_bytes(), lambda: r.save("/nowhere")):
         with pytest.raises(RunStateError):
             call()
+
+
+# --------------------------------------------------------------------------
+# A whole-number measure served with decimals
+# --------------------------------------------------------------------------
+
+WHOLE = (Column(index=0, name="PWSSWGT", declared_type="int", effective_type="string"),)
+DECIMAL = (Column(index=0, name="RATE", declared_type="float", effective_type="string"),)
+#: The values the Bureau sends for a figure it does not publish.
+NO_FIGURE = ("-999999999", "-888888888", "-666666666", "-555555555", "-333333333", "-222222222")
+
+
+def one_column_forms(cells):
+    """One column of ``cells`` as a segment in each form the store holds it:
+    encoded in the smallest form, as text and offsets, as a dictionary
+    (when the cells allow one) and as the blocks a segment is written in."""
+    from array import array
+    from itertools import accumulate
+
+    from cendat.engine import store as S
+
+    n = len(cells)
+    blocks = S._one_column_blocks(list(cells))
+    starts = array("q", accumulate((b.n_rows for b in blocks), initial=0))
+    out = [Segment((encode_column(list(cells)),), n), Segment((TextColumn.encode(list(cells)),), n),
+           Segment((S.BlockColumn(blocks, starts, 0),), n)]
+    values = tuple(dict.fromkeys(cells))
+    if len(values) <= 256:
+        out.append(Segment((DictColumn(values, array("B", map(values.index, cells))),), n))
+    return out
+
+
+class Ints:
+    """A segment the store holds as 64-bit integers (as sealing makes of a
+    column of whole numbers), in the one form."""
+
+    def __init__(self, values):
+        self.values = values
+
+    def cells(self):
+        return [None if v is None else str(v) for v in self.values]
+
+    def forms(self):
+        from array import array
+
+        from cendat.engine.store import INT64_NULL
+
+        data = array("q", [INT64_NULL if v is None else v for v in self.values])
+        return [Segment((IntColumn(data, INT64_NULL),), len(self.values))]
+
+
+@pytest.mark.parametrize(
+    "columns, parts, effective, widened, fallbacks",
+    [
+        (WHOLE, [["1", "2", None, "-3", "0" * 30 + "7"]], "int", (), ()),
+        (WHOLE, [["1", "912.0584", "3", "1500.25"]], "float", (("PWSSWGT", 2),), ()),
+        (WHOLE, [["1", "1e3", "2E-2", "7"]], "float", (("PWSSWGT", 2),), ()),
+        (WHOLE, [[None, "2.5", None, ".5", "-0.0"]], "float", (("PWSSWGT", 3),), ()),
+        (WHOLE, [[*NO_FIGURE, "12", "0.5"]], "float", (("PWSSWGT", 1),), ()),
+        (WHOLE, [["1.5", "9" * 25, "2"]], "string", (), (("PWSSWGT", 0, 1),)),
+        (WHOLE, [["1.5", "-" + "9" * 19, "2"]], "string", (), (("PWSSWGT", 0, 1),)),
+        (WHOLE, [["1.5", "n/a", "2", "3.25"]], "string", (), (("PWSSWGT", 1, 0),)),
+        (WHOLE, [["1.5", "n/a", "9" * 25, "9" * 30]], "string", (), (("PWSSWGT", 1, 2),)),
+        (WHOLE, [["1.5", "1e999", "inf", "nan", "2"]], "string", (), (("PWSSWGT", 3, 0),)),
+        (WHOLE, [[None, None]], "int", (), ()),
+        (DECIMAL, [["1", "2.5", "1e3"]], "float", (), ()),
+        (DECIMAL, [["1", "2.5", "n/a"]], "string", (), (("RATE", 1, 0),)),
+        (WHOLE, [["1", "2", "3"], ["4", "5.5"], ["6"]], "float", (("PWSSWGT", 1),), ()),
+        (WHOLE, [["1", "2", "3"], ["4.5", "n/a"]], "string", (), (("PWSSWGT", 1, 0),)),
+        (WHOLE, [[str(2**53), "0.5"]], "float", (("PWSSWGT", 1),), ()),
+        (WHOLE, [[str(2**53 + 1), "0.5"]], "string", (), (("PWSSWGT", 0, 1),)),
+        (WHOLE, [[str(-(2**53 + 1)), "0.5"]], "string", (), (("PWSSWGT", 0, 1),)),
+        (WHOLE, [["0" * 20 + str(2**53 + 1), "0.5"]], "string", (), (("PWSSWGT", 0, 1),)),
+        (WHOLE, [[str(2**53 + 1), "7"]], "int", (), ()),
+        (WHOLE, [Ints([2**53 + 1, None, 3]), ["0.5"]], "string", (), (("PWSSWGT", 0, 1),)),
+        (WHOLE, [Ints([2**53, None, 3]), ["0.5"]], "float", (("PWSSWGT", 1),), ()),
+        (WHOLE, [Ints([2**53 + 1, 3]), ["4"]], "int", (), ()),
+    ],
+    ids=["all-whole", "with-decimals", "with-exponents", "with-nulls", "no-figure-values", "oversized-whole",
+         "oversized-negative", "not-a-number", "not-a-number-and-oversized", "not-finite", "all-null", "declared-decimal", "declared-decimal-text",
+         "decimal-in-a-later-segment", "text-in-a-later-segment", "2**53-and-a-decimal", "2**53+1-and-a-decimal", "-(2**53+1)-and-a-decimal",
+         "zeros-then-2**53+1-and-a-decimal", "2**53+1-all-whole", "integer-segment-2**53+1-then-a-decimal",
+         "integer-segment-2**53-then-a-decimal", "integer-segment-2**53+1-all-whole"],
+)
+def test_a_whole_number_measure_served_with_decimals_reads_as_decimal(columns, parts, effective, widened, fallbacks):
+    for form in range(4):
+        segs = []
+        for cells in parts:
+            forms = cells.forms() if isinstance(cells, Ints) else one_column_forms(cells)
+            segs.append(forms[min(form, len(forms) - 1)])
+        got, fell = effective_columns(columns, segs)
+        assert got[0].effective_type == effective, (form, parts)
+        assert fell == fallbacks
+        said = []
+        again, _ = effective_columns(columns, segs, widened=said)
+        assert again == got and tuple(said) == widened
+        cells = [c for cells in parts for c in (cells.cells() if isinstance(cells, Ints) else cells)]
+        s = StoredSet(target=Target(product=ACS5, level=COUNTY, measures=Variables(names=(columns[0].name,))),
+                      columns=got, segments=segs)
+        assert s.column(0) == tuple(cells)  # no cell changes; only how the column is read
+        typed = s.column(0, typed=True)
+        if effective == "float":
+            assert typed == tuple(None if c is None else float(c) for c in cells)
+            assert all(v is None or type(v) is float for v in typed)
+
+
+def test_a_widened_column_counts_only_the_rows_of_its_pieces():
+    from cendat.engine.store import Piece
+
+    seg = Segment.from_rows([("1",), ("2",), ("3.5",), ("4",)], [0], partition="p000001", work="w000001")
+    whole = Piece(seg, 0, 2, "p000001", "w000001")
+    rest = Piece(seg, 2, 2, "p000002", "w000001")
+    assert effective_columns(WHOLE, [whole])[0][0].effective_type == "int"
+    said = []
+    columns, fell = effective_columns(WHOLE, [whole, rest], widened=said)
+    assert columns[0].effective_type == "float" and fell == () and said == [("PWSSWGT", 1)]
+    assert seg.int_misfits(0) == (1, 0, 0) and whole.int_misfits(0) == (0, 0, 0) and rest.int_misfits(0) == (1, 0, 0)
+
+
+def test_misfits_by_encoding_say_what_each_cell_is():
+    cells = ["1", "2.5", "1e3", "9" * 25, "n/a", None, "-4"]
+    for seg in one_column_forms(cells * 3):
+        assert seg.int_misfits(0) == (6, 3, 3), type(seg.columns[0]).__name__
+        assert seg.int_misfits(0, 7, 14) == (2, 1, 1)
+    assert Segment((encode_column([str(i) for i in range(300)]),), 300).int_misfits(0) == (0, 0, 0)
+
+
+def test_whole_numbers_a_float_cannot_hold_are_counted_in_every_encoding():
+    cells = [str(2**53), str(2**53 + 1), "-" + str(2**53 + 1), "0" * 20 + "3", "1.5", None, "9" * 25, "n/a"]
+    for seg in one_column_forms(cells * 3):
+        assert seg.inexact_ints(0) == 6, type(seg.columns[0]).__name__
+        assert seg.inexact_ints(0, 8, 16) == 2
+    ints = Ints([2**53, 2**53 + 1, None, -(2**53 + 1), 2**63 - 1, 7]).forms()[0]
+    assert ints.inexact_ints(0) == 3 and ints.inexact_ints(0, 0, 1) == 0  # 2**63 - 1 reads back as 2**63
+    assert Segment((encode_column([str(i) for i in range(300)]),), 300).inexact_ints(0) == 0  # 32-bit integers
+
+
+def test_a_widened_set_beside_a_whole_number_set_stacks_as_decimal():
+    import dataclasses
+
+    target = Target(product=ACS5.__class__(dataset="acs/acs5", vintage=2022), level=COUNTY, measures=Variables(names=("POP",)))
+    cols = (Column(index=0, name="POP", declared_type="int", effective_type="string"),
+            Column(index=1, name="state", role="geography"), Column(index=2, name="county", role="geography"))
+    widened_rows = [("912.0584", "10", "001"), ("3", "10", "003")]
+    whole_rows = [("7", "10", "001"), ("8", "10", "003")]
+    sets = []
+    for t, data in ((target, widened_rows), (dataclasses.replace(target, product=ACS5), whole_rows)):
+        seg = Segment.from_rows(data, range(3), partition="p000001", work="w000001")
+        columns, _ = effective_columns(cols, [seg])
+        sets.append(StoredSet(target=t, columns=columns, segments=[seg]))
+    assert [s.columns[0].effective_type for s in sets] == ["float", "int"]
+    v = result_of(sets).view()
+    pop = next(j for j, c in enumerate(v.columns) if c.name == "POP")
+    assert v.columns[pop].effective_type == "float"
+    assert v.column("POP", typed=True) == (912.0584, 3.0, 7.0, 8.0)
+    assert [type(x) for x in v.column("POP", typed=True)] == [float] * 4

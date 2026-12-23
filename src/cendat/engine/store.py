@@ -66,7 +66,7 @@ import threading
 import time
 from array import array
 from collections.abc import Mapping
-from typing import Any, Callable, Iterator, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence
 
 from cendat.contracts import (
     MAX_POSITIONS,
@@ -250,6 +250,64 @@ def _bad_count(column: Any, kind: str, start: int, stop: int) -> int:
     return bad
 
 
+#: What :func:`_misfit` says of a cell that is not a 64-bit whole number:
+#: a finite decimal number (it has a fractional part or an exponent), a
+#: whole number too large for 64 bits, or not a number at all.
+_DECIMAL, _OVERSIZED, _NOT_A_NUMBER = 0, 1, 2
+
+
+def _misfit(text: str) -> int:
+    """Which of :data:`_DECIMAL`, :data:`_OVERSIZED` or
+    :data:`_NOT_A_NUMBER` a cell that is not a 64-bit whole number is."""
+    if _INT_RE.fullmatch(text) is not None:
+        return _OVERSIZED
+    return _DECIMAL if parses_float(text) else _NOT_A_NUMBER
+
+
+def _tally(misfits: Iterable, counts: list) -> None:
+    for c in misfits:
+        counts[_misfit(c)] += 1
+
+
+#: A whole number written with at most this many characters is read
+#: exactly as a float (it is below 2**53 in magnitude).
+_EXACT_CHARS = 15
+
+
+def _inexact(text: str) -> bool:
+    """Whether ``text`` is a 64-bit whole number that a float does not hold
+    exactly (``float(n) != n``)."""
+    if len(text) <= _EXACT_CHARS or not parses_int(text):
+        return False
+    value = _int_value(text)
+    return float(value) != value
+
+
+def _inexact_count(column: Any, start: int, stop: int) -> int:
+    """How many cells of rows ``start`` to ``stop`` of ``column`` are 64-bit
+    whole numbers that a float does not hold exactly, read
+    :data:`SEAL_ROWS` rows at a time."""
+    n = 0
+    for a in range(start, stop, SEAL_ROWS):
+        n += sum(1 for c in column.cells(a, min(stop, a + SEAL_ROWS)) if c is not None and _inexact(c))
+    return n
+
+
+def _misfit_count(column: Any, start: int, stop: int) -> tuple:
+    """``(decimal, oversized, not a number)``: how many non-null cells of
+    rows ``start`` to ``stop`` of ``column`` are not 64-bit whole numbers,
+    by what they are (:func:`_misfit`), read :data:`SEAL_ROWS` rows at a
+    time. Each cell is checked as a whole number once, as
+    :func:`_bad_count` does; only a cell that fails is looked at again."""
+    check = parses_int
+    counts = [0, 0, 0]
+    for a in range(start, stop, SEAL_ROWS):
+        misfits = [c for c in column.cells(a, min(stop, a + SEAL_ROWS)) if c is not None and not check(c)]
+        if misfits:
+            _tally(misfits, counts)
+    return tuple(counts)
+
+
 class TextColumn:
     """Every cell's UTF-8 text end to end, and each cell's end offset. A null
     cell has the high bit of its end offset set and takes no bytes."""
@@ -324,6 +382,12 @@ class TextColumn:
     def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
         return _bad_count(self, kind, start, len(self) if stop is None else stop)
 
+    def int_misfits(self, start: int = 0, stop: Optional[int] = None) -> tuple:
+        return _misfit_count(self, start, len(self) if stop is None else stop)
+
+    def inexact_ints(self, start: int = 0, stop: Optional[int] = None) -> int:
+        return _inexact_count(self, start, len(self) if stop is None else stop)
+
     def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
         """The rows from ``start`` to ``stop`` (the end) whose cell is not
         null and does not parse as ``kind``."""
@@ -373,6 +437,24 @@ class DictColumn:
         if not bad:
             return 0
         return sum(1 for c in self.codes[start:stop] if c in bad)
+
+    def int_misfits(self, start: int = 0, stop: Optional[int] = None) -> tuple:
+        values = self.values
+        kinds = {i: _misfit(values[i]) for i in self._bad_values("int")}
+        counts = [0, 0, 0]
+        if kinds:
+            for c in self.codes[start:stop]:
+                k = kinds.get(c)
+                if k is not None:
+                    counts[k] += 1
+        return tuple(counts)
+
+    def inexact_ints(self, start: int = 0, stop: Optional[int] = None) -> int:
+        values = self.values
+        inexact = {i for i, v in enumerate(values) if v is not None and _inexact(v)}
+        if not inexact:
+            return 0
+        return sum(1 for c in self.codes[start:stop] if c in inexact)
 
     def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
         bad = self._bad_values(kind)
@@ -427,6 +509,17 @@ class IntColumn:
 
     def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
         return 0
+
+    def int_misfits(self, start: int = 0, stop: Optional[int] = None) -> tuple:
+        return (0, 0, 0)
+
+    def inexact_ints(self, start: int = 0, stop: Optional[int] = None) -> int:
+        """How many values (rows ``start`` to ``stop``) a float does not
+        hold exactly; 32-bit values always fit."""
+        if self.data.itemsize <= 4:
+            return 0
+        null = self.null
+        return sum(1 for v in self.data[start:stop] if v != null and float(v) != v)
 
     def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
         return array("I")
@@ -563,6 +656,12 @@ class BlockColumn:
 
     def type_errors(self, kind: str, start: int = 0, stop: Optional[int] = None) -> int:
         return _bad_count(self, kind, start, len(self) if stop is None else stop)
+
+    def int_misfits(self, start: int = 0, stop: Optional[int] = None) -> tuple:
+        return _misfit_count(self, start, len(self) if stop is None else stop)
+
+    def inexact_ints(self, start: int = 0, stop: Optional[int] = None) -> int:
+        return _inexact_count(self, start, len(self) if stop is None else stop)
 
     def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
         check = _PARSERS[kind]
@@ -1109,6 +1208,20 @@ class Segment:
         nothing it did not hold when it was sealed)."""
         return self.columns[j].type_errors(kind, start, self.n_rows if stop is None else stop)
 
+    def int_misfits(self, j: int, start: int = 0, stop: Optional[int] = None) -> tuple:
+        """``(decimal, oversized, not a number)``: how many non-null cells
+        of column ``j`` (rows ``start`` to ``stop``) are not 64-bit whole
+        numbers, by what they are: finite decimal numbers (with a
+        fractional part or an exponent), whole numbers too large for 64
+        bits, and cells that are not numbers. Counted as :meth:`type_errors`
+        counts, in one reading of the cells."""
+        return self.columns[j].int_misfits(start, self.n_rows if stop is None else stop)
+
+    def inexact_ints(self, j: int, start: int = 0, stop: Optional[int] = None) -> int:
+        """How many cells of column ``j`` (rows ``start`` to ``stop``) are
+        64-bit whole numbers that a float does not hold exactly."""
+        return self.columns[j].inexact_ints(start, self.n_rows if stop is None else stop)
+
     @property
     def nbytes(self) -> int:
         """The memory the segment takes: its blocks (or its encoded
@@ -1164,6 +1277,12 @@ class Piece:
 
     def type_errors(self, j: int, kind: str) -> int:
         return self.segment.type_errors(j, kind, self.first, self.first + self.n_rows)
+
+    def int_misfits(self, j: int) -> tuple:
+        return self.segment.int_misfits(j, self.first, self.first + self.n_rows)
+
+    def inexact_ints(self, j: int) -> int:
+        return self.segment.inexact_ints(j, self.first, self.first + self.n_rows)
 
     def __repr__(self) -> str:
         return f"Piece({self.partition}, {self.work}, rows {self.first} to {self.first + self.n_rows} of {self.segment!r})"
@@ -2965,12 +3084,47 @@ def _is_int_column(item: Any, j: int) -> bool:
     return columns is not None and isinstance(columns[j], IntColumn)
 
 
-def effective_columns(columns: tuple, segments: Sequence) -> tuple:
-    """The columns with their effective types, and the notices for columns
-    that fell back to text: ``(columns, ((name, bad cells), ...))``.
+def whole_number_type(segments: Sequence, j: int) -> tuple:
+    """How the measure in column ``j`` of ``segments``, declared ``int``, is
+    read: ``(effective type, decimal cells, cells that are not numbers,
+    whole numbers too large to read exactly)``, the counts of non-null
+    cells over every segment.
 
-    A declared ``int`` or ``float`` measure in which some non-null cell does
-    not parse (or is not finite, or overflows 64 bits) is text for the set.
+    ``"int"`` when every cell is a whole number that fits in 64 bits.
+    Else ``"float"`` when every cell is a finite decimal number, at least
+    one has a fractional part or an exponent, and every whole number is
+    read back from a float as the same number (none is too large for 64
+    bits, and ``float(n) == n``): no digit is lost. Else ``"string"``.
+    Whether a float holds each whole number exactly is checked only for a
+    column that would otherwise be ``"float"``.
+    """
+    decimal = oversized = other = 0
+    for seg in segments:
+        if not _is_int_column(seg, j):
+            d, o, x = seg.int_misfits(j)
+            decimal, oversized, other = decimal + d, oversized + o, other + x
+    if oversized or other:
+        return "string", decimal, other, oversized
+    if not decimal:
+        return "int", 0, 0, 0
+    inexact = sum(seg.inexact_ints(j) for seg in segments)
+    if inexact:
+        return "string", decimal, 0, inexact
+    return "float", decimal, 0, 0
+
+
+def effective_columns(columns: tuple, segments: Sequence, widened: Optional[list] = None) -> tuple:
+    """The columns with their effective types, and the notices for columns
+    that fell back to text: ``(columns, ((name, cells that are not
+    numbers, whole numbers too large to read exactly), ...))``.
+    ``widened``, when given, is a list to which ``(name, cells with a
+    fractional part or an exponent)`` is appended for each measure
+    declared ``int`` that is read as ``float``.
+
+    A declared ``float`` measure in which some non-null cell does not parse
+    as a finite decimal number is text for the set. A declared ``int``
+    measure is read as :func:`whole_number_type` decides, over every
+    segment of the set. No cell changes: only how the column is read.
     Geography codes, ``NAME`` and ``GEO_ID`` are always text.
     """
     out = []
@@ -2978,10 +3132,16 @@ def effective_columns(columns: tuple, segments: Sequence) -> tuple:
     for c in columns:
         declared = c.declared_type
         effective = "string"
-        if c.role == "measure" and declared in ("int", "float"):
+        if c.role == "measure" and declared == "int":
+            effective, decimal, other, too_large = whole_number_type(segments, c.index)
+            if effective == "string":
+                fallbacks.append((c.name, other, too_large))
+            elif effective == "float" and widened is not None:
+                widened.append((c.name, decimal))
+        elif c.role == "measure" and declared == "float":
             bad = sum(seg.type_errors(c.index, declared) for seg in segments if not _is_int_column(seg, c.index))
             if bad:
-                fallbacks.append((c.name, bad))
+                fallbacks.append((c.name, bad, 0))
             else:
                 effective = declared
         if effective != c.effective_type:

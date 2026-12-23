@@ -250,6 +250,7 @@ def test_issue_codes_are_a_closed_list():
         "retry.incompatible",
         "convert.missing_package",
         "type.fallback_text",
+        "type.widened",
     ],
 )
 def test_every_code_the_design_names_is_in_the_list(code):

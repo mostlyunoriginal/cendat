@@ -87,7 +87,7 @@ from cendat.contracts.retry import retry_eligibility
 from cendat.contracts.patterns import PatternIndex
 
 from . import budget as B
-from .store import PACE_ROWS, Piece, Segment, current_pacer
+from .store import PACE_ROWS, Piece, Segment, current_pacer, whole_number_type
 
 DATA_KINDS = ("data", "confirm", "join")
 GEOMETRY_KINDS = ("geometry_count", "geometry_page", "geometry_join")
@@ -1379,10 +1379,18 @@ _IMPLIED = {"GEO_ID": "geoid", "NAME": "name"}
 
 
 def _type_problems(i: int, columns: Optional[Sequence], segments: Sequence) -> list:
-    """A column read as a number whose cells are not all numbers."""
+    """A column read as a number whose cells are not all numbers. A measure
+    declared ``int`` is read as ``int`` or ``float`` exactly as
+    :func:`~cendat.engine.store.whole_number_type` decides from its cells."""
     out = []
     for c in columns or ():
         if c.effective_type == "string":
+            continue
+        if c.role == "measure" and c.declared_type == "int" and c.effective_type in ("int", "float"):
+            decided, decimal, other, too_large = whole_number_type(segments, c.index)
+            if decided != c.effective_type:
+                out.append(f"set {i}: column {c.name} is read as {c.effective_type}, but its cells make it {decided} "
+                           f"({decimal} decimal, {other} not numbers, {too_large} whole numbers too large to read exactly)")
             continue
         if c.role != "measure" or c.effective_type != c.declared_type:
             out.append(f"set {i}: column {c.name} is read as {c.effective_type}, which only a measure declared so may be")

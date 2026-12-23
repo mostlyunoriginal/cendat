@@ -1813,9 +1813,20 @@ class _Execution:
                 if any(c.role == "measure" and c.declared_type in ("int", "float") for c in columns):
                     notices.append(_issue("type.fallback_text", f"Every measure of set {i} is read as text: an internal error stopped the check of their cells."))
             elif columns is not None:
-                columns, fallbacks = effective_columns(tuple(columns), segs)
-                for name, bad in fallbacks:
-                    notices.append(_issue("type.fallback_text", f"Column {shown_text(name)} is read as text: {bad:d} cell(s) are not numbers.", value=name))
+                widened: list = []
+                columns, fallbacks = effective_columns(tuple(columns), segs, widened=widened)
+                for name, bad, too_large in fallbacks:
+                    if not too_large:
+                        why = f"{bad:d} cell(s) are not numbers"
+                    elif not bad:
+                        why = f"{too_large:d} cell(s) are whole numbers too large to read exactly"
+                    else:
+                        why = f"{bad:d} cell(s) are not numbers and {too_large:d} are whole numbers too large to read exactly"
+                    notices.append(_issue("type.fallback_text", f"Column {shown_text(name)} of set {i} is read as text: {why}.", value=name))
+                for name, decimal in widened:
+                    notices.append(_issue("type.widened", f"Column {shown_text(name)} of set {i} is declared a whole number and is served "
+                                                          f"with decimals: read as decimal numbers. {decimal:d} cell(s) have a "
+                                                          "fractional part or an exponent.", value=name))
             # Closing a provisional result clears its fragments. Keep the
             # execution's own hold on their rows for any later assembly.
             frags = tuple(f._share() for pc in own for f in fragments.get(pc.id, ()))

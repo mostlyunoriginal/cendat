@@ -317,7 +317,6 @@ def test_cps_rows_are_records_of_each_year_in_the_state(replayed, cps):
     assert all(float(r["PWSSWGT"]) >= 0 for r in rows) and sum(float(r["PWSSWGT"]) for r in rows) > 0
 
 
-@pytest.mark.xfail(strict=True, reason="a weight declared int but served with decimals is read as text, not as numbers")
 def test_a_cps_weight_declared_int_but_served_with_decimals_tabulates_as_numbers(replayed, cps):
     # The service declares PWSSWGT an int and sends values such as
     # "912.0584"; the weight must still be a number.
