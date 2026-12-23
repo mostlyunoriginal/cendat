@@ -42,7 +42,7 @@ from cendat.contracts.records import LevelRecord, ProductRecord
 from cendat.engine import Credential, load_result
 from cendat.engine import driver as driver_module
 from cendat.engine import ledger as L
-from cendat.testing import ACS5_2022, ACS5_2023, TEST_KEY, Case, Fatal, ReferenceEngine, Scenario, county_case, tract_case
+from cendat.testing import ACS5_2022, ACS5_2023, TEST_KEY, Case, Fatal, ReferenceEngine, Rows, Scenario, county_case, tract_case
 
 from . import scope_drive as D
 from . import scope_oracles as O
@@ -627,3 +627,121 @@ def test_a_reply_whose_checks_do_not_fit_keeps_its_rows_and_a_retry_with_room_co
             case.armed = False
             second = e.retry(loaded).result(timeout=WAIT)
         assert second.complete and sorted(D.result_places(second, L3)) == sorted(tree.places)
+
+
+# --------------------------------------------------------------------------
+# A named state with nothing under it, which the state listing leaves out
+# --------------------------------------------------------------------------
+
+NAMED_02 = [{"state": "02"}, {"county": "09", "tract": "09"}]
+COMBINATIONS = [(cover, wildcards) for cover in (False, True) for wildcards in ((), ("state", "county"))]
+IDS = [f"{'and everything' if c else 'two clauses'}-{'wildcards' if w else 'listed'}" for c, w in COMBINATIONS]
+
+
+@pytest.mark.parametrize("cover, wildcards", COMBINATIONS, ids=IDS)
+def test_a_named_place_under_a_state_the_listing_left_out_is_asked_for_and_answered_none(cover, wildcards):
+    """State 02 exists with nothing under it; the state listing leaves it
+    out. The wildcard reply is empty, (02, 09, 09) is asked for by itself
+    and answered "none": the result is complete and right, a retry sends
+    nothing, and a fresh healthy run agrees."""
+    tree = O.Tree(L3, [], extra=[("02",)])
+    case = D.TreeCase(tree, NAMED_02 + ([{}] if cover else []), wildcards=wildcards)
+    out = D.run_case(case, D.Faults(listings={("state", ()): ("02",)}))
+    problems, summary = D.convergence(out)
+    assert not problems, (summary, problems)
+    first = [s for s in case.trace if s.phase == "first"]
+    wild = [s for s in first if s.kind == "data"]
+    checks = [s for s in first if s.kind == "confirm"]
+    assert wild and all(not s.answered for s in wild)
+    assert [(s.codes, s.within[-2:]) for s in checks] == [(("09",), (("state", ("02",)), ("county", ("09",))))]
+    assert ("02", "09", "09") in case.answered_none(("first",))
+    assert out.first.complete and D.result_places(out.first, L3) == []
+    assert out.retry_sends[0] == 0 and out.fresh.complete
+
+
+@pytest.mark.parametrize("cover, wildcards", COMBINATIONS, ids=IDS)
+def test_the_named_place_existing_under_a_state_the_listing_left_out_contradicts_the_listing(cover, wildcards):
+    """The twin: (02, 09, 09) exists, and the state listing still leaves 02
+    out. Rows under 02 arrive, so the listing is contradicted: incomplete,
+    ``listing_conflict``, the row held; a retry with a truthful listing
+    completes with it."""
+    tree = O.Tree(L3, [("02", "09", "09")])
+    case = D.TreeCase(tree, NAMED_02 + ([{}] if cover else []), wildcards=wildcards)
+    out = D.run_case(case, D.Faults(listings={("state", ()): ("02",)}), retries=1)
+    first = out.first
+    assert not first.complete and D.result_places(first, L3) == [("02", "09", "09")]
+    (d,) = [d for d in first.coverage.discoveries if d.listed == "state"]
+    assert (d.outcome, d.found, d.reason) == ("conflict", (), "listing_conflict")
+    assert [f.kind for f in first.failures] == ["listing_conflict"]
+    (retry,) = out.retries
+    assert retry.complete and D.result_places(retry, L3) == [("02", "09", "09")]
+    problems, summary = D.convergence(out)
+    assert not problems, (summary, problems)
+
+
+# --------------------------------------------------------------------------
+# The allowance for checks
+# --------------------------------------------------------------------------
+
+TWELVE = tuple(f"{k:06d}" for k in range(101, 113))
+
+
+class PartialBatch(D.TreeCase):
+    """A tree case whose checks of more than one code are answered with
+    rows for the first three codes asked only (the rest left out)."""
+
+    def next_outcome(self, kind, target, path=(), codes=None, chunk=None, request=None):
+        if kind == "confirm" and request is not None and request.for_[1] is not ALL and len(request.for_[1]) > 1:
+            asked = request.for_[1][:3]
+            given = dict(request.in_)
+            parents = tuple(given[n][0] for n in self.tree.levels[:-1])
+            self._log(D.Sent(self.phase, kind, request.for_[0], request.for_[1], tuple(request.in_),
+                             frozenset(parents + (c,) for c in asked), False))
+            header = tuple(request.get) + tuple(n for n, _ in request.in_) + (request.for_[0],)
+            rows = tuple(tuple(self._value(parents + (c,), n) for n in request.get) + parents + (c,) for c in asked)
+            return Rows(header, rows)
+        return super().next_outcome(kind, target, path, codes, chunk, request)
+
+
+def test_a_partly_answered_batch_of_twelve_checks_asks_the_rest_singly_within_the_allowance():
+    """Twelve tracts named under county 44/009, which the listing of 44's
+    counties (made for the first of them, named in every county) does not
+    find: each is an expectation of the one leaf for all of 44. The reply
+    for all of 44 cannot show them; one batch of twelve checks is answered
+    for three, and the nine left out are each asked for alone, within the
+    plan's allowance; nothing ends limit_exceeded. The walk counted the
+    twelve places once each, before any expansion: a budget one short of
+    its count refuses the query before anything is sent."""
+    from cendat.engine import planner as P
+
+    tree = O.Tree(L3, [("44", "001", "000100"), ("44", "003", "000200")])
+    clauses = [{"state": "44"}, {"state": "44", "county": "009", "tract": list(TWELVE)}, {"state": "44", "tract": TWELVE[0]}]
+    case = PartialBatch(tree, clauses, wildcards=("county",))
+    with _engine(case) as e:
+        plan = e.plan(case.query)
+        (leaf,) = plan.partitions
+        expected = tuple(("44", "009", t) for t in TWELVE)
+        assert set(expected) <= set(leaf.expect) and len(leaf.expect) == 12 + 2  # and the first under 001 and 003
+        (primary,) = [w for w in plan.work if w.kind == "data"]
+        assert P.allowance(primary, "confirm") >= 1 + 12  # one batch and up to twelve single requests
+        # The walk's count: the leaf, the listing of counties, each named place once.
+        count = 1 + 1 + len(leaf.expect)
+        refused = e.start(case.query, settings=RunSettings(budgets=Budgets(partitions=count - 1)))
+        with pytest.raises(PlanLimitError) as info:
+            refused.result(timeout=WAIT)
+        assert [i.path for i in info.value.issues] == [("budgets", "partitions")] and not _sends(e, refused.id, "data")
+        run = e.start(case.query, settings=RunSettings(retries=0, budgets=Budgets(partitions=count)))
+        r = run.result(timeout=WAIT)
+    checks = [s for s in case.trace if s.kind == "confirm"]
+    by_parent = {}
+    for s in checks:
+        by_parent.setdefault(tuple(c[0] for _, c in s.within), []).append(s.codes)
+    assert by_parent[("44", "009")] == [TWELVE] + [(t,) for t in TWELVE[3:]]
+    assert not [w for w in r.coverage.work if w.state == "limit_exceeded"]
+    assert sorted(p for p in D.result_places(r, L3) if p[1] == "009") == [("44", "009", t) for t in TWELVE[:3]]
+    # Every check settled the leaf; the rows the batch showed under 009,
+    # which the listing of counties left out, contradict that listing.
+    (pc,) = r.coverage.partitions
+    assert pc.data == "answered" and run.state == RunState.INCOMPLETE
+    assert [(d.prefix, d.outcome) for d in r.coverage.owed_discoveries()] == [(("44",), "conflict")]
+    assert [f.kind for f in r.failures] == ["listing_conflict"]

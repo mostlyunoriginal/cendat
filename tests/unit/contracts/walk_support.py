@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import json
 import random
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 from cendat.contracts import ALL, Clause, LevelRef, ScopeWalk, walk
 from cendat.contracts.records import LevelRecord
@@ -148,10 +148,47 @@ def discoverable(tree: O.Tree, clauses: Sequence[dict], lookup: Lookup, address:
     return None
 
 
-def check_world(tree: O.Tree, clauses: Sequence[dict], wildcards: Sequence[str] = (), faults: Optional[dict] = None) -> list:
+def excused(tree: O.Tree, clauses: Sequence[dict], w: ScopeWalk, e: tuple) -> bool:
+    """Whether an expectation ``e`` that oracle B does not owe is one the
+    walk owes under a named child its listing did not find: there is ONE
+    clause that names a code at the target level and matches ``e`` all the
+    way down (at every level ``e``'s code is the clause's code there, or
+    the clause leaves that level open), and at every level ``j`` where that
+    clause leaves the level open and the listing under ``e[:j]`` does not
+    hold ``e[j]`` (or there is no listing there), some clause active at
+    exactly the prefix ``e[:j]`` names ``e[j]``. Nothing else is excused."""
+    levels = tree.levels
+    normal = [O.normalize_clause(levels, raw) for raw in clauses]
+    listed = {(d.listed, d.prefix): d for d in w.discoveries}
+
+    def active_names(j: int) -> bool:
+        return any(levels[j] in c and e[j] in c[levels[j]]
+                   and all(n not in c or e[i] in c[n] for i, n in enumerate(levels[:j])) for c in normal)
+
+    for c in normal:
+        if e[-1] not in c.get(levels[-1], ()):
+            continue
+        if any(n in c and e[j] not in c[n] for j, n in enumerate(levels[:-1])):
+            continue
+        ok = True
+        for j, n in enumerate(levels[:-1]):
+            if n in c:
+                continue
+            d = listed.get((n, e[:j]))
+            if (d is None or e[j] not in d.found) and not active_names(j):
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
+def check_world(tree: O.Tree, clauses: Sequence[dict], wildcards: Sequence[str] = (), faults: Optional[dict] = None, *,
+                walker: Optional[Callable] = None) -> list:
     """Every way the walk of this world disagrees with the oracles, as text;
-    empty when it agrees."""
-    w, lookup = run_walk(tree, clauses, wildcards, faults)
+    empty when it agrees. ``walker`` stands in for :func:`run_walk` (to
+    show the comparison rejects a wrong walk)."""
+    w, lookup = (walker or run_walk)(tree, clauses, wildcards, faults)
     faults = lookup.faults
     problems: list = []
     # Each listing asked once, and each one recorded.
@@ -200,20 +237,12 @@ def check_world(tree: O.Tree, clauses: Sequence[dict], wildcards: Sequence[str] 
         problems.append("a named place is an expectation of two leaves")
     have = set(expectations)
     obligations = O.named_obligations(tree, list(clauses))
-    # An expectation oracle B does not owe lies under a child some clause
-    # names whose listing, at its level, did not find it: the walk owes a
-    # check under a named child whatever its siblings' listing said, and
-    # the service settles it.
+    # An expectation oracle B does not owe is excused only where the walk
+    # owes a check under a named child its listing did not find
+    # (:func:`excused`): the service settles it.
     for e in sorted(have - obligations):
-        named_unlisted = False
-        for j, level in enumerate(tree.levels[:-1]):
-            named = any(e[j] in O.normalize_clause(tree.levels, raw).get(level, ()) for raw in clauses)
-            record = next((d for d in w.discoveries if (d.listed, d.prefix) == (level, e[:j])), None)
-            if named and record is not None and e[j] not in record.found:
-                named_unlisted = True
-                break
-        if not named_unlisted:
-            problems.append(f"expectation {e}, which oracle B does not owe, lies under no named child its listing did not find")
+        if not excused(tree, clauses, w, e):
+            problems.append(f"expectation {e}, which oracle B does not owe, is not owed under a named child its listing did not find")
     for o in sorted(obligations - have):
         # Every clause that owes it must have lost it to a listing that did
         # not show a parent the clause left open: a failed one, which stays

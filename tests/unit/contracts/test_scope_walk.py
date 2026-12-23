@@ -633,3 +633,41 @@ def test_a_contradicted_listing_reads_back_with_its_evidence():
     w = ScopeWalk(level="county", parents=("state",), discoveries=(d,))
     assert w.to_json()["discoveries"][0]["evidence"] == [["44", "r-0000000000000001"]]
     assert ScopeWalk.from_json(w.to_json()) == w
+
+
+# --------------------------------------------------------------------------
+# A named state with nothing under it, which the state listing leaves out
+# --------------------------------------------------------------------------
+
+#: State 02 exists and holds nothing; nothing else exists.
+ONLY_02 = O.Tree(L3, [], extra=[("02",)])
+NAMED_02 = [{"state": "02"}, {"county": "09", "tract": "09"}]
+STATES_SHORT = {("state", ()): ("02",)}
+
+
+@pytest.mark.parametrize("short", [False, True], ids=["truthful", "short"])
+@pytest.mark.parametrize("wildcards", [(), ("state", "county")], ids=["listed", "wildcards"])
+@pytest.mark.parametrize("cover", [False, True], ids=["two clauses", "and everything"])
+def test_a_named_state_a_listing_leaves_out_still_owes_its_named_place(cover, wildcards, short):
+    """{state 02} and {county 09, tract 09}, with and without a clause for
+    everything; state 02 exists with nothing under it. Whether or not the
+    state listing shows 02, the walk owes (02, 09, 09) a check: under a
+    named state, a clause that left the state open applies in full.
+    Adding a covering clause never erases evidence owed: with every parent
+    a wildcard it is one leaf for everything, expecting that place."""
+    clauses = NAMED_02 + ([{}] if cover else [])
+    w, _ = S.run_walk(ONLY_02, clauses, wildcards, STATES_SHORT if short else None)
+    states = ("state", (), (1, 2) if cover and not wildcards else (1,), "empty" if short else "found", () if short else ("02",))
+    all_ = (0, 1, 2) if cover else (0, 1)
+    if cover and wildcards:
+        assert leaves(w) == [((), ALL, (("02", "09", "09"),), all_, ())]
+        assert listings(w) == [states] and serves(w) == ["expectations"]
+    elif wildcards:
+        assert leaves(w) == [(("02",), ALL, (("02", "09", "09"),), all_, ("state",))]
+        assert listings(w) == [states] and serves(w) == ["children"]
+    else:
+        assert leaves(w) == [(("02", "09"), ALL, (("02", "09", "09"),), all_, ("state", "county"))]
+        counties = ("county", ("02",), (0, 2) if cover else (0,), "empty", ())
+        assert listings(w) == [states, counties] and serves(w) == ["children", "children"]
+    assert w.expectations() == (("02", "09", "09"),)
+    assert S.check_world(ONLY_02, clauses, wildcards, STATES_SHORT if short else None) == []

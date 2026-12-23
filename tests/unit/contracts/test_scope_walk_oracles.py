@@ -49,3 +49,46 @@ def test_the_sweep_includes_wildcard_stops_and_owed_listings():
         explicit += sum(x.codes is not S.ALL for x in w.leaves)
         owed += len(w.owed())
     assert min(stops, whole, explicit, owed) > 20, (stops, whole, explicit, owed)
+
+
+# --------------------------------------------------------------------------
+# The comparison has teeth: it rejects a walk that expects too much
+# --------------------------------------------------------------------------
+
+
+def _adding(expectation, prefix):
+    """A wrong walk: the real one, with ``expectation`` added to the leaf
+    at ``prefix`` (and, for an explicit leaf, its code to the codes)."""
+    import dataclasses
+
+    def walker(tree, clauses, wildcards, faults):
+        w, lookup = S.run_walk(tree, clauses, wildcards, faults)
+        changed = []
+        for x in w.leaves:
+            if x.prefix == prefix:
+                codes = x.codes if x.codes is S.ALL else x.codes + (expectation[-1],)
+                x = dataclasses.replace(x, codes=codes, expect=x.expect + (expectation,))
+            changed.append(x)
+        return dataclasses.replace(w, leaves=tuple(changed)), lookup
+
+    return walker
+
+
+L3 = ("state", "county", "tract")
+
+
+def test_the_comparison_rejects_a_target_code_borrowed_from_a_sibling_branch():
+    tree = S.O.Tree(L3, [("10", "001", "01"), ("44", "001", "02")])
+    clauses = [{"state": "10", "county": "001", "tract": "01"}, {"state": "44", "county": "001", "tract": "02"}]
+    assert S.check_world(tree, clauses) == []
+    problems = S.check_world(tree, clauses, walker=_adding(("10", "001", "02"), ("10", "001")))
+    assert any("('10', '001', '02'), which oracle B does not owe" in p for p in problems), problems
+
+
+def test_the_comparison_rejects_a_wrong_target_code_under_an_omitted_named_child():
+    tree = S.O.Tree(L3, [], extra=[("02",)])
+    clauses = [{"state": "02"}, {"county": "09", "tract": "09"}]
+    short = {("state", ()): ("02",)}
+    assert S.check_world(tree, clauses, (), short) == []  # (02, 09, 09) is excused: 02 is named
+    problems = S.check_world(tree, clauses, (), short, walker=_adding(("02", "09", "07"), ("02", "09")))
+    assert any("('02', '09', '07'), which oracle B does not owe" in p for p in problems), problems
