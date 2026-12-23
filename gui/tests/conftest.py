@@ -143,3 +143,32 @@ def wait_until(predicate, timeout=5.0, app=None):
             return True
         time.sleep(0.01)
     return predicate()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _fonts_populated_once():
+    """Populate the font database once, before any test installs a Qt
+    message handler. The platform says some things only the first time a
+    process lays out text (offscreen Qt on Windows, for one, reports that
+    PySide6 ships no fonts folder); said here, they are never attributed to
+    whichever test happens to lay out text first. Nothing is filtered: a
+    message a test causes still reaches its handler."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError:  # the plain tests run without Qt as well
+        yield
+        return
+    from cendat_gui.shell.widgets import label
+    from cendat_gui.theme.apply import apply_theme
+
+    app = QApplication.instance() or QApplication(["cendat-test"])
+    app.setQuitOnLastWindowClosed(False)
+    apply_theme(app, "dark")
+    probe = label("cendat")
+    probe.show()
+    probe.adjustSize()
+    app.processEvents()
+    probe.close()
+    probe.deleteLater()
+    app.processEvents()
+    yield

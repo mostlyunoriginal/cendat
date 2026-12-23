@@ -14,10 +14,10 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QGuiApplication, QPalette
+from PySide6.QtGui import QColor, QFontDatabase, QGuiApplication, QPalette
 from PySide6.QtWidgets import QApplication
 
-from .tokens import FONTS, METRICS, THEMES, resolve
+from .tokens import METRICS, THEMES, resolve
 
 
 def system_is_dark() -> Optional[bool]:
@@ -64,11 +64,37 @@ def palette(name: str) -> QPalette:
     return p
 
 
-def stylesheet(name: str) -> str:
+def fixed_family() -> Optional[str]:
+    """The platform's fixed-width family, when this machine has it: the
+    system's fixed font, else the first fixed-pitch family the font
+    database lists, else None (the style sheet then names no family for
+    fixed-width text). Called with the application made."""
+    listed = QFontDatabase.families()
+    families = set(listed)
+    system = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
+    if system in families:
+        return system
+    # The system's fixed font can be a private family the database does not
+    # list (macOS names its own with a leading dot): a fixed-width family
+    # this machine lists instead.
+    return next((f for f in listed if not f.startswith(".") and QFontDatabase.isFixedPitch(f)), None)
+
+
+def _family_rule(family: Optional[str]) -> str:
+    if not family:
+        return ""
+    return 'font-family: "' + family.replace("\\", "").replace('"', "") + '";'
+
+
+def stylesheet(name: str, mono: Optional[str] = None) -> str:
+    """The style sheet of theme ``name``. It names no interface font: the
+    application's font is the platform's own. ``mono`` is the fixed-width
+    family (:func:`fixed_family`), or None for none named."""
     t = THEMES[name]
     m = METRICS
+    fixed = _family_rule(mono)
     return f"""
-* {{ font-family: {FONTS["ui"]}; font-size: {m["size"]}px; }}
+* {{ font-size: {m["size"]}px; }}
 QWidget {{ color: {t["ink"]}; }}
 QMainWindow, QWidget#central {{ background: {t["deep"]}; }}
 QDialog {{ background: {t["surface"]}; border: 1px solid {t["edge"]}; }}
@@ -146,7 +172,7 @@ QLabel[eyebrow="true"] {{ color: {t["muted"]}; font-size: {m["tiny"]}px; font-we
 QLabel[heading="1"] {{ font-size: {m["h1"]}px; font-weight: 650; }}
 QLabel[heading="2"] {{ font-size: {m["h2"]}px; font-weight: 630; }}
 QLabel[heading="3"] {{ font-size: {m["h3"]}px; font-weight: 620; }}
-QLabel[mono="true"] {{ font-family: {FONTS["mono"]}; font-size: {m["small"]}px; color: {t["mono"]}; }}
+QLabel[mono="true"] {{ {fixed} font-size: {m["small"]}px; color: {t["mono"]}; }}
 QLabel[small="true"] {{ font-size: {m["small"]}px; }}
 
 /* cards and panels */
@@ -189,7 +215,7 @@ QHeaderView::section {{
 }}
 QHeaderView {{ background: {t["soft"]}; }}
 QTableCornerButton::section {{ background: {t["soft"]}; border: none; }}
-QListWidget#log {{ background: {t["surface"]}; border: none; font-family: {FONTS["mono"]}; font-size: {m["small"]}px; }}
+QListWidget#log {{ background: {t["surface"]}; border: none; {fixed} font-size: {m["small"]}px; }}
 QListWidget#log::item {{ padding: 3px 8px; border-bottom: 1px solid {t["line"]}; }}
 
 /* the query pane: five fields, their chips and suggestions, the plan foot */
@@ -264,7 +290,7 @@ def apply_theme(app: QApplication, appearance: str) -> str:
     name = resolve(appearance, system_is_dark())
     app.setStyle("Fusion")
     app.setPalette(palette(name))
-    app.setStyleSheet(stylesheet(name))
+    app.setStyleSheet(stylesheet(name, fixed_family()))
     STATE.appearance = appearance
     STATE.name = name
     if not STATE._connected:

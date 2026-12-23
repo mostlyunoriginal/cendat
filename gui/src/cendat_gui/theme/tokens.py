@@ -32,7 +32,11 @@ THEMES = {"dark": DARK, "light": LIGHT}
 DEFAULT = "dark"
 
 #: Sizes in pixels (the prototype's ``--radius``, ``--ctrl``, ``--size`` and
-#: the sizes of its window parts), and the fonts.
+#: the sizes of its window parts). No font family is named here: the
+#: interface uses the platform's own font, and the fixed-width family is
+#: the platform's, chosen where the style sheet is built
+#: (:func:`cendat_gui.theme.apply.fixed_family`), since naming a family a
+#: platform lacks costs it a search for a substitute at start-up.
 METRICS = {
     "radius": 4,
     "card_radius": 10,
@@ -77,10 +81,6 @@ METRICS = {
     "chip_close": 20,
 }
 
-FONTS = {
-    "ui": '"Segoe UI", "SF Pro Text", "Helvetica Neue", Arial, sans-serif',
-    "mono": '"Cascadia Mono", Consolas, Menlo, monospace',
-}
 
 
 def resolve(appearance: str, system_dark: bool | None) -> str:
