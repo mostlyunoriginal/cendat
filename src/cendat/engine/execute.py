@@ -1569,11 +1569,12 @@ class _Execution:
     def _records(self) -> list:
         return list(self.prior) + [self.states[wid].record() for wid in self.order]
 
-    def _geometry_facts(self, records: list, rows: dict, segments: dict) -> dict:
+    def _geometry_facts(self, records: list, rows: dict, segments: dict, features: dict) -> dict:
         """Each leaf's boundary facts, by the shared rule
-        (:func:`cendat.engine.ledger.geometry_facts`) the checks repeat."""
+        (:func:`cendat.engine.ledger.geometry_facts`) the checks repeat,
+        from the boundaries the result holds (``features``)."""
         geoid_columns = {i: next((c.index for c in cols or () if c.role == "geoid"), None) for i, cols in enumerate(self.columns)}
-        return L.geometry_facts(self.intents, self.partitions, records, segments, self.features, geoid_columns,
+        return L.geometry_facts(self.intents, self.partitions, records, segments, features, geoid_columns,
                                 self.resolution.boundaries)
 
     def assemble(self, started_at: Any, finished_at: Any, *, digest: Any = "plan", cancelled_lookups: bool = False,
@@ -1698,8 +1699,9 @@ class _Execution:
         """
         parent = self.driver.parent
         if parent is None or not parent.resolution.finished or not self.resolution.finished:
-            return (), (), None
+            return (), (), None, ()
         past = parent.coverage
+        restored = []
         sources = {r.work.id: r for r in past.work}
         old_chunks: dict = {}
         for f in self.lease.fragments():
@@ -1737,6 +1739,7 @@ class _Execution:
                 # The old producer still stands (also after a failed send).
                 if prior:
                     segments[pid] = list(prior)
+                    restored.append(pid)
             elif replacing and not compared.covers_previous(
                     self.query.targets[i], self.columns[i], new, prior, chunks, self._checkpoint_evidence):
                 k = positions[decision.work]
@@ -1745,15 +1748,47 @@ class _Execution:
                 failure = _failure(ws, "code_unconfirmed", reason, retryable=True, redact=self.ctx.redact)
                 records[k] = replace(records[k], state="failed", failure=failure, rows=None, children=())
                 segments[pid] = list(prior)
+                restored.append(pid)
             elif decision.data in ("answered", "empty"):
                 continue
             elif prior and not new:
                 segments[pid] = list(prior)
+                restored.append(pid)
             if chunks:
                 held = {f.id: f for f in chunks}
                 held.update((f.id, f) for f in fragments.get(pid, ()))
                 fragments[pid] = list(held.values())
-        return past.witnesses, retired, compared
+        return past.witnesses, retired, compared, tuple(restored)
+
+    def _restored_features(self, restored: Sequence[str], segments: dict) -> dict:
+        """The boundaries the result holds: this run's, and for the rows of
+        earlier pieces put back at assembly (``restored``), the parent's
+        boundary of each such row this run did not fetch itself (nor refuse:
+        an identifier refused in this run stays refused)."""
+        features = dict(self.features)
+        if not restored or self.lease is None:
+            return features
+        by_target: dict = {}
+        for pid in restored:
+            p = self.by_id.get(pid)
+            if p is not None and p.target < len(self.intents) and self.intents[p.target].geometry:
+                by_target.setdefault(p.target, []).append(pid)
+        for i, pids in by_target.items():
+            held = self.lease.features(i)
+            if not held:
+                continue
+            gcol = next((c.index for c in self.lease.columns(i) or () if c.role == "geoid"), None)
+            if gcol is None:
+                continue
+            mine = dict(features.get(i, {}))
+            refused = self.refused_features.get(i) or {}
+            for pid in pids:
+                for piece in segments.get(pid, ()):
+                    for g in piece.cells(gcol):
+                        if g is not None and g not in mine and g not in refused and g in held:
+                            mine[g] = held[g]
+            features[i] = mine
+        return features
 
     def _build(self, started_at: Any, finished_at: Any, digest: Any, broken: dict, safe: bool = False) -> Any:
         # What is stored is redacted where it is stored, every text field of
@@ -1773,9 +1808,10 @@ class _Execution:
         segments = {pid: segs for pid, segs in self.segments.items() if pid not in broken}
         fragments = dict(self.fragments)
         with ExitStack() as stack:
-            previous, retired, compared = self._reconcile(records, segments, fragments, stack)
+            previous, retired, compared, restored = self._reconcile(records, segments, fragments, stack)
             rows = {pid: sum(s.n_rows for s in segs) for pid, segs in segments.items()}
-            facts = self._geometry_facts(records, rows, segments)
+            features = self._restored_features(restored, segments)
+            facts = self._geometry_facts(records, rows, segments, features)
             # The one way a publishable coverage is built: from what the query
             # owes, the ledger, the work and the facts of the data held.
             # A listing the rows held contradict is ``conflict``: derived from the
@@ -1788,7 +1824,7 @@ class _Execution:
             discoveries, gaps, witnesses = L.place_evidence(
                 self.query, self.intents, self.discoveries, self.partitions, records, held_sets,
                 witnesses=previous, retired=retired, compared=compared, account=self.account, checkpoint=self._checkpoint_evidence,
-                retained=held_bytes(segments, fragments, self.features) if previous or retired else 0)
+                retained=held_bytes(segments, fragments, features) if previous or retired else 0)
         self.gaps = gaps.copy()
         gaps.update((pid, "exception") for pid in broken)
         coverage = L.derive_coverage(obligations(self.query, self.resolution, self.discoveries), self.partitions, records,
@@ -1796,8 +1832,10 @@ class _Execution:
         if witnesses:
             coverage = replace(coverage, witnesses=witnesses)
         if self.driver.parent is not None:
-            held = held_bytes(segments, fragments, self.features) + sum(w.nbytes for w in witnesses)
+            held = held_bytes(segments, fragments, features) + sum(w.nbytes for w in witnesses)
             amounts = {"rows": sum(rows.values()), "retained_bytes": held}
+            # Boundaries put back with their rows count as carried ones do.
+            amounts.update((("features", t), len(f)) for t, f in features.items() if f and f is not self.features.get(t))
             refused = self.account.charge({q: n - self.account.used(q) for q, n in amounts.items() if n > self.account.used(q)})
             if refused is not None:
                 raise B.plan_refusal(refused, what="Keeping the retry's rows and evidence")
@@ -1833,7 +1871,7 @@ class _Execution:
             owed = self.intents[i].geometry if i < len(self.intents) else False
             # The set's state is computed from the coverage by the result.
             sets.append(StoredSet(target=target, columns=columns, segments=segs, fragments=frags,
-                                  features=dict(self.features.get(i, {})) if owed and columns is not None else None))
+                                  features=dict(features.get(i, {})) if owed and columns is not None else None))
         extra = {}
         for pid, message in broken.items():
             p = self.by_id[pid]

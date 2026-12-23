@@ -454,6 +454,12 @@ class _Driver:
         index: dict = {}
         for r in roots:
             index.setdefault(L.root_identity(r, held_names[r.target]), r)
+        # A root may differ from a fresh one only in its expected places (a
+        # listing that failed before answers now): the same leaf, asked a
+        # new question.
+        moved_index: dict = {}
+        for r in roots:
+            moved_index.setdefault(L.root_identity(replace(r, expect=()), held_names[r.target]), r)
         by_id = {p.id: p for p in earlier}
         root_of = {}
         for p in earlier:
@@ -461,12 +467,27 @@ class _Driver:
             while node.split_from is not None and node.split_from in by_id:
                 node = by_id[node.split_from]
             root_of[p.id] = node.id
+        divided = {p.split_from for p in earlier if p.split_from is not None}
+        # A leaf whose earlier work checked places of its own is decided,
+        # when a new request does not answer, by that work and those checks,
+        # which settle none of the places a new listing adds: it is not
+        # carried for other expected places.
+        checked = {pid for pid, d in L.decide_leaves(earlier, coverage.work).items() if d.checks}
         selected = {root_of[pid] for pid in needs.data} if needs.named else None
+        chosen = L._selector_leaves(coverage, self.which)
+        left_ids = {pid for pid, _ in needs.left}
+        held_data = {pc.id: pc.data for pc in coverage.partitions}
         owed_data = set(needs.data)
         number = 1 + max((int(p.id.split(".")[0][1:]) for p in earlier), default=0)
         kept: list = []
         data: set = set()
         allowed = set()
+        claimed = {old.id for fresh in replay.roots if fresh.target in walked
+                   for old in [index.get(L.root_identity(fresh, live[fresh.target]))] if old is not None}
+        # Earlier roots whose branch the new listing gave other expected
+        # places, but which could not be carried: the partition that
+        # stands for the branch now, by the earlier root's id.
+        changed: dict = {}
         for fresh in replay.roots:
             if fresh.target not in walked:
                 continue
@@ -482,9 +503,33 @@ class _Driver:
                 if live_root and (selected is None or old.id in selected):
                     data.update(p.id for p in L.leaves(tree) if p.id in owed_data)
                 continue
+            moved = moved_index.get(L.root_identity(replace(fresh, expect=()), live[fresh.target]))
+            if moved is not None and moved.id in claimed:
+                moved = None
+            if moved is not None and moved.id not in divided and moved.id not in checked:
+                # Its data is owed again where a new root's would be; its
+                # earlier pieces stay until a validated reply covers them.
+                owe = (live_root and self.which.what != "geometry" and (chosen is None or moved.id in chosen)
+                       and moved.id not in left_ids)
+                # Not asked again, it is decided by its earlier work, which
+                # made no checks (it expected nothing): it claims nothing, or
+                # its rows show every place now expected.
+                if owe or (not moved.expect and (held_data.get(moved.id) == "unresolved" or self._shows_places(
+                        facts, moved, fresh.expect, lease))):
+                    same = replace(moved, clauses=fresh.clauses, expect=fresh.expect)
+                    claimed.add(moved.id)
+                    kept.append(same)
+                    if live_root:
+                        allowed.add(same.id)
+                    if owe:
+                        data.add(same.id)
+                    continue
             new = replace(fresh, id=partition_id(number))
             number += 1
             kept.append(new)
+            if moved is not None:
+                claimed.add(moved.id)
+                changed[moved.id] = new.id
             if live_root and selected is None and self.which.what != "geometry":
                 data.add(new.id)
             # With partitions named, a newly listed place is recorded, not
@@ -502,6 +547,20 @@ class _Driver:
                 continue
             p = pc.partition
             path = ", ".join(f"{shown_text(n)}={shown_text(c)}" for n, c in p.path if c is not ALL)
+            stands = changed.get(root_of.get(p.id))
+            if stands is not None:
+                # The branch is still there, with other expected places, but
+                # its earlier tree could not be carried for them.
+                asked = ("asked for again whole in this retry" if stands in data else
+                         "not asked for in this retry; a retry of all data asks for it")
+                notices.append(_issue("retry.rows_omitted",
+                                      f"The new listing changed the places expected in a branch of set {p.target:d} at "
+                                      f"{shown_text(path or 'the top')}. The branch is partition {clipped(stands)} in this "
+                                      f"result, {clipped(asked)}. Partition {p.id}, which held rows of this branch before, "
+                                      "is not carried: "
+                                      f"parent result {parent.run_id} still holds its {pc.rows:,} row(s) and "
+                                      f"{len(chunks.get(p.id, ())):,} fragment(s)."))
+                continue
             notices.append(_issue("retry.rows_omitted",
                                   f"The new listing omitted or changed a branch of set {p.target:d} at {shown_text(path or 'the top')}. "
                                   f"This result omits partition {p.id}. Parent result {parent.run_id} still holds "
@@ -585,6 +644,15 @@ class _Driver:
                         ids.update(g for g in piece.cells(gcol) if g is not None)
             out[i] = {g: f for g, f in held.items() if g in ids}
         return out
+
+    @staticmethod
+    def _shows_places(facts: QueryFacts, p: Partition, expect: tuple, lease: ResultLease) -> bool:
+        """Whether the rows a settled leaf holds show every place a fresh
+        listing now expects of it: only then is the leaf carried, with the
+        new expectations, by a retry that does not ask for its data."""
+        target = facts.query.targets[p.target]
+        return L._shows_every_place(expect, lease.segments_of(p.id), lease.columns(p.target) or (),
+                                    target.level.hierarchy)
 
     def _admit_retry(self, facts: QueryFacts, parent: Any, lease: ResultLease) -> None:
         """Retry admission, before any lookup: the facts the earlier result
@@ -696,12 +764,21 @@ class _Driver:
             _nothing_published(execution)
             control.abort(exc)
             return
+        if result is None:
+            # A retry whose result cannot be assembled publishes nothing:
+            # the result it retried stays as it was.
+            _nothing_published(execution)
+            control.abort(_retry_not_assembled())
+            return
         self._publish(state, result, execution)
 
     def _assemble(self, execution: "_Execution") -> tuple:
         """The result and its state: assembled normally; else again with
         every measure read as text, then from before the last step. Only
-        if all fail are the targets left unresolved with ``exception``."""
+        if all fail are the targets left unresolved with ``exception``, in a
+        first run; a retry then publishes nothing (``(None, None)``): an
+        empty result would stand in for the rows and evidence of the result
+        it retried."""
         now = self.engine.clock.now
         try:
             return execution.assemble(self.started_at, now())
@@ -724,6 +801,8 @@ class _Driver:
                 raise
             except BaseException as exc:  # noqa: BLE001
                 self.engine._log_internal(f"cendat: run {self.control.run_id} could not restore earlier work", exc)
+        if self.parent is not None:
+            return None, None
         return execution.placeholder(self.started_at, now()), RunState.INCOMPLETE
 
     def _finish_cancelled_before_plan(self, stop: _CancelledBeforePlan) -> None:
@@ -787,6 +866,14 @@ def _close_quietly(result: Any) -> None:
         result.close()
     except BaseException:  # noqa: BLE001 - the run ends regardless
         pass
+
+
+def _retry_not_assembled() -> CendatError:
+    """The error of a retry whose result could not be assembled at all. Its
+    cause is in the engine's log, never here."""
+    return CendatError(_issue("engine.internal", "An internal error stopped this retry before its result could be put "
+                              "together, so nothing was published. The result it retried is unchanged: retry it again, "
+                              "or run its query again."))
 
 
 def _query_contains_key() -> QueryError:

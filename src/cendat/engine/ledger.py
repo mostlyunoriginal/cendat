@@ -831,6 +831,24 @@ def tree_of(partitions: Sequence[Partition], root: str) -> tuple:
     return ledger_order(out)
 
 
+def _shows_every_place(places: Sequence, segments: Sequence, columns: Sequence, hierarchy: Sequence[str]) -> bool:
+    """Whether the rows of ``segments`` (with a set's ``columns``) hold a
+    row for each of ``places``, full addresses over ``hierarchy``: what the
+    rows check asks of a leaf answered without checks for those places.
+    False when a geography column is not held or a row's is incomplete."""
+    if not places:
+        return True
+    geo = [_column(columns, n, "geography") for n in hierarchy]
+    if any(g is None for g in geo):
+        return False
+    shown = set()
+    for point in _addresses(segments, geo):
+        if point is None:
+            return False
+        shown.add(point)
+    return all(tuple(a) in shown for a in places)
+
+
 @dataclass(frozen=True)
 class RetryNeeds:
     """What a retry must do, by leaf partition id, in ledger order.
