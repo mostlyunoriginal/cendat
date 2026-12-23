@@ -39,25 +39,44 @@ def _error(exc: BaseException, secret: str | None = None) -> dict[str, object]:
     return {"ok": False, "error": type(exc).__name__, "message": message}
 
 
+#: How long the window step waits for the demo window to close.
+WINDOW_CLOSE_LIMIT = 20.0
+
+
 def step_window() -> dict[str, object]:
-    """Construct the main window without showing it (offscreen platform)."""
+    """Build the app's main window over the demo's context (the test kit's
+    engine, no network, no keychain, a throwaway folder) without showing
+    it, then close it as the app does: the context closed off the window's
+    thread."""
     os.environ["QT_QPA_PLATFORM"] = "offscreen"
     import_started = time.monotonic()
     from PySide6.QtWidgets import QApplication
 
-    from .window import MainWindow, apply_dark_theme
+    from .context import for_demo
+    from .shell.main_window import MainWindow
+    from .theme.apply import apply_theme
 
     qt_import_seconds = round(time.monotonic() - import_started, 3)
 
     app = QApplication.instance() or QApplication([info.APP_NAME])
-    apply_dark_theme(app)
-    window = MainWindow()
+    ctx = for_demo(large_rows=100)
+    apply_theme(app, "dark")
+    window = MainWindow(ctx, confirm=lambda *_: True)
     buttons = sorted(b.objectName() for b in window.buttons())
     platform_name = app.platformName()
-    window.close()
+    window.begin_quit()
+    deadline = time.monotonic() + WINDOW_CLOSE_LIMIT
+    while not window.finished and time.monotonic() < deadline:
+        app.processEvents()
+        time.sleep(0.01)
+    closed = window.finished
     window.deleteLater()
     app.processEvents()
-    return {"ok": True, "qt_platform": platform_name, "buttons": buttons, "qt_import_seconds": qt_import_seconds}
+    result: dict[str, object] = {"ok": closed, "qt_platform": platform_name, "buttons": buttons,
+                                 "qt_import_seconds": qt_import_seconds}
+    if not closed:
+        result["error"] = "the window did not close in time"
+    return result
 
 
 def step_fetch(make_job: Callable[[], FetchJob]) -> dict[str, object]:

@@ -20,6 +20,10 @@ on:
       - "spike/**"
     paths:
       - "gui/**"
+      # The packaged app contains the engine (a dependency taken from the
+      # repository), so a change to the engine rebuilds and smoke-tests it.
+      - "src/**"
+      - "pyproject.toml"
       - ".github/workflows/gui-build.yml"
   workflow_dispatch:
 
@@ -84,6 +88,24 @@ jobs:
 
       - name: Build with PyInstaller (macOS bundle is ad-hoc signed)
         run: uv run --locked --no-sync python packaging/build.py build --out "$RUNNER_TEMP/gui-build"
+
+      # Every Qt module, Qt plugin and shared library in the bundle, checked
+      # against the allowlist in packaging/inventory.py (and Qt's GPL-only
+      # modules refused); the listing is kept with the artifacts.
+      - name: Inventory the bundle
+        run: >-
+          uv run --locked --no-sync python packaging/inventory.py "$RUNNER_TEMP/gui-build"
+          --out "$RUNNER_TEMP/inventory-${{ matrix.name }}.txt"
+
+      - name: Upload the bundle inventory
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cendat-gui-inventory-${{ matrix.name }}
+          path: ${{ runner.temp }}/inventory-${{ matrix.name }}.txt
+          # Absent when the job failed before the inventory step.
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Sign with a real identity
         if: vars.CENDAT_GUI_SIGNING == 'enabled'

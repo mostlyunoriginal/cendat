@@ -1,12 +1,32 @@
-"""Entry point: ``cendat-gui`` / ``python -m cendat_gui`` / the packaged app."""
+"""Entry point: ``cendat-gui`` / ``python -m cendat_gui`` / the packaged app.
+
+* ``cendat-gui [FILE ...]``: the app. One process owns the data directory
+  (the store's instance lock); a second launch hands its files to the first
+  (:mod:`cendat_gui.handover`) and exits.
+* ``--demo``: the app over the test kit's fake Census API, with a
+  fabricated key, a keychain held in memory and a throwaway data directory
+  (:mod:`cendat_gui.demo`). No network and no system keychain.
+* ``--smoke REPORT_JSON``: the non-interactive checks of the build workflow
+  (:mod:`cendat_gui.smoke`), unchanged in contract.
+
+Nothing Qt is imported at module level here: the plain modules and the
+smoke run must not pay for it.
+"""
 
 from __future__ import annotations
 
 import argparse
 import os
 import sys
+from collections import deque
+from typing import Any
 
 from . import APP_NAME, __version__
+
+#: The interpreter's switch interval while the window runs. With engine work
+#: on other threads a click is answered in 7 to 9 ms at 1 ms, against 22 to
+#: 25 at the default 5 ms.
+SWITCH_INTERVAL = 0.001
 
 
 def _ensure_streams() -> bool:
@@ -28,9 +48,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="REPORT_JSON",
         help="run the non-interactive checks without a window, write a JSON report and exit",
     )
+    parser.add_argument("--demo", action="store_true",
+                        help="show the app on sample data from the test kit: no network, no keychain, a throwaway folder")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("files", nargs="*", help="query files to open")
     # Leave anything else (for example Qt's own -platform option) to Qt.
     args, _unknown = parser.parse_known_args(argv)
+    args.files = [f for f in args.files if not f.startswith("-")]
     return args
 
 
@@ -39,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.smoke:
         run_smoke_process(args.smoke, real_stderr)
-    return run_gui()
+    return run_gui(args)
 
 
 def run_smoke_process(report: str, real_stderr: bool) -> None:
@@ -89,18 +113,113 @@ def run_smoke_process(report: str, real_stderr: bool) -> None:
     os._exit(code)
 
 
-def run_gui() -> int:
+def install_excepthook(window: Any) -> Any:
+    """A programming error in a slot is logged with its traceback and shown
+    as a short line; the window keeps running. Returns the previous hook."""
+    previous = sys.excepthook
+
+    def hook(kind: Any, exc: BaseException, tb: Any) -> None:
+        if issubclass(kind, (KeyboardInterrupt, SystemExit)):
+            previous(kind, exc, tb)
+            return
+        try:
+            window.report_unexpected(exc, "a slot")
+        except Exception:  # noqa: BLE001 - the hook must not raise
+            previous(kind, exc, tb)
+
+    sys.excepthook = hook
+    return previous
+
+
+#: How long a second launch tries to reach the first (which may be starting).
+HANDOVER_WAIT = 5.0
+
+
+def hand_over(root: Any, files: list) -> bool:
+    """Give ``files`` to the copy of the app that owns ``root``; it may be
+    starting, so a few tries over :data:`HANDOVER_WAIT` seconds."""
+    import time
+
+    from . import handover
+
+    deadline = time.monotonic() + HANDOVER_WAIT
+    while True:
+        if handover.send(root, files):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def run_gui(args: argparse.Namespace) -> int:
+    sys.setswitchinterval(SWITCH_INTERVAL)
+    from . import context as contexts
+    from . import handover
+    from .store.instance import InstanceLock
+    from .store.paths import OVERRIDE_VARIABLE, Layout, data_dir
+
+    lock = None
+    listener = None
+    files = [os.path.abspath(f) for f in args.files]
+    if args.demo and not os.environ.get(OVERRIDE_VARIABLE):
+        ctx = contexts.for_demo()  # a throwaway folder: no other copy can share it
+    else:
+        root = data_dir()
+        layout = Layout(root).create()
+        lock = InstanceLock(layout.lock_file)
+        if not lock.acquire():
+            # Another copy owns the data: hand it the files and leave, before
+            # Qt is even loaded.
+            hand_over(root, files)
+            return 0
+        ctx = contexts.for_demo(root=root) if args.demo else contexts.for_app(root)
+        ctx.load_key()
+
     from PySide6.QtWidgets import QApplication
 
-    from .window import MainWindow, apply_dark_theme
+    from .shell.main_window import MainWindow
+    from .theme.apply import apply_theme
+    from .wakeup import Wakeup
 
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
     app.setApplicationVersion(__version__)
-    apply_dark_theme(app)
-    window = MainWindow()
+    app.setQuitOnLastWindowClosed(False)
+    apply_theme(app, ctx.settings.appearance)
+    window = MainWindow(ctx, on_closed=app.quit)
+    install_excepthook(window)
+    if lock is not None:
+        arrived: deque = deque()
+
+        def open_arrived() -> None:
+            paths = []
+            while arrived:
+                paths.extend(arrived.popleft())
+            if paths:
+                window.open_files(paths)
+
+        wake = Wakeup(open_arrived, window)
+
+        def received(paths: list) -> None:  # the listener's thread: queue and ask, nothing else
+            arrived.append(list(paths))
+            wake.request()
+
+        try:
+            listener = handover.Listener(ctx.root, received)
+        except OSError:
+            listener = None
     window.show()
-    return app.exec()
+    if files:
+        window.open_files(files)
+    try:
+        return app.exec()
+    finally:
+        if listener is not None:
+            listener.close()
+        if not ctx.closed:
+            ctx.close()
+        if lock is not None:
+            lock.release()
 
 
 if __name__ == "__main__":

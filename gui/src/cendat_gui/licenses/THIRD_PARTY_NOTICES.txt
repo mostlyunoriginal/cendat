@@ -1,0 +1,8 @@
+Third-party notices for the cendat desktop app
+
+This file is a placeholder. A later step of the build generates it from the
+packages the app bundles (Qt for Python, Qt, keyring, requests and their
+dependencies), with each package's licence text.
+
+The app itself, and the cendat package it uses, are released under the MIT
+licence.

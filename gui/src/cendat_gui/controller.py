@@ -20,6 +20,14 @@ every drain, the controller reads the truth from the run itself
 state and posts an end message of its own, so the tab reaches its end state
 even when the engine's last event never arrives.
 
+**Off the window's thread.** Given an ``executor`` (the app's job runner),
+the controller's jobs run on the app's one pool, and a retry is started
+there too: ``Engine.retry`` takes a lease and may look at the result's
+scope, so only ``Engine.start`` and ``Run.cancel``, which return at once,
+are called on the window's thread. The other events of the current run
+(attempts, retries scheduled, throttling, notices) come out of the drain in
+:attr:`Update.events`, for the tab's log; they are hints like the rest.
+
 **Results.** A finished run's result is collected exactly once: by the
 drain, or, when the tab was closed meanwhile, by the waiter thread, which
 then closes it. A retry is a new run whose parent is the current result; the
@@ -40,8 +48,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from cendat.contracts import CendatError, EventsDropped, Progress, RunFinished, RunState
+from cendat.contracts import CendatError, EventsDropped, Issue, OperationCancelled, Progress, RunFinished, RunState
 from cendat.engine import CancelToken, RetrySelector, RunSettings
+
+from .jobs import WAKE_LIMIT  # the app's one bound for a wake-up's work
 
 #: Droppable messages wait in the queue only while fewer than this many do.
 QUEUE_CAPACITY = 256
@@ -52,6 +62,11 @@ _tab_numbers = itertools.count(1)
 class ControllerError(RuntimeError):
     """An action the controller's state does not allow (start while running,
     read a result that is not there, act on a closed tab)."""
+
+
+class RunNotStarted(ControllerError):
+    """A start or retry was cancelled, or the app closed, before the engine
+    was asked: the launch ends cancelled, with nothing to show."""
 
 
 # --------------------------------------------------------------------------
@@ -115,6 +130,21 @@ class MessageQueue:
             dropped, self.dropped = self.dropped, 0
             self._wake_pending = False
         return tuple(items), dropped
+
+    def take(self, limit: int) -> tuple:
+        """At most ``limit`` messages, oldest first (an end is never skipped:
+        it is taken in its turn), the coalesced progress once nothing else
+        waits; and whether more remain. While more remain the pending flag
+        stays set: the caller asks for exactly one further wake-up."""
+        with self._lock:
+            taken = [self._items.popleft() for _ in range(min(limit, len(self._items)))]
+            more = bool(self._items)
+            if not more:
+                taken.extend(self._progress.values())
+                self._progress.clear()
+            dropped, self.dropped = self.dropped, 0
+            self._wake_pending = more
+        return tuple(taken), dropped, more
 
     def __len__(self) -> int:
         with self._lock:
@@ -183,6 +213,11 @@ class _Launch:
     run: Any = None
     run_id: Optional[str] = None
     collected: bool = False
+    #: A start made off the window's thread (a retry with an executor) that
+    #: the engine refused: the drain ends the launch with this error.
+    start_error: Optional[BaseException] = None
+    #: Cancel was asked for before the run existed.
+    cancel_requested: bool = False
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -218,6 +253,7 @@ class Update:
     error: Optional[BaseException] = None  # a FAILED run's error, or a refused start
     jobs: tuple = ()  # the jobs that finished
     ignored: int = 0  # messages from another launch or run
+    events: tuple = ()  # the current run's other events, in order (hints for a log)
 
 
 # --------------------------------------------------------------------------
@@ -230,8 +266,17 @@ class TabController:
 
     def __init__(self, engine: Any, request_wakeup: Callable[[], None], *, settings: RunSettings = RunSettings(),
                  queue_capacity: int = QUEUE_CAPACITY,
-                 archive_writer: Optional[Callable[[Any, Path], Any]] = None) -> None:
+                 archive_writer: Optional[Callable[[Any, Path], Any]] = None,
+                 executor: Optional[Callable[[str, Callable[[], None], Callable[[], None]], None]] = None) -> None:
         self._engine = engine
+        #: Runs a function off the caller's thread: ``executor(name, fn,
+        #: on_abandon)``; ``on_abandon()`` instead of ``fn()`` if it never
+        #: runs.
+        #: The app passes its job runner's ``execute``, so the controller's
+        #: jobs share the app's one pool, and a retry is started off the
+        #: window's thread. None: a thread per job, and retries started on
+        #: the caller's thread (tests and scripts).
+        self._executor = executor
         self._request_wakeup = request_wakeup
         self._settings = settings
         self._queue = MessageQueue(queue_capacity)
@@ -313,7 +358,12 @@ class TabController:
         if self.query is None:
             raise ControllerError("The tab has no query.")
         launch = _Launch(next(self._launches), self.revision)
-        self._begin(launch, lambda cb: self._engine.start(self.query, settings=self._settings, on_event=cb))
+        query, settings = self.query, self._settings
+        call = lambda cb: self._engine.start(query, settings=settings, on_event=cb)  # noqa: E731
+        if self._executor is None:
+            self._begin(launch, call)
+        else:
+            self._begin_elsewhere(launch, "start", call)
 
     def retry(self, which: RetrySelector = RetrySelector()) -> None:
         """Start a run that retries what the current result left unresolved.
@@ -325,7 +375,77 @@ class TabController:
         if held is None or held.released:
             raise ControllerError("There is no result to retry.")
         launch = _Launch(next(self._launches), held.revision, retry_of=held)
-        self._begin(launch, lambda cb: self._engine.retry(held.result, which=which, on_event=cb))
+        if self._executor is None:
+            self._begin(launch, lambda cb: self._engine.retry(held.result, which=which, on_event=cb))
+            return
+        reader = self.acquire()  # the result stays open until the engine has its lease
+        self._begin_elsewhere(launch, "retry",
+                              lambda cb: self._engine.retry(reader.result, which=which, on_event=cb), reader)
+
+    @property
+    def starting(self) -> bool:
+        """A start or retry was asked for and the engine has not handed the
+        run over yet (it is being prepared on the executor)."""
+        launch = self._launch
+        return launch is not None and not launch.collected and launch.run is None and launch.start_error is None
+
+    def _begin_elsewhere(self, launch: _Launch, name: str, call: Callable[[Callable], Any],
+                         reader: Optional[Reader] = None) -> None:
+        """Start a run on the executor: ``Engine.retry`` takes a lease and
+        walks what the earlier result owes, and ``Engine.start`` resolves a
+        plan, so neither is called on the window's thread. The tab is
+        running (``starting``) from now; a refusal, or a start the app never
+        got to make, ends the launch through the queue
+        (:attr:`_Launch.start_error`). ``reader`` (a retry's hold on the
+        result) is released exactly once in every case."""
+        self._launch = launch
+        self.cancelling = False
+        self.progress = None
+        callback = self._callback(launch.number)
+        released = threading.Lock()
+
+        def let_go() -> None:
+            if reader is not None and released.acquire(blocking=False):
+                reader.release()
+
+        def refuse(exc: BaseException) -> None:
+            launch.start_error = exc
+            self._post(Message(self.instance, launch.number, None, "end", None))
+
+        def body() -> None:
+            if self.closed or launch.cancel_requested:
+                let_go()
+                if not self.closed:
+                    refuse(RunNotStarted("Cancelled before the run started."))
+                return
+            try:
+                run = call(callback)
+            except BaseException as exc:  # noqa: BLE001 - reported through the drain
+                refuse(exc)
+                return
+            finally:
+                let_go()
+            with launch.lock:
+                launch.run = run
+                launch.run_id = run.id
+                stop = launch.cancel_requested or self.closed
+            if stop:
+                run.cancel()
+            waiter = threading.Thread(target=self._wait_for_end, args=(launch,), daemon=True,
+                                      name=f"cendat-tab{self.instance}-run{launch.number}")
+            waiter.start()
+
+        def abandon() -> None:
+            let_go()
+            refuse(RunNotStarted("The app closed before the run started."))
+
+        try:
+            self._executor(name, body, abandon)
+        except BaseException:
+            let_go()
+            launch.collected = True
+            self._launch = None
+            raise
 
     def _begin(self, launch: _Launch, call: Callable[[Callable], Any]) -> None:
         self._launch = launch
@@ -348,9 +468,15 @@ class TabController:
         """Ask the run to stop. Returns at once; the end state arrives
         through :meth:`drain`."""
         launch = self._launch
-        if launch is not None and not launch.collected and launch.run is not None:
-            self.cancelling = True
-            launch.run.cancel()
+        if launch is None or launch.collected:
+            return
+        with launch.lock:
+            run = launch.run
+            if run is None:
+                launch.cancel_requested = True
+        self.cancelling = True
+        if run is not None:
+            run.cancel()
 
     # -- the callback and the waiter (other threads) -------------------------
 
@@ -391,10 +517,11 @@ class TabController:
     def drain(self) -> Update:
         """Apply what arrived, then read the truth from the run. Called on the
         window's thread once per wake-up; harmless at any other time."""
-        messages, dropped = self._queue.take_all()
+        messages, dropped, more = self._queue.take(WAKE_LIMIT)
         ignored = 0
         progress = None
         jobs = []
+        events = []
         launch = self._launch
         for m in messages:
             if m.tab != self.instance:
@@ -411,18 +538,34 @@ class TabController:
                 progress = m.payload
             elif m.kind == "dropped":
                 dropped += m.payload.count
+            elif m.kind == "event" and m.payload is not None:
+                events.append(m.payload)
         if progress is not None:
             self.progress = progress
         self.dropped_events += dropped
         ended = None
         published = False
         error = None
-        if not self.closed and launch is not None and launch.run is not None and launch.run.state.terminal:
+        if not self.closed and launch is not None and launch.start_error is not None and not launch.collected:
+            launch.collected = True
+            self.cancelling = False
+            if isinstance(launch.start_error, RunNotStarted):
+                self.last_state = ended = RunState.CANCELLED
+                self.last_error = None
+            else:
+                self.last_state = ended = RunState.FAILED
+                self.last_error = error = launch.start_error
+        elif not self.closed and launch is not None and launch.run is not None and launch.run.state.terminal:
             outcome = self._collect(launch, discard=False)
             if outcome is not None:
                 ended, published, error = outcome
+        if more:  # the rest in the next wake-up, asked for once
+            try:
+                self._request_wakeup()
+            except Exception:  # noqa: BLE001 - the waiter posts again
+                pass
         return Update(progress=progress, dropped=dropped, ended=ended, published=published, error=error,
-                      jobs=tuple(jobs), ignored=ignored)
+                      jobs=tuple(jobs), ignored=ignored, events=tuple(events))
 
     def _collect(self, launch: _Launch, *, discard: bool) -> Optional[tuple]:
         """Take the finished run's result, exactly once. ``discard``: the tab
@@ -444,7 +587,7 @@ class TabController:
                 launch.collected = False
             return None
         if discard:
-            _close_quietly(result)
+            self._dispose(result)
             return None
         self.last_state = state
         self.last_error = error
@@ -458,18 +601,34 @@ class TabController:
     def _publish(self, held: Held) -> None:
         with self._lock:
             old, self._held = self._held, held
-            if old is not None:
-                self._retire(old)
+            to_close = self._retire(old) if old is not None else None
+        self._dispose(to_close)
 
-    def _retire(self, held: Held) -> None:
-        """``held`` is no longer current: close it now, or when its last
-        reader lets go. Called with the lock held."""
+    def _retire(self, held: Held) -> Any:
+        """``held`` is no longer current: it is unpublished here (called with
+        the lock held) and returned for closing when nobody reads it, else
+        closed when its last reader lets go. The caller disposes of what is
+        returned after letting go of the lock (:meth:`_dispose`)."""
         held.current = False
         if held.readers == 0:
             result, held.result = held.result, None
+            return result
+        self._retired.append(held)
+        return None
+
+    def _dispose(self, result: Any) -> None:
+        """Close a result nobody reads any more. Its cost grows with the
+        result, so with an executor it is closed there, never on the
+        caller's thread (the window's) and never under the lock."""
+        if result is None:
+            return
+        if self._executor is None:
             _close_quietly(result)
-        else:
-            self._retired.append(held)
+            return
+        try:
+            self._executor("dispose", lambda: _close_quietly(result), lambda: _close_quietly(result))
+        except Exception:  # noqa: BLE001 - the pool is closed: close here rather than leak
+            _close_quietly(result)
 
     # -- readers -------------------------------------------------------------
 
@@ -495,7 +654,7 @@ class TabController:
                 to_close, held.result = held.result, None
                 if held in self._retired:
                     self._retired.remove(held)
-        _close_quietly(to_close)
+        self._dispose(to_close)
 
     def release_if_idle(self) -> bool:
         """Under memory pressure: close the current result if nobody reads
@@ -506,7 +665,7 @@ class TabController:
             if held is None or held.released or held.readers:
                 return False
             result, held.result = held.result, None
-        _close_quietly(result)
+        self._dispose(result)
         return True
 
     def adopt(self, result: Any, revision: Optional[int] = None) -> None:
@@ -529,16 +688,37 @@ class TabController:
         job = Job(next(self._jobs_numbers), name, CancelToken())
         self._jobs[job.number] = job
 
+        def finish() -> None:
+            # Exactly once whatever happened: ran, cancelled before it
+            # started, refused by the executor, or abandoned at shutdown.
+            reader.release()  # a reader lets go once, however often asked
+            job.done.set()
+            self.post_job_done(job)
+
         def body() -> None:
             try:
+                if job.token.cancelled:
+                    raise OperationCancelled(Issue(code="operation.cancelled", message="Cancelled before it started."))
                 job.value = work(reader.result, job.token)
             except BaseException as exc:  # noqa: BLE001 - reported to the window
                 job.error = exc
             finally:
+                finish()
+
+        def abandon() -> None:
+            job.token.cancel()
+            job.error = OperationCancelled(Issue(code="operation.cancelled", message="The app closed before it started."))
+            finish()
+
+        if self._executor is not None:
+            try:
+                self._executor(name, body, abandon)
+            except BaseException:
+                self._jobs.pop(job.number, None)
                 reader.release()
                 job.done.set()
-                self.post_job_done(job)
-
+                raise
+            return job
         job.thread = threading.Thread(target=body, daemon=True, name=f"cendat-tab{self.instance}-{name}")
         job.thread.start()
         return job
@@ -589,15 +769,20 @@ class TabController:
             return
         self.closed = True
         launch = self._launch
-        if launch is not None and launch.run is not None:
-            launch.run.cancel()
-            if launch.run.state.terminal:
-                self._collect(launch, discard=True)
+        if launch is not None:
+            with launch.lock:
+                run = launch.run
+                if run is None:
+                    launch.cancel_requested = True
+            if run is not None:
+                run.cancel()
+                if run.state.terminal:
+                    self._collect(launch, discard=True)
         self.cancel_jobs()
         with self._lock:
             held, self._held = self._held, None
-            if held is not None:
-                self._retire(held)
+            to_close = self._retire(held) if held is not None else None
+        self._dispose(to_close)
         self._queue.take_all()
 
     def _check_open(self) -> None:

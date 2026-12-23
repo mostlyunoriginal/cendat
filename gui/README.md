@@ -1,28 +1,51 @@
 # cendat-gui (developer notes)
 
 `cendat-gui` is the desktop app for [cendat](https://github.com/mostlyunoriginal/cendat),
-built with PySide6 (Qt for Python) and shipped as a separate distribution. What is here
-today is a **distribution proof of concept**: a minimal window and the build that turns
-it into a Windows folder (zip) and a macOS `.app` (dmg). It has no Census logic yet.
+built with PySide6 (Qt for Python) and shipped as a separate distribution. It depends on
+the `cendat` package (the engine), which in development and CI is this repository's own,
+installed editable (`[tool.uv.sources]` in `pyproject.toml`).
 
-The window has:
+What is here is the app's structure, thin but complete from launch to a table on screen:
+one window with tabs; each tab's home screen (recent, saved and sample queries) and its
+page (the query, read-only for now; Run, Cancel and "Retry what failed"; progress; the
+results strip with a Table and a Log panel); the key dialog; the About dialog; the
+session restored at the next start; dark and light themes. The query builder, the
+assistant, the map, tabulation, exports and the library come later, each into the
+structure already here.
 
-- **Fetch catalog**: downloads `https://api.census.gov/data.json` (public, no key) on a
-  worker thread with a progress bar and a Cancel button, and shows how many datasets the
-  catalog lists. Cancel (and smoke mode's time limit) abandons the download: the call
-  returns at once, and a read still blocked in the network stack is left to finish or
-  time out (15 s per read) on a background thread whose result is discarded. TLS verification is always on; the window shows which certificate bundle
-  was used (certifi's, which PyInstaller copies into the build).
-- **API key**: stores, reads back (shown only as dots and a length) and deletes a secret
-  in the system keychain through `keyring` (service `cendat-gui`). If no keychain is
-  usable, the window says so and the buttons are disabled. Keychain calls never run on
-  the GUI thread and are abandoned after 15 seconds (a keychain can wait indefinitely
-  for an unlock or access prompt, for example on a machine with no user session); the
-  window then says the keychain did not answer, and a store that completes later is
-  deleted again so the key is not silently saved.
-- **Export sample CSV**: writes a small CSV to a path chosen in a save dialog, atomically
-  (a temporary file in the same folder, then a rename).
-- A line with the app, Python, Qt and platform versions.
+`--demo` shows the app on sample data from the engine's test kit (a fake Census API): no
+network, no keychain, a throwaway data folder. Until the engine offers its real-API
+constructor, a run without `--demo` says so.
+
+## Structure
+
+Modules are **plain** (no Qt, directly or through another module) or **Qt**; the list is
+in `tests/test_layering.py`, which checks it. The rules the code follows:
+
+- **One context** (`context.py`): the engine, the store's parts, the key provider, the
+  job runner, the log and the tabs, made once at start and closed at exit.
+- **One job runner** (`jobs.py`): everything that can block (results loaded, saved and
+  closed; the session restored; files read; runs started and retried) runs on its pool,
+  never on the window's thread. A reserved lane serves the table's page fetches. Workers
+  never emit a Qt signal: they queue the outcome and ask for one wake-up.
+- **Tabs** (`tabs.py`) hold each tab's controller (`controller.py`), its run log and its
+  state; the session is written on every change.
+- **Widgets never hold a run or a result**; panels are refreshed with the controller's
+  update after each drain (`results/`).
+- **The theme is data** (`theme/tokens.py`); `theme/apply.py` makes the palette and the
+  style sheet. No widget writes a colour, a size or a font.
+- **The key** stays in the key provider and the engine's credential; the log is
+  key-guarded (`applog.py`).
+
+`tools/screenshots.py` writes pictures of every main state in both themes from the demo.
+
+**Only the Qt the app needs.** The app depends on `PySide6-Essentials`, not the `PySide6`
+meta-package (which adds the Qt add-ons, some of them GPL-only). After a build,
+`packaging/inventory.py` lists every Qt module, plugin and library in the bundle and
+fails on anything not on its allowlist or from Qt's GPL-only modules; the build workflow
+runs it on every system and keeps the listing. An environment made before this change
+needs `uv sync --reinstall-package pyside6-essentials` once: removing the meta-package
+takes a file it shares with Essentials.
 
 ## Placeholders to decide before any release
 
@@ -36,17 +59,18 @@ users have already saved. Decide both before the first release.
 
 | Path | What |
 |---|---|
-| `src/cendat_gui/fetch.py` | Cancellable catalog download (`requests`, no Qt) |
-| `src/cendat_gui/keychain.py` | Keychain wrapper over `keyring` (no Qt) |
-| `src/cendat_gui/export.py` | Atomic CSV writer (no Qt) |
-| `src/cendat_gui/info.py` | Versions, certificate bundle, packaged-or-not |
-| `src/cendat_gui/smoke.py` | Non-interactive smoke run and its JSON report |
-| `src/cendat_gui/window.py` | The window; only wires the modules above to widgets |
-| `src/cendat_gui/app.py` | Entry point and command line |
-| `packaging/cendat-gui.spec` | PyInstaller spec (one-folder; `.app` bundle on macOS) |
-| `packaging/build.py` | Build, sign, package, notarize stages |
-| `packaging/run_smoke.py` | Unpacks a built zip / dmg and smoke-tests it |
-| `tests/` | Unit tests (offline) and an offscreen window test |
+| `src/cendat_gui/app.py` | Entry point and command line (`--demo`, `--smoke`, files to open) |
+| `src/cendat_gui/context.py`, `jobs.py`, `tabs.py`, `controller.py` | The plain core |
+| `src/cendat_gui/shell/` | The window, the home screen, a tab's page, the dialogs |
+| `src/cendat_gui/results/` | The results panels (Table, Log) and the progress line |
+| `src/cendat_gui/workbench/` | The query pane |
+| `src/cendat_gui/theme/` | The theme's tokens and how they are applied |
+| `src/cendat_gui/store/` | What the app keeps on disk, and the key provider |
+| `src/cendat_gui/demo.py`, `samples.py` | The demo's scenario; the sample queries |
+| `src/cendat_gui/fetch.py`, `keychain.py`, `export.py`, `info.py`, `smoke.py` | The smoke run's steps |
+| `packaging/` | PyInstaller spec, build, package and smoke-test scripts |
+| `tools/screenshots.py` | Pictures of the app from the demo |
+| `tests/` | Unit tests (offline), offscreen window tests |
 
 ## Develop
 
@@ -56,6 +80,7 @@ root. From this folder:
 ```bash
 uv sync --locked --group dev          # app + pytest + PyInstaller, from gui/uv.lock
 uv run --locked python -m cendat_gui  # open the window
+uv run --locked python -m cendat_gui --demo  # on sample data: no network, no keychain
 QT_QPA_PLATFORM=offscreen uv run --locked python -m pytest -q
 ```
 
@@ -73,7 +98,7 @@ cendat\cendat.exe --smoke r.json               # packaged, Windows
 ```
 
 Smoke mode shows no window (it forces `QT_QPA_PLATFORM=offscreen`). It constructs the
-main window without showing it, fetches the catalog (30-second limit), stores, reads back
+main window over the demo's context without showing it, and closes it as the app does, fetches the catalog (30-second limit), stores, reads back
 and deletes a random throwaway value in the keychain under a random account name, and
 exports a CSV to a temporary folder. It then writes a JSON report: each step's result
 (`ok`, or the error class and message), the versions, the certificate bundle path, and

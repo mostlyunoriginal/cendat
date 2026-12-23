@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "cendat-gui"
 version = "0.0.1"
-description = "Desktop app for cendat (distribution proof of concept)."
+description = "Desktop app for cendat."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -13,7 +13,13 @@ authors = [
   { name="G. Lance Couzens", email="lance.couzens@gmail.com" },
 ]
 dependencies = [
-    "PySide6>=6.12,<6.13",
+    # The engine. A range that admits the development versions of 1.0; in
+    # development and in CI it is the repository's own (tool.uv.sources).
+    "cendat>=1.0.0.dev0,<2",
+    # Qt's essential modules only (QtCore, QtGui, QtWidgets, QtSvg and the
+    # like): not the add-ons, which the app does not use and some of which are
+    # available to open-source users under the GPL only.
+    "PySide6-Essentials>=6.12,<6.13",
     "keyring>=25.0",
     "requests>=2.32",
 ]
@@ -33,11 +39,21 @@ dev = [
     {include-group = "package"},
 ]
 
+[tool.uv.sources]
+# The engine is the repository's own package, installed editable, so the app
+# always runs (and is built) with the engine of the same commit.
+cendat = { path = "..", editable = true }
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/cendat_gui"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# The engine in ../src is not a dependency of the app's lock yet; put it on the path.
-pythonpath = ["src", "../src"]
+# The engine is a dependency (installed from the repository by uv sync), so
+# only the app's own sources are put on the path.
+pythonpath = ["src"]
 addopts = "--strict-markers"
+markers = [
+    # Runs in the ordinary suite, on every system in CI; deselect with -m "not process".
+    "process: starts real copies of the app (a few seconds)",
+]

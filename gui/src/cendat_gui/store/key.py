@@ -42,7 +42,7 @@ from typing import Any
 from cendat.contracts import CredentialError
 from cendat.engine import Credential
 
-from ..keychain import TIME_LIMIT, Keychain, KeychainError, KeychainTimedOut, KeychainUnavailable
+from ..keychain import TIME_LIMIT, Keychain, KeychainError, KeychainTimedOut, KeychainUnavailable, native_backend
 from ..limits import TimedOut, call_with_limit
 
 CHECK_TIME_LIMIT = 60.0
@@ -99,9 +99,9 @@ class _Tracked:
         try:
             if self._backend is None:
                 if self._discover is None:
-                    import keyring
-
-                    self._backend = keyring.get_keyring()
+                    # The system's own keychain only, made by class: never
+                    # the backend ``keyring`` would pick from its settings.
+                    self._backend = native_backend()
                 else:
                     self._backend = self._discover()
             return func(self._backend)
@@ -266,29 +266,70 @@ class CredentialProvider:
             self._hold(credential)
         return KeyOutcome("loaded", "A key is stored in the system keychain.", KEYCHAIN)
 
-    def set_key(self, text: str, *, remember: bool = True) -> Future:
+    def set_key(self, text: str, *, remember: bool = True, cancel: Any = None) -> Future:
         """Check a key entered by the user, then store it in the keychain
-        (``remember``) or hold it for this session only."""
-        return self._submit(lambda: self._set_key(text, remember))
+        (``remember``) or hold it for this session only. ``cancel`` (a
+        :class:`~cendat.engine.CancelToken`) is the dialog's: once it is
+        cancelled the operation keeps nothing (see :meth:`_set_key`)."""
+        return self._submit(lambda: self._set_key(text, remember, cancel))
 
-    def _set_key(self, text: str, remember: bool) -> KeyOutcome:
+    @staticmethod
+    def _cancelled(cancel: Any) -> bool:
+        return cancel is not None and bool(cancel.cancelled)
+
+    def _set_key(self, text: str, remember: bool, cancel: Any = None) -> KeyOutcome:
+        """A cancel is a real outcome: a check that answers after its dialog
+        was cancelled keeps nothing; a store that completes after it is
+        undone (the key stored before, if any, is put back); the key is not
+        held, not used and not offered for the session."""
+        if self._cancelled(cancel):
+            return self._cancel_outcome()
         try:
             credential = Credential(text.strip() if isinstance(text, str) else text)
         except CredentialError:
             return KeyOutcome("invalid", "That is not a Census API key: a key is 40 letters and digits.", self.where)
         refused = self._run_check(credential)
+        if self._cancelled(cancel):
+            return self._cancel_outcome()
         if refused is not None:
             return refused
+        if not remember:
+            with self._lock:
+                self._hold(credential)
+            return self._use(credential, SESSION)
+        with self._lock:
+            previous = self._credential if self._where == KEYCHAIN else None
+        _, problem = self._keychain_call(lambda: self._keychain.store(credential.reveal()))
+        if self._cancelled(cancel):
+            if problem is None:
+                self._undo_store(previous)
+            return self._cancel_outcome()
         with self._lock:
             self._hold(credential)
-        if not remember:
-            return self._use(credential, SESSION)
-        _, problem = self._keychain_call(lambda: self._keychain.store(credential.reveal()))
         if problem is not None:
             with self._lock:
                 self._pending = credential
+            if problem.kind == "keychain_timeout":
+                return KeyOutcome(
+                    "keychain_timeout",
+                    "The system keychain did not answer in time, so the key may or may not have been saved; check "
+                    "Settings later. You can use the key for this session only.",
+                    problem.where,
+                    True,
+                )
             return problem
         return self._use(credential, KEYCHAIN)
+
+    def _undo_store(self, previous: Credential | None) -> None:
+        """Take back a store the user cancelled: the key stored before is put
+        back, or the entry removed."""
+        if previous is not None:
+            self._keychain_call(lambda: self._keychain.store(previous.reveal()))
+        else:
+            self._keychain_call(self._keychain.delete)
+
+    def _cancel_outcome(self) -> KeyOutcome:
+        return KeyOutcome("cancelled", "Cancelled: the key was not kept.", self.where)
 
     def _use(self, credential: Credential, where: str) -> KeyOutcome:
         with self._lock:

@@ -12,11 +12,15 @@ on:
     paths:
       - "gui/**"
       - "src/**"
+      # The app's lock records the engine's own metadata (gui/uv.lock takes
+      # cendat from the repository): a change here can make it stale.
+      - "pyproject.toml"
       - ".github/workflows/gui-tests.yml"
   pull_request:
     paths:
       - "gui/**"
       - "src/**"
+      - "pyproject.toml"
       - ".github/workflows/gui-tests.yml"
 
 permissions:
@@ -65,9 +69,9 @@ jobs:
       - name: Install the app and its test group from gui/uv.lock
         run: uv sync --project gui --locked --no-default-groups --group test
 
-      # The engine (src/) is not a dependency of the app's lock; the pytest
-      # pythonpath setting in gui/pyproject.toml puts gui/src and src first on
-      # every system.
+      # The engine is a dependency of the app, installed by the step above
+      # from the repository (editable, tool.uv.sources in gui/pyproject.toml),
+      # so the tests run against this commit's engine on every system.
       - name: GUI unit tests (offscreen Qt)
         working-directory: gui
         env:
