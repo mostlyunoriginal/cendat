@@ -34,6 +34,7 @@ def _load(name):
 
 scan_for_key = _load("scan_for_key")
 check_dist_contents = _load("check_dist_contents")
+smoke_no_extras = _load("smoke_no_extras")
 
 
 # --- key scan ----------------------------------------------------------------
@@ -188,8 +189,8 @@ def _write_wheel(path, names):
 
 GOOD_SDIST = [
     "src/cendat/__init__.py",
-    "src/cendat/CenDatHelper.py",
-    "tests/unit/test_client.py",
+    "src/cendat/helper.py",
+    "tests/unit/test_package_surface.py",
     "tests/unit/fixtures/a.json",
     "pytest.ini",
     "README.md",
@@ -200,7 +201,7 @@ GOOD_SDIST = [
 ]
 GOOD_WHEEL = [
     "cendat/__init__.py",
-    "cendat/CenDatHelper.py",
+    "cendat/helper.py",
     "cendat-0.8.1.dist-info/METADATA",
     "cendat-0.8.1.dist-info/WHEEL",
     "cendat-0.8.1.dist-info/RECORD",
@@ -251,7 +252,7 @@ def test_contents_check_accepts_the_suite_conftest(dist, capsys):
     "extra",
     [
         "tests/tools/record_fixtures.py",
-        "tests/integration/test_parent_combos.py",
+        "tests/integration/test_live.py",
         "tests/integration/conftest.py",
         "tests/data/counts.json",
     ],
@@ -281,12 +282,43 @@ def test_contents_check_rejects_duplicate_wheel_members(dist, capsys):
 
 
 def test_contents_check_rejects_unexpected_wheel_path(dist, capsys):
-    out = dist(wheel=GOOD_WHEEL + ["tests/unit/test_client.py"])
+    out = dist(wheel=GOOD_WHEEL + ["tests/unit/test_package_surface.py"])
     assert check_dist_contents.main([str(out)]) == 1
-    assert "wheel: unexpected path tests/unit/test_client.py" in capsys.readouterr().err
+    assert "wheel: unexpected path tests/unit/test_package_surface.py" in capsys.readouterr().err
 
 
 def test_contents_check_requires_core_files(dist, capsys):
     out = dist(sdist=[n for n in GOOD_SDIST if n != "pyproject.toml"])
     assert check_dist_contents.main([str(out)]) == 1
     assert "sdist: missing pyproject.toml" in capsys.readouterr().err
+
+
+# --- smoke check without the optional libraries --------------------------------
+
+
+def test_smoke_check_refuses_an_environment_with_an_optional_library(monkeypatch, capsys):
+    """It runs only where polars, pandas and geopandas are all absent."""
+    monkeypatch.setattr(smoke_no_extras, "_block_network", lambda: None)
+    monkeypatch.setattr(smoke_no_extras.importlib.util, "find_spec", lambda name, *a: object() if name == "pandas" else None)
+    assert smoke_no_extras.main() == 1
+    out = capsys.readouterr().out
+    assert out.splitlines() == ["smoke: FAIL optional libraries are installed: ['pandas']"]
+
+
+def test_smoke_check_counts_a_conversion_that_does_not_raise_or_names_no_extra(capsys):
+    smoke = smoke_no_extras.Smoke()
+
+    def refuse(text):
+        def call():
+            raise ValueError(text)
+
+        return call
+
+    assert smoke.raises("named", refuse("install cendat[polars]"), ValueError, ("cendat[polars]",))
+    assert not smoke.raises("silent", lambda: None, ValueError)
+    assert not smoke.raises("unnamed", refuse("no library"), ValueError, ("cendat[polars]",))
+    assert not smoke.raises("other", refuse("x"), KeyError)
+    assert smoke.failures == 3
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split(":")[0] for line in lines] == ["smoke", "smoke", "smoke", "smoke"]
+    assert lines[0].startswith("smoke: ok named") and all(line.startswith("smoke: FAIL ") for line in lines[1:])

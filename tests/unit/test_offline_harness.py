@@ -6,8 +6,8 @@
   the key is never part of a recording's identity, a request with no
   recording is named in full, and a recorded redirect is followed only
   when asked.
-* ``census_key()`` of the recorder and of the live tests: a placeholder or
-  an empty value is no key, and is never repeated in the reason.
+* ``census_key()`` of the recorder: a placeholder or an empty value is no
+  key, and is never repeated in the reason.
 """
 
 import importlib.util
@@ -60,7 +60,7 @@ def test_replay_follows_a_recorded_redirect_only_when_asked():
     assert held.headers["Location"] == "https://api.census.gov/data/missing_key.html"
 
 
-# --- Placeholder key: treated as no key by the recorder and integration tests --
+# --- Placeholder key: treated as no key by the recorder ----------------------
 
 
 def _load_module(relative_path):
@@ -72,7 +72,7 @@ def _load_module(relative_path):
 
 
 @pytest.mark.parametrize(
-    "relative_path", ["tools/record_fixtures.py", "integration/test_parent_combos.py"]
+    "relative_path", ["tools/record_fixtures.py"]
 )
 @pytest.mark.parametrize(
     "value, usable, reason_word",

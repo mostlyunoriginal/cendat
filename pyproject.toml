@@ -78,13 +78,6 @@ dev = [
     {include-group = "lint"},
 ]
 
-[tool.ruff]
-# The conversion methods annotate return types as strings ("pl.DataFrame",
-# "pd.DataFrame", "gpd.GeoDataFrame") without importing the optional
-# libraries under TYPE_CHECKING, which F821 reports as undefined names.
-# Treat exactly these three aliases as known until the annotations are fixed.
-builtins = ["pl", "pd", "gpd"]
-
 [tool.ruff.lint]
 # Blocking CI rule set, kept deliberately small: syntax errors and undefined
 # names only. Widen it once the code base has been formatted and cleaned up.

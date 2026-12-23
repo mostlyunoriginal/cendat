@@ -3,10 +3,10 @@
 * Marks every test under ``tests/unit`` as ``unit`` and every test under
   ``tests/integration`` as ``integration``, so no test needs a decorator for it.
   ``pytest.ini`` deselects ``integration`` unless ``-m integration`` is given.
-* Adds ``--update-snapshots``, which makes the snapshot tests in
-  ``tests/unit/test_planned_calls.py`` rewrite their stored snapshots instead of
-  comparing against them. The option lives here because pytest only accepts
-  command-line options from conftest files it loads at start-up.
+* Adds ``--update-snapshots``, which makes the snapshot tests of the helper's
+  plans (``tests/unit/helper/snapshots/``) rewrite their stored snapshots
+  instead of comparing against them. The option lives here because pytest
+  only accepts command-line options from conftest files it loads at start-up.
 """
 
 from pathlib import Path
@@ -22,8 +22,8 @@ def pytest_addoption(parser):
         "--update-snapshots",
         action="store_true",
         default=False,
-        help="Rewrite the stored snapshots instead of comparing with them: the planned calls of 0.9 "
-        "(tests/unit/snapshots/) and the plans of 1.0 (tests/unit/helper/snapshots/).",
+        help="Rewrite the stored snapshots instead of comparing with them: the plans of the helper "
+        "(tests/unit/helper/snapshots/).",
     )
 
 

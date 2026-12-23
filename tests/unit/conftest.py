@@ -2,14 +2,6 @@
 
 Autouse, for every test under ``tests/unit``:
 
-* ``recorded_sleeps``: the backoff sleeps in ``cendat.CenDatHelper`` return at
-  once and the requested durations are appended to the list this fixture
-  returns, so a test can assert on them::
-
-      def test_backoff(recorded_sleeps):
-          ...
-          assert recorded_sleeps == [2, 4, 8]
-
 * ``no_network``: any attempt to open a real internet socket (or to resolve a
   host name: ``getaddrinfo``, ``gethostbyname`` and the other lookups, and
   ``create_connection``) fails the test with a clear message, even if
@@ -17,43 +9,14 @@ Autouse, for every test under ``tests/unit``:
 * ``no_proxy_settings``: no proxy or certificate-bundle variable from the
   environment, and ``NO_PROXY`` naming the two service hosts.
 
-On request:
-
-* ``replay_http``: serves the recordings under ``tests/unit/fixtures/`` in place
-  of ``requests.get`` as called inside ``cendat.CenDatHelper``. One line is
-  enough: ``def test_x(replay_http): ...``. The fixture value is a
-  ``replay.Recordings`` whose ``requests`` attribute lists the requests served.
-  A request with no recording raises ``replay.UnrecordedRequestError`` naming
-  the URL and parameters; it never reaches the network.
+A test that needs the Census services gives the engine a fake transport:
+the fake services of ``cendat.testing`` (see ``tests/unit/helper/conftest.py``)
+or the recorded real replies (``tests/unit/helper/recorded.py``).
 """
 
 import socket
-import sys
-import time
-import types
 
 import pytest
-
-import cendat  # noqa: F401  (ensures the module below is imported)
-import replay
-
-# ``cendat.CenDatHelper`` is the class (re-exported by cendat/__init__.py);
-# the module that defines it is only reachable through sys.modules.
-HELPER_MODULE = sys.modules["cendat.CenDatHelper"]
-
-
-@pytest.fixture(autouse=True)
-def recorded_sleeps(monkeypatch):
-    """Neutralize ``time.sleep`` inside cendat.CenDatHelper; record durations."""
-    calls = []
-    fake_time = types.SimpleNamespace(
-        sleep=calls.append,
-        time=time.time,
-        monotonic=time.monotonic,
-        perf_counter=time.perf_counter,
-    )
-    monkeypatch.setattr(HELPER_MODULE, "time", fake_time)
-    return calls
 
 
 class NetworkAccessError(BaseException):
@@ -73,7 +36,7 @@ def no_network(monkeypatch):
         attempts.append(what)
         raise NetworkAccessError(
             f"Unit tests must not use the network (attempted {what}). "
-            "Use the replay_http fixture or mock the HTTP call."
+            "Give the engine a fake transport (cendat.testing, or the recorded replies)."
         )
 
     def guarded_connect(sock, address, *args, **kwargs):
@@ -129,11 +92,3 @@ def no_proxy_settings(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("NO_PROXY", SERVICE_HOSTS)
     monkeypatch.setenv("no_proxy", SERVICE_HOSTS)
-
-
-@pytest.fixture
-def replay_http(monkeypatch):
-    """Serve recorded responses in place of ``requests.get`` for cendat."""
-    recordings = replay.Recordings()
-    monkeypatch.setattr(HELPER_MODULE.requests, "get", recordings.get)
-    return recordings

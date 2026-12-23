@@ -12,6 +12,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   on those versions, `pip install cendat` installs the latest 0.9.x release.
 - The `pandas` and `geopandas` extras now declare minimum versions,
   pandas 2.1.2 and GeoPandas 1.0.0; the Polars minimum stays at 1.22.
+- `import cendat` now gives the 1.0 API, and the 0.9 implementation is removed.
+  The package root exports the helper (`CenDatHelper`, `STRICT_MODES`);
+  results (`Result`, `ResultSet`, `CenDatResponse`, `Tabulation`, `load_result`, `archive_info`);
+  queries (`Query`, `Clause`, `Options`, `Listing`, `Plan`, `ProductRef`, `LevelRef`, `load_query`);
+  running (`Run`, `RunSettings`, `RetrySelector`, `Credential`);
+  reporting (`Reporter`, `ConsoleReporter`, `GroupDescription`);
+  and the exceptions, all subclasses of `CendatError`
+  (`QueryError`, `QueryFileError`, `SelectionError`, `ScopeError`, `MetadataUnavailableError`,
+  `CredentialError`, `PlanLimitError`, `IncompleteResultError`, `ConversionError`,
+  `OperationCancelled`, `RunStateError`).
+  Each name is imported when it is first used, so `import cendat` alone stays quick.
+- The modules `cendat.CenDatHelper` and `cendat.CenDatResponse` are gone:
+  `import cendat.CenDatHelper` raises `ModuleNotFoundError`.
+  `from cendat import CenDatHelper, CenDatResponse` still works and gives the 1.0 names.
+- `CenDatResponse` is now the type of what `get_data` returns, the same object as `Result`.
+  It is for `isinstance` checks and cannot be constructed:
+  a result comes from `get_data` or `load_result`.
+- `cendat.__version__` gives the package's version.
 
 ## 0.9.0 (unreleased)
 
