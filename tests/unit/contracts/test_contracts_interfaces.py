@@ -323,7 +323,7 @@ def test_a_failure_names_the_target_and_partitions_it_bears_on():
 def test_the_notice_vocabulary_is_complete_and_closed():
     for code in ("geometry.count_mismatch", "geometry.conflicting_feature", "geometry.unsupported", "geometry.limit_exceeded",
                  "scope.code_returned_nothing", "scope.code_recovered", "type.fallback_text", "type.widened",
-                 "retry.not_retryable"):
+                 "retry.not_retryable", "plan.lookup_failed"):
         assert code in E.NOTICE_CODES and code in E.ISSUE_CODES
     assert E.NOTICE_CODES <= E.ISSUE_CODES
     assert "convert.not_available" in E.ISSUE_CODES

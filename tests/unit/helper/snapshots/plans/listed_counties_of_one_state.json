@@ -10,6 +10,7 @@
  "warnings": [],
  "summary": {
   "data_requests": 1,
+  "lookups_failed": 0,
   "lookups_sent": 0,
   "requests_by_kind": [["data", 1]],
   "requests_estimated": 11,

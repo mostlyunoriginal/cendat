@@ -3475,6 +3475,8 @@ class StoredResult(Leasable):
                 parts.append(f"{summary.unresolved} partition(s) without data")
             if geometry and summary.geometry_unresolved:
                 parts.append(f"{summary.rows_without_geometry} row(s) without boundaries")
+            if summary.discoveries_owed:
+                parts.append(f"{summary.discoveries_owed} listing(s) of places that could not be read")
             raise IncompleteResultError(
                 Issue(code="result.incomplete", message="The result is incomplete: " + ", ".join(parts or ["something is missing"]) + "."),
                 result=self,

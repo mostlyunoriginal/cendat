@@ -1069,7 +1069,12 @@ class PlanSummary:
     and ``sends_ceiling``, the most sends a run of it can still make with the
     ``retries`` the summary was made for (every planned send and everything
     expansion may add, each with its resends). A run enforces that ceiling,
-    so it holds."""
+    so it holds.
+
+    ``lookups_failed`` is how many listings of places resolving needed
+    could not be read (the plan's ``plan.lookup_failed`` warnings): when it
+    is not 0 the preview is incomplete, and the counts are what could be
+    planned without those listings, not guesses of what they hold."""
 
     requests_by_kind: tuple
     requests_exact: int
@@ -1082,6 +1087,7 @@ class PlanSummary:
     resolve_sends: int = 0
     sends_ceiling: int = 0
     retries: int = DEFAULT_RETRIES
+    lookups_failed: int = 0
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1190,6 +1196,7 @@ class Plan:
             resolve_sends=self.resolve_sends,
             sends_ceiling=self.sends_ceiling(retries),
             retries=retries,
+            lookups_failed=sum(1 for w in self.warnings if w.code == E.PLAN_LOOKUP_FAILED),
         )
 
     def to_json(self) -> dict:

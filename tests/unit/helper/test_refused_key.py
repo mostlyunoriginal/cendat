@@ -5,14 +5,14 @@ each entry point of the helper does.
 does not work is an error in the request, not data that is missing), with
 the result so far on the exception. ``start`` hands back a run whose result
 holds the refusal as a failure, as every run does. Planning sends a keyed
-request only to list a parent's codes; the listings of products, levels,
-groups and variables send none.
+request only to list a parent's codes, and raises ``CredentialError`` when
+that listing meets the refusal; the listings of products, levels, groups
+and variables send none.
 
 The service of these tests is the test kit's fake one: it refuses a key it
 does not know, and demands one when a data request carries none, as the
 live service does (an HTTP 302 to its key page)."""
 
-import dataclasses
 import io
 import logging
 
@@ -242,16 +242,14 @@ def test_plan_listings_and_codes_with_a_refused_key(refusing):
             h.codes("040")
         assert caught.value.codes == ("credential.invalid",)
         assert_no_key(*texts_of(caught.value))
-        # A plan whose lookup is refused: a plan of nothing, without a word
-        # (planning never raises for what its lookups could not list).
+        # A plan whose lookup is refused raises: nothing planned under a
+        # refused key can be believed, and the remedy is the user's.
         h.set_geos("140")
-        plan = h.plan(within={"state": "*", "county": "*"})
-        assert plan.warnings == () and plan.partitions == () and plan.work == ()
-        assert dataclasses.asdict(plan.summary()) == {
-            "requests_by_kind": (), "requests_exact": 0, "requests_estimated": 0, "data_requests": 0,
-            "lookups_sent": 1, "unplanned_partitions": 0, "warnings": 0, "work_by_kind": (), "resolve_sends": 1,
-            "sends_ceiling": 0, "retries": 3,
-        }
+        with pytest.raises(CredentialError) as caught:
+            h.plan(within={"state": "*", "county": "*"})
+        assert caught.value.codes == ("credential.invalid",) and caught.value.issues[0].field == "key"
+        assert str(caught.value) == "The API refused the key while listing codes for the plan."
+        assert_no_key(*texts_of(caught.value))
         check = h.engine.check_credential()
         assert isinstance(check, KeyCheck) and check.refused
 
@@ -264,6 +262,13 @@ def test_plan_listings_and_codes_when_the_service_demands_a_key_none_is_loaded(o
         with pytest.raises(CredentialError) as caught:
             h.codes("040")
         assert caught.value.codes == ("credential.missing",)
+        # A plan whose lookup the service refuses for want of a key raises.
+        h.set_geos("140")
+        with pytest.raises(CredentialError) as caught:
+            h.plan(within={"state": "*", "county": "*"})
+        assert caught.value.codes == ("credential.missing",) and caught.value.issues[0].field == "key"
+        assert str(caught.value) == ("Listing codes for the plan sends a data request, which needs an API key; "
+                                     "none is set.")
         with pytest.raises(CredentialError) as caught:
             keyless.check_credential()
         assert caught.value.codes == ("credential.missing",)

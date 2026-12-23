@@ -278,7 +278,7 @@ from .store import (
 from .driver import _Driver
 from .inflight import AttemptCancel, SendNotHandedOver, Watch, carry
 from .metadata import MetadataSource, QueryFacts
-from .resolve import _Context, _evidence, _Resolution
+from .resolve import _Context, _evidence, _Resolution, key_error
 from .supervisor import Activity, Handoff, Supervisor, SupervisorClosing
 from .work import SentRequest, _Cancelled, _CancelledBeforePlan, _internal_error, _issue
 
@@ -645,7 +645,13 @@ class CoreEngine(Engine):
         until it returns or raises, whatever happens. Before it returns or
         raises, it waits up to :data:`PREVIEW_DELIVERY_WAIT` seconds for its
         event delivery to finish (a callback that blocks longer is left to
-        finish on its own, and ``close()`` reports it)."""
+        finish on its own, and ``close()`` reports it).
+
+        A listing of places that resolving needed and could not read is a
+        ``plan.lookup_failed`` warning of the plan, and the requests under it
+        are not counted (``summary().lookups_failed``). A key the service
+        refused while listing, or demanded when the engine holds none, raises
+        ``CredentialError`` (``credential.invalid``, ``credential.missing``)."""
         self._check_open()
         if not hasattr(query, "targets") or isinstance(query, Plan):
             raise QueryError(_issue("query.bad_value", "plan() takes a Query.", field="targets"))
@@ -710,6 +716,11 @@ class CoreEngine(Engine):
             try:
                 resolution = ctx.resolve()
                 emitter.emit(PhaseChanged, phase="planning")
+                # A key refused (or demanded) while listing is the user's to
+                # fix: nothing planned under it can be believed.
+                refused = key_error(resolution.lookups, ctx.credential)
+                if refused is not None:
+                    raise refused
                 plan = ctx.initial_plan(resolution)
             except _CancelledBeforePlan:
                 if not self._supervisor.is_open:  # cancelled by close()
@@ -803,6 +814,11 @@ class CoreEngine(Engine):
                 intents_for(query)
             except ScopeError as exc:
                 issues.extend(exc.issues)
+            # As a preview publishes its plan: a close() that began before
+            # the answer is returned wins, whether or not it has set this
+            # check's token yet.
+            if not self._supervisor.commit(activity):
+                raise _closed_engine()
             return tuple(issues)
         finally:
             try:

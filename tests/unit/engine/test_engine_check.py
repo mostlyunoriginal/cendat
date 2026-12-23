@@ -290,30 +290,57 @@ def test_a_cancel_that_arrives_while_the_facts_are_read_ends_the_check(fake, rai
 
 
 @pytest.mark.parametrize("raises", [False, True])
-def test_a_close_that_begins_while_the_facts_are_read_refuses_the_check(fake, raises):
+def test_a_close_that_begins_while_the_facts_are_read_refuses_the_check(fake, raises, monkeypatch):
+    # close() stops being open first and sets the tokens of what it found
+    # afterwards. Here the setting of every token is held until the check
+    # has ended, so the check is released while the engine is closing and
+    # its own token is not yet cancelled: the closing engine is what
+    # decides, not the token.
     _transport, make = fake
     engine = make()
     gated = engine._metadata = _Gated(engine._metadata, raises)
+    closing = threading.Event()  # set by the closing thread before it calls close()
+    held = threading.Event()  # set when the close is about to set a token
+    checked = threading.Event()  # set when the check has ended
+    for name in ("cancel", "cancel_deferred", "cancel_and_wake"):
+        real = getattr(CancelToken, name)
+
+        def method(self, *args, _real=real, **kwargs):
+            if closing.is_set() and not checked.is_set():
+                held.set()
+                assert checked.wait(WAIT), "the check did not end while the close held its tokens"
+            return _real(self, *args, **kwargs)
+
+        monkeypatch.setattr(CancelToken, name, method)
     thread, outcome = _held_check(engine, _query(_target()))
-    assert gated.entered.wait(WAIT)
-    closer = threading.Thread(target=lambda: engine.close(WAIT), daemon=True)
+    assert gated.entered.wait(WAIT), "the check never read its facts"
+
+    def close():
+        closing.set()
+        engine.close(WAIT)
+
+    closer = threading.Thread(target=close, daemon=True)
     closer.start()
-    assert _wait_for(lambda: not engine.supervisor.is_open)
-    gated.gate.set()
-    thread.join(WAIT)
-    closer.join(WAIT)
-    assert not thread.is_alive() and isinstance(outcome.get("error"), RunStateError)
+    try:
+        assert held.wait(WAIT), "the close never came to setting a token"
+        assert not engine.supervisor.is_open
+        gated.gate.set()
+        thread.join(WAIT)
+        assert not thread.is_alive(), "the check did not end"
+    finally:
+        checked.set()
+        gated.gate.set()
+        closer.join(WAIT)
+    assert not closer.is_alive(), "the close did not end"
+    assert isinstance(outcome.get("error"), RunStateError), outcome
     assert outcome["error"].issues[0].code == "run.bad_state"
 
 
-def _wait_for(predicate, bound=WAIT):
-    event = threading.Event()
-    deadline = threading.Timer(bound, event.set)
-    deadline.start()
-    try:
-        while not predicate():
-            if event.wait(0.005):
-                return predicate()
-        return True
-    finally:
-        deadline.cancel()
+@pytest.mark.parametrize("raises", [False, True])
+def test_a_close_that_begins_after_the_check_returned_changes_nothing(fake, raises):
+    _transport, make = fake
+    engine = make()
+    gated = engine._metadata = _Gated(engine._metadata, raises)
+    gated.gate.set()
+    assert engine.check(_query(_target())) == ()
+    engine.close(WAIT)

@@ -30,6 +30,7 @@ from cendat.contracts import (
     ALL,
     Attempt,
     AttemptFinished,
+    CredentialError,
     FAILURE_KINDS,
     Issue,
     MetadataUnavailableError,
@@ -43,7 +44,7 @@ from cendat.contracts import (
     RunSettings,
     leaf_partitions,
 )
-from cendat.contracts.errors import clipped
+from cendat.contracts.errors import clipped, quoted
 from cendat.contracts.scope_walk import explicit_cost, walk
 
 from . import attempts as A
@@ -470,6 +471,12 @@ class _Context:
         return ws
 
     def initial_plan(self, resolution: _Resolution) -> Plan:
+        """The first plan of a resolution: what a preview returns, and what
+        a run executes. Each lookup that ended as a failure is a
+        ``plan.lookup_failed`` warning of it (:func:`lookup_warnings`), and
+        the requests under it are not in it. A preview raises for a key the
+        service refused before it asks for this plan (:func:`key_error`); a
+        run records the refusal in its own result and keeps the warning."""
         query = self.facts.query
         geometry = [p.id for p in resolution.partitions if p.state == "resolved" and resolution.intents[p.target].geometry]
         columns = tuple(tuple(c.name for c in cols) for cols in resolution.columns)
@@ -485,6 +492,7 @@ class _Context:
             geometry=geometry,
             lookups_sent=sum(len(w.attempts) for w in resolution.lookups),
             resolve_sends=self.account.used("attempts"),
+            warnings=lookup_warnings(resolution.lookups),
         ))
 
     def _redacted_plan(self, plan: Plan) -> Plan:
@@ -492,3 +500,84 @@ class _Context:
         once, where the plan is made: what ``plan()`` returns, what
         ``run.plan()`` returns and what the result's provenance names."""
         return redacted_plan(plan, self.redact)
+
+
+# -- lookups that failed, as a plan tells them ----------------------------------
+
+#: The key refused (or demanded when none was held), as a lookup's failure
+#: names it in ``kind`` or ``cause``.
+_KEY_REFUSED = "invalid_key"
+
+#: The words of a warning for each cause of a failed lookup; ``{http}`` is
+#: `` (HTTP n)`` when the status is known.
+_CAUSE_WORDS = {
+    "server_error": "the service answered an error{http}",
+    "error_object": "the service answered an error{http}",
+    "unexpected_status": "the service answered an error{http}",
+    "http_error": "the service answered an error{http}",
+    "redirect": "the service answered with a redirect{http}, which is not followed",
+    "connection_error": "no reply came from the service",
+    "certificate_unverified": "the service's certificate could not be verified",
+    "malformed_reply": "the reply was not usable{http}",
+    "schema_mismatch": "the reply was not usable{http}",
+    "level_mismatch": "the reply was not usable{http}",
+    "credential_echo": "the reply was not usable: it repeated the API key",
+    _KEY_REFUSED: "the API refused the key",
+}
+
+
+def _failed(ws: _WorkState) -> bool:
+    """Whether a lookup ended as a failure (failed, or not sent because the
+    key had been refused); a cancelled one never reaches a plan."""
+    return ws.failure is not None and ws.state in ("failed", "not_attempted")
+
+
+def _cause(failure: Any) -> Optional[str]:
+    return failure.cause if failure.kind == "lookup_failed" else failure.kind
+
+
+def _lookup_warning(work: Any, failure: Any) -> Issue:
+    """The ``plan.lookup_failed`` warning for a lookup ``work`` that ended
+    with ``failure``: the level listed, under which parents and in which
+    product, why (in a user's words, never the failure's reason, which may
+    repeat what the service said), how many times it was tried, and that
+    the requests under it are not counted."""
+    request = work.request
+    level = request.for_[0]
+    parents = ", ".join(f"{name} {quoted(code)}" for name, code in work.expects.path)
+    under = f" under {parents}" if parents else ""
+    status = failure.status
+    words = _CAUSE_WORDS.get(_cause(failure), "the request failed")
+    cause = words.format(http=f" (HTTP {status:d})" if status is not None else "")
+    tries = failure.attempts
+    ended = f"could not be read after {tries:,} {'try' if tries == 1 else 'tries'}" if tries else "was not asked for"
+    return Issue(
+        code="plan.lookup_failed",
+        message=f"The list of {quoted(level)} places{clipped(under)} in {clipped(str(request.product))} "
+                f"{clipped(ended)}: {clipped(cause)}. The requests for the places it would have listed are not "
+                f"counted in this plan.",
+        product=request.product,
+        retryable=failure.retryable,
+        status=status,
+    )
+
+
+def lookup_warnings(lookups: Sequence[_WorkState]) -> tuple:
+    """A ``plan.lookup_failed`` warning for each lookup of ``lookups`` that
+    ended as a failure, in their order."""
+    return tuple(_lookup_warning(ws.work, ws.failure) for ws in lookups if _failed(ws))
+
+
+def key_error(lookups: Sequence[_WorkState], credential: Optional[Credential]) -> Optional[CredentialError]:
+    """The ``CredentialError`` of a preview whose lookups met the service's
+    refusal of the key, or None: ``credential.invalid`` when a key was
+    held (the service refused it), ``credential.missing`` when none was
+    (the service demanded one), worded as a listing of codes words it. The
+    message never holds the key."""
+    if not any(_failed(ws) and _KEY_REFUSED in (ws.failure.kind, ws.failure.cause) for ws in lookups):
+        return None
+    if credential is None:
+        return CredentialError(_issue("credential.missing", "Listing codes for the plan sends a data request, which "
+                                      "needs an API key; none is set.", field="key"))
+    return CredentialError(_issue("credential.invalid", "The API refused the key while listing codes for the plan.",
+                                  field="key"))

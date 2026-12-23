@@ -35,6 +35,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The README, the documentation's home page and the reference describe the 1.0 API,
   and a new page, "Migrating from 0.9", lists every 0.9 operation and what replaces it,
   with before-and-after examples. The tutorial notebooks still show 0.9 calls.
+- A preview (`plan()`) whose listing of places could not be read no longer returns a plan of nothing without a word:
+  each such listing is a `plan.lookup_failed` warning, counted in `plan.summary().lookups_failed`,
+  and a key the service refused, or demanded when none is loaded, raises `CredentialError`.
+  The error of an incomplete result now counts the listings of places that could not be read.
 
 ## 0.9.0 (unreleased)
 

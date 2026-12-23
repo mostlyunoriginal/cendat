@@ -248,6 +248,7 @@ def test_issue_codes_are_a_closed_list():
         "scope.parent_not_listable",
         "plan.too_large",
         "plan.too_many_columns",
+        "plan.lookup_failed",
         "retry.incompatible",
         "convert.missing_package",
         "type.fallback_text",

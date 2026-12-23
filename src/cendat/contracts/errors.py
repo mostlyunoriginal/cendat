@@ -106,6 +106,9 @@ SCOPE_CODE_RECOVERED = "scope.code_recovered"
 PLAN_TOO_LARGE = "plan.too_large"
 PLAN_TOO_MANY_COLUMNS = "plan.too_many_columns"
 PLAN_REQUEST_TOO_LONG = "plan.request_too_long"
+#: A warning of a plan: a listing of places its resolving needed could not
+#: be read, so the requests under it are not in the plan.
+PLAN_LOOKUP_FAILED = "plan.lookup_failed"
 
 # Geometry remarks a plan or a run can make.
 GEOMETRY_UNSUPPORTED = "geometry.unsupported"
@@ -244,6 +247,7 @@ NOTICE_CODES = frozenset(
         RETRY_ROWS_OMITTED,
         PLAN_TOO_LARGE,
         PLAN_REQUEST_TOO_LONG,
+        PLAN_LOOKUP_FAILED,
         CONVERT_SET_LEFT_OUT,
     }
 )
