@@ -36,11 +36,27 @@ plugins:
           paths: [src]       # CRITICAL: Points to your source code folder
           options:
             show_root_heading: true   # Show "cendat.CenDatHelper" as a header
-            show_source: true         # Add a "Show Source" button to methods
+            show_root_full_path: true # Under the name you import it by
+            heading_level: 3          # Each name under its group's heading
+            members_order: source
+            inherited_members: true   # A result's conversions are inherited
+            show_if_no_docstring: true
+            show_bases: false         # Bases are named by their defining module
+            show_source: false        # The source shows the package's private names
+            separate_signature: true
+            merge_init_into_class: true
+            filters: ["!^_"]         # No private names, and no special methods
   # - social  # Requires native cairo library: brew install cairo
   - mkdocs-jupyter:
       include_source: true    # Show cell source by default
       execute: false          # We execute notebooks in CI before building
+
+hooks:
+  - docs/reference/docstring_roles.py   # Shows the docstrings' reStructuredText roles as code
+
+exclude_docs: |
+  reference/docstring_roles.py
+  __pycache__/
 
 markdown_extensions:
   - admonition              # For !!! tip, !!! note, !!! warning boxes
@@ -50,6 +66,7 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Migrating from 0.9: migration.md
   - Tutorials:
       - Overview: tutorials.md
       - ACS PUMS Microdata: tutorials/01_pums_microdata.ipynb
@@ -58,4 +75,4 @@ nav:
       - Working with Geometries: tutorials/04_geometries.ipynb
       - CPS Microdata: tutorials/05_cps_microdata.ipynb
   - API Reference:
-      - Core: reference/core.md      
+      - Reference: reference/core.md

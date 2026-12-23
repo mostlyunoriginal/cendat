@@ -1065,8 +1065,9 @@ class CenDatHelper:
         """The preview: resolve the query and return the
         :class:`~cendat.contracts.Plan` a run would execute
         (``plan(...).summary().data_requests`` is how many data requests).
-        Resolving may send lookups (listing a parent's codes), which need
-        the key. Prints nothing. An ``include_`` switch left as None takes the selection's own option: off,
+        A plan needs a key on the engine the helper makes, whether or not
+        it sends lookups (listing a parent's codes): without one it raises
+        ``CredentialError``. Prints nothing. An ``include_`` switch left as None takes the selection's own option: off,
         unless the helper was made by :meth:`from_query` from a query that has it on."""
         query = self.query(within, include_names=include_names, include_geoids=include_geoids,
                            include_attributes=include_attributes, include_geometry=include_geometry)

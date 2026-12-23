@@ -32,6 +32,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `cendat.__version__` gives the package's version.
 - `Query.to_python()` gives a Python script that rebuilds the query and runs it.
   The script reads the key from `CENSUS_API_KEY` and never holds a key.
+- The README, the documentation's home page and the reference describe the 1.0 API,
+  and a new page, "Migrating from 0.9", lists every 0.9 operation and what replaces it,
+  with before-and-after examples. The tutorial notebooks still show 0.9 calls.
 
 ## 0.9.0 (unreleased)
 

@@ -568,7 +568,9 @@ def is_utf8_text(text: Any) -> bool:
 
 
 class CendatError(Exception):
-    """Base of every exception the library raises.
+    """Base of the library's own errors. An argument of the wrong type can
+    still raise ``TypeError``, and a malformed value given to a contract type
+    ``ValueError``.
 
     ``issues`` holds at least one :class:`Issue`. ``str(error)`` is the first
     issue's message, followed by ``(and N more)`` when there are others.
