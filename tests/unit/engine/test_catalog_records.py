@@ -38,6 +38,9 @@ from .catalog_support import (
     serve_recorded,
 )
 
+CPS_MAR_2023 = ProductRef(dataset="cps/basic/mar", vintage=2023)
+CPS_MAR_2024 = ProductRef(dataset="cps/basic/mar", vintage=2024)
+
 
 def _group_of(path: str):
     """The group a group's own document describes (``…/groups/NAME.json``), or None."""
@@ -72,10 +75,13 @@ def _parse(path: str, body):
 
 def test_every_recorded_metadata_reply_parses_into_records():
     paths = recorded_metadata_paths()
-    # data.json; geography, groups, variables of four products; two groups' own documents
-    assert len(paths) == 15
-    assert sorted(p for p in paths if _group_of(p)) == ["/data/2020/dec/dhc/groups/P1.json",
-                                                        "/data/2023/acs/acs5/groups/B01001.json"]
+    # data.json; geography, groups, variables of six products; five groups' own documents
+    assert len(paths) == 24
+    assert sorted(p for p in paths if _group_of(p)) == ["/data/2020/dec/dhc/groups/H9.json",
+                                                        "/data/2020/dec/dhc/groups/P1.json",
+                                                        "/data/2022/acs/acs5/groups/B01001.json",
+                                                        "/data/2023/acs/acs5/groups/B01001.json",
+                                                        "/data/2023/acs/acs5/groups/B19013.json"]
     for path in paths:
         records = _parse(path, recorded_document(path))
         assert isinstance(records, tuple)
@@ -83,9 +89,10 @@ def test_every_recorded_metadata_reply_parses_into_records():
             assert all(getattr(r, "product") == _product_of(path) for r in records)
 
 
-def test_the_recorded_product_list_gives_the_four_products_with_their_titles_and_kinds():
+def test_the_recorded_product_list_gives_the_six_products_with_their_titles_and_kinds():
     products = parse_catalog(recorded_document("/data.json"))
-    assert [r.ref for r in products] == [PUMS_2022, ACS5_2022, ACS5_2023, DHC_2020]  # by dataset, then vintage
+    # by dataset, then vintage
+    assert [r.ref for r in products] == [PUMS_2022, ACS5_2022, ACS5_2023, CPS_MAR_2023, CPS_MAR_2024, DHC_2020]
     by = {r.ref: r for r in products}
     assert by[ACS5_2023].title == "ACS 5-Year Detailed Tables"
     assert by[ACS5_2023].display == "ACS 5-Year Detailed Tables (2023/acs/acs5)"
@@ -95,6 +102,16 @@ def test_the_recorded_product_list_gives_the_four_products_with_their_titles_and
                                      "(2022/acs/acs1/pums)")
     assert by[DHC_2020].title == "Decennial Census: Demographic and Housing Characteristics"
     assert by[DHC_2020].description.startswith("This product will include topics such as age, sex, race")
+    assert by[DHC_2020].kind == "aggregate"
+    assert by[ACS5_2022].title == "American Community Survey: 5-Year Estimates: Detailed Tables 5-Year"
+    assert by[ACS5_2022].kind == "aggregate"
+    assert by[ACS5_2022].description.startswith("The American Community Survey (ACS) is an ongoing survey")
+    for cps, year in ((CPS_MAR_2023, 2023), (CPS_MAR_2024, 2024)):
+        assert by[cps].title == "Current Population Survey: Basic Monthly"
+        assert by[cps].display == f"Current Population Survey: Basic Monthly ({year}/cps/basic/mar)"
+        assert by[cps].kind == "microdata" and by[cps].url == f"https://api.census.gov/data/{year}/cps/basic/mar"
+        assert by[cps].description.startswith("To provide estimates of employment, unemployment, and other "
+                                              "characteristics of the general")
 
 
 def test_a_title_ends_in_the_products_path_whatever_scheme_its_access_url_uses():
@@ -108,17 +125,26 @@ def test_a_title_ends_in_the_products_path_whatever_scheme_its_access_url_uses()
     assert DHC_2020 in {r.ref for r in parse_catalog(body)}
 
 
+def _entry_of(body, product):
+    """The product list's entry for ``product``, found by its dataset and
+    vintage, wherever the service put it."""
+    (entry,) = [e for e in body["dataset"]
+                if "/".join(e.get("c_dataset", ())) == product.dataset and e.get("c_vintage") == product.vintage]
+    return entry
+
+
 def test_entries_without_a_vintage_or_a_flag_are_not_listed():
     body = copy.deepcopy(recorded_document("/data.json"))
-    series = copy.deepcopy(body["dataset"][3])
+    acs5_2023 = _entry_of(body, ACS5_2023)
+    series = copy.deepcopy(acs5_2023)
     del series["c_vintage"]  # a time series: no vintage
     series["c_dataset"] = ["timeseries", "eits"]
-    neither = copy.deepcopy(body["dataset"][3])
+    neither = copy.deepcopy(acs5_2023)
     neither["c_dataset"], neither["c_vintage"] = ["pdb", "tract"], 2023
     neither.pop("c_isAggregate")
     body["dataset"] += [series, neither]
-    assert len(parse_catalog(body)) == 4
-    text_flags = copy.deepcopy(body["dataset"][3])
+    assert len(parse_catalog(body)) == 6
+    text_flags = copy.deepcopy(acs5_2023)
     text_flags["c_dataset"], text_flags["c_isAggregate"], text_flags["c_vintage"] = ["x"], "true", "2023"
     body["dataset"].append(text_flags)
     assert ProductRef(dataset="x", vintage=2023) in {r.ref for r in parse_catalog(body)}

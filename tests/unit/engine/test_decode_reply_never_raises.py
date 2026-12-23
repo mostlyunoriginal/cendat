@@ -200,35 +200,66 @@ def test_every_generated_body_with_every_status_and_expectation_decodes_to_a_rep
 # --------------------------------------------------------------------------
 
 #: The SHA-256 of ``repr(decode_reply(...))`` for each recorded reply, made on
-#: the decoder before replies were held to these rules; with and without the
-#: test key held.
+#: the decoder before replies were held to these rules (the replies recorded
+#: since, and the product list recorded again with two more products, on the
+#: decoder of their day); with and without the test key held.
 RECORDED_DIGESTS = {
+    "api_data_2020_dec_dhc_e6fde7e928.json": ("79e9c7b8f8ea90f6", "79e9c7b8f8ea90f6"),
     "api_data_2020_dec_dhc_geography_json_dbbc64b057.json": ("5229a7b03b7d372b", "5229a7b03b7d372b"),
+    "api_data_2020_dec_dhc_groups_H9_json_ed60b0d5c4.json": ("12f2e08817d48562", "12f2e08817d48562"),
     "api_data_2020_dec_dhc_groups_P1_json_951e89b1a0.json": ("c42b1bbff04f27d6", "c42b1bbff04f27d6"),
     "api_data_2020_dec_dhc_groups_json_b4acf26239.json": ("04b96a7992b200b1", "04b96a7992b200b1"),
     "api_data_2020_dec_dhc_variables_json_5f6a7d3314.json": ("c5500d5e04d98ec1", "c5500d5e04d98ec1"),
+    "api_data_2022_acs_acs1_pums_9c9007c5cd.json": ("09729c08aee05941", "09729c08aee05941"),
     "api_data_2022_acs_acs1_pums_geography_json_a23a9d8c3a.json": ("b9e1606e5ec49445", "b9e1606e5ec49445"),
     "api_data_2022_acs_acs1_pums_groups_json_d1681c9b95.json": ("69b49b3abcd0070c", "69b49b3abcd0070c"),
     "api_data_2022_acs_acs1_pums_variables_json_ace61ee266.json": ("d366edaccf29d76a", "d366edaccf29d76a"),
+    "api_data_2022_acs_acs5_129fe85cab.json": ("e28c923a82b2671c", "e28c923a82b2671c"),
     "api_data_2022_acs_acs5_geography_json_a4eb4c86e5.json": ("513adc3838a45804", "513adc3838a45804"),
+    "api_data_2022_acs_acs5_groups_B01001_json_f5b770f48c.json": ("99bc9399ca533075", "99bc9399ca533075"),
     "api_data_2022_acs_acs5_groups_json_73e2482f8d.json": ("0f67f779f5f1d573", "0f67f779f5f1d573"),
     "api_data_2022_acs_acs5_variables_json_24828c734d.json": ("dbf210a3c32799e6", "dbf210a3c32799e6"),
+    "api_data_2023_acs_acs5_08e1bb0f0a.json": ("fbbb39b8434bac42", "fbbb39b8434bac42"),
+    "api_data_2023_acs_acs5_181e954013.json": ("833c255cb056f262", "833c255cb056f262"),
+    "api_data_2023_acs_acs5_1ec0490074.json": ("6352f4019cb44643", "6352f4019cb44643"),
+    "api_data_2023_acs_acs5_238955e7c3.json": ("a893ec857668050c", "a893ec857668050c"),
+    "api_data_2023_acs_acs5_27aa67f217.json": ("d66a61cf49a60691", "d66a61cf49a60691"),
+    "api_data_2023_acs_acs5_2dcbb39a47.json": ("1089162081a5a30d", "1089162081a5a30d"),
     "api_data_2023_acs_acs5_3b4551e9ae.json": ("5ef36ee72cd0a0af", "5ef36ee72cd0a0af"),
+    "api_data_2023_acs_acs5_4cbe57240f.json": ("fe70e77d6654e47a", "fe70e77d6654e47a"),
+    "api_data_2023_acs_acs5_5cd53fb667.json": ("e2bea44743b66062", "e2bea44743b66062"),
+    "api_data_2023_acs_acs5_631d0f8cb3.json": ("9d3f0c64f3bceaab", "9d3f0c64f3bceaab"),
+    "api_data_2023_acs_acs5_67ec03388e.json": ("b33f04490af5bcda", "b33f04490af5bcda"),
     "api_data_2023_acs_acs5_86bda05fa2.json": ("4de1fe0e7b53d300", "4de1fe0e7b53d300"),
     "api_data_2023_acs_acs5_881159deaa.json": ("fddd03a7844ef65d", "fddd03a7844ef65d"),
     "api_data_2023_acs_acs5_a1e0c529a6.json": ("beebbdcd4aaa45ba", "beebbdcd4aaa45ba"),
     "api_data_2023_acs_acs5_ab08a91139.json": ("4e5fa11374ac1659", "4e5fa11374ac1659"),
     "api_data_2023_acs_acs5_b4e83d4286.json": ("829779d207fc0014", "829779d207fc0014"),
+    "api_data_2023_acs_acs5_beefea2624.json": ("38e644e49dbf7069", "38e644e49dbf7069"),
     "api_data_2023_acs_acs5_c177df7baf.json": ("cd70cada3e33a9ee", "cd70cada3e33a9ee"),
     "api_data_2023_acs_acs5_ce27b1e428.json": ("6af955140fdac6df", "6af955140fdac6df"),
+    "api_data_2023_acs_acs5_ce96b375d0.json": ("1bac64c5122d2d96", "1bac64c5122d2d96"),
+    "api_data_2023_acs_acs5_d187c39600.json": ("4e1d2697e49697a3", "4e1d2697e49697a3"),
+    "api_data_2023_acs_acs5_d3e74b839b.json": ("7014221c312e1469", "7014221c312e1469"),
     "api_data_2023_acs_acs5_d908d4bb1a.json": ("a217cacd78c00c10", "a217cacd78c00c10"),
+    "api_data_2023_acs_acs5_f296639121.json": ("9ada932e7cb09b02", "9ada932e7cb09b02"),
     "api_data_2023_acs_acs5_f3ceda166d.json": ("3ce5d2b3e42b5d7d", "3ce5d2b3e42b5d7d"),
+    "api_data_2023_acs_acs5_f953637818.json": ("db648fe49e407944", "db648fe49e407944"),
     "api_data_2023_acs_acs5_fddf6f49c5.json": ("9d620b9953c68ae0", "9d620b9953c68ae0"),
     "api_data_2023_acs_acs5_geography_json_525bb63284.json": ("5c9dfe75657c48a8", "5c9dfe75657c48a8"),
     "api_data_2023_acs_acs5_groups_B01001_json_323e4f53ca.json": ("061c1f78fe8a54e2", "061c1f78fe8a54e2"),
+    "api_data_2023_acs_acs5_groups_B19013_json_fff906be19.json": ("e991e637c1c6892f", "e991e637c1c6892f"),
     "api_data_2023_acs_acs5_groups_json_dfbc94fc35.json": ("53afd91121680a8a", "53afd91121680a8a"),
     "api_data_2023_acs_acs5_variables_json_9092479be1.json": ("1b2981db74c964ae", "1b2981db74c964ae"),
-    "api_data_json_dada9df17c.json": ("c1fdcae2d9e37797", "c1fdcae2d9e37797"),
+    "api_data_2023_cps_basic_mar_ffd4f40d1c.json": ("33b3baad682e7aec", "33b3baad682e7aec"),
+    "api_data_2023_cps_basic_mar_geography_json_ec0764d8e4.json": ("87ce9d41b0e45561", "87ce9d41b0e45561"),
+    "api_data_2023_cps_basic_mar_groups_json_ba2b530993.json": ("69b49b3abcd0070c", "69b49b3abcd0070c"),
+    "api_data_2023_cps_basic_mar_variables_json_5cf22910df.json": ("186c15756e602ee4", "186c15756e602ee4"),
+    "api_data_2024_cps_basic_mar_6866c520a8.json": ("ddc4e49adece5b1b", "ddc4e49adece5b1b"),
+    "api_data_2024_cps_basic_mar_geography_json_fb4fd35ea4.json": ("db3035def526b143", "db3035def526b143"),
+    "api_data_2024_cps_basic_mar_groups_json_773f0eae3d.json": ("69b49b3abcd0070c", "69b49b3abcd0070c"),
+    "api_data_2024_cps_basic_mar_variables_json_c3601438b6.json": ("186c15756e602ee4", "186c15756e602ee4"),
+    "api_data_json_dada9df17c.json": ("69c1a64d9167fe0b", "69c1a64d9167fe0b"),
     "api_data_missing_key_html_c21d298004.json": ("b17936d538d6844e", "b17936d538d6844e"),
     "tigerweb_arcgis_rest_services_TIGERweb_165f920bb4.json": ("6d2df7da87af6bfc", "6d2df7da87af6bfc"),
     "tigerweb_arcgis_rest_services_TIGERweb_tigerWMS_ACS2023_MapServer_d1a3bc3323.json": ("7908300df8e16e75", "7908300df8e16e75"),
@@ -249,7 +280,7 @@ def test_every_recorded_reply_decodes_to_what_it_decoded_to_before():
         expects = "table" if raw.startswith(b"[") else "document"
         got[name] = (_digest(R.decode_reply(status=status, headers=headers, body=raw, expects=expects)),
                      _digest(R.decode_reply(status=status, headers=headers, body=raw, expects=expects, credentials=key)))
-    assert len(got) == 32
+    assert len(got) == 62
     assert got == RECORDED_DIGESTS
 
 

@@ -1,0 +1,24 @@
+{
+ "shape": "counties_with_names_identifiers_and_attributes",
+ "selection": {"geos": "050", "products": ["acs/acs5@2023"], "run": {"include_attributes": true, "include_geoids": true, "include_names": true, "within": {"state": "10"}}, "variables": ["B01001_001E"], "years": 2023},
+ "requests": [
+  "data acs/acs5@2023 get=B01001_001E,B01001_001EA,B01001_001M,B01001_001MA,NAME,GEO_ID for=county:* in=state:10"
+ ],
+ "columns": [
+  ["B01001_001E", "B01001_001EA", "B01001_001M", "B01001_001MA", "NAME", "GEO_ID", "state", "county"]
+ ],
+ "warnings": [],
+ "summary": {
+  "data_requests": 1,
+  "lookups_sent": 0,
+  "requests_by_kind": [["data", 1]],
+  "requests_estimated": 1,
+  "requests_exact": 1,
+  "resolve_sends": 0,
+  "retries": 3,
+  "sends_ceiling": 4,
+  "unplanned_partitions": 0,
+  "warnings": 0,
+  "work_by_kind": [["data", 1]]
+ }
+}

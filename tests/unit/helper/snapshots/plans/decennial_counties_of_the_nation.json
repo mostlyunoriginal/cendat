@@ -1,0 +1,24 @@
+{
+ "shape": "decennial_counties_of_the_nation",
+ "selection": {"geos": "050", "products": ["dec/dhc@2020"], "run": {"within": "us"}, "variables": ["H9_001N"], "years": 2020},
+ "requests": [
+  "data dec/dhc@2020 get=H9_001N for=county:* in=state:*"
+ ],
+ "columns": [
+  ["H9_001N", "state", "county"]
+ ],
+ "warnings": [],
+ "summary": {
+  "data_requests": 1,
+  "lookups_sent": 0,
+  "requests_by_kind": [["data", 1]],
+  "requests_estimated": 1,
+  "requests_exact": 1,
+  "resolve_sends": 0,
+  "retries": 3,
+  "sends_ceiling": 4,
+  "unplanned_partitions": 0,
+  "warnings": 0,
+  "work_by_kind": [["data", 1]]
+ }
+}

@@ -1,0 +1,40 @@
+{
+ "body": [
+  [
+   "B01001_001E",
+   "NAME",
+   "GEO_ID",
+   "state",
+   "county"
+  ],
+  [
+   "185043",
+   "Kent County, Delaware",
+   "0500000US10001",
+   "10",
+   "001"
+  ],
+  [
+   "573030",
+   "New Castle County, Delaware",
+   "0500000US10003",
+   "10",
+   "003"
+  ],
+  [
+   "247799",
+   "Sussex County, Delaware",
+   "0500000US10005",
+   "10",
+   "005"
+  ]
+ ],
+ "params": {
+  "for": "county:*",
+  "get": "B01001_001E,NAME,GEO_ID",
+  "in": "state:10"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

@@ -183,3 +183,82 @@ def test_without_query_strips_userinfo_query_and_fragment():
         f"https://user:{FAKE_KEY}@api.census.gov:8443/data/x.json?key={FAKE_KEY}#f", FAKE_KEY
     )
     assert shown == "https://api.census.gov:8443/data/x.json"
+
+
+# --- The data requests planned by the 1.0 engine ------------------------------
+
+#: The recordings in the tree (the ``calls`` fixture points the recorder at
+#: an empty folder for what it writes).
+RECORDED = recorder.replay.RECORDED_DIR
+
+
+def _planned():
+    specs, _blocked = recorder.planned_specs(folder=RECORDED)
+    assert specs, "no shape could be planned from the recordings"
+    return specs
+
+
+def test_planned_specs_are_data_requests_exactly_as_the_engine_planned_them():
+    planned, _blocked = recorder.plan_shapes(folder=RECORDED)
+    engine_ids = {recorder.replay.request_id(url) for urls in planned.values() for url in urls}
+    specs = _planned()
+    assert {recorder.replay.request_id(url, params) for url, params in specs} == engine_ids
+    for url, params in specs:
+        assert url.startswith("https://api.census.gov/data/")
+        assert "key" not in params and params["for"]
+
+
+def test_every_keyed_and_planned_spec_is_sent_keyed_without_redirects_and_stored_without_the_key(calls):
+    rec = recorder.Recorder(force=True, key=FAKE_KEY)
+    specs = recorder.keyed_specs() + _planned()
+    for url, params in specs:
+        rec.record(url, params, with_key=True)
+    assert len(calls) == len(specs)
+    for (url, kwargs), (spec_url, spec_params) in zip(calls, specs):
+        assert url == spec_url
+        assert kwargs["allow_redirects"] is False
+        assert kwargs["params"] == {**spec_params, "key": FAKE_KEY}
+        assert "key" not in spec_params  # the spec itself is never given the key
+    for path in recorder.replay.RECORDED_DIR.iterdir():
+        stored = path.read_text(encoding="utf-8")
+        assert FAKE_KEY not in stored
+        assert '"key"' not in stored
+
+
+def test_a_redirect_on_a_planned_spec_is_a_failure_and_is_not_followed(calls, capsys):
+    calls.reply = lambda url, **kwargs: FakeResponse(
+        302, body="", headers={"Location": f"https://api.census.gov/data/invalid_key.html?key={FAKE_KEY}"})
+    rec = recorder.Recorder(force=True, key=FAKE_KEY)
+    for url, params in _planned():
+        with pytest.raises(recorder.RecorderError) as info:
+            rec.record(url, params, with_key=True)
+        assert FAKE_KEY not in _everything_said(info.value, capsys)
+    assert len(calls) == len(_planned())
+    assert not recorder.replay.RECORDED_DIR.exists() or not any(recorder.replay.RECORDED_DIR.iterdir())
+
+
+def test_the_dry_run_sends_nothing_and_shows_no_key(monkeypatch, capsys):
+    def refuse(*args, **kwargs):
+        raise AssertionError("the dry run sent a request")
+
+    monkeypatch.setattr(recorder.requests, "get", refuse)
+    monkeypatch.setenv("CENSUS_API_KEY", FAKE_KEY)
+    recorder.main(["--dry-run"])
+    out, err = capsys.readouterr()
+    assert FAKE_KEY not in out + err
+    assert "https://api.census.gov/data.json" in out
+    for url, params in _planned():
+        assert recorder.replay.fixture_filename(url, params) in out
+
+
+def test_plan_shape_prints_the_planned_requests_and_sends_nothing(monkeypatch, capsys):
+    def refuse(*args, **kwargs):
+        raise AssertionError("planning sent a request")
+
+    monkeypatch.setattr(recorder.requests, "get", refuse)
+    recorder.main(["--plan-shape", "tracts_of_one_county"])
+    out = capsys.readouterr().out
+    assert out.strip() == ("tracts_of_one_county: https://api.census.gov/data/2023/acs/acs5"
+                           "?for=tract:*&get=B01001_001E&in=state:10 county:003")
+    with pytest.raises(recorder.RecorderError, match="No shape is called"):
+        recorder.main(["--plan-shape", "no_such_shape"])

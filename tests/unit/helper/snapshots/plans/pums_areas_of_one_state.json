@@ -1,0 +1,24 @@
+{
+ "shape": "pums_areas_of_one_state",
+ "selection": {"geos": "795", "products": ["acs/acs1/pums@2022"], "run": {"within": {"state": "10"}}, "variables": ["AGEP", "SEX", "PWGTP"], "years": 2022},
+ "requests": [
+  "data acs/acs1/pums@2022 get=AGEP,SEX,PWGTP for=public use microdata area:* in=state:10"
+ ],
+ "columns": [
+  ["AGEP", "SEX", "PWGTP", "state", "public use microdata area"]
+ ],
+ "warnings": [],
+ "summary": {
+  "data_requests": 1,
+  "lookups_sent": 0,
+  "requests_by_kind": [["data", 1]],
+  "requests_estimated": 1,
+  "requests_exact": 1,
+  "resolve_sends": 0,
+  "retries": 3,
+  "sends_ceiling": 4,
+  "unplanned_partitions": 0,
+  "warnings": 0,
+  "work_by_kind": [["data", 1]]
+ }
+}

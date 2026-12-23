@@ -1,0 +1,38 @@
+{
+ "body": {
+  "default": [
+   {
+    "isDefault": "true"
+   }
+  ],
+  "fips": [
+   {
+    "geoLevelDisplay": "020",
+    "name": "region",
+    "referenceDate": "2015-01-01"
+   },
+   {
+    "geoLevelDisplay": "030",
+    "name": "division",
+    "referenceDate": "2015-01-01"
+   },
+   {
+    "geoLevelDisplay": "040",
+    "name": "state",
+    "referenceDate": "2015-01-01"
+   },
+   {
+    "geoLevelDisplay": "050",
+    "name": "county",
+    "referenceDate": "2015-01-01",
+    "requires": [
+     "state"
+    ]
+   }
+  ]
+ },
+ "params": {},
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2024/cps/basic/mar/geography.json"
+}

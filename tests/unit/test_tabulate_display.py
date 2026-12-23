@@ -2,9 +2,10 @@
 
 ``format_tabulation`` writes the table 0.9's ``CenDatResponse.tabulate``
 printed (a polars frame under fixed display options). Where 0.9 and 1.0
-agree on the numbers the text is compared with 0.9's output itself; where
-the rules differ (nulls sort last now), the layout is compared with polars
-printing the same table under 0.9's options.
+agree on the numbers the text is compared with 0.9's output itself, kept
+below as the exact text 0.9 printed for the same rows; where the rules
+differ (nulls sort last now), the layout is compared with polars printing
+the same table under 0.9's options.
 """
 
 from __future__ import annotations
@@ -26,16 +27,65 @@ def tab():
     return module
 
 
-def old_print(capsys, rows, schema, names, *variables, **kwargs):
-    """What 0.9's tabulate printed for one set of rows (as API text)."""
-    pytest.importorskip("polars")
-    from cendat import CenDatResponse
+# What 0.9's ``CenDatResponse.tabulate`` printed for the rows of the tests
+# below (each row given as API text, in a set of ACS 5-year 2023 counties),
+# captured by running 0.9 and kept verbatim.
 
-    item = {"product": "acs/acs5", "vintage": [2023], "sumlev": "050", "desc": "county", "schema": list(schema),
-            "names": list(names), "data": [list(r) for r in rows]}
-    capsys.readouterr()
-    CenDatResponse([item]).tabulate(*variables, **kwargs)
-    return capsys.readouterr().out
+OLD_ONE_INTEGER = """\
+shape: (3, 5)
+┌────┬───┬──────┬──────┬────────┐
+│  A ┆ n ┆  pct ┆ cumn ┆ cumpct │
+╞════╪═══╪══════╪══════╪════════╡
+│  2 ┆ 2 ┆ 25.0 ┆    2 ┆   25.0 │
+│  9 ┆ 2 ┆ 25.0 ┆    4 ┆   50.0 │
+│ 10 ┆ 4 ┆ 50.0 ┆    8 ┆  100.0 │
+└────┴───┴──────┴──────┴────────┘
+"""
+
+OLD_STRATUM_AND_TWO_VARIABLES = """\
+shape: (5, 7)
+┌────┬───┬───┬───┬───────┬──────┬────────┐
+│  G ┆ A ┆ T ┆ n ┆   pct ┆ cumn ┆ cumpct │
+╞════╪═══╪═══╪═══╪═══════╪══════╪════════╡
+│ s1 ┆ 1 ┆ y ┆ 2 ┆ 40.00 ┆    2 ┆  40.00 │
+│ s1 ┆ 2 ┆ x ┆ 2 ┆ 40.00 ┆    4 ┆  80.00 │
+│ s1 ┆ 2 ┆ y ┆ 1 ┆ 20.00 ┆    5 ┆ 100.00 │
+│ s2 ┆ 1 ┆ x ┆ 1 ┆ 33.33 ┆    1 ┆  33.33 │
+│ s2 ┆ 3 ┆ x ┆ 2 ┆ 66.67 ┆    3 ┆ 100.00 │
+└────┴───┴───┴───┴───────┴──────┴────────┘
+"""
+
+OLD_WEIGHTS = """\
+shape: (3, 5)
+┌───┬───────────────┬────────┬───────────────┬─────────┐
+│ T ┆             n ┆    pct ┆          cumn ┆  cumpct │
+╞═══╪═══════════════╪════════╪═══════════════╪═════════╡
+│ a ┆ 1,235,567.500 ┆ 92.512 ┆ 1,235,567.500 ┆  92.512 │
+│ b ┆         2.250 ┆  0.000 ┆ 1,235,569.750 ┆  92.513 │
+│ c ┆    99,999.750 ┆  7.487 ┆ 1,335,569.500 ┆ 100.000 │
+└───┴───────────────┴────────┴───────────────┴─────────┘
+"""
+
+OLD_WHOLE_NUMBER_WEIGHTS = """\
+shape: (2, 5)
+┌───┬───────┬─────┬───────┬────────┐
+│ T ┆     n ┆ pct ┆  cumn ┆ cumpct │
+╞═══╪═══════╪═════╪═══════╪════════╡
+│ a ┆ 2,500 ┆  50 ┆ 2,500 ┆     50 │
+│ b ┆ 2,500 ┆  50 ┆ 5,000 ┆    100 │
+└───┴───────┴─────┴───────┴────────┘
+"""
+
+OLD_FOUR_DIGIT_INTEGERS = """\
+shape: (3, 5)
+┌────────┬───┬──────┬──────┬────────┐
+│      Y ┆ n ┆  pct ┆ cumn ┆ cumpct │
+╞════════╪═══╪══════╪══════╪════════╡
+│  1,990 ┆ 2 ┆ 50.0 ┆    2 ┆   50.0 │
+│  2,001 ┆ 1 ┆ 25.0 ┆    3 ┆   75.0 │
+│ 12,345 ┆ 1 ┆ 25.0 ┆    4 ┆  100.0 │
+└────────┴───┴──────┴──────┴────────┘
+"""
 
 
 def polars_print(t):
@@ -46,43 +96,39 @@ def polars_print(t):
         return str(tab().tabulation_to_polars(t))
 
 
-def as_text(rows):
-    return [[None if v is None else str(v) for v in r] for r in rows]
-
-
 # --------------------------------------------------------------------------
 # The text matches 0.9's
 # --------------------------------------------------------------------------
 
 
-def test_one_integer_variable_prints_as_0_9_printed_it(make, capsys):
+def test_one_integer_variable_prints_as_0_9_printed_it(make):
     data = [(10,), (9,), (2,), (10,), (9,), (10,), (2,), (10,)]
     t = tab().tabulate(make(S("A:int", data)), "A")
-    expected = old_print(capsys, as_text(data), ["A"], ["A"], "A")
+    expected = OLD_ONE_INTEGER
     assert tab().format_tabulation(t) + "\n" == expected
     assert expected.startswith("shape: (3, 5)\n")
 
 
-def test_a_stratum_and_two_variables_print_as_0_9_printed_them(make, capsys):
+def test_a_stratum_and_two_variables_print_as_0_9_printed_them(make):
     data = [("s2", 3, "x"), ("s1", 1, "y"), ("s1", 2, "x"), ("s2", 1, "x"), ("s1", 2, "y"), ("s1", 1, "y"),
             ("s2", 3, "x"), ("s1", 2, "x")]
     t = tab().tabulate(make(S("G:string A:int T:string", data)), "A", "T", strat_by="G", digits=2)
-    expected = old_print(capsys, as_text(data), ["G", "A", "T"], ["G", "A", "T"], "A", "T", strat_by="G", digits=2)
+    expected = OLD_STRATUM_AND_TWO_VARIABLES
     assert tab().format_tabulation(t) + "\n" == expected
 
 
-def test_weights_and_thousands_separators_print_as_0_9_printed_them(make, capsys):
+def test_weights_and_thousands_separators_print_as_0_9_printed_them(make):
     data = [("a", 1234567.5), ("b", 2.25), ("a", 1000.0), ("c", 99999.75)]
     t = tab().tabulate(make(S("T:string W:float", data)), "T", weight_var="W", digits=3)
-    expected = old_print(capsys, as_text(data), ["T", "W"], ["T", "W"], "T", weight_var="W", digits=3)
+    expected = OLD_WEIGHTS
     assert tab().format_tabulation(t) + "\n" == expected
     assert "1,235,567.500" in expected
 
 
-def test_whole_number_weights_and_no_decimals_print_as_0_9_printed_them(make, capsys):
+def test_whole_number_weights_and_no_decimals_print_as_0_9_printed_them(make):
     data = [("a", 1500), ("b", 2500), ("a", 1000)]
     t = tab().tabulate(make(S("T:string W:int", data)), "T", weight_var="W", digits=0)
-    expected = old_print(capsys, as_text(data), ["T", "W"], ["T", "W"], "T", weight_var="W", digits=0)
+    expected = OLD_WHOLE_NUMBER_WEIGHTS
     assert tab().format_tabulation(t) + "\n" == expected
 
 
@@ -117,14 +163,14 @@ def test_long_text_is_cut_as_polars_cuts_it(make):
     assert text == polars_print(t)
 
 
-def test_a_four_digit_integer_variable_differs_from_0_9_only_in_its_separator(make, capsys):
+def test_a_four_digit_integer_variable_differs_from_0_9_only_in_its_separator(make):
     # The one difference from 0.9: a category is printed plainly (1990), where
     # 0.9 printed it as a quantity (1,990). The layout and the count columns
     # are 0.9's.
     data = [(1990,), (2001,), (1990,), (12345,)]
     t = tab().tabulate(make(S("Y:int", data)), "Y")
     new = tab().format_tabulation(t).splitlines()
-    old = old_print(capsys, as_text(data), ["Y"], ["Y"], "Y").splitlines()
+    old = OLD_FOUR_DIGIT_INTEGERS.splitlines()
     assert len(new) == len(old) and new[0] == old[0]
     for a, b in zip(new[4:-1], old[4:-1]):
         new_cells = [c.strip() for c in a.strip("\u2502").split("\u2506")]

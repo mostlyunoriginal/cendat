@@ -1,0 +1,74 @@
+{
+ "body": {
+  "variables": {
+   "PEMLR": {
+    "group": "N/A",
+    "label": "Labor Force-employment status",
+    "limit": 0,
+    "predicateType": "int",
+    "suggested-weight": "PWCMPWGT",
+    "values": {
+     "item": {
+      "-1": "Not in Universe",
+      "1": "Employed-At Work",
+      "2": "Employed-Absent",
+      "3": "Unemployed-On Layoff",
+      "4": "Unemployed-Looking",
+      "5": "Retired-Not In Labor Force",
+      "6": "Disabled-Not In Labor Force",
+      "7": "Other-Not In Labor Force"
+     }
+    }
+   },
+   "PESEX": {
+    "group": "N/A",
+    "label": "Demographics-sex",
+    "limit": 0,
+    "predicateType": "int",
+    "suggested-weight": "PWSSWGT",
+    "values": {
+     "item": {
+      "1": "Male",
+      "2": "Female"
+     }
+    }
+   },
+   "PWSSWGT": {
+    "group": "N/A",
+    "is-weight": true,
+    "label": "Weight-second stage weight (rake 6 final step weight)",
+    "limit": 0,
+    "predicateType": "int"
+   },
+   "for": {
+    "concept": "Census API Geography Specification",
+    "group": "N/A",
+    "label": "Census API FIPS 'for' clause",
+    "limit": 0,
+    "predicateOnly": true,
+    "predicateType": "fips-for"
+   },
+   "in": {
+    "concept": "Census API Geography Specification",
+    "group": "N/A",
+    "label": "Census API FIPS 'in' clause",
+    "limit": 0,
+    "predicateOnly": true,
+    "predicateType": "fips-in"
+   },
+   "ucgid": {
+    "concept": "Census API Geography Specification",
+    "group": "N/A",
+    "label": "Uniform Census Geography Identifier clause",
+    "limit": 0,
+    "predicateOnly": true,
+    "predicateType": "ucgid"
+   }
+  }
+ },
+ "note": "trimmed",
+ "params": {},
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/cps/basic/mar/variables.json"
+}

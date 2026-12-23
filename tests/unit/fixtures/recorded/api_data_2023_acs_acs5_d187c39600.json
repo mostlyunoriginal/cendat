@@ -1,0 +1,52 @@
+{
+ "body": [
+  [
+   "B19013_001E",
+   "B19013_001EA",
+   "B19013_001M",
+   "B19013_001MA",
+   "GEO_ID",
+   "NAME",
+   "state",
+   "county"
+  ],
+  [
+   "72872",
+   null,
+   "1932",
+   null,
+   "0500000US10001",
+   "Kent County, Delaware",
+   "10",
+   "001"
+  ],
+  [
+   "89901",
+   null,
+   "1993",
+   null,
+   "0500000US10003",
+   "New Castle County, Delaware",
+   "10",
+   "003"
+  ],
+  [
+   "78162",
+   null,
+   "1865",
+   null,
+   "0500000US10005",
+   "Sussex County, Delaware",
+   "10",
+   "005"
+  ]
+ ],
+ "params": {
+  "for": "county:*",
+  "get": "group(B19013)",
+  "in": "state:10"
+ },
+ "provenance": "recorded",
+ "status": 200,
+ "url": "https://api.census.gov/data/2023/acs/acs5"
+}

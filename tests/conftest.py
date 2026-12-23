@@ -22,7 +22,8 @@ def pytest_addoption(parser):
         "--update-snapshots",
         action="store_true",
         default=False,
-        help="Rewrite the stored snapshots under tests/unit/snapshots/.",
+        help="Rewrite the stored snapshots instead of comparing with them: the planned calls of 0.9 "
+        "(tests/unit/snapshots/) and the plans of 1.0 (tests/unit/helper/snapshots/).",
     )
 
 

@@ -67,7 +67,11 @@ def request_of(recording):
             return Request(endpoint=segments[-1][:-5], product=product)
         product = ProductRef(dataset="/".join(segments[1:]), vintage=int(segments[0]))
         in_ = tuple(_predicate(p) for p in params["in"].split(" ")) if "in" in params else ()
-        return Request(endpoint="data", product=product, get=tuple(params["get"].split(",")), for_=_predicate(params["for"]), in_=in_)
+        items = params["get"].split(",")
+        groups = [g[6:-1] for g in items if g.startswith("group(") and g.endswith(")")]
+        get = tuple(g for g in items if not (g.startswith("group(") and g.endswith(")")))
+        return Request(endpoint="data", product=product, group=groups[0] if groups else None, get=get,
+                       for_=_predicate(params["for"]), in_=in_)
     segments = path.split("/")
     if segments[-1] == "TIGERweb":
         return Request(endpoint="tiger_services")

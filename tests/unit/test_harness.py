@@ -1,7 +1,7 @@
 """Tests of the offline harness, plus end-to-end replays that pin today's behaviour.
 
-* The harness itself: the sleep recorder, the network guard and the replay
-  layer's handling of a request with no recording.
+* The harness itself: the sleep recorder (the network guard, the replay
+  layer and ``census_key()`` are tested in ``test_offline_harness.py``).
 * End-to-end runs of ``get_data`` against real recorded responses (see
   ``tests/unit/replay.py``); the values asserted are the API's own.
 * F18: what the code does when the API refuses a request for want of a key
@@ -9,15 +9,12 @@
   and it is reported as a missing key and recorded as a failure.
 """
 
-import socket
-
 import pytest
 import requests
 
 from cendat import CenDatHelper
 
-import replay
-from conftest import HELPER_MODULE, NetworkAccessError
+from conftest import HELPER_MODULE
 
 ACS5 = r"/acs/acs5\)$"
 
@@ -32,13 +29,6 @@ def acs5_2023_helper(geos, variables):
 
 
 # --- The harness -----------------------------------------------------------
-
-
-def test_network_guard_blocks_sockets(no_network):
-    with pytest.raises(NetworkAccessError, match="must not use the network"):
-        socket.create_connection(("api.census.gov", 443), timeout=1)
-    assert no_network  # the attempt was recorded ...
-    no_network.clear()  # ... and cleared so this test itself passes.
 
 
 def test_backoff_sleeps_are_recorded_not_slept(recorded_sleeps, monkeypatch):
@@ -66,25 +56,6 @@ def test_low_failure_rate_is_retried(recorded_sleeps, monkeypatch):
     assert recorded_sleeps == [2]
     assert cdh.params[0]["data"] == [["1"]] * 10  # nothing lost
     assert cdh.failures == []
-
-
-def test_unrecorded_request_names_url_and_params(replay_http):
-    with pytest.raises(replay.UnrecordedRequestError) as info:
-        CenDatHelper()._get_json_from_url(
-            "https://api.census.gov/data/1999/nothing", {"get": "X", "key": "k"}
-        )
-    message = str(info.value)
-    assert "https://api.census.gov/data/1999/nothing" in message
-    assert '"get": "X"' in message
-    assert "key" not in message.split("params", 1)[1].split("\n")[0]
-
-
-def test_replay_ignores_key_parameter(replay_http):
-    with_key = replay_http.get(
-        "https://api.census.gov/data/2023/acs/acs5/geography.json", params={"key": "k"}
-    )
-    assert with_key.status_code == 200
-    assert "fips" in with_key.json()
 
 
 # --- End-to-end replays ------------------------------------------------------
@@ -140,14 +111,6 @@ PROBE_URL = "https://api.census.gov/data/2023/acs/acs5"
 PROBE_PARAMS = {"get": "B01001_001E", "for": "state:44"}
 
 
-def test_f18_redirect_is_followed_to_html(replay_http):
-    response = replay_http.get(PROBE_URL, params=PROBE_PARAMS)
-    assert response.status_code == 200
-    assert response.history[0].status_code == 302
-    assert response.url.endswith("missing_key.html")
-    assert "Missing Key" in response.text
-
-
 def test_f18_status_variant_reports_the_redirect_status(replay_http, capsys):
     """F18: the redirect is not followed, so the key error comes back
     as (None, 302), no longer as an empty (None, 200). It is now
@@ -195,50 +158,3 @@ def test_f18_get_data_returns_empty_result_and_reports_redirect(replay_http, cap
     assert "Data fetching complete" in out
     assert response.complete is False
     assert [f["kind"] for f in response.failures] == ["missing_key"]
-
-
-# --- Placeholder key: treated as no key by the recorder and integration tests --
-
-
-def _load_module(relative_path):
-    import importlib.util
-    from pathlib import Path
-
-    path = Path(__file__).resolve().parents[1] / relative_path
-    spec = importlib.util.spec_from_file_location(path.stem + "_under_test", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-@pytest.mark.parametrize(
-    "relative_path", ["tools/record_fixtures.py", "integration/test_parent_combos.py"]
-)
-@pytest.mark.parametrize(
-    "value, usable, reason_word",
-    [
-        (None, False, "not set"),
-        ("", False, "not set"),
-        ("REPLACE_WITH_YOUR_CENSUS_API_KEY", False, "placeholder"),
-        ("replace-me", False, "placeholder"),
-        ("0123456789abcdef", True, None),
-    ],
-)
-def test_census_key_helper(monkeypatch, relative_path, value, usable, reason_word):
-    from pathlib import Path
-
-    if not (Path(__file__).resolve().parents[1] / relative_path).is_file():
-        # The sdist ships tests/unit but not tests/tools or tests/integration.
-        pytest.skip(f"tests/{relative_path} is not present in this tree (not in the sdist)")
-    module = _load_module(relative_path)
-    if value is None:
-        monkeypatch.delenv("CENSUS_API_KEY", raising=False)
-    else:
-        monkeypatch.setenv("CENSUS_API_KEY", value)
-    key, reason = module.census_key()
-    if usable:
-        assert key == value and reason is None
-    else:
-        assert key is None and reason_word in reason
-        if value:
-            assert value not in reason

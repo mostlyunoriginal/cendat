@@ -1,0 +1,26 @@
+{
+ "shape": "cps_basic_monthly_of_one_state_in_two_years",
+ "selection": {"geos": "040", "products": ["cps/basic/mar@2023", "cps/basic/mar@2024"], "run": {"within": {"state": "10"}}, "variables": ["PESEX", "PEMLR", "PWSSWGT"], "years": [2023, 2024]},
+ "requests": [
+  "data cps/basic/mar@2023 get=PESEX,PEMLR,PWSSWGT for=state:10",
+  "data cps/basic/mar@2024 get=PESEX,PEMLR,PWSSWGT for=state:10"
+ ],
+ "columns": [
+  ["PESEX", "PEMLR", "PWSSWGT", "state"],
+  ["PESEX", "PEMLR", "PWSSWGT", "state"]
+ ],
+ "warnings": [],
+ "summary": {
+  "data_requests": 2,
+  "lookups_sent": 0,
+  "requests_by_kind": [["data", 2]],
+  "requests_estimated": 2,
+  "requests_exact": 2,
+  "resolve_sends": 0,
+  "retries": 3,
+  "sends_ceiling": 8,
+  "unplanned_partitions": 0,
+  "warnings": 0,
+  "work_by_kind": [["data", 2]]
+ }
+}

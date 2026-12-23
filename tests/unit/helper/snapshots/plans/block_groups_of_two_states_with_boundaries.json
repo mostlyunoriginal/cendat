@@ -1,0 +1,25 @@
+{
+ "shape": "block_groups_of_two_states_with_boundaries",
+ "selection": {"geos": "150", "products": ["acs/acs5@2023"], "run": {"include_geometry": true, "within": [{"state": "10"}, {"state": "44"}]}, "variables": ["B01001_001E"], "years": 2023},
+ "requests": [
+  "data acs/acs5@2023 get=B01001_001E,GEO_ID for=block group:* in=state:10 county:* tract:*",
+  "data acs/acs5@2023 get=B01001_001E,GEO_ID for=block group:* in=state:44 county:* tract:*"
+ ],
+ "columns": [
+  ["B01001_001E", "GEO_ID", "state", "county", "tract", "block group"]
+ ],
+ "warnings": ["geometry.unsupported"],
+ "summary": {
+  "data_requests": 2,
+  "lookups_sent": 0,
+  "requests_by_kind": [["data", 2]],
+  "requests_estimated": 2,
+  "requests_exact": 2,
+  "resolve_sends": 0,
+  "retries": 3,
+  "sends_ceiling": 8,
+  "unplanned_partitions": 0,
+  "warnings": 1,
+  "work_by_kind": [["data", 2]]
+ }
+}

@@ -4,6 +4,8 @@ Run by hand from the repository root; the test suite never runs it::
 
     python tests/tools/record_fixtures.py          # record what is missing
     python tests/tools/record_fixtures.py --force  # re-record everything
+    python tests/tools/record_fixtures.py --dry-run          # list, send nothing
+    python tests/tools/record_fixtures.py --plan-shape NAME  # one shape's plan
 
 Keyed queries need ``CENSUS_API_KEY``; pass it without displaying it, e.g.
 ``uv run --env-file .env python tests/tools/record_fixtures.py``.
@@ -18,6 +20,21 @@ What it writes (see ``tests/unit/replay.py`` for the file format):
   ``missing_key.html``), so they are recorded only when ``CENSUS_API_KEY`` is
   set in the environment. Every fixture is a real response.
 
+Which data requests are recorded: a few fixed ones (``keyed_specs``), and
+every data request the 1.0 engine plans for the real query shapes of the
+unit tests (``tests/unit/helper/recorded.py``). Those are taken from the
+engine's own planned requests, planned offline over the recordings already
+present (a fabricated key; nothing is sent while planning), so each is
+recorded exactly as 1.0 asks for it. The metadata is recorded first, so a
+shape whose metadata is recorded in the same run is planned in that run.
+A shape still missing metadata, or a planned request that is not a data
+request, is listed, never fetched.
+
+``--dry-run`` sends nothing and needs no key: it lists every request the
+tool would fetch (URL without the key) and the file it would write, and
+the shapes it cannot plan yet. ``--plan-shape NAME`` prints the requests
+1.0 plans for one shape, the same way.
+
 Rules this script keeps:
 
 * The API key is sent only on keyed requests, is never part of a stored URL or
@@ -31,7 +48,9 @@ Rules this script keeps:
   string, and the original exception (whose message holds the keyed URL) is
   not chained.
 * Recording is cached: a request whose file already exists is not refetched
-  (use ``--force`` to refetch). A full keyless recording makes about 22
+  (use ``--force`` to refetch). The one exception is ``data.json``: when the
+  cached copy lacks a product of ``PRODUCTS`` it is fetched again (and
+  trimmed as before), since the trim decides which products the tests see. A full keyless recording makes about 22
   requests; the keyed queries add 10. Keyless clients get roughly 500 a day.
 * Requests are sequential with a timeout and a short pause between them.
 * Large payloads are trimmed to the products, groups and variables the tests
@@ -49,7 +68,9 @@ from urllib.parse import urlsplit
 
 import requests
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "unit"))
+UNIT_DIR = Path(__file__).resolve().parents[1] / "unit"
+SRC_DIR = Path(__file__).resolve().parents[2] / "src"
+sys.path.insert(0, str(UNIT_DIR))
 import replay  # noqa: E402  (tests/unit/replay.py)
 
 API = "https://api.census.gov/data"
@@ -61,7 +82,10 @@ ACS5_2022 = f"{API}/2022/acs/acs5"
 ACS5_2023 = f"{API}/2023/acs/acs5"
 PUMS_2022 = f"{API}/2022/acs/acs1/pums"
 DHC_2020 = f"{API}/2020/dec/dhc"
-PRODUCTS = [ACS5_2022, ACS5_2023, PUMS_2022, DHC_2020]
+#: One monthly basic Current Population Survey product in two years.
+CPS_MAR_2023 = f"{API}/2023/cps/basic/mar"
+CPS_MAR_2024 = f"{API}/2024/cps/basic/mar"
+PRODUCTS = [ACS5_2022, ACS5_2023, PUMS_2022, DHC_2020, CPS_MAR_2023, CPS_MAR_2024]
 
 #: Reserved entries that every variables.json carries; always kept.
 RESERVED_VARIABLES = {"for", "in", "ucgid", "GEO_ID", "NAME"}
@@ -72,13 +96,20 @@ KEEP_GROUPS = {
     ACS5_2023: {"B01001", "B19013"},
     PUMS_2022: set(),
     DHC_2020: {"H9"},
+    CPS_MAR_2023: set(),
+    CPS_MAR_2024: set(),
 }
+#: Sex, employment status and the final person weight of the CPS.
+CPS_VARIABLES = {"PESEX", "PEMLR", "PWSSWGT"}
 KEEP_VARIABLES = {
     PUMS_2022: {"AGEP", "SEX", "PWGTP", "ST", "PUMA", "PUMA20"},
+    CPS_MAR_2023: CPS_VARIABLES,
+    CPS_MAR_2024: CPS_VARIABLES,
 }
 #: Groups whose own documents (``groups/{NAME}.json``) are recorded: the
 #: exact columns a ``group(NAME)`` request returns, with their types.
-GROUP_DOCUMENTS = [(ACS5_2023, "B01001"), (DHC_2020, "P1")]
+GROUP_DOCUMENTS = [(ACS5_2023, "B01001"), (DHC_2020, "P1"), (ACS5_2022, "B01001"), (ACS5_2023, "B19013"),
+                   (DHC_2020, "H9")]
 
 # --------------------------------------------------------------------------
 # Trimming
@@ -250,6 +281,63 @@ def keyed_specs():
     ]
 
 
+def plan_shapes(names=None, folder=None):
+    """Plan the real query shapes of the unit tests with the 1.0 engine,
+    offline, over the recordings in ``folder`` (``replay.RECORDED_DIR`` when
+    None). Nothing is sent: the engine's transport answers from the
+    recordings, with a fabricated key.
+
+    Returns ``(planned, blocked)``: ``planned`` maps each shape's name to the
+    URLs (without the key) of the requests its plan sends; ``blocked`` maps
+    a shape that cannot be planned yet to why (the metadata requests it
+    lacks, or the product the recorded catalog does not list)."""
+    if str(SRC_DIR) not in sys.path:
+        sys.path.insert(0, str(SRC_DIR))
+    from cendat.helper import CenDatHelper
+    from cendat.testing import TEST_KEY
+    from helper.recorded import SHAPES, MissingFromCatalog, Replay, planned_urls, select
+
+    folder = replay.RECORDED_DIR if folder is None else folder
+    planned, blocked = {}, {}
+    for name in names or SHAPES:
+        if name not in SHAPES:
+            raise RecorderError(f"No shape is called {name!r}; the shapes are: {', '.join(SHAPES)}")
+        replayed = Replay(folder)
+        try:
+            helper = CenDatHelper(key=TEST_KEY, engine=replayed.engine(), reporter=None)
+            select(helper, SHAPES[name])
+            planned[name] = planned_urls(helper.plan(**SHAPES[name]["run"]))
+        except MissingFromCatalog as missing:
+            blocked[name] = str(missing)
+        except Exception:
+            if not replayed.unrecorded:
+                raise
+            blocked[name] = "needs " + ", ".join(replayed.unrecorded)
+        finally:
+            replayed.close()
+    return planned, blocked
+
+
+def planned_specs(folder=None):
+    """The data requests 1.0 plans for the shapes that can be planned now:
+    ``(specs, blocked)``, each spec ``(url, params)`` with ``params`` as the
+    engine wrote them (``get`` in its order, ``for`` and ``in`` as written),
+    each request once. A planned request that is not a data request of the
+    data API is refused: only data requests are recorded this way."""
+    planned, blocked = plan_shapes(folder=folder)
+    specs, seen = [], set()
+    for name in sorted(planned):
+        for full in planned[name]:
+            base, params = replay.normalize(full)
+            if not base.startswith(f"{API}/") or not params.get("for") or "key" in params:
+                raise RecorderError(f"Shape {name!r} plans {_without_query(full)}, which is not a data request.")
+            identity = replay.request_id(base, params)
+            if identity not in seen:
+                seen.add(identity)
+                specs.append((base, params))
+    return specs, blocked
+
+
 # --------------------------------------------------------------------------
 # Recording
 # --------------------------------------------------------------------------
@@ -393,14 +481,91 @@ def census_key():
     return key, None
 
 
+def catalog_is_stale(folder=None):
+    """Whether the recorded ``data.json`` lacks a product of ``PRODUCTS``."""
+    folder = replay.RECORDED_DIR if folder is None else folder
+    path = folder / replay.fixture_filename(f"{API}.json")
+    if not path.exists():
+        return False
+    body = json.loads(path.read_text(encoding="utf-8"))["body"]
+    listed = {dist.get("accessURL") for d in body.get("dataset", []) for dist in d.get("distribution", [])}
+    return not set(PRODUCTS) <= listed
+
+
+def _shown_with_query(url, params=None):
+    """The request as text, without any key: base URL and its parameters."""
+    base, norm = replay.normalize(url, params)
+    return base + ("?" + "&".join(f"{k}={v}" for k, v in norm.items()) if norm else "")
+
+
+def dry_run(out=print):
+    """List what a recording run would fetch, sending nothing: each request
+    without the key, the file it would write, and whether that file exists
+    already. Data requests are listed whether or not a key is set."""
+    stale = catalog_is_stale()
+    lines = []
+
+    def line(url, params, keyed):
+        path = replay.RECORDED_DIR / replay.fixture_filename(url, params)
+        state = "cached" if path.exists() else "fetch "
+        if stale and url == f"{API}.json":
+            state = "fetch "  # refetched: it lacks a product of PRODUCTS
+        lines.append((state, "keyed  " if keyed else "keyless", _shown_with_query(url, params), path.name))
+
+    for url, params, _trim, _note in keyless_specs():
+        line(url, params, False)
+    lines.append(("info  ", "keyless", "TIGERweb county count and features: the layer id is read from the "
+                  "recorded MapServer document", ""))
+    line(*MISSING_KEY_PROBE, False)
+    for url, params in keyed_specs():
+        line(url, params, True)
+    specs, blocked = planned_specs()
+    for url, params in specs:
+        line(url, params, True)
+    shown_before = set()
+    for state, kind, shown, name in lines:
+        if name and name in shown_before:
+            continue  # a planned request that is also a fixed one
+        shown_before.add(name)
+        out(f"{state} {kind} {shown}" + (f"  ->  {name}" if name else ""))
+    for name, why in sorted(blocked.items()):
+        out(f"later  shape {name}: {why}; its data requests are planned once that is recorded")
+    fetches = len({name for state, _, _, name in lines if state == "fetch "})
+    out(f"\n{fetches} request(s) would be sent; {len(blocked)} shape(s) wait for metadata.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--force", action="store_true", help="refetch cached recordings")
+    parser.add_argument("--dry-run", action="store_true", help="list what would be fetched; send nothing")
+    parser.add_argument("--plan-shape", metavar="NAME", action="append",
+                        help="print the requests 1.0 plans for a shape (repeatable); send nothing")
     args = parser.parse_args(argv)
+
+    if args.plan_shape:
+        planned, blocked = plan_shapes(args.plan_shape)
+        for name in args.plan_shape:
+            if name in planned:
+                for url in planned[name]:
+                    print(f"{name}: {_shown_with_query(url)}")
+            else:
+                print(f"{name}: cannot be planned yet: {blocked[name]}")
+        return
+    if args.dry_run:
+        dry_run()
+        return
 
     key, no_key_reason = census_key()
     rec = Recorder(force=args.force, key=key)
+    stale = catalog_is_stale()
     for url, params, trim, note in keyless_specs():
+        if stale and url == f"{API}.json" and not args.force:
+            rec.force = True
+            try:
+                rec.record(url, params, trim, note)
+            finally:
+                rec.force = False
+            continue
         rec.record(url, params, trim, note)
 
     layers = rec.record(f"{TIGER}/TIGERweb/tigerWMS_ACS2023/MapServer?f=pjson")
@@ -413,6 +578,13 @@ def main(argv=None):
     if key:
         for url, params in keyed_specs():
             rec.record(url, params, with_key=True)
+        # Planned from the recordings as they are now, the metadata above
+        # included.
+        specs, blocked = planned_specs()
+        for url, params in specs:
+            rec.record(url, params, with_key=True)
+        for name, why in sorted(blocked.items()):
+            print(f"not planned: shape {name} ({why})")
     else:
         print(f"{no_key_reason}: data and discovery queries not recorded.")
 

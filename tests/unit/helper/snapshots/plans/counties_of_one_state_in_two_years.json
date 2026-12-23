@@ -1,0 +1,26 @@
+{
+ "shape": "counties_of_one_state_in_two_years",
+ "selection": {"geos": "050", "products": ["acs/acs5@2022", "acs/acs5@2023"], "run": {"within": {"state": "10"}}, "variables": ["B01001_001E"], "years": [2022, 2023]},
+ "requests": [
+  "data acs/acs5@2022 get=B01001_001E for=county:* in=state:10",
+  "data acs/acs5@2023 get=B01001_001E for=county:* in=state:10"
+ ],
+ "columns": [
+  ["B01001_001E", "state", "county"],
+  ["B01001_001E", "state", "county"]
+ ],
+ "warnings": [],
+ "summary": {
+  "data_requests": 2,
+  "lookups_sent": 0,
+  "requests_by_kind": [["data", 2]],
+  "requests_estimated": 2,
+  "requests_exact": 2,
+  "resolve_sends": 0,
+  "retries": 3,
+  "sends_ceiling": 8,
+  "unplanned_partitions": 0,
+  "warnings": 0,
+  "work_by_kind": [["data", 2]]
+ }
+}

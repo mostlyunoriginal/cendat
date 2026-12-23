@@ -1,0 +1,24 @@
+{
+ "shape": "county_subdivisions_of_one_state",
+ "selection": {"geos": "060", "products": ["acs/acs5@2023"], "run": {"within": {"state": "44"}}, "variables": ["B01001_001E"], "years": 2023},
+ "requests": [
+  "data acs/acs5@2023 get=B01001_001E for=county subdivision:* in=state:44 county:*"
+ ],
+ "columns": [
+  ["B01001_001E", "state", "county", "county subdivision"]
+ ],
+ "warnings": [],
+ "summary": {
+  "data_requests": 1,
+  "lookups_sent": 0,
+  "requests_by_kind": [["data", 1]],
+  "requests_estimated": 1,
+  "requests_exact": 1,
+  "resolve_sends": 0,
+  "retries": 3,
+  "sends_ceiling": 4,
+  "unplanned_partitions": 0,
+  "warnings": 0,
+  "work_by_kind": [["data", 1]]
+ }
+}
