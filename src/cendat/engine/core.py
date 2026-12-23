@@ -450,6 +450,24 @@ class CoreEngine(Engine):
         """The credentials in use, for redacting text."""
         return self._redactor
 
+    def catalog_scan(self, *, cancel: Optional[CancelToken] = None) -> Any:
+        """A short-lived reader of the catalog's metadata for bulk consumers
+        (:class:`~cendat.engine.catalog_scan.CatalogScan`): see
+        :meth:`cendat.engine.Engine.catalog_scan`. The engine's catalog must
+        be a :class:`~cendat.engine.catalog.MetadataCatalog` on the engine's
+        own register (as :func:`~cendat.engine.factory.create_engine` makes
+        it); any other is ``MetadataUnavailableError``."""
+        from cendat.contracts import MetadataUnavailableError
+
+        from .catalog import MetadataCatalog
+        from .catalog_scan import CatalogScan
+
+        self._check_open()
+        if not isinstance(self._catalog, MetadataCatalog):
+            raise MetadataUnavailableError(_issue("metadata.unavailable", "This engine's catalog cannot be scanned: it "
+                                                  "does not read the service's metadata."))
+        return CatalogScan(self._catalog, cancel=cancel, supervisor=self._supervisor)
+
     def check_credential(self, credential: Optional[Credential] = None, *, cancel: Optional[CancelToken] = None,
                          timeout: float = KEY_CHECK_TIMEOUT) -> KeyCheck:
         """Whether the service accepts ``credential`` (the engine's own key

@@ -106,6 +106,22 @@ class Engine(abc.ABC):
         :class:`~cendat.contracts.catalog.Catalog`."""
 
     @abc.abstractmethod
+    def catalog_scan(self, *, cancel: Optional[CancelToken] = None) -> Any:
+        """A short-lived reader of the catalog's metadata for a bulk
+        consumer (one that walks every product, such as an index filled in
+        the background): a :class:`~cendat.engine.catalog_scan.CatalogScan`.
+        It reads the product list once, then one product at a time
+        (``scan.read(product)``: its levels, groups and variables in one
+        immutable batch), and keeps nothing it has returned; it never reads
+        or fills the catalog's generations. Its reads are the engine's
+        activities, one at a time across the engine, under the engine's
+        limit on sends in flight, and ``close()`` names and cancels them.
+        ``cancel`` is the scan's own token. Raises ``RunStateError``
+        (``run.bad_state``) once the engine is closing, and
+        ``MetadataUnavailableError`` for an engine whose catalog does not
+        read the service."""
+
+    @abc.abstractmethod
     def set_credential(self, credential: Optional[Credential]) -> None:
         """Replace or clear the key. Affects later runs only (and the
         catalog's next listing of codes)."""

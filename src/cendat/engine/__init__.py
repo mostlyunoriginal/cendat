@@ -10,7 +10,10 @@ What a front end needs, and nothing else:
   the Census services over HTTP (:mod:`cendat.engine.http`).
 * :class:`MetadataCatalog`: the catalog that reads the Census metadata
   through a transport, shares each fetch among everyone who asks, and lists
-  and searches it (:mod:`cendat.engine.catalog`).
+  and searches it (:mod:`cendat.engine.catalog`); :class:`CatalogScan`, the
+  short-lived reader of the same metadata a bulk consumer walks one product
+  at a time (``engine.catalog_scan()``), and :class:`ProductBatch`, what it
+  reads of one product (:mod:`cendat.engine.catalog_scan`).
 * :func:`create_engine`: an engine over the Census services in one call
   (:mod:`cendat.engine.factory`): the HTTP transport, a real clock, the
   catalog, and :class:`CatalogMetadata` (the engine's metadata, read from
@@ -82,6 +85,7 @@ from cendat.contracts import (
 from .archive import app_name_problem, archive_info, load_result, read_app_files
 from .base import Engine, EventCallback, KeyCheck
 from .catalog import MetadataCatalog
+from .catalog_scan import CatalogScan, ProductBatch
 from .catalog_source import CatalogMetadata
 from .credential import CancelToken, Credential
 from .factory import create_engine
@@ -93,6 +97,7 @@ __all__ = [
     "Budgets",
     "CancelToken",
     "CatalogMetadata",
+    "CatalogScan",
     "Column",
     "Credential",
     "Engine",
@@ -111,6 +116,7 @@ __all__ = [
     "PartitionRetry",
     "PlanPolicy",
     "PositionPage",
+    "ProductBatch",
     "Result",
     "ResultSet",
     "RetryEligibility",

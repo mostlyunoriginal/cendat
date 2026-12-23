@@ -337,10 +337,10 @@ def test_only_the_public_surface_of_the_contracts_is_imported(path):
 #: transport over HTTP; the catalog that reads the Census metadata; and the
 #: values a read by position and an ordering of a view take and return.
 EXPORTED = {
-    "ArchiveInfo", "Budgets", "CancelToken", "CatalogMetadata", "Column", "Credential", "Engine", "EngineSettings",
+    "ArchiveInfo", "Budgets", "CancelToken", "CatalogMetadata", "CatalogScan", "Column", "Credential", "Engine", "EngineSettings",
     "EventCallback", "ExportInfo", "FailureRecord", "Feature", "Fragment", "GeometrySet", "HttpTransport", "KeyCheck",
     "MetadataCatalog", "OrderKey",
-    "Page", "PartitionRetry", "PlanPolicy", "PositionPage", "Result",
+    "Page", "PartitionRetry", "PlanPolicy", "PositionPage", "ProductBatch", "Result",
     "ResultSet", "RetryEligibility", "RetrySelector", "Run", "RunSettings", "RunState", "TableView", "Tabulation",
     "app_name_problem", "archive_info", "create_engine", "load_query", "load_result", "read_app_files",
     "retry_eligibility",

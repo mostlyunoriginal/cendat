@@ -82,6 +82,7 @@ from cendat.contracts.plan import REPLY_BATCH_ROWS
 from cendat.contracts.transport import MAX_RETRY_WAIT, SendFacts, classify
 
 from .credential import reply_echoes
+from .jsonpieces import PIECEWISE_BYTES, decode_document, decode_utf8
 
 __all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "MAX_ROW_BYTES", "body_kind", "decode_reply", "header_value", "is_invalid_key",
            "is_key_refusal", "is_size_refusal", "reply_bytes", "retry_after", "table_batches"]
@@ -152,8 +153,11 @@ def _is_pairs(headers: Any) -> bool:
 
 
 def _text(body: bytes) -> Optional[str]:
+    """The body as UTF-8 text, or None; a large body is decoded in slices
+    (:func:`~cendat.engine.jsonpieces.decode_utf8`), with the same text and
+    the same refusals."""
     try:
-        return body.decode("utf-8")
+        return decode_utf8(body)
     except UnicodeDecodeError:
         return None
 
@@ -420,7 +424,11 @@ def _body_kind(body: Any, echo: Any) -> tuple:
 
 def _whole_kind(body: Any) -> tuple:
     """What a body that does not begin a JSON array is found to be, read
-    whole: the decoder of documents."""
+    whole: the decoder of documents. A body larger than
+    :data:`~cendat.engine.jsonpieces.PIECEWISE_BYTES` is decoded a member at
+    a time (:func:`~cendat.engine.jsonpieces.decode_document`), which gives
+    what ``json.loads`` gives and refuses what it refuses, so that a large
+    document never holds the interpreter in one step."""
     text = _text(body)
     if text is None:
         return "other", None
@@ -435,7 +443,10 @@ def _whole_kind(body: Any) -> tuple:
         # ValueError: not JSON, a number that is not finite, or an integer
         # longer than the interpreter converts; RecursionError: nesting
         # deeper than the parser goes.
-        parsed = json.loads(text, parse_float=_finite, parse_constant=_constant)
+        if len(body) > PIECEWISE_BYTES:
+            parsed = decode_document(text, parse_float=_finite, parse_constant=_constant)
+        else:
+            parsed = json.loads(text, parse_float=_finite, parse_constant=_constant)
     except (ValueError, RecursionError):
         return "other", None
     if not _holdable(parsed):

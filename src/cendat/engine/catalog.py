@@ -191,11 +191,13 @@ __all__ = [
     "MICRODATA_GEOGRAPHY",
     "MetadataCatalog",
     "NAME_COLUMNS",
+    "finish_variables",
     "parse_catalog",
     "parse_group_schema",
     "parse_groups",
     "parse_levels",
     "parse_variables",
+    "variable_record",
 ]
 
 #: The kind of a shared fetch on the supervisor's register; it is named
@@ -630,10 +632,27 @@ def parse_variables(product: ProductRef, document: Any) -> tuple:
     first variable by name that names it); ``predicateType`` is kept when it
     is ``int``, ``float`` or ``string``, ``long`` is read as ``int``, and any
     other is no declared type; ``values`` gives value labels and a
-    range; ``suggested-weight`` and ``is-weight`` are read."""
-    what = "variable list"
-    variables = _variables_of(document, what, product)
-    records = {name: _variable(product, name, details, what, group=None) for name, details in variables.items()}
+    range; ``suggested-weight`` and ``is-weight`` are read.
+
+    It is :func:`variable_record` for each entry, in the document's order,
+    then :func:`finish_variables`: a reader that builds the records an
+    entry at a time gives the same records."""
+    variables = _variables_of(document, "variable list", product)
+    return finish_variables({name: variable_record(product, name, details) for name, details in variables.items()})
+
+
+def variable_record(product: ProductRef, name: Any, details: Any) -> VariableRecord:
+    """The record of one entry of a full variable list (``attribute_of``
+    is set by :func:`finish_variables`). ``MetadataUnavailableError`` for an
+    entry without the expected shape."""
+    return _variable(product, name, details, "variable list", group=None)
+
+
+def finish_variables(records: Mapping) -> tuple:
+    """The records of a full variable list (``{name: record}``, from
+    :func:`variable_record`) sorted by name, each named as an attribute by
+    another given ``attribute_of`` (the first variable by name that names
+    it)."""
     owner: dict = {}
     for name in sorted(records):
         for attribute in records[name].attributes:
