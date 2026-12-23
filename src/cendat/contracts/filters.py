@@ -590,6 +590,108 @@ class BoundFilter:
             row[name] = value
         return self.filter.evaluate(row)
 
+    def select(self, rows: Sequence, positions: Sequence) -> list:
+        """The rows of a batch that pass, in order: row ``r`` passes
+        exactly when :meth:`evaluate` of ``[r[p] for p in positions]`` is
+        true (``positions[k]`` is where column :attr:`columns` ``[k]`` is
+        in a row). It means exactly what calling :meth:`evaluate` on each
+        row in turn means, errors included; it is faster on a batch whose
+        values all have their bound types (``None``, ``int`` or ``float``
+        for ``int`` and ``float``, ``str`` for ``string``), which is what a
+        typed read gives: there each condition is applied straight to the
+        row. Any other batch is evaluated row by row."""
+        positions = tuple(positions)
+        if len(positions) != len(self.columns) or not all(isinstance(p, int) and not isinstance(p, bool) for p in positions):
+            raise ValueError(f"a bound filter reads {len(self.columns)} position(s) per row")
+        rows = rows if isinstance(rows, (list, tuple)) else list(rows)
+        if not self._consistent() or not self._batch_has_bound_types(rows, positions):
+            return [r for r in rows if self.evaluate([r[p] for p in positions])]
+        if not self.filter.conditions:
+            return list(rows)
+        at = dict(zip(self.columns, positions))
+        tests = [_row_test(c, at) for c in self.filter.conditions]
+        if self.filter.logic == "all":
+            for test in tests:
+                rows = [r for r in rows if test(r)]
+            return rows if isinstance(rows, list) else list(rows)
+        if len(tests) == 1:
+            return [r for r in rows if tests[0](r)]
+        return [r for r in rows if any(test(r) for test in tests)]
+
+    def _consistent(self) -> bool:
+        """Whether the binding is one :meth:`Filter.bind` would make: every
+        column the filter names is bound, every type is known, and no
+        condition compares text with a number under those types. A binding
+        made by hand that is not is always evaluated row by row."""
+        if not all(kind in ("int", "float", "string") for kind in self.types) or len(self.types) != len(self.columns):
+            return False
+        types = dict(zip(self.columns, self.types))
+        if any(name not in types for name in self.filter.columns()):
+            return False
+        try:
+            self.filter.check_types(types)
+        except E.ConversionError:
+            return False
+        return True
+
+    def _batch_has_bound_types(self, rows: Sequence, positions: tuple) -> bool:
+        """Whether every value the filter reads in ``rows`` has its bound
+        type, by the exact class (so ``bool`` and subclasses are not)."""
+        for p, kind in zip(positions, self.types):
+            allowed = _TEXT_CLASSES if kind == "string" else _NUMBER_CLASSES
+            try:
+                found = set(map(type, map(operator.itemgetter(p), rows)))
+            except (IndexError, KeyError, TypeError):
+                return False
+            if not found <= allowed:
+                return False
+        return True
+
+
+_TEXT_CLASSES = frozenset({str, type(None)})
+_NUMBER_CLASSES = frozenset({int, float, type(None)})
+
+
+def _row_test(condition: Condition, at: Mapping) -> Any:
+    """``condition`` as a function of a row whose values have their bound
+    types: the same steps as :meth:`Condition.evaluate`, minus the checks
+    that such values always pass."""
+    op = condition.op
+    left, right = condition.left, condition.right
+    if isinstance(left, Ratio):
+        pn, pd = at[left.numerator.name], at[left.denominator.name]
+        literal = right.value
+        whole_literal = not isinstance(literal, float)
+
+        def ratio_test(row: Sequence) -> bool:
+            n = row[pn]
+            d = row[pd]
+            if n is None or d is None or d == 0:
+                return False
+            if whole_literal and type(n) is int and type(d) is int:
+                return _apply_whole_ratio(op, n, d, literal, condition)
+            return _apply(op, _ratio(n, d), literal, condition)
+
+        return ratio_test
+    if isinstance(left, ColumnRef):
+        p = at[left.name]
+        if op in ("in", "not in"):
+            members = right._members[0]
+            if op == "in":
+                return lambda row: (v := row[p]) is not None and v in members
+            return lambda row: (v := row[p]) is not None and v not in members
+        compare = _COMPARE[op]
+        literal = right.value
+        return lambda row: (v := row[p]) is not None and bool(compare(v, literal))
+    p = at[right.name]
+    literal = left.value
+    if op == "in":
+        return lambda row: (v := row[p]) is not None and literal in v
+    if op == "not in":
+        return lambda row: (v := row[p]) is not None and literal not in v
+    compare = _COMPARE[op]
+    return lambda row: (v := row[p]) is not None and bool(compare(literal, v))
+
 
 def _read_scalar(r: Reader, value: Any, path: tuple) -> Any:
     if _is_scalar(value):
