@@ -42,6 +42,13 @@ before a send is dispatched (:meth:`Grant.paused`): a grant that meets one is
 given back, and its owner asks again with the grant's :attr:`Grant.place`, the
 turn and the age it had.
 
+**An entry that changes hands** (:meth:`Grants.replace`). A requester that wants
+another send in the place of one that still waits gives it the entry, in one
+step: the requester's turn, the entry's age and how often it was passed stay, no
+pass can grant both, and nobody else goes in between. Asking anew and then
+withdrawing would not do: the asking may itself grant the older entry, which
+turns the requester to the back.
+
 **The engine's bytes** (:class:`~cendat.engine.budget.Promises`). A send
 reserves, until its reply is in, the most the transport may read for it, so
 the limit bounds what the process holds whatever each run's own limit is.
@@ -296,6 +303,11 @@ class Want:
         self.name, self.run_id, self.cancel, self.host = name, run_id, cancel, host
         self.ceiling, self.account, self.keep, self.place = ceiling, account, keep, place
 
+    def but(self, keep: Optional[tuple]) -> "Want":
+        """The same, kept with another group's bodies, or with none."""
+        return Want(self.name, cancel=self.cancel, ceiling=self.ceiling, run_id=self.run_id, host=self.host,
+                    account=self.account, keep=keep)
+
 
 class Waiter:
     """One entry of the queue (see the module docstring). ``until`` is the
@@ -509,6 +521,24 @@ class Body:
         """What is still reserved of the run's account."""
         return self._run.left if self._run is not None else {}
 
+    def count_as(self, quantity: str) -> bool:
+        """What it counts for in the run's account counts under ``quantity``
+        from here, ``bytes_in_flight`` as at first or ``retained_bytes``: the
+        same bytes, held by the same owner (among the engine's they stay as
+        they are). Whether there was room; if not, nothing changed."""
+        run = self._run
+        held = run.left if run is not None else {}
+        if not held or quantity in held:
+            return True
+        kept = run._account.reserve({quantity: sum(held.values())})
+        if not kept:
+            return False
+        self._run = kept
+        run.close()
+        self._part.close()
+        self._grants.look()
+        return True
+
     def release(self) -> None:
         run, part, engine = self._run, self._part, self._engine
         if run is not None:
@@ -663,10 +693,7 @@ class Grants:
         :class:`~cendat.engine.supervisor.SupervisorClosing` once the
         register is closing, and ``PlanLimitError`` when the engine could
         never hold its reply."""
-        waiter = Waiter(requester, want, wake)
-        need = max(want.ceiling, waiter.promise)
-        if self.bytes.limit is not None and need > self.bytes.limit:
-            raise engine_refusal(need, self.bytes.limit, what=f"The request {want.name}")
+        waiter = self._waiter(requester, want, wake)
         try:
             with self._lock:
                 if self._supervisor._state != OPEN:
@@ -691,6 +718,55 @@ class Grants:
             self.withdraw(waiter)
             raise
         return waiter
+
+    def _waiter(self, requester: Requester, want: Want, wake: threading.Event) -> Waiter:
+        """A waiter not filed yet, for what the engine could hold."""
+        waiter = Waiter(requester, want, wake)
+        need = max(want.ceiling, waiter.promise)
+        if self.bytes.limit is not None and need > self.bytes.limit:
+            raise engine_refusal(need, self.bytes.limit, what=f"The request {want.name}")
+        return waiter
+
+    def replace(self, waiter: Waiter, want: Want) -> Optional[Waiter]:
+        """The owner of ``waiter`` wants something else from its place in the
+        queue: a waiter for ``want`` where it stood (see the module
+        docstring), filed and looked at as :meth:`ask` does; ``waiter`` is
+        withdrawn. None when ``waiter`` waits no more (granted, refused,
+        failed): nothing changed, and what it was granted is still its
+        owner's, once. A ``want`` with a :attr:`Want.place` of its own keeps
+        the better of the two. Raises ``PlanLimitError`` when the engine could
+        never hold its reply. Whatever is raised, ``waiter`` has its entry."""
+        new = self._waiter(waiter.requester, want, waiter.wake)
+        requester, turn, at = waiter.requester, waiter.requester.turn, -1
+        try:
+            with self._lock:
+                if waiter.state != "waiting" or waiter not in self._waiters:
+                    return None
+                new.seq, new.passed = waiter.seq, waiter.passed
+                if want.place is not None:
+                    new.seq, new.passed = min(new.seq, want.place.seq), max(new.passed, want.place.passed)
+                at = self._waiters.index(waiter)
+                self._waiters[at] = new
+                waiter.state = "withdrawn"
+                if want.place is not None:
+                    requester.turn = min(turn, want.place.turn)
+            self.look()
+            with self._lock:
+                new.asking = False
+        except BaseException:
+            with self._lock:
+                if at >= 0 and waiter not in self._waiters and self._supervisor._state == OPEN:
+                    if new in self._waiters:
+                        self._waiters[self._waiters.index(new)] = waiter
+                        new.state = "withdrawn"
+                    else:
+                        self._waiters.append(waiter)
+                        requester.waiting += 1
+                    requester.turn = min(turn, requester.turn)
+                    waiter.state = "waiting"
+            self.withdraw(new)
+            raise
+        return new
 
     def take(self, waiter: Waiter) -> Grant:
         """The grant of a waiter that is ``granted``: the owner's from

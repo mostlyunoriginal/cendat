@@ -5,7 +5,7 @@ import threading
 
 import pytest
 
-from cendat.contracts import Column, RunState, RunStateError, Target, Variables
+from cendat.contracts import Column, RunSettings, RunState, RunStateError, Target, Variables
 from cendat.engine import load_result
 from cendat.engine import store as S
 from cendat.engine.store import Segment, SegmentBuilder, StoredSet
@@ -52,7 +52,7 @@ def test_a_cancelled_run_publishes_sealed_segments(make):
     case = county_case(STATES)
     gate = Gate()
     case.on("data", Stall(gate), where={"state": "44"})
-    run = make(case).start(case.query)
+    run = make(case).start(case.query, settings=RunSettings(max_workers=1))
     assert gate.wait_entered(5)
     run.cancel()
     r = run.result(timeout=10)

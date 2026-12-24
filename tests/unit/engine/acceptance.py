@@ -222,18 +222,26 @@ class Session:
 
         return both
 
+    def _settings(self, settings):
+        """The harness's own run settings; of a scenario that gives some, those,
+        with the harness's width unless it gives one."""
+        own = getattr(self.h, "run_settings", RunSettings())
+        if settings is None:
+            return own
+        return dataclasses.replace(settings, max_workers=own.max_workers) if settings.max_workers == RunSettings().max_workers else settings
+
     def start(self, what, *, engine=None, settings=None, on_event=None) -> Tracked:
         engine = engine or self.h.engine
         recorder = Recorder()
         mark = len(self.h.sends())
-        run = engine.start(what, settings=settings or RunSettings(), on_event=self._tee(recorder, on_event))
+        run = engine.start(what, settings=self._settings(settings), on_event=self._tee(recorder, on_event))
         return Tracked(run, recorder, mark, query=what.query if isinstance(what, Plan) else what)
 
     def retry(self, result, *, engine=None, which=RetrySelector(), settings=None) -> Tracked:
         engine = engine or self.h.engine
         recorder = Recorder()
         mark = len(self.h.sends())
-        run = engine.retry(result, which=which, settings=settings, on_event=recorder)
+        run = engine.retry(result, which=which, settings=self._settings(settings), on_event=recorder)
         return Tracked(run, recorder, mark, query=result.query)
 
     def finish(self, tracked: Tracked, *, timeout: float = WAIT, events: bool = True, result_needed: bool = True,
@@ -271,10 +279,20 @@ class Session:
             check_requests(self.h, tracked)
         if result is not None:
             attempts = sum(len(r.attempts) for r in result.coverage.work if r.run == tracked.id)
+            unsent = sum(_cancelled_unsent(r, tracked.sends) for r in result.coverage.work if r.run == tracked.id)
             sent = sum(1 for x in tracked.sends if x.kind != "metadata")
-            expect(attempts == sent, "attempts", f"run {tracked.id}: {attempts} attempts on record, {sent} sends")
+            expect(attempts - unsent == sent, "attempts",
+                   f"run {tracked.id}: {attempts} attempts on record ({unsent} cancelled before they were sent), {sent} sends")
             check_trace(result, self.h.sends())
         return result
+
+
+def _cancelled_unsent(record, sends) -> bool:
+    """Whether the last attempt on record was cancelled before its thread gave
+    it to the transport: it has no reply, and no send of it is in the trace."""
+    last = record.attempts[-1] if record.attempts else None
+    return (last is not None and last.outcome == "cancelled" and last.status is None
+            and not any(x.run == record.run and x.work == record.work.id and x.attempt == last.n for x in sends))
 
 
 #: Every session of the scenarios that have run and not been closed.
@@ -355,8 +373,11 @@ def check_events(tracked: Tracked, result) -> None:
         rows = sum(s.n_rows for s in result.sets)
         expect(last.rows == rows, "events", f"{who}: the last Progress has {last.rows} rows, the result {rows}")
         # Every reply body the run received, of every kind and outcome, by
-        # the transport's own record of what it returned to this run.
-        received = sum(x.nbytes or 0 for x in tracked.sends)
+        # the transport's own record of what it returned to this run; not one
+        # that came after its attempt was cancelled, which the run never saw.
+        unseen = {(r.work.id, len(r.attempts)) for r in result.coverage.work
+                  if r.run == tracked.id and r.attempts and r.attempts[-1].outcome == "cancelled" and r.attempts[-1].status is None}
+        received = sum(x.nbytes or 0 for x in tracked.sends if (x.work, x.attempt) not in unseen)
         expect(last.bytes == received, "events",
                f"{who}: the last Progress has {last.bytes} bytes, the transport returned {received}")
 
@@ -507,7 +528,9 @@ def check_trace(result, trace) -> None:
     record's attempts are the sends of its work, one for one: the n-th send
     is attempt n by the engine's account and on record, the request sent is
     the request on record, and each attempt records the status and bytes
-    of its send (a cancelled attempt is the last and records no reply); a
+    of its send (a cancelled attempt is the last; it records no reply, or, one
+    that came and was not used, its reply's status and bytes; and when it was
+    cancelled before it was given to the transport it has no send); a
     record that settled something settled it from the reply the trace
     shows for its last attempt."""
     runs = {r.run for r in result.coverage.work}
@@ -525,7 +548,7 @@ def check_trace(result, trace) -> None:
             continue
         sends = by.get((record.run, record.work.id), [])
         who = f"work {record.work.id} of run {record.run}"
-        expect(len(sends) == len(record.attempts), "trace",
+        expect(len(sends) == len(record.attempts) - _cancelled_unsent(record, sends), "trace",
                f"{who}: {len(record.attempts)} attempts on record, {len(sends)} sends in the trace")
         for n, (attempt, sent) in enumerate(zip(record.attempts, sends), 1):
             expect(sent.attempt == n == attempt.n, "trace",
@@ -533,8 +556,9 @@ def check_trace(result, trace) -> None:
             expect(_same_request(sent, record.work.request), "trace",
                    f"{who}: attempt {n} sent {sent.url[:160]}; on record {request_url(record.work.request)[:160]}")
             if attempt.outcome == "cancelled":
-                expect(n == len(record.attempts) and attempt.status is None and attempt.bytes is None, "trace",
-                       f"{who}: cancelled attempt {n} is not the last, or records a reply")
+                reply = attempt.status, attempt.bytes
+                expect(n == len(record.attempts) and reply in ((None, None), (sent.status, sent.nbytes or None)), "trace",
+                       f"{who}: cancelled attempt {n} is not the last, or records {reply}, the trace {sent.status}")
                 continue
             expect(attempt.status == sent.status, "trace",
                    f"{who}: attempt {attempt.n} records status {attempt.status}, the trace {sent.status}")
@@ -1087,7 +1111,8 @@ def check_history(result, tracked_runs) -> None:
     runs = {r.run for r in result.coverage.work}
     expect(runs == set(ids), "history", f"work records name runs {sorted(runs)}, not {sorted(ids)}")
     for t in tracked_runs:
-        attempts = sum(len(r.attempts) for r in result.coverage.work if r.run == t.id)
+        mine = [r for r in result.coverage.work if r.run == t.id]
+        attempts = sum(len(r.attempts) - _cancelled_unsent(r, t.sends) for r in mine)
         sent = sum(1 for s in t.sends if s.kind != "metadata")
         expect(attempts == sent, "history", f"run {t.id}: {attempts} attempts on record, {sent} sends")
 
@@ -1723,14 +1748,15 @@ def exercise_wrong_columns(h, tmp_path) -> None:
 
 def exercise_key_refused_mid_run(h, tmp_path) -> None:
     """After the key is refused nothing keyed is sent; a retry with the same
-    key sends nothing; with another key it completes."""
+    key sends nothing; with another key it completes. One request at a time:
+    with several, those on their way when the refusal comes are answered."""
     s = Session(h)
     name = "batches"
     ex = h.expected(name)
     te = ex.targets[0]
     refuse = h.inject(Fault("data", "refuse_key", path={"state": "44"}))
     outstanding = {0: places(te, state="44") | places(te, state="72")}
-    first, tracked = run_case(s, name, withheld=outstanding)
+    first, tracked = run_case(s, name, settings=RunSettings(max_workers=1), withheld=outstanding)
     k = next(i for i, x in enumerate(tracked.sends) if x.fault == "refuse_key")
     expect(not any(x.keyed for x in tracked.sends[k + 1:]), "key", "a keyed request after the key was refused")
     expect(retry_eligibility(first.coverage).answer == "after_new_key", "key", "the retry answer")
@@ -2142,7 +2168,8 @@ def exercise_three_runs_share_a_limit_of_two(h, tmp_path) -> None:
     """Three runs started together on an engine whose shared limit is two
     sends: two sends are held, the third run waits; each held send released
     in turn lets the waiting run take its place, and never are three on the
-    wire."""
+    wire. Each run has one request out at a time, so two that are held are two
+    runs'."""
     s = Session(h)
     engine = h.make_engine(EngineSettings(max_in_flight=2))
     names = ("counties", "tracts", "boundary_gap")
@@ -2150,7 +2177,7 @@ def exercise_three_runs_share_a_limit_of_two(h, tmp_path) -> None:
     holds = {n: h.inject(Fault("data", "stall", product=products[n].product, level=products[n].level)) for n in names}
     try:
         h.peak_in_flight(reset=True)
-        runs = {n: s.start(h.query(n), engine=engine) for n in names}
+        runs = {n: s.start(h.query(n), engine=engine, settings=RunSettings(max_workers=1)) for n in names}
         held = _entered(list(holds.values()), 2, WAIT)
         expect(len(held) >= 2, "boundary", f"{len(held)} runs hold a send, not two")
         expect(len(held) == 2, "shared-limit", "three runs hold a send under a limit of two")

@@ -174,7 +174,7 @@ def test_the_reference_harness_is_an_acceptance_harness(h):
 
 
 def test_sends_are_recorded_and_counted_on_the_wire(h):
-    result = h.engine.start(h.query("tracts")).result(timeout=10)
+    result = h.engine.start(h.query("tracts"), settings=RunSettings(max_workers=1)).result(timeout=10)
     kinds = collections.Counter(s.kind for s in h.sends())
     assert kinds["metadata"] == 1 and kinds["lookup"] == 1 and kinds["data"] == 4 and result.complete
     assert all(s.keyed for s in h.sends() if s.kind in ("lookup", "data"))

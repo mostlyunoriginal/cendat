@@ -55,7 +55,7 @@ def test_expansion_send_charge_follows_dispatch_even_when_start_is_interrupted(k
         monkeypatch.setattr(inflight._Attempt, "dispatch", before_claim)
         monkeypatch.setattr(ScenarioTransport, "send", entered)
         monkeypatch.setattr(threading, "Thread", InterruptedStart)
-        run = engine.start(plan, settings=RunSettings(retries=0))
+        run = engine.start(plan, settings=RunSettings(max_workers=1, retries=0))
         try:
             assert waiting.wait(WAIT)
             if not interrupt:
@@ -148,7 +148,7 @@ def test_transport_refusing_a_first_send_as_cancelled_costs_nothing(key, monkeyp
     with ReferenceEngine(Scenario(case), key) as engine:
         plan = engine.plan(case.query)
         monkeypatch.setattr(ScenarioTransport, "send", send)
-        with engine.start(plan, settings=RunSettings(retries=0)).result(timeout=WAIT) as result:
+        with engine.start(plan, settings=RunSettings(max_workers=1, retries=0)).result(timeout=WAIT) as result:
             assert refused == ["w000002"]
             assert result._account.used("attempts") == result._account.used("planned_sends") == 1
             assert not result._account.outstanding()

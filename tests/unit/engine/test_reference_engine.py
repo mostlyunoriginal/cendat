@@ -909,7 +909,8 @@ def test_cancel_during_execution_keeps_completed_work(make):
     gate = Gate()
     case.on("data", Stall(gate), where={"state": "10"})
     events = []
-    run = make(case).start(case.query, on_event=events.append)
+    # One request at a time: nothing after the held one has been asked for.
+    run = make(case).start(case.query, settings=RunSettings(max_workers=1), on_event=events.append)
     assert gate.wait_entered(5)
     run.cancel()
     r = conserved(run.result(timeout=5))

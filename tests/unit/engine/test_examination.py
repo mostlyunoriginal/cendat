@@ -705,7 +705,7 @@ def _recovery(monkeypatch, make, watch, leaf, late):
         mp.setattr(X._Execution, "_keep_arrived_chunks", keeping)
         e = make(case, clock=Breaks())
         try:
-            run = e.start(case.query)
+            run = e.start(case.query, settings=RunSettings(max_workers=1))
             _seen(held, e.clock)
             boxes[-1].wake.set()  # a look, which reads the clock
             _seen(told, e.clock)

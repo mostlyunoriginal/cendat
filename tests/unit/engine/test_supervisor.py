@@ -290,7 +290,7 @@ def test_a_live_send_past_its_deadline_is_a_timeout_and_lingers_until_it_returns
     e = make(case, clock=clock)
     events = Events()
     looks = _decisions(monkeypatch)
-    run = e.start(case.query, settings=RunSettings(timeout=1.0, deadline=1.0), on_event=events)
+    run = e.start(case.query, settings=RunSettings(max_workers=1, timeout=1.0, deadline=1.0), on_event=events)
     try:
         assert gate.wait_entered(WAIT)
         # At its deadline, not past it: the run looks and goes on waiting.

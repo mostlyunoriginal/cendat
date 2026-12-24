@@ -70,6 +70,7 @@ from .harness import TEST_KEY, AcceptanceHarness, Fault, FaultHandle, Sent
 from .reference_harness import ReferenceHarness
 from .scenario_transport import InjectedInternalError, ScenarioTransport
 from .transport import FakeTransport
+from .reversing import ReversingScenarioTransport, ReversingTransport
 from .throttling import ThrottlingScenarioTransport, ThrottlingTransport
 from .world_harness import WorldHarness
 from .scenario import (
@@ -132,6 +133,8 @@ __all__ = [
     "TEST_KEY",
     "TRACT",
     "TableUniverse",
+    "ReversingScenarioTransport",
+    "ReversingTransport",
     "ThrottlingScenarioTransport",
     "ThrottlingTransport",
     "TooLong",

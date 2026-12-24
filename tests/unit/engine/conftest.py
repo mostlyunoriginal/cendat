@@ -194,6 +194,21 @@ def no_permit_held_across_a_wait(permit_is_checked, steps_are_checked):
     assert not stepped, f"a step was taken under a lock: {stepped}"
 
 
+@pytest.fixture(autouse=True)
+def forced_width(request):
+    """``CENDAT_TEST_WIDTH=1`` runs the whole suite with one request a run out
+    at a time (or as many as it says), but for the modules whose subject is the
+    width (``OWN_WIDTH``)."""
+    forced = os.environ.get("CENDAT_TEST_WIDTH")
+    patch = pytest.MonkeyPatch()  # its own: a test may undo what it patched itself
+    if forced and not getattr(request.module, "OWN_WIDTH", False):
+        from cendat.engine.execute import _Execution
+
+        patch.setattr(_Execution, "width", int(forced))
+    yield
+    patch.undo()
+
+
 @pytest.fixture
 def key():
     return Credential(TEST_KEY)

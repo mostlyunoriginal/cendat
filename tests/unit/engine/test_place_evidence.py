@@ -4,7 +4,7 @@ import dataclasses
 
 import pytest
 
-from cendat.contracts import Clause, QueryFileError, RunState, Variables
+from cendat.contracts import Clause, QueryFileError, RunSettings, RunState, Variables
 from cendat.engine import load_result
 from cendat.testing import Fatal, Gate, Stall
 
@@ -153,7 +153,8 @@ def test_cancel_keeps_unsuperseded_rows(point, tmp_path):
         first = engine.start(case.query, settings=ONCE).result(timeout=WAIT)
         case.armed = point[0] == "confirm"
         case.gate, case.hold = Gate(), point
-        result = cancelled(case, engine.retry(first))
+        # One request at a time: nothing after the held one has been asked for.
+        result = cancelled(case, engine.retry(first, settings=RunSettings(max_workers=1)))
         assert places(result) == {"112", "122", "131"} | ({"111"} if point == ("data", "12") else set())
         case.armed = False
         healthy = again(engine, result, tmp_path / "c")
@@ -234,7 +235,7 @@ def test_fragment_must_fit_its_own_request(tmp_path):
 
 
 def test_retired_wildcard_is_charged_with_its_original_work(tmp_path):
-    from cendat.contracts import Budgets, Coverage, PlanLimitError, RunSettings
+    from cendat.contracts import Budgets, Coverage, PlanLimitError
 
     addresses = [("1", "1", f"{n:04}") for n in range(1050)]
     case = FailingData(O.Tree(L3, addresses + [tuple("121")]), [{"state": "1"}])
@@ -272,7 +273,7 @@ def test_retired_wildcard_is_charged_with_its_original_work(tmp_path):
 
 
 def test_unaffordable_comparison_refuses_and_preserves_parent():
-    from cendat.contracts import Budgets, PlanLimitError, RunSettings
+    from cendat.contracts import Budgets, PlanLimitError
 
     case = FailingData(tree("111", "121"), [{"state": "1"}])
     case.armed, case.failing = True, {tuple("12")}
@@ -326,7 +327,7 @@ def test_failed_send_keeps_the_last_producer_across_several_retries(tmp_path):
 
 
 def test_replacing_a_partial_named_batch_cannot_drop_an_earlier_row(tmp_path):
-    from cendat.contracts import Budgets, RunSettings
+    from cendat.contracts import Budgets
 
     scope = [{"state": "1", "county": "1", "tract": list("1235")}]
     case = D.TreeCase(tree("111", "112"), scope)

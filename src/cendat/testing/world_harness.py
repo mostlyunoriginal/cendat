@@ -54,7 +54,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from cendat.contracts import EngineSettings, Query
+from cendat.contracts import EngineSettings, Query, RunSettings
 from cendat.engine import Credential, create_engine
 from cendat.engine.clock import VirtualClock
 from cendat.engine.inflight import Wire
@@ -94,7 +94,9 @@ def production_engine(transport: Any, clock: Any, settings: EngineSettings, cred
 class WorldHarness:
     """The acceptance harness of the engine ``factory`` makes (the
     production assembly when None; see the module docstring). ``settings``
-    are the settings of :attr:`engine`;
+    are the settings of :attr:`engine`, and ``run_settings`` those a scenario
+    starts its runs with when it asks for none of its own (its ``max_workers``
+    also otherwise);
     ``row_order`` the fake services' order of rows (``"server"`` or
     ``"reverse"``); ``transport`` makes the transport every engine shares,
     called as ``transport(api, wire=..., clock=..., echo_text=...)``
@@ -104,9 +106,10 @@ class WorldHarness:
     (``max_url_bytes``, ``max_records``)."""
 
     def __init__(self, factory: Optional[EngineFactory] = None, *, world: Optional[World] = None,
-                 settings: EngineSettings = EngineSettings(),
+                 settings: EngineSettings = EngineSettings(), run_settings: RunSettings = RunSettings(),
                  row_order: str = "server", transport: Callable[..., FakeTransport] = FakeTransport, **service: Any) -> None:
         self.world = world or World()
+        self.run_settings = run_settings
         self.clock = VirtualClock()
         self.wire = Wire()
         self.api = FakeCensusAPI(self.world, row_order=row_order, **service)

@@ -55,8 +55,10 @@ class ReferenceHarness(WorldHarness):
     (see :class:`~cendat.testing.harness.AcceptanceHarness`, method by
     method). ``settings`` are the settings of :attr:`engine`;
     ``dispatcher_options`` are given to every engine's event dispatchers;
-    ``row_order`` is the fake services' order of rows and ``service`` their
-    other arguments (``max_url_bytes``, ``max_records``)."""
+    ``row_order`` is the fake services' order of rows, ``run_settings`` and
+    ``transport`` are as for
+    :class:`~cendat.testing.world_harness.WorldHarness`, and ``service`` the
+    services' other arguments (``max_url_bytes``, ``max_records``)."""
 
     def __init__(self, *, world: Optional[World] = None, settings: EngineSettings = EngineSettings(),
                  dispatcher_options: Any = None, row_order: str = "server", **service: Any) -> None:

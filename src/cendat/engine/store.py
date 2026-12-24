@@ -1040,6 +1040,20 @@ SEAL_ROWS = 256
 STEP_ROWS = 2048
 
 
+def staged_bound(nbytes: int, width: int) -> int:
+    """The most the rows of a reply of ``nbytes`` bytes can take as they are
+    staged and kept, in the plain form (sealing only makes them smaller), for a
+    set of ``width`` columns: what a run sets aside for a reply before it has
+    read it. A cell takes its text and four bytes, and is at least three bytes
+    of the reply (``"",``), so four thirds of the reply; the rest is the fixed
+    part of its blocks (one for each 64 KiB read, or 256 rows of at least four
+    bytes) and of its segments and pieces."""
+    blocks = nbytes // 65536 + nbytes // (4 * SEAL_ROWS) + 2
+    held = nbytes * 4 // 3 + blocks * BLOCK_BYTES + nbytes // _BLOCK_WIDE * 4 * SEAL_ROWS * width  # offsets of 64 bits
+    segments = held // SEGMENT_BYTES + nbytes // (4 * SEGMENT_ROWS) + blocks // SEGMENT_BLOCKS + 2
+    return held + segments * (SEGMENT_FIXED + COLUMN_BYTES * width + PIECE_BYTES)
+
+
 def _sealed_error() -> RunStateError:
     return RunStateError(Issue(code="run.bad_state", message="A sealed segment does not change."))
 

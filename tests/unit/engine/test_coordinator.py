@@ -972,11 +972,6 @@ def test_an_owner_that_nothing_could_wake_refuses_to_park_and_says_what_it_waits
     assert "no attempt out and nothing armed" in str(info.value)
 
 
-def test_one_work_in_hand_while_a_steps_snapshot_assumes_one():
-    assert _Execution.WIDTH == 1, ("a step's snapshot (_Step) truncates lists that several works in hand would share: it must "
-                                   "restore each work's own part before the width is raised")
-
-
 def test_nothing_of_the_coordinator_keeps_a_reply_alive_while_its_work_settles(make, monkeypatch):
     class Weak(Reply):
         __slots__ = ("__weakref__",)

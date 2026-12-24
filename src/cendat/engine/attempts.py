@@ -124,8 +124,9 @@ class Sending:
     attempt is cancelled. ``drop`` gives back what the check returned, when
     that holds anything (None: it holds nothing). ``ended`` is when the last
     reply came. A data request whose URL is longer than ``url_budget`` is not
-    sent. ``join``: ``(work id, number of chunks)`` of the join its reply
-    will wait for, or None. ``grant``: what the attempt that is out was
+    sent. ``keep``: ``(group, sends)`` when its reply's body is kept until that
+    many sends of the group have answered (the chunks of a join, say), or
+    None. ``grant``: what the attempt that is out was
     granted (:class:`~cendat.engine.scheduler.Grant`). ``found``: the finding
     taken from the mailbox and not settled yet; ``facts``: ``(status, bytes)``
     of the attempt's reply (bytes None when no body arrived), while no record
@@ -133,14 +134,14 @@ class Sending:
     among those the run received."""
 
     __slots__ = ("ws", "kind", "target", "path", "codes", "chunk", "request", "check", "url_budget", "n", "started",
-                 "reservation", "result", "drop", "ended", "join", "grant", "found", "facts", "uncounted", "logged")
+                 "reservation", "result", "drop", "ended", "keep", "grant", "found", "facts", "uncounted", "logged")
 
     def __init__(self, ws: Any, kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None, *,
                  request: Any = None, check: Any = None, url_budget: Optional[int] = None, drop: Any = None) -> None:
         self.ws, self.kind, self.target, self.path, self.codes, self.chunk = ws, kind, target, path, codes, chunk
         self.request, self.check, self.url_budget = request, check, url_budget
         self.drop = drop
-        self.join: Optional[tuple] = None
+        self.keep: Optional[tuple] = None
         self.grant: Any = None
         self.n = 0
         self.started = 0.0
@@ -437,12 +438,24 @@ def _ask(ctx: Any, sending: Sending, place: Any = None) -> None:
         token = AttemptCancel(ctx.cancel)
         want = Want(name, cancel=token, ceiling=ctx.settings.budgets.reply_bytes, run_id=ctx.run_id, account=ctx.account,
                     host=requester.grants.host(ctx.engine._transport, request, ctx.clock),
-                    keep=None if sending.join is None else ((ctx.run_id, sending.join[0]), sending.join[1]), place=place)
+                    keep=None if sending.keep is None else ((ctx.run_id, sending.keep[0]), sending.keep[1]), place=place)
         # A place under the engine's limit is a send on its register, granted
         # before Transport.send is entered and held until it returns.
         grant = box.ask(sending, want, lambda grant: _go(ctx, sending, name, attempt_no, counted, token, grant))
         if grant is not None:
             _go(ctx, sending, name, attempt_no, counted, token, grant)
+    except BaseException:
+        sending.let_go()
+        raise
+
+
+def resume(ctx: Any, sending: Sending) -> None:
+    """Ask for the place ``sending`` was put off from
+    (:meth:`~cendat.engine.inflight.Mailbox.resume`): the same attempt, whose
+    count it still has."""
+    try:
+        ctx.checkpoint()
+        ctx.mailbox.resume(sending)
     except BaseException:
         sending.let_go()
         raise
@@ -605,6 +618,8 @@ def _settled(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
         # What the check made may hold reserved bytes and staged rows: from
         # here the sending keeps it until whoever waits for it takes it.
         sending.result, sending.found = ("ok", found.handle.take(), started), None
+        if sending.request is not None and sending.request.keyed and getattr(sending.result[1], "validated", True):
+            ctx.key_accepted = True
         return Outcome("ok", sending.result[1], started)
     checked = found.problem
     if not checked.retryable:
@@ -645,7 +660,10 @@ def send(ctx: Any, sending: Sending) -> tuple:
     of retries or meets a limit, parked between attempts: ``(status, value,
     started)`` with the status of the last :class:`Outcome` (never
     ``retry``). Raises ``_Cancelled`` when the run is cancelled, waiting
-    included."""
+    included. For an owner with nothing else out: it takes whatever its mailbox
+    hands over next for its own."""
+    if ctx._mailbox is not None and ctx._mailbox.busy:
+        raise _Internal("a request was to be waited for alone while its owner has others out")
     while True:
         outcome = attempt(ctx, sending)
         if outcome.status != "retry":
@@ -666,24 +684,26 @@ def give_up(ctx: Any, sending: Sending) -> Optional[tuple]:
     return sending.facts
 
 
-def unwind(ctx: Any, *, cancelled: bool = False) -> None:
+def unwind(ctx: Any, *, cancelled: bool = False, spare: Any = ()) -> None:
     """The owner stops with attempts out, or waiting for their places: give
     each up (one never sent gives its count back, and leaves no record), or
     discard its outcome when it had come. A discarded reply's bytes are counted, as every
     body's that arrived, and nothing else of it is kept. Returns once nothing
-    of any of them is held, by this thread or a send's. ``cancelled``: the
-    run was cancelled, and each attempt is recorded so, once, with the status
-    and the bytes of the reply it had."""
+    of any of them is held, by this thread or a send's. ``cancelled``: each
+    attempt is recorded so, once, with the status and the bytes of the reply it
+    had; but for those of the works in ``spare``, whose attempts the caller
+    records."""
     if ctx._mailbox is None:
         return  # it never sent
     for sending, verdict, value, ended in ctx._mailbox.stop():
         sending.let_go()
         sending.hold(verdict, value)
         facts = give_up(ctx, sending)
+        cancelled_here = cancelled and not any(ws is sending.ws for ws in spare)
         if facts is not None:
-            if cancelled:
+            if cancelled_here:
                 status, nbytes = facts
                 ctx.attempt(sending.ws, "cancelled", status=status, nbytes=nbytes, started=sending.started, ended=ended)
                 sending.facts = None
-        elif verdict not in ("raised", "paused") and cancelled:
+        elif verdict not in ("raised", "paused") and cancelled_here:
             ctx.attempt(sending.ws, "cancelled", started=sending.started)

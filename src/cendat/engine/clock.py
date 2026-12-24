@@ -345,6 +345,15 @@ class VirtualClock(Clock):
             now = self._now
         return f"at {now:g}; {'; '.join(who) or 'nobody on the register'}; armed: {', '.join(armed) or 'nothing'}"
 
+    def idle(self, out: int) -> bool:
+        """Whether every participant is parked with nothing to do yet, with
+        exactly ``out`` attempts out: what happens next is up to one of these,
+        to a time, or to somebody who is not on the register. Changes nothing.
+        For a test's transport that chooses which of its sends ends next."""
+        with self._cond:
+            return (sum(p.out for p in self._register) == out
+                    and all(p.state != "running" and not (p.state == "parked" and p.stirred()) for p in self._register))
+
     def settled(self, timeout: float) -> bool:
         """Wait, up to ``timeout`` real seconds, until nobody holds time back;
         whether nobody does."""

@@ -25,6 +25,18 @@ the owner: at once when the grant is, else as it next parks. An owner that is
 cancelled or stops withdraws what it asked for (:meth:`Mailbox.stop`), and
 gives back what was granted and not taken.
 
+**An owner with several works in hand** (:attr:`Mailbox.one_entry`) has at most
+one entry in that queue, so whoever it wants first is never behind another of
+its own. One work is the :attr:`~Mailbox.head`. When the head asks while another
+of them waits, it takes the entry over in one step
+(:meth:`cendat.engine.scheduler.Grants.replace`), and the other is *put off*: it
+keeps all it was counted for, and waits for :meth:`Mailbox.resume`. Any other
+that asks meanwhile, a retry that fell due included, is put off at once; so is
+the head, when the entry it wanted was granted that very moment and is used
+first. While :attr:`~Mailbox.frozen`, only the head may ask. Such an owner is
+told of each place that was used (``("sent", item)``), since it may then ask for
+the next.
+
 **An attempt's life.** Its states, who changes them, and what each owns. Each
 change is made under the attempt's one lock, so which came first is decided
 once.
@@ -683,6 +695,16 @@ class _Asked:
         self.item, self.waiter, self.go, self.pause = item, waiter, go, pause
 
 
+class _PutOff:
+    """A place an owner's work wants, not asked for now: for whom, what it
+    needs, and what to do once it is granted."""
+
+    __slots__ = ("item", "want", "go")
+
+    def __init__(self, item: Any, want: Any, go: Any) -> None:
+        self.item, self.want, self.go = item, want, go
+
+
 class Mailbox:
     """What one owner parks on (see the module docstring): the attempts it
     has out, the outcomes posted to it, and the waits it asked for. Every
@@ -701,6 +723,12 @@ class Mailbox:
         self._posted: deque = deque()
         self._waits: list = []
         self._asked: list = []  # places asked for and not granted yet, in the order asked
+        self._put_off: dict = {}  # id of an item -> its _PutOff
+        #: Whether at most one place is asked for at a time (see the module
+        #: docstring), the item that goes first, and whether it alone may ask.
+        self.one_entry = False
+        self.head: Any = None
+        self.frozen = False
         #: Who the owner is in the queue for places
         #: (:class:`~cendat.engine.scheduler.Requester`), once it has asked.
         self.requester: Any = None
@@ -732,13 +760,28 @@ class Mailbox:
         it is given at once: the caller's to use. Else None: :meth:`next`
         calls ``go(grant)`` once it is, and what that raises is handed over
         as what the attempt raised. ``go`` owns the grant from its entry.
-        Raises ``_Cancelled`` once the register is closing."""
+        Raises ``_Cancelled`` once the register is closing. With
+        :attr:`one_entry`, None also when it was put off."""
         grants = self.requester.grants
+        other = self._asked[0] if self.one_entry and self._asked else None
+        if self.one_entry and item is not self.head and (self.frozen or other is not None):
+            self._put_off[id(item)] = _PutOff(item, want, go)
+            return None
+        if other is not None:
+            waiter = grants.replace(other.waiter, want)
+            if waiter is None:  # granted meanwhile: that is used first
+                self._put_off[id(item)] = _PutOff(item, want, go)
+                return None
+        else:
+            try:
+                waiter = grants.ask(self.requester, want, self.wake)
+            except SupervisorClosing:
+                raise _Cancelled() from None
         try:
-            waiter = grants.ask(self.requester, want, self.wake)
-        except SupervisorClosing:
-            raise _Cancelled() from None
-        try:
+            if other is not None:
+                self._asked.remove(other)
+                self._put_off[id(other.item)] = _PutOff(other.item, other.waiter.want, other.go)
+                other.pause.drop()
             if waiter.state == "granted":
                 return grants.take(waiter)
             self._asked.append(_Asked(item, waiter, go, Pause(self.timers, self.wake, self._me)))
@@ -746,6 +789,75 @@ class Mailbox:
         except BaseException:
             grants.withdraw(waiter)  # nobody else knows of it yet
             raise
+
+    def resume(self, item: Any) -> None:
+        """Ask for the place ``item`` was put off from. It may be put off
+        again. Raises what asking, or using a place granted at once, raised."""
+        one = self._put_off.pop(id(item))
+        grant = self.ask(one.item, one.want, one.go)
+        if grant is not None:
+            one.go(grant)
+
+    def hold_back(self) -> None:
+        """Whoever waits for a place is put off; what it was granted this
+        moment is given back."""
+        asked, self._asked = self._asked, []
+        for one in asked:
+            self._put_off[id(one.item)] = _PutOff(one.item, one.waiter.want, one.go)
+            one.pause.drop()
+            self.requester.grants.withdraw(one.waiter)
+
+    def ask_as(self, item: Any, keep: Optional[tuple]) -> bool:
+        """``item``, which waits for a place, asks for it as part of another
+        group (:attr:`~cendat.engine.scheduler.Want.keep`), where it stands.
+        False when it waits no more."""
+        (one,) = (a for a in self._asked if a.item is item)
+        want = one.waiter.want.but(keep)
+        waiter = self.requester.grants.replace(one.waiter, want)
+        if waiter is None:
+            return False
+        one.waiter = waiter
+        return True
+
+    def forget(self, item: Any) -> None:
+        """``item``, which is not out, wants nothing any more: neither a
+        place nor its next attempt."""
+        self._put_off.pop(id(item), None)
+        for one in [a for a in self._asked if a.item is item]:
+            self._asked.remove(one)
+            one.pause.drop()
+            self.requester.grants.withdraw(one.waiter)
+        for entry in [e for e in self._waits if e.item is item]:
+            self._waits.remove(entry)
+            entry.drop()
+
+    def standing(self, item: Any) -> str:
+        """Where ``item`` stands: ``"asked"``, ``"put off"`` or ``"out"``."""
+        if id(item) in self._put_off:
+            return "put off"
+        return "asked" if any(a.item is item for a in self._asked) else "out"
+
+    @property
+    def asks(self) -> bool:
+        """Whether a place is asked for."""
+        return bool(self._asked)
+
+    @property
+    def yields(self) -> bool:
+        """Whether the head may ask now: nobody else does, or whoever does
+        still waits and gives its entry up."""
+        return not self._asked or self._asked[0].waiter.state == "waiting"
+
+    @property
+    def busy(self) -> bool:
+        """Whether anything of the owner's is out, asked for or armed."""
+        return bool(self._out or self._asked or self._put_off or self._waits)
+
+    @property
+    def has_posted(self) -> bool:
+        """Whether an outcome is there to be taken."""
+        with self._lock:
+            return any(out.attempt.posted for out in self._out.values())
 
     def _heard(self, asked: _Asked) -> Any:
         """What became of a place asked for: what :meth:`next` hands over,
@@ -960,7 +1072,8 @@ class Mailbox:
         """Park until something happened, and hand it over: ``("settled",
         item, verdict, value)`` for an attempt that is no longer out, or
         ``("due", item)`` for a wait that is over. Places granted meanwhile
-        are used here (:meth:`ask`). The verdicts:
+        are used here (:meth:`ask`), and with :attr:`one_entry` handed over as
+        ``("sent", item)``. The verdicts:
         ``("reply", value)``, ``("raised", exception)``, ``("cancelled",
         None)``, ``("deadline", None)``, ``("paused", None)``. Raises ``_Cancelled`` when the owner
         is cancelled and nothing is out any more (a reply recorded before the
@@ -984,6 +1097,8 @@ class Mailbox:
             for asked in list(self._asked) if self._asked and not cancelled else ():
                 heard = self._heard(asked)
                 if heard is True:
+                    if self.one_entry:
+                        return "sent", asked.item
                     used = True
                 elif heard is not None:
                     return heard
@@ -1085,6 +1200,7 @@ class Mailbox:
             _quietly(entry.drop)
         self._waits = []
         asked, self._asked = self._asked, []
+        put_off, self._put_off = list(self._put_off.values()), {}
         for one in asked:
             _quietly(one.pause.drop)
             _quietly(lambda one=one: self.requester.grants.withdraw(one.waiter))
@@ -1092,7 +1208,7 @@ class Mailbox:
         ended = [(out.item, *self._detach(out)) for out in outs]  # every one told first
         for out in outs:
             self._await_release(out)
-        return ended + [(one.item, "raised", None, None) for one in asked]
+        return ended + [(one.item, "raised", None, None) for one in asked + put_off]
 
     def _detach(self, out: _Out) -> tuple:
         """Take ``out`` off the file for an owner that stops: its verdict,

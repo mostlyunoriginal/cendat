@@ -196,6 +196,10 @@ class _Context:
         #: Set at the first reply refusing the key: no keyed request is sent
         #: after it, by this run or its planning.
         self.key_refused = False
+        #: Set once a reply to a keyed request of this run (or planning call)
+        #: was accepted, a table that passed its whole check or an HTTP 204:
+        #: the key is good.
+        self.key_accepted = False
         #: Bytes of every reply body this run (or planning call) received,
         #: counted once when it arrives, whatever its kind and outcome: the
         #: byte count of the run's progress.

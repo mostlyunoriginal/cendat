@@ -515,7 +515,7 @@ def test_a_confirmation_refused_for_the_key_keeps_its_kind_and_names_the_cause(m
     case = county_case({"10": ["001", "003"], "44": ["001"]}, codes={"10": ["001", "999"], "44": ["001"]})
     case.on("confirm", Fatal(kind="invalid_key", status=302))
     e = make(case)
-    run = e.start(case.query)
+    run = e.start(case.query, settings=RunSettings(max_workers=1))
     r = run.result(timeout=10)
     kinds = {(f.kind, f.cause) for f in r.failures}
     assert kinds == {("code_unconfirmed", "invalid_key"), ("not_attempted", "invalid_key")}
