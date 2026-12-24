@@ -41,7 +41,8 @@ they always did.
 from __future__ import annotations
 
 import dataclasses
-from contextlib import closing, contextmanager, nullcontext
+import itertools
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Iterable, Iterator, Mapping, Optional, Sequence
@@ -87,6 +88,8 @@ from cendat.contracts.retry import retry_eligibility
 from cendat.contracts.patterns import PatternIndex
 
 from . import budget as B
+from .permit import aside, crossing, stepped
+from .permit import step as permit_step
 from .store import PACE_ROWS, Piece, Segment, current_pacer, whole_number_type
 
 DATA_KINDS = ("data", "confirm", "join")
@@ -247,7 +250,8 @@ def derive_partitions(
         for pid in r.work.partitions:
             serving.setdefault(pid, []).append(r.work.id)
     out = []
-    for p in ordered:
+    permit_step()
+    for p in stepped(ordered):
         work_ids = tuple(serving.get(p.id, ()))
         if p.id in split:
             out.append(PartitionCoverage(partition=p, data="split", geometry="split", work=work_ids))
@@ -329,7 +333,9 @@ def derive_coverage(owed: Obligations, partitions: Iterable[Partition], work: It
     way and compares."""
     partitions = tuple(partitions)
     work = tuple(work)
+    permit_step()
     problems = obligation_problems(owed, partitions, work)
+    permit_step()
     if problems:
         raise ValueError("the ledger is not what the query owes: " + "; ".join(problems[:3]))
     return build_coverage(owed.intents, partitions, work, rows=rows, geometry=geometry, broken=broken,
@@ -354,19 +360,32 @@ def owed_by(result: Any) -> Optional[Obligations]:
 # --------------------------------------------------------------------------
 
 
+#: Rows read between two steps of the permit: what reads them (their codes
+#: checked, each looked for among its leaf's) takes several microseconds a row.
+ROW_STEP = 256
+
+
+def _blocks(items: Iterable, n: int = 1024) -> Iterator[list]:
+    """``items``, ``n`` at a time."""
+    items = iter(items)
+    while block := list(itertools.islice(items, n)):
+        yield block
+
+
 def _rows_of(segments: Sequence, columns: Sequence) -> Iterator[tuple]:
     """The cells of ``columns`` of every row of ``segments`` (pieces, or
     anything whose ``cells(column)`` gives a column's cells), one tuple a
     row, in order. While a save or a load is paced, a step of its pacer
     before each piece and after every :data:`PACE_ROWS` rows, counting a
-    read of each column of each row."""
+    read of each column of each row; and paced or not, a step of the permit
+    (:mod:`cendat.engine.permit`) after every :data:`ROW_STEP` rows."""
     pacer = current_pacer()
     for seg in segments:
         if not isinstance(seg, (Piece, Segment)) or seg.n_rows <= PACE_ROWS:
             cells = [seg.cells(j) for j in columns]
             if pacer and cells:
                 pacer.rows(len(cells[0]) * len(columns))
-            yield from zip(*cells)
+            yield from stepped(zip(*cells), ROW_STEP)
             continue
         source = seg.segment if isinstance(seg, Piece) else seg
         first = seg.first if isinstance(seg, Piece) else 0
@@ -374,7 +393,7 @@ def _rows_of(segments: Sequence, columns: Sequence) -> Iterator[tuple]:
             b = min(first + seg.n_rows, a + PACE_ROWS)
             if pacer:
                 pacer.rows((b - a) * len(columns))
-            yield from zip(*(source.columns[j].cells(a, b) for j in columns))
+            yield from stepped(zip(*(source.columns[j].cells(a, b) for j in columns)), ROW_STEP)
 
 
 def _cells_of(segments: Sequence, j: int) -> Iterator[Any]:
@@ -424,16 +443,22 @@ def _temporary_index() -> Iterator[Any]:
                     "Check that the temporary folder is writable and has enough free space, then try again.",
         ))
 
+    # What SQLite does may reach a disk: it is done outside the permit.
     try:
-        connection = sqlite3.connect("")
+        with aside():
+            connection = sqlite3.connect("")
     except (sqlite3.Error, OSError):
         raise unavailable() from None
     try:
-        with closing(connection) as db:
-            db.execute("pragma cache_size=-256")
-            db.execute("pragma journal_mode=off")
-            db.execute("create table places(t integer, a text, flags integer, primary key(t,a)) without rowid")
-            yield db
+        try:
+            with aside():
+                connection.execute("pragma cache_size=-256")
+                connection.execute("pragma journal_mode=off")
+                connection.execute("create table places(t integer, a text, flags integer, primary key(t,a)) without rowid")
+            yield connection
+        finally:
+            with aside():
+                connection.close()
     except sqlite3.Error:
         # File reads outside SQLite keep their own errors.
         raise unavailable() from None
@@ -445,6 +470,10 @@ class _Places:
     Small comparisons stay in memory. Larger ones use a private temporary
     database, closed even on a failed comparison. No hash or sort order
     of the service's rows is assumed. Codes cannot contain a slash.
+
+    How long a disk takes is bounded by no number of rows, so nothing is asked
+    of the database while the permit is held: its callers read their rows a
+    block at a time and give each block over :meth:`apart`.
     """
 
     def __init__(self, db: Any) -> None:
@@ -463,8 +492,24 @@ class _Places:
         with held, _temporary_index() if spill else nullcontext() as db:
             yield cls(db)
 
+    def apart(self) -> Any:
+        """A ``with`` block for a block of additions and questions: outside
+        the permit when they may reach a disk."""
+        return aside() if self.db else nullcontext()
+
+    def _fetched(self, *query: Any) -> Iterator[tuple]:
+        with aside():
+            found = self.db.execute(*query)
+        while True:
+            with aside():
+                rows = found.fetchmany(1024)
+            if not rows:
+                return
+            yield from stepped(rows, ROW_STEP)
+
     def add(self, target: int, address: tuple, flags: int) -> None:
         if self.db:
+            crossing("a database")
             self.db.execute("insert into places values(?,?,?) on conflict(t,a) do update set flags=flags|excluded.flags",
                             (target, "/".join(address), flags))
         else:
@@ -473,12 +518,34 @@ class _Places:
 
     def has(self, target: int, address: tuple) -> bool:
         if self.db:
+            crossing("a database")
             return self.db.execute("select 1 from places where t=? and a=?", (target, "/".join(address))).fetchone() is not None
         return (target, address) in self.small
 
+    def claim(self, target: int, addresses: Sequence) -> Optional[tuple]:
+        """Add places that are to be new, in order: the first that is there
+        already, or None. For a database one call, made outside the permit."""
+        if not self.db:
+            for address in addresses:
+                if self.has(target, address):
+                    return address
+                self.add(target, address, 2)
+            return None
+        import sqlite3  # there is a database, so there is SQLite
+
+        rows = [(target, "/".join(address)) for address in addresses]
+        before = self.db.total_changes
+        try:
+            with aside():
+                crossing("a database")
+                self.db.executemany("insert into places values(?,?,2)", rows)
+        except sqlite3.IntegrityError:
+            return addresses[self.db.total_changes - before]
+        return None
+
     def missing(self) -> Iterator[tuple]:
         if self.db:
-            for t, a in self.db.execute("select t,a from places where flags=1"):
+            for t, a in self._fetched("select t,a from places where flags=1"):
                 yield t, tuple(a.split("/"))
         else:
             yield from (key for key, flags in self.small.items() if flags == 1)
@@ -504,17 +571,21 @@ class ReplacementRows(_Places):
         group = len(self.groups) + 1
         for k, piece in enumerate(new):
             self.groups[id(piece)] = group if k == 0 else None
-        for a in _address_rows(columns, new, target.level, checkpoint):
-            self.add(group, a, 2)
+        for block in _blocks(_address_rows(columns, new, target.level, checkpoint)):
+            with self.apart():
+                for a in block:
+                    self.add(group, a, 2)
         covers = True
         for cols, pieces in [(columns, previous)] + [(f.columns, [f.segment]) for f in fragments]:
             for piece in pieces:
                 earlier = len(self.groups) + 1
                 self.groups[id(piece)] = earlier
-                for a in _address_rows(cols, [piece], target.level, checkpoint):
-                    self.add(earlier, a, 1)
-                    if covers and not self.has(group, a):
-                        covers = False
+                for block in _blocks(_address_rows(cols, [piece], target.level, checkpoint)):
+                    with self.apart():
+                        for a in block:
+                            self.add(earlier, a, 1)
+                            if covers and not self.has(group, a):
+                                covers = False
         return covers
 
     def addresses(self, piece: Any) -> Iterator[tuple]:
@@ -522,7 +593,7 @@ class ReplacementRows(_Places):
         if group is None:
             return
         if self.db:
-            for (a,) in self.db.execute("select a from places where t=?", (group,)):
+            for (a,) in self._fetched("select a from places where t=?", (group,)):
                 yield tuple(a.split("/"))
         else:
             yield from (a for t, a in self.small if t == group)
@@ -601,6 +672,8 @@ def place_evidence(query: Any, intents: Sequence, discoveries: Sequence, partiti
             checkpoint()
         if pacer:
             pacer.step()
+        else:
+            permit_step()
 
     for r in work:
         if r.work.kind != "lookup" or r.state != "answered":
@@ -687,12 +760,16 @@ def place_evidence(query: Any, intents: Sequence, discoveries: Sequence, partiti
                 continue
             for p in s.segments:
                 if p.work in records:
-                    for a in read(p, s.columns, level, len(level.hierarchy)):
-                        project(i, a, records[p.work].run, True)
+                    for block in _blocks(read(p, s.columns, level, len(level.hierarchy))):
+                        with index.apart():
+                            for a in block:
+                                project(i, a, records[p.work].run, True)
             for f in s.fragments:
                 if f.work_id in records:
-                    for a in read(f.segment, f.columns, level, len(level.hierarchy)):
-                        project(i, a, records[f.work_id].run, False)
+                    for rows in _blocks(read(f.segment, f.columns, level, len(level.hierarchy))):
+                        with index.apart():
+                            for a in rows:
+                                project(i, a, records[f.work_id].run, False)
 
         def keep(i: int, source: WorkRecord, block: list) -> None:
             nonlocal retained
@@ -707,15 +784,17 @@ def place_evidence(query: Any, intents: Sequence, discoveries: Sequence, partiti
             residual.append(w)
 
         def retain(i: int, source: WorkRecord, rows: Iterable) -> None:
-            block = []
-            for address in rows:
-                if index.has(i, address):
-                    continue
-                project(i, address, source.run, False)
-                block.append(address)
-                if len(block) == 1024:
-                    keep(i, source, block)
-                    block.clear()
+            block: list = []
+            for part in _blocks(rows):
+                with index.apart():
+                    for address in part:
+                        if index.has(i, address):
+                            continue
+                        project(i, address, source.run, False)
+                        block.append(address)
+                        if len(block) == 1024:
+                            keep(i, source, block)
+                            block.clear()
             if block:
                 keep(i, source, block)
 
@@ -1131,6 +1210,7 @@ def ledger_problems(result: Any) -> tuple:
         owed = obligations(result.query, resolution, coverage.discoveries)
     except (ObligationError, CendatError) as exc:
         return (f"what the query owes cannot be computed from the result's evidence: {exc}",)
+    permit_step()
     out = []
     if tuple(coverage.intents) != tuple(owed.intents):
         out.append(f"the result's intents {[i.to_json() for i in coverage.intents][:3]} are not its query's "
@@ -1210,8 +1290,11 @@ def _rows_problems(result: Any) -> tuple:
     partitions = [pc.partition for pc in coverage.partitions]
     work = tuple(coverage.work)
     records = {r.work.id: r for r in work}
+    permit_step()
     decisions = decide_leaves(partitions, work)
+    permit_step()
     owed = owed_by(result)
+    permit_step()
     owes_geometry = {i.target: i.geometry for i in coverage.intents}
     names_of: dict = {}
     for p in partitions:
@@ -1264,7 +1347,7 @@ def _rows_problems(result: Any) -> tuple:
         if not owes_geometry.get(i, False) and held is not None:
             out.append((None, f"set {i} holds boundaries the query did not ask for"))
         width = len(names_of.get(i, ())) + 1
-        for pc in own_leaves:
+        for pc in stepped(own_leaves, 16):
             p = pc.partition
             mine = segs.get(p.id, [])
             n = sum(seg.n_rows for seg in mine)
@@ -1331,6 +1414,7 @@ def _rows_problems(result: Any) -> tuple:
             out.append((pc.id, f"partition {pc.id} belongs to target {pc.partition.target}, which has no set"))
     # Every outcome is the one the shared derivation gives.
     rows = {pid: sum(seg.n_rows for seg in segs) for pid, segs in stored_segments.items()}
+    permit_step()
     facts = geometry_facts(coverage.intents, partitions, work, stored_segments, features, geoid_columns, available)
     broken = {pc.id: "exception" for pc in coverage.partitions
               if pc.is_leaf and pc.data == "unresolved" and pc.reason == "exception" and decisions.get(pc.id) is not None
@@ -1344,6 +1428,7 @@ def _rows_problems(result: Any) -> tuple:
     except ValueError as exc:
         out.append((None, f"the coverage's outcomes cannot be derived: {exc}"))
         derived = ()
+    permit_step()
     if derived and tuple(pc.partition.id for pc in derived) != tuple(pc.id for pc in coverage.partitions):
         out.append((None, "the coverage's partitions are not in ledger order"))
     else:
@@ -1476,22 +1561,33 @@ def _rows_in_extent(p: Partition, segments: Sequence, geo: Sequence, width: int,
     # Small leaves can check uniqueness directly. Bound a large leaf's
     # working set even when the service orders its rows arbitrarily.
     with _Places.open(account, count, width) if count > 4096 else nullcontext() as index:
-        for point in _addresses(segments, geo):
-            if point is None:
-                return f"partition {p.id} holds a row without a complete geography"
-            if not bases.any_superset(point):
-                return f"partition {p.id} holds a row outside its extent ({' '.join(point)})"
-            if unique:
-                if (index.has(0, point) if index else point in places):
-                    return f"partition {p.id} holds the place {' '.join(point)} twice, where rows are one per place"
-                if index:
-                    index.add(0, point, 2)
+        for block in _blocks(_addresses(segments, geo)):
+            # The first problem in the order of the rows: a place held twice
+            # among those before the first row that does not fit.
+            problem = None
+            fitting: list = []
+            for point in block:
+                if point is None:
+                    problem = f"partition {p.id} holds a row without a complete geography"
+                elif not bases.any_superset(point):
+                    problem = f"partition {p.id} holds a row outside its extent ({' '.join(point)})"
                 else:
-                    places.add(point)
-            if point in expected:
-                shown.add(point)
+                    fitting.append(point)
+                    continue
+                break
+            if unique:
+                if index:
+                    twice = index.claim(0, fitting)
+                else:
+                    twice = next((a for a in fitting if a in places or places.add(a)), None)
+                if twice is not None:
+                    return f"partition {p.id} holds the place {' '.join(twice)} twice, where rows are one per place"
+            if problem is not None:
+                return problem
+            if shown is not None and expected:
+                shown.update(expected.intersection(fitting))
             if complete and p.codes is not ALL:
-                codes_seen.add(point[-1])
+                codes_seen.update(point[-1] for point in fitting)
     if complete and p.codes is not ALL and codes_seen != set(p.codes):
         lacking = sorted(set(p.codes) - codes_seen)
         return f"partition {p.id} asks for codes {', '.join(lacking[:5])} but holds no row for them"

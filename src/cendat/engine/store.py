@@ -90,6 +90,8 @@ from cendat.contracts.errors import describe_value, quoted, shown_text
 from cendat.contracts.convert import not_available
 from cendat.contracts.retry import retry_eligibility
 
+from .permit import aside, step, stepped
+
 NULL32 = 1 << 31
 NULL64 = 1 << 63
 MASK32 = NULL32 - 1
@@ -245,7 +247,7 @@ def _bad_count(column: Any, kind: str, start: int, stop: int) -> int:
     do not parse as ``kind``, read :data:`SEAL_ROWS` rows at a time."""
     check = _PARSERS[kind]
     bad = 0
-    for a in range(start, stop, SEAL_ROWS):
+    for a in stepped(range(start, stop, SEAL_ROWS), STEP_ROWS // SEAL_ROWS):
         bad += sum(1 for c in column.cells(a, min(stop, a + SEAL_ROWS)) if c is not None and not check(c))
     return bad
 
@@ -288,7 +290,7 @@ def _inexact_count(column: Any, start: int, stop: int) -> int:
     whole numbers that a float does not hold exactly, read
     :data:`SEAL_ROWS` rows at a time."""
     n = 0
-    for a in range(start, stop, SEAL_ROWS):
+    for a in stepped(range(start, stop, SEAL_ROWS), STEP_ROWS // SEAL_ROWS):
         n += sum(1 for c in column.cells(a, min(stop, a + SEAL_ROWS)) if c is not None and _inexact(c))
     return n
 
@@ -301,7 +303,7 @@ def _misfit_count(column: Any, start: int, stop: int) -> tuple:
     :func:`_bad_count` does; only a cell that fails is looked at again."""
     check = parses_int
     counts = [0, 0, 0]
-    for a in range(start, stop, SEAL_ROWS):
+    for a in stepped(range(start, stop, SEAL_ROWS), STEP_ROWS // SEAL_ROWS):
         misfits = [c for c in column.cells(a, min(stop, a + SEAL_ROWS)) if c is not None and not check(c)]
         if misfits:
             _tally(misfits, counts)
@@ -757,7 +759,7 @@ def _encode_blocks(blocks: Sequence, j: int, n: int, forms: tuple = ("dict", "in
     codes: Any = array("H", [0]) * n if values is not None else None
     numbers: Any = array("q", [0]) * n if "int" in forms else None
     low, high, present = INT64_MAX, INT64_MIN, False
-    row = 0
+    row = since = 0
     for cells in _column_chunks(blocks, j):
         if values is None and numbers is None:
             break
@@ -779,6 +781,10 @@ def _encode_blocks(blocks: Sequence, j: int, n: int, forms: tuple = ("dict", "in
                 numbers[row:row + m] = got[0]
                 low, high, present = min(low, got[1]), max(high, got[2]), present or got[3]
         row += m
+        since += m
+        if since >= STEP_ROWS:
+            since = 0
+            step()
     candidates = [(text_size, 2, "text")] if "text" in forms else []
     if values is not None:
         candidates.append((n * (1 if len(values) <= 256 else 2) + cost, 0, "dict"))
@@ -834,7 +840,7 @@ def _text_of_blocks(blocks: Sequence, j: int, n: int, wide: bool) -> TextColumn:
     ends = array(code, [0]) * n
     parts = []
     row = 0
-    for offsets, text in text_parts(blocks, j, wide):
+    for offsets, text in stepped(text_parts(blocks, j, wide), STEP_ROWS // SEAL_ROWS):
         ends[row:row + len(offsets)] = offsets
         row += len(offsets)
         parts.append(text)
@@ -928,6 +934,11 @@ class Pacer:
     back. An exception from ``progress`` ends the operation and is raised as
     it was (through :func:`unwrapped`).
 
+    A step is also a step of the engine's permit for work that holds the
+    interpreter, when the calling thread is in a turn of it
+    (:mod:`cendat.engine.permit`); ``progress``, a caller's function, is called
+    outside it.
+
     While :meth:`installed`, :func:`current_pacer` gives it to the work on
     this thread that reads stored rows (:func:`geography_problems`, a set's
     identifiers, and the ledger's checks of rows), which steps it every
@@ -957,6 +968,7 @@ class Pacer:
             if now - self._last >= PROGRESS_INTERVAL:
                 self._last = now
                 self._report(False)
+        step()
 
     def rows(self, n: int) -> None:
         """A step after reading ``n`` rows."""
@@ -967,7 +979,8 @@ class Pacer:
         done = max(done, self._reported, 0)
         self._reported = done
         try:
-            self.progress(done, self.total)
+            with aside():
+                self.progress(done, self.total)
         except BaseException as exc:
             raise _ProgressFailed(exc) from exc
 
@@ -1022,6 +1035,9 @@ SEGMENT_BLOCKS = 1024
 #: How many rows of a column are read as Python objects at once, at most,
 #: when a column is encoded or checked.
 SEAL_ROWS = 256
+#: How many cells of a column are encoded or tried as numbers between two
+#: steps of the permit.
+STEP_ROWS = 2048
 
 
 def _sealed_error() -> RunStateError:
@@ -1190,6 +1206,7 @@ class Segment:
             columns = []
             for j in range(len(self.columns)):
                 columns.append(_encode_blocks(blocks, j, n))
+                step()
             if sum(c.nbytes for c in columns) > self._held:
                 return None
             return tuple(_read_only(c) for c in columns)
@@ -1594,8 +1611,11 @@ def geography_problems(sets: Sequence) -> list:
             if known:
                 return False
         for a in range(first, stop, SEAL_ROWS):
-            if pacer is not None and (a - first) % PACE_ROWS == 0:
-                pacer.step()
+            if (a - first) % PACE_ROWS == 0:
+                if pacer is not None:
+                    pacer.step()
+                else:
+                    step()
             if not all(is_code(c) for c in column.cells(a, min(stop, a + SEAL_ROWS))):
                 return True
         return False
@@ -2310,6 +2330,8 @@ class StoredSet:
             b = min(n, a + SEAL_ROWS * 16)
             if pacer is not None:
                 pacer.step()
+            else:
+                step()
             if self._geoid_column is None:
                 yield [None] * (b - a)
                 continue

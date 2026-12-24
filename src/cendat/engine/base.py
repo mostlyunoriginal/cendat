@@ -10,7 +10,7 @@ from __future__ import annotations
 import abc
 import threading
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, ContextManager, Optional
 
 from cendat.contracts import (
     Event,
@@ -184,6 +184,35 @@ class Engine(abc.ABC):
         """The most requests that may be in flight at once: the limit
         everything :attr:`sends_in_flight` counts shares
         (``EngineSettings.max_in_flight``)."""
+
+    @abc.abstractmethod
+    def turn(self, *, cancel: Optional[CancelToken] = None) -> ContextManager[Any]:
+        """A turn of the engine's one permit for work that holds the
+        interpreter (decoding, sorting, laying out labels), lent to the
+        caller: a ``with`` block. While it lasts, the caller's work and the
+        engine's take turns fairly instead of competing, so that a window's
+        thread, which must never enter one, stays answered.
+
+        ``with engine.turn(cancel=token) as turn:`` waits its turn, from any
+        thread. Inside, call ``turn.step()`` between short pieces of work (a
+        few milliseconds): there the permit goes to whoever has waited
+        longest and comes back in turn. The engine's own long calls made
+        inside (ordering a view, saving or loading a result) step it by
+        themselves. Around any wait of the caller's own (a file, a lock,
+        another thread) use ``with turn.aside():``, which holds nothing.
+
+        A call that waits for the engine (:meth:`plan`, :meth:`check`,
+        :meth:`check_credential`, :meth:`start`, :meth:`retry`,
+        :meth:`close`, a run's ``wait``, ``plan`` and ``result``) may be made
+        inside a turn: it holds nothing meanwhile, keeps its own time limit,
+        and the turn is taken up again at its next step. A call of
+        :attr:`catalog` that may read the service is made outside a turn, or
+        inside ``aside()``.
+
+        ``cancel`` (anything with ``cancelled``) ends a wait, and is looked at
+        at every step: ``OperationCancelled``. However the block is left, the
+        permit is given back. Works after :meth:`close` too: results outlive
+        the engine."""
 
     @abc.abstractmethod
     def check_credential(self, credential: Optional[Credential] = None, *,

@@ -40,7 +40,8 @@ re-exported here, and may change without notice: the engine itself
 :mod:`cendat.engine.planner`, :mod:`cendat.engine.execute`,
 :mod:`cendat.engine.driver` and :mod:`cendat.engine.work`), what it is told
 of the metadata (:mod:`cendat.engine.metadata`, provisional), the sends in
-flight (:mod:`cendat.engine.inflight`), the run control
+flight (:mod:`cendat.engine.inflight`), the permit for work that holds the
+interpreter (:mod:`cendat.engine.permit`), the run control
 (:mod:`cendat.engine.run`), the event dispatcher
 (:mod:`cendat.engine.dispatch`), the clock (:mod:`cendat.engine.clock`),
 the ledger operations (:mod:`cendat.engine.ledger`), the reply checks

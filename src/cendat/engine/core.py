@@ -281,6 +281,7 @@ from .store import (
 from .driver import _Driver
 from .inflight import AttemptCancel, Mailbox, SendNotHandedOver, send_one
 from .metadata import MetadataSource, QueryFacts
+from .permit import Turn, permit_of, put_down
 from .resolve import _Context, _evidence, _Resolution, key_error
 from .supervisor import Activity, Handoff, Supervisor, SupervisorClosing
 from .work import SentRequest, _Cancelled, _CancelledBeforePlan, _internal_error, _issue
@@ -487,6 +488,10 @@ class CoreEngine(Engine):
             raise TypeError("thread is a threading.Thread or None")
         return any(life.thread is thread for life in self._supervisor.lives())
 
+    def turn(self, *, cancel: Optional[CancelToken] = None) -> Turn:
+        """See :meth:`cendat.engine.Engine.turn`."""
+        return permit_of(self._timers).turn(cancel, lent=True)
+
     def catalog_scan(self, *, cancel: Optional[CancelToken] = None) -> Any:
         """A short-lived reader of the catalog's metadata for bulk consumers
         (:class:`~cendat.engine.catalog_scan.CatalogScan`): see
@@ -505,6 +510,7 @@ class CoreEngine(Engine):
                                                   "does not read the service's metadata."))
         return CatalogScan(self._catalog, cancel=cancel, supervisor=self._supervisor)
 
+    @put_down
     def check_credential(self, credential: Optional[Credential] = None, *, cancel: Optional[CancelToken] = None,
                          timeout: float = KEY_CHECK_TIMEOUT) -> KeyCheck:
         """Whether the service accepts ``credential`` (the engine's own key
@@ -556,9 +562,8 @@ class CoreEngine(Engine):
                 context = SendContext(credential=key, timeout=min(settings.timeout, timeout), deadline=timeout,
                                       max_reply_bytes=KEY_CHECK_BYTES, cancel=attempt, held=self._redactor.credentials,
                                       trace=SendTrace(run=KEY_CHECK_RUN, attempt=1, kind="data"))
-                transport = self._transport
                 try:
-                    verdict, value = self._carry(activity, lambda: transport.send(KEY_CHECK_REQUEST, context), token,
+                    verdict, value = self._carry(activity, _KeyCheckCall(self._transport, context), token,
                                                  started + timeout, key, token=attempt)
                 except RuntimeError:
                     return KeyCheck("unchecked", "The check could not be sent.")
@@ -642,6 +647,7 @@ class CoreEngine(Engine):
         subclass may observe its sends."""
         return None
 
+    @put_down
     def plan(self, query: Any, *, settings: RunSettings = RunSettings(), cancel: Optional[CancelToken] = None,
              on_event: Any = None) -> Plan:
         """Resolve ``query`` and return its plan (see
@@ -786,6 +792,7 @@ class CoreEngine(Engine):
                     preview.end()
         return plan
 
+    @put_down
     def check(self, query: Any, *, cancel: Optional[CancelToken] = None) -> tuple:
         """Every problem of ``query`` found without the key (see
         :meth:`cendat.engine.Engine.check`): the metadata's facts read as
@@ -846,6 +853,7 @@ class CoreEngine(Engine):
                 if activity is not None:
                     activity.end()
 
+    @put_down
     def start(self, what: Any, *, settings: RunSettings = RunSettings(), on_event: Any = None) -> Run:
         """Start a run (see :meth:`cendat.engine.Engine.start`); returns its
         handle at once.
@@ -891,6 +899,7 @@ class CoreEngine(Engine):
         credential = self._snapshot_credential()
         return self._launch(query, settings, on_event, credential, plan=plan, resolution=resolution)
 
+    @put_down
     def retry(self, result: Any, *, which: RetrySelector = RetrySelector(), settings: Optional[RunSettings] = None,
               on_event: Any = None) -> Run:
         """Retry selected work. Request values come from the validated
@@ -1202,6 +1211,7 @@ class CoreEngine(Engine):
             raise SendNotHandedOver(False) from None
         return release, late
 
+    @put_down
     def close(self, timeout: float = 5.0) -> tuple:
         """Cancel every run and preview and wait, up to ``timeout`` seconds (a
         deadline fixed before anything else), for everything the engine owns
@@ -1375,6 +1385,22 @@ class CoreEngine(Engine):
     def _log(self, entry: SentRequest) -> None:
         """Called with every send the engine makes, before it is sent.
         Nothing here: a subclass may record its sends."""
+
+
+class _KeyCheckCall:
+    """The key check's one ``Transport.send``: its reply is held to the
+    deadline by its arrival, as any other's."""
+
+    __slots__ = ("transport", "context")
+
+    def __init__(self, transport: Any, context: SendContext) -> None:
+        self.transport, self.context = transport, context
+
+    def lend(self, decoding: Any) -> None:
+        self.context = dataclasses.replace(self.context, decoding=decoding)
+
+    def __call__(self) -> Any:
+        return self.transport.send(KEY_CHECK_REQUEST, self.context)
 
 
 def _key_check(verdict: str, value: Any) -> KeyCheck:

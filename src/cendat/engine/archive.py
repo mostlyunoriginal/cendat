@@ -157,6 +157,7 @@ and internal consistency.
 from __future__ import annotations
 
 import codecs
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -197,6 +198,7 @@ from cendat.contracts.scope_walk import read_discovery
 from . import planner as P
 from .checks import lookup_columns
 from .ledger import failure_status, result_problems
+from .permit import aside, crossing, outside, step, stepped
 from .store import (
     DICT_MAX,
     INT32_NULL,
@@ -319,6 +321,7 @@ _mkdir = os.mkdir
 _rename = os.rename
 _remove = os.remove
 _rmdir = os.rmdir
+_close_fd = outside(os.close)
 
 # Opening without following links, relative to a folder's handle.
 _O_BINARY = getattr(os, "O_BINARY", 0)
@@ -431,6 +434,7 @@ class _Writer:
         return {"offset": offset, "type": typecode, "count": len(data)}
 
     def column(self, column: Any) -> dict:
+        step()
         if isinstance(column, BlockColumn):
             return self._blocked_text(column)
         if isinstance(column, DictColumn):
@@ -622,6 +626,7 @@ class _LedgerFile:
     def __call__(self, line: bytes) -> None:
         self.size += len(line)
         if self.handle is None:
+            step()  # only counted; what is written steps the pacer
             return
         if len(line) > MAX_LEDGER_LINE:
             raise _too_large(f"A record of this result's ledger is longer than an archive holds ({MAX_LEDGER_LINE:,} bytes).", len(line))
@@ -715,12 +720,25 @@ def _estimate(result: StoredResult) -> int:
         if s.geometry is not None:
             geometry_file = f"geometry/{i:04d}.jsonl"
             # A size estimate is one answer under the original guard.
-            size = sum(len(_feature_line(f)) for f in s.geometry._held().values())
+            size = sum(len(_feature_line(f)) for f in stepped(s.geometry._held().values(), 4))
             total += size
             files.append({"path": geometry_file, "bytes": size, "sha256": "0" * 64})
         sets.append(_set_entry(i, s, counts, data_file, geometry_file))
     manifest = _manifest(result, ledger, sets, files, datetime.now(timezone.utc), estimate=True)
     return total + len(_json(manifest))
+
+
+@contextlib.contextmanager
+def _written(path: Path) -> Iterator[Any]:
+    """``path`` opened to be written; it is opened and closed outside the
+    permit."""
+    with aside():
+        handle = open(path, "wb")  # noqa: SIM115 - closed below
+    try:
+        yield handle
+    finally:
+        with aside():
+            handle.close()
 
 
 def _write_file(path: Path, chunks: Any) -> tuple:
@@ -729,14 +747,14 @@ def _write_file(path: Path, chunks: Any) -> tuple:
     pacer = current_pacer()
     digest = hashlib.sha256()
     size = 0
-    with open(path, "wb") as f:
+    with _written(path) as f:
         out = f if pacer is None else _PacedFile(f, pacer)
         for chunk in chunks:
             out.write(chunk)
             digest.update(chunk)
             size += len(chunk)
-        f.flush()
-        os.fsync(f.fileno())
+        out.flush()
+        _to_disk(f)
     return size, digest.hexdigest()
 
 
@@ -744,20 +762,39 @@ def _write_file(path: Path, chunks: Any) -> tuple:
 _PACE_BYTES = 1 << 20
 
 
+def _to_disk(handle: Any) -> None:
+    """Everything written to ``handle`` is on the disk."""
+    with aside():
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 class _PacedFile:
-    """A file being written for a paced save: each write is handed on at
-    most :data:`_PACE_BYTES` at a time, a step of the pacer after each (its
-    bytes counted)."""
+    """A file being written for a paced save: at most :data:`_PACE_BYTES` are
+    taken at a time, a step of the pacer after each (its bytes counted).
+    Small writes are gathered, and the file is written outside the engine's
+    permit (:mod:`cendat.engine.permit`): how long a disk takes is bounded by
+    nothing here. :meth:`flush` writes what is left."""
 
     def __init__(self, handle: Any, pacer: Pacer) -> None:
         self.handle = handle
         self.pacer = pacer
+        self._gathered = bytearray()
+
+    def flush(self) -> None:
+        if self._gathered:
+            gathered, self._gathered = self._gathered, bytearray()
+            with aside():
+                crossing("a file")
+                self.handle.write(gathered)
 
     def write(self, data: Any) -> None:
         view = memoryview(data).cast("B")
         for k in range(0, view.nbytes, _PACE_BYTES):
             part = view[k:k + _PACE_BYTES]
-            self.handle.write(part)
+            self._gathered += part
+            if len(self._gathered) >= _PACE_BYTES:
+                self.flush()
             self.pacer.step(part.nbytes)
 
 
@@ -918,9 +955,10 @@ def _save(result: StoredResult, folder: Any, overwrite: bool, created_at: Option
           app_files: Optional[dict] = None, pacer: Optional[Pacer] = None) -> ArchiveInfo:
     target = _folder_path(folder)
     parent = target.parent
-    if not parent.is_dir():
+    with aside():
+        there, exists = parent.is_dir(), os.path.lexists(target)
+    if not there:
         raise QueryFileError(_issue("file.not_found", "The folder to save in does not exist.", str(parent)))
-    exists = os.path.lexists(target)
     if exists and not overwrite:
         raise QueryFileError(_issue("file.exists", "The archive folder already exists; pass overwrite=True to replace it.", str(target)))
     old_entries = None
@@ -948,7 +986,8 @@ def _save_paced(result: StoredResult, target: Path, exists: bool, old_entries: A
     token = secrets.token_hex(4)
     tmp = parent / f".{target.name}.tmp-{token}"
     try:
-        _mkdir(tmp)
+        with aside():
+            _mkdir(tmp)
     except OSError as exc:
         raise _write_error("The folder to write the archive in could not be made", exc, tmp) from None
     try:
@@ -961,7 +1000,8 @@ def _save_paced(result: StoredResult, target: Path, exists: bool, old_entries: A
             _replace(tmp, target, parent / f".{target.name}.old-{token}", old_entries)
         else:
             try:
-                _rename(tmp, target)
+                with aside():
+                    _rename(tmp, target)
             except OSError:
                 raise QueryFileError(_issue("file.exists", "The archive folder appeared while saving; nothing was replaced.", str(target))) from None
     except BaseException:
@@ -972,6 +1012,7 @@ def _save_paced(result: StoredResult, target: Path, exists: bool, old_entries: A
     return info
 
 
+@outside
 def _replace(tmp: Path, target: Path, old: Path, old_entries: list) -> None:
     """Put the new archive ``tmp`` in the place of the old one at
     ``target``: the old one moved aside to ``old``, the new one moved in,
@@ -1020,13 +1061,15 @@ def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetim
     """Write every file of the archive into the folder ``tmp``; each write
     a step of ``pacer`` (by default the save's, :func:`current_pacer`)."""
     pacer = pacer or current_pacer() or Pacer()
-    _mkdir(tmp / "sets")
-    _mkdir(tmp / "geometry")
-    with open(tmp / LEDGER, "wb") as handle:
-        sink = _LedgerFile(_PacedFile(handle, pacer))
+    with aside():
+        _mkdir(tmp / "sets")
+        _mkdir(tmp / "geometry")
+    with _written(tmp / LEDGER) as handle:
+        paced = _PacedFile(handle, pacer)
+        sink = _LedgerFile(paced)
         ledger = _ledger_records(result, sink)
-        handle.flush()
-        os.fsync(handle.fileno())
+        paced.flush()
+        _to_disk(handle)
     files = [{"path": LEDGER, "bytes": sink.size, "sha256": sink.digest.hexdigest()}]
     sets = []
     data_bytes = geometry_bytes = 0
@@ -1035,12 +1078,13 @@ def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetim
         data_file = geometry_file = None
         if _has_data(s):
             data_file = f"sets/{i:04d}.bin"
-            with open(tmp / data_file, "wb") as handle:
-                hashing = _HashingFile(_PacedFile(handle, pacer))
+            with _written(tmp / data_file) as handle:
+                paced = _PacedFile(handle, pacer)
+                hashing = _HashingFile(paced)
                 writer = _Writer(hashing)
                 counts, _layout = _set_layout(s, writer)
-                handle.flush()
-                os.fsync(handle.fileno())
+                paced.flush()
+                _to_disk(handle)
             data_bytes += writer.pos
             if data_bytes > MAX_DATA_BYTES:
                 raise _too_large(f"This result's data files would pass {MAX_DATA_BYTES:,} bytes.", data_bytes)
@@ -1054,7 +1098,8 @@ def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetim
             files.append({"path": geometry_file, "bytes": size, "sha256": digest})
         sets.append(_set_entry(i, s, counts, data_file, geometry_file))
     if app_files:
-        _mkdir(tmp / APP)
+        with aside():
+            _mkdir(tmp / APP)
         for name, data in app_files.items():
             size, digest = _write_file(tmp / APP / name, [data])
             files.append({"path": f"{APP}/{name}", "bytes": size, "sha256": digest})
@@ -1065,6 +1110,7 @@ def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetim
     _write_file(tmp / MANIFEST, [text])
 
 
+@outside
 def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
     """Whether ``path`` is recognisably a result archive, the test
     ``overwrite=True`` applies before replacing a folder.
@@ -1125,6 +1171,7 @@ def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
     return found + folders if entries else True
 
 
+@outside
 def _remove_archive(folder: Path, known: Optional[list]) -> None:
     """Delete an archive folder's own files, one by one, then its folders.
     ``known`` lists them (from :func:`is_archive_folder`); None means "the
@@ -1187,6 +1234,7 @@ def _folder_path(folder: Any) -> Path:
     return Path(text).absolute()
 
 
+@outside
 def _check_folder(folder: Any) -> Path:
     path = _folder_path(folder)
     try:
@@ -1214,6 +1262,7 @@ class _Folder:
     between a check and an open. Elsewhere (Windows) each part is checked
     with ``lstat`` and the opened file is compared with what was checked."""
 
+    @outside
     def __init__(self, path: Path) -> None:
         self.path = path
         self.fd: Optional[int] = None
@@ -1225,6 +1274,7 @@ class _Folder:
             except OSError:
                 raise QueryFileError(_issue("file.not_found", "An archive is a folder, not a file or a link.", str(path))) from None
 
+    @outside
     def close(self) -> None:
         if self.fd is not None:
             os.close(self.fd)
@@ -1236,6 +1286,7 @@ class _Folder:
     def __exit__(self, *exc: Any) -> None:
         self.close()
 
+    @outside
     def open(self, relative: str) -> tuple:
         """``(file descriptor, stat)`` of a plain file of the folder, opened
         once and checked through its handle."""
@@ -1307,13 +1358,17 @@ def _read_fd(fd: int, size: int, relative: str) -> bytearray:
     with os.fdopen(fd, "rb", buffering=0, closefd=False) as f:
         pos = 0
         while pos < size:
-            got = f.readinto(view[pos:] if pacer is None else view[pos:pos + _READ_STEP])
+            with aside():
+                crossing("a file")
+                got = f.readinto(view[pos:] if pacer is None else view[pos:pos + _READ_STEP])
             if not got:
                 raise _damaged(f"{shown_text(relative)} is shorter than the manifest says.", relative)
             pos += got
             if pacer is not None:
                 pacer.step(got)
-        if f.read(1):
+        with aside():
+            more = f.read(1)
+        if more:
             raise _damaged(f"{shown_text(relative)} is longer than the manifest says.", relative)
     view.release()
     return buffer
@@ -1333,13 +1388,14 @@ def _read_manifest(folder: _Folder) -> tuple:
             raise _too_large(f"manifest.json is larger than {MAX_MANIFEST_BYTES:,} bytes.", info.st_size)
         with os.fdopen(fd, "rb", buffering=0, closefd=False) as f:
             data = bytearray()
-            while len(data) <= MAX_MANIFEST_BYTES:
-                chunk = f.read(min(_CHUNK, MAX_MANIFEST_BYTES + 1 - len(data)))
-                if not chunk:
-                    break
-                data += chunk
+            with aside():
+                while len(data) <= MAX_MANIFEST_BYTES:
+                    chunk = f.read(min(_CHUNK, MAX_MANIFEST_BYTES + 1 - len(data)))
+                    if not chunk:
+                        break
+                    data += chunk
     finally:
-        os.close(fd)
+        _close_fd(fd)
     if len(data) > MAX_MANIFEST_BYTES:
         raise _too_large(f"manifest.json is larger than {MAX_MANIFEST_BYTES:,} bytes.")
     document = load_document(data, limit_bytes=MAX_MANIFEST_BYTES, what="archive manifest")
@@ -1542,11 +1598,12 @@ class ArchiveFiles:
             if info.st_size != size:
                 raise _damaged("A data file's length does not match the manifest.", name)
             if mapped and size:
-                buffer: Any = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
+                with aside():
+                    buffer: Any = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
             else:
                 buffer = _read_fd(fd, size, name)
         finally:
-            os.close(fd)
+            _close_fd(fd)
         self._buffers[name] = buffer
         view = memoryview(buffer)
         self._views.append(view)
@@ -1556,7 +1613,8 @@ class ArchiveFiles:
         h = hashlib.sha256()
         pacer = current_pacer()
         for k in range(0, size, _CHUNK):
-            h.update(view[k:k + _CHUNK])
+            with aside() if mapped else contextlib.nullcontext():  # a mapped file is read here
+                h.update(view[k:k + _CHUNK])
             if pacer is not None:
                 # A mapped file is read as it is hashed: its bytes count here.
                 pacer.step(min(_CHUNK, size - k) if mapped else 0)
@@ -1670,8 +1728,11 @@ def _text_problem(ends: Any, blob: memoryview, null_bit: int) -> Optional[str]:
     prev = 0
     pacer = current_pacer()
     for k, e in enumerate(ends):
-        if pacer is not None and not k % 65_536:
-            pacer.step()
+        if not k % 8192:
+            if pacer is not None and not k % 65_536:
+                pacer.step()
+            else:
+                step()
         if e & null_bit:
             if e & mask != prev:
                 return "a null cell takes bytes"
@@ -1889,6 +1950,8 @@ def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
         k += 1
         if pacer is not None and not k % 256:
             pacer.step()
+        else:
+            step()
         if k > declared:
             raise _damaged(f"{name} holds more features than the manifest says.", name)
         try:
@@ -2121,6 +2184,8 @@ def _ledger_parts(data: Any, size: int) -> tuple:
     while pos < size:
         if pacer is not None and k % LEDGER_STEP == 0:
             pacer.step()
+        elif not k % 16:
+            step()
         end = data.find(b"\n", pos, min(size, pos + MAX_LEDGER_LINE + 1))
         if end < 0:
             if size - pos > MAX_LEDGER_LINE:
@@ -2164,11 +2229,12 @@ def _read_ledger(folder: "_Folder", m: _Manifest) -> None:
             raise _damaged("The ledger's length does not match the manifest.", LEDGER)
         data = _read_fd(fd, size, LEDGER)
     finally:
-        os.close(fd)
+        _close_fd(fd)
     if hashlib.sha256(data).hexdigest() != digest:
         raise _damaged("The ledger's checksum does not match the manifest.", LEDGER)
     parts, n_lists = _ledger_parts(data, size)
     del data
+    step()
     found = {"column_lists": n_lists, **{_COUNT_OF[kind]: len(values) for kind, values in parts.items()}}
     if found != m.ledger:
         differ = next(k for k in _LEDGER_COUNTS if found[k] != m.ledger[k])
@@ -2256,7 +2322,7 @@ def _ledger_problem(coverage: Any, query: Any, plans: list, failures: tuple) -> 
     by_id = {pc.id: pc.partition for pc in coverage.partitions}
     joined = {d for r in coverage.work if r.work.kind == "join" for d in r.work.depends_on}
     records = {r.work.id: r for r in coverage.work}
-    for record in coverage.work:
+    for record in stepped(coverage.work, 32):
         if record.work.kind == "lookup":
             # A lookup serves a listing, not a partition: checked against
             # itself.
@@ -2425,7 +2491,7 @@ def _read_app(folder: _Folder, known: dict) -> dict:
                 raise _damaged("A front end's file has another length than the manifest says.", name)
             data = bytes(_read_fd(fd, size, name))
         finally:
-            os.close(fd)
+            _close_fd(fd)
         if hashlib.sha256(data).hexdigest() != digest:
             raise _damaged("A front end's file's checksum does not match the manifest.", name)
         out[name[len(APP) + 1:]] = data
@@ -2451,6 +2517,7 @@ def read_app_files(folder: Any) -> dict:
         raise _damaged("The archive could not be read.", type(exc).__name__) from exc
 
 
+@outside
 def archive_info(folder: Any) -> ArchiveInfo:
     """What an archive's manifest says (not verified: no checksum is
     computed), what was measured on disk, and how the inventory compares

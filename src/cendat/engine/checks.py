@@ -73,6 +73,7 @@ from typing import Any, Iterable, Iterator, Optional
 from cendat.contracts import ALL, Feature, Request, is_code
 from cendat.contracts.result import BOUNDARY_TYPES, MIN_RING_POSITIONS, boundary_bounds, parse_boundary
 
+from . import permit as P
 from .store import current_pacer
 
 __all__ = [
@@ -103,14 +104,13 @@ def paced(items: Iterable, every: int = 1, *, skip: int = 0) -> Iterator:
     """``items``, with a step of the pacer installed on this thread
     (:func:`cendat.engine.store.current_pacer`), if any, before every
     ``every``-th from the ``skip``-th on: how a long check stays
-    cancellable."""
+    cancellable. The same places are steps of the permit, with a pacer or
+    without (:mod:`cendat.engine.permit`)."""
     pacer = current_pacer()
-    if pacer is None:
-        yield from items
-        return
+    step = pacer.step if pacer is not None else P.step
     for i, item in enumerate(items):
         if i >= skip and i % every == 0:
-            pacer.step()
+            step()
         yield item
 
 
@@ -595,7 +595,7 @@ def reconcile_features(held: Any, refused: Any, items: Any) -> tuple:
             items = list(items)
         except Exception:  # noqa: BLE001 - not a list of pairs: nothing to take
             return features, out
-    for item in items:
+    for item in P.stepped(items, 1):
         if not isinstance(item, (tuple, list)) or len(item) != 2:
             continue
         geoid, text = item

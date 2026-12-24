@@ -5,7 +5,8 @@ A JSON document of the metadata service runs to 16 MB (a variable list of
 the 2020 Census, or of the 1-year ACS: 13.7 MB). Read with one
 ``bytes.decode`` and one ``json.loads``, it holds the interpreter for 60 to
 95 ms, during which no other thread runs (a window's thread included). Each
-step here is short and the interpreter can switch between them:
+step here is short, the interpreter can switch between them, and each is a
+step of the engine's permit (:mod:`cendat.engine.permit`):
 
 * :func:`decode_utf8`: the body's bytes as text, decoded a slice of
   :data:`TEXT_SLICE` bytes at a time by an incremental UTF-8 decoder when
@@ -32,6 +33,8 @@ import json
 import re
 from json.decoder import JSONDecodeError, scanstring
 from typing import Any, Callable
+
+from .permit import step
 
 __all__ = ["PIECEWISE_BYTES", "PIECE_DEPTH", "TEXT_SLICE", "decode_document", "decode_utf8"]
 
@@ -63,6 +66,7 @@ def decode_utf8(body: Any) -> str:
     for start in range(0, total, TEXT_SLICE):
         end = start + TEXT_SLICE
         parts.append(decoder.decode(view[start:end], end >= total))
+        step()
     return "".join(parts)
 
 
@@ -125,6 +129,7 @@ def decode_document(text: str, *, parse_float: Any = None, parse_constant: Any =
             raise JSONDecodeError("Expecting value", text, stop.value) from None
         if isinstance(found, (dict, list)):
             found = _shared_keys(found, memo)
+        step()
         return found, end
 
     def value(pos: int, depth: int) -> tuple:

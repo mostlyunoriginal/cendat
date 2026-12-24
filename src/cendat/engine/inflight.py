@@ -41,6 +41,9 @@ once.
   the send reservation in the same step;
 * *abandoned*, by its thread, when it had been given up, was cancelled, or
   had no time left at that moment: it never becomes a request;
+* *arrived*, by its thread, inside ``Transport.send``: a transport that can
+  say so (``SendContext.decoding``) told that the reply had been read to its
+  end. The attempt is still out; what is left is to decode it;
 * *completed*, by its thread, the moment ``Transport.send`` returned or
   raised: the wire's verdict, recorded once and final;
 * *being examined*, by its thread: a reply in time whose call examines it
@@ -50,17 +53,24 @@ once.
 * *posted*, by its thread, when the mailbox accepted it (below);
 * *given up*, by its owner only, while nothing is recorded.
 
+**The wire's moment** is the reply's arrival, where the transport told it,
+else the completion. The deadline is held against that moment alone: a reply
+that arrived in time is not made late by what follows on this side (its
+connection given back, a wait for the interpreter, its decoding). It protects
+from the deadline only: a cancel withdraws the attempt until its completion is
+recorded, and the send, which was made, stays counted.
+
 **The verdict** is what the wire came to, and is recorded when it happened:
 
-* a completion recorded at or before the deadline, with the attempt not
-  cancelled at that moment, is the reply (or the exception): equality goes
+* a completion whose moment is at or before the deadline, with the attempt not
+  cancelled when it is recorded, is the reply (or the exception): equality goes
   to the reply, and a cancel that comes after it changes nothing;
-* one recorded after the deadline is a timeout, whatever the owner saw first;
+* one whose moment is after the deadline is a timeout, whatever the owner saw first;
 * a completion recorded while the attempt was already cancelled is
   ``"cancelled"``;
 * with nothing recorded, the owner gives the attempt up once it is cancelled
-  or once the clock is past the deadline. The timer only wakes it. Lateness
-  is never a matter of when anyone looked: what has not completed at a moment
+  or once the clock is past the deadline and no arrival in time was told. The
+  timer only wakes it. Lateness is never a matter of when anyone looked: what has not completed at a moment
   past the deadline can only complete later.
 
 The thread records its completion in one step: first whether the attempt was
@@ -140,6 +150,7 @@ from typing import Any, Callable, Optional
 
 from .clock import Entry, Outstanding, Timers
 from .credential import CancelToken
+from .permit import Decoding, crossing, permit_of
 from .work import _Cancelled
 
 __all__ = ["AttemptCancel", "Mailbox", "SendNotHandedOver", "Wire", "hold", "send_one"]
@@ -315,12 +326,14 @@ class _Attempt:
     ``filed``: a mailbox has it, so a record is a verdict only once
     ``posted``. ``provisional``: there from the record of a reply to examine;
     set once its thread holds nothing of the examination any more.
+    ``arrived_at`` and ``arrived_bytes``: the reply's arrival and the size of
+    its body, when the transport told them.
     ``resolved``: there when the moment of the record could not be read; set
     once the owner's reading stands in for it."""
 
     __slots__ = ("lock", "phase", "taken", "given_up", "outcome", "completed_at", "cancelled_then", "deadline",
                  "token", "clock", "send_reservation", "generation", "examines", "filed", "posted", "provisional",
-                 "resolved")
+                 "resolved", "arrived_at", "arrived_bytes")
 
     def __init__(self, token: AttemptCancel, clock: Any, deadline: float, send_reservation: Any = None,
                  generation: int = 0, *, examines: bool = False, filed: bool = False) -> None:
@@ -337,6 +350,8 @@ class _Attempt:
         self.given_up: Any = None
         self.outcome: Any = None
         self.completed_at: Any = None
+        self.arrived_at: Optional[float] = None
+        self.arrived_bytes: Optional[int] = None
         self.cancelled_then = False
         self.deadline = deadline
         self.token = token
@@ -388,21 +403,40 @@ class _Attempt:
             self.phase = "dispatched"
             return left
 
+    def arrive(self, received: Optional[int] = None) -> bool:
+        """The send's thread, inside the transport: the reply has been read
+        to its end, now, ``received`` bytes of body. Whether it is still
+        wanted (the run has not given the attempt up, and it is not
+        cancelled). Nothing here waits, and only the attempt's lock is held. A
+        clock that cannot be read leaves the moment to the completion's."""
+        with self.lock:
+            if self.given_up is not None:
+                return False
+            if self.arrived_at is None and self.outcome is None:
+                try:
+                    self.arrived_at = float(self.clock.monotonic())
+                except BaseException:  # noqa: BLE001 - as when a completion's moment cannot be read
+                    pass
+                self.arrived_bytes = received
+            return not self.cancelled()
+
     def complete(self, outcome: tuple) -> bool:
         """The send's thread, once ``Transport.send`` returned or raised
         (or the send could not be prepared): record, in one step, whether
-        the attempt was cancelled, then the moment on the engine's clock,
-        and the outcome; and, for a reply that is to be examined, that it
-        now is. Called once. Returns whether the run had given the attempt up
+        the attempt was cancelled, then the moment on the engine's clock (its
+        arrival's, when the transport told it), and the outcome; and, for a
+        reply that is to be examined, that it now is. Called once. Returns whether the run had given the attempt up
         (its end is then told)."""
         with self.lock:
             if self.outcome is not None:
                 raise RuntimeError("an attempt's completion is recorded once")
             cancelled = self.cancelled()
-            try:
-                at: Any = float(self.clock.monotonic())
-            except BaseException:  # noqa: BLE001 - the run's own reading stands in for it
-                at = None
+            at: Any = self.arrived_at
+            if at is None:
+                try:
+                    at = float(self.clock.monotonic())
+                except BaseException:  # noqa: BLE001 - the run's own reading stands in for it
+                    at = None
             if (self.examines and outcome[0] == "reply" and self.given_up is None and not cancelled
                     and (at is None or at <= self.deadline)):
                 self.resolved = threading.Event() if at is None else None
@@ -418,7 +452,8 @@ class _Attempt:
         the verdict, or None to go on waiting. A recorded outcome is the
         verdict as it was recorded (cancelled then, late, or the outcome),
         once its mailbox has accepted it; with nothing recorded, the attempt
-        is given up when it is cancelled or past its deadline."""
+        is given up when it is cancelled, or past its deadline without an
+        arrival in time."""
         with self.lock:
             if self.given_up is not None:
                 return self.given_up, None
@@ -436,7 +471,7 @@ class _Attempt:
                 return self.outcome
             if self.cancelled():
                 self.given_up = "cancelled"
-            elif now > self.deadline:
+            elif now > self.deadline and (self.arrived_at is None or self.arrived_at > self.deadline):
                 self.given_up = "deadline"
             else:
                 return None
@@ -597,6 +632,7 @@ class Mailbox:
     def __init__(self, timers: Timers, cancel: Any, name: str = "an owner of sends") -> None:
         self.timers = timers
         self.clock = timers.clock
+        self.permit = permit_of(timers)
         self.cancel = cancel
         self.name = name
         self.wake = threading.Event()
@@ -637,7 +673,10 @@ class Mailbox:
         ``prepare(cancel, left)`` is called on the send's thread at the
         claim and returns that function (it is given the attempt's own cancel
         and the seconds left of its deadline); its ``observe()``, when it has
-        one, is called before the time left is read. If the call carries a
+        one, is called before the time left is read; and before that its
+        ``lend(decoding)``, when it has one, is given the attempt's
+        :class:`~cendat.engine.permit.Decoding`, for the transport and for
+        its own examination. If the call carries a
         ``send_reservation``, claiming dispatch commits it. If it has
         ``examines`` set, its ``examine(reply, cancel, at)`` is called on the
         send's thread with a reply that came in time (``at`` that moment, or
@@ -659,6 +698,7 @@ class Mailbox:
         interrupted after the thread had taken the send over, the thread ends
         it (and the send, if it was dispatched, lingers until it returns),
         and :class:`SendNotHandedOver` says it may be on the wire."""
+        crossing("the start of a send")
         attempt: Optional[_Attempt] = None
         out: Optional[_Out] = None
         count: Optional[Outstanding] = None
@@ -708,6 +748,9 @@ class Mailbox:
         try:
             try:
                 activity.running()
+                lend = getattr(call, "lend", None)
+                if lend is not None:
+                    lend(Decoding(self.permit, attempt.token, attempt.arrive))
                 tell = _send(attempt, call)
             except BaseException as exc:  # noqa: BLE001 - recorded for the owner (or discarded if it lingers)
                 tell = attempt.broke(exc)
@@ -752,6 +795,7 @@ class Mailbox:
         """The send's thread: the attempt is recorded, and examined. Whether
         it was still out: then, from this step on, it is the owner's; if not,
         nothing changes."""
+        crossing("a post")
         with self._lock:
             out = self._out.get(generation)
             if out is None:
@@ -784,6 +828,7 @@ class Mailbox:
         is cancelled and nothing is out any more (a reply recorded before the
         cancel is waited for until its examination has stopped), and ``RuntimeError`` when nothing is
         out and nothing is armed."""
+        crossing("a wait for a mailbox")
         while True:
             self.wake.clear()
             now = self.clock.monotonic()
@@ -904,6 +949,7 @@ class Mailbox:
         """Wait, outside every lock, until the send's thread has given back
         what its examination held; not for a finding it had posted, which is
         this thread's already."""
+        crossing("a wait for an examination to stop")
         released = out.attempt.provisional if not out.attempt.posted else None
         while released is not None and not released.is_set():
             with self.timers.parked(released.is_set, f"the examination of {out.activity.name} to stop"):

@@ -155,7 +155,19 @@ arrives; a send after ``close`` is a failed reply of the same kind, not an
 exception: an engine may still have sends lingering when its transport is
 closed, and they must end quietly. A send whose cancel token is set when it
 enters, or before the request is handed to the adapter, is not sent: its
-reply is :func:`~cendat.contracts.transport.cancelled_reply`'s.
+reply is :func:`~cendat.contracts.transport.cancelled_reply`'s. From the
+moment the request is handed to the adapter it may reach the service: a send
+then stopped for its cancel, by an exception or between two reads, with bytes
+received or without, is
+:func:`~cendat.contracts.transport.cancelled_in_flight_reply`'s.
+
+**When a reply arrived.** The reply's moment (``Reply.seconds``, and what
+``SendContext.decoding`` is told) is taken as soon as it has been read, before
+its connection is given back. A body is then decoded in a turn of the
+engine's interpreter permit, taken once the connection is back; a reply
+without a body (a throttled one, whose body is not read, and the refusal of a
+key) takes none, so a host's pause is noted at once. A reply nobody wants any
+more is not decoded.
 
 **The logs of the HTTP libraries.** ``urllib3`` writes each request line,
 the query string included, to ``urllib3.connectionpool`` at DEBUG, and
@@ -230,6 +242,7 @@ in the forms it reads; the transport checks it on both, in every form.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import math
 import re
@@ -250,6 +263,7 @@ from cendat.contracts.transport import (
     API_ORIGIN,
     CANCELLED_REASON,
     HOSTS,
+    IN_FLIGHT_REASON,
     KEY_PARAMETER,
     TIGER_ORIGIN,
     HostThrottle,
@@ -350,10 +364,11 @@ _TROUBLE = {
     "too_large": ("too_large", "The reply passed the ceiling on reply bytes; reading stopped there."),
     "closed": ("connection", "No reply: the transport was closed."),
     "cancelled": ("connection", CANCELLED_REASON),
+    "in_flight": ("connection", IN_FLIGHT_REASON),
     "failed": ("connection", "No reply: the send failed."),
 }
 #: Troubles of the caller's making, which say nothing of the host.
-_OURS = ("closed", "cancelled")
+_OURS = ("closed", "cancelled", "in_flight")
 
 
 def _named(exc: BaseException, *names: str) -> bool:
@@ -1090,6 +1105,7 @@ class HttpTransport:
     def _exchange(self, session: requests.Session, prepared: Any, request: Request, context: SendContext, full: str,
                   started: float) -> Reply:
         host = _HOSTS[_origin(request)]
+        entered = False  # whether the request was handed to the adapter: from then on it may have gone out
         try:
             settings = session.merge_environment_settings(prepared.url, {}, True, None, None)
             verify = settings.get("verify")
@@ -1101,16 +1117,26 @@ class HttpTransport:
                 return self._without_reply(trouble, started)
             wait = self._socket_wait(context, started)
             connect = max(_SHORTEST_WAIT, min(self._connect_timeout, wait))
+            entered = True
             response = adapter.send(prepared, stream=True, timeout=(connect, wait), verify=verify,
                                     cert=settings.get("cert"), proxies=settings.get("proxies") or {})
         except Exception as exc:  # noqa: BLE001 - every problem of sending is a failed reply
-            trouble = self._interrupted(context, started) or _trouble_of_sending(exc)
+            trouble = self._interrupted(context, started, entered) or _trouble_of_sending(exc)
             reply = self._without_reply(trouble, started)
             return reply if trouble in _OURS else self._noted(host, reply)
         _forget_cookies(response)
         read = None
+        decoding = context.decoding
+        wanted = True
+        seconds = 0.0
         try:
             read = self._read(response, context, started)
+            if read.trouble is None:
+                # The reply's moment: before its connection is given back,
+                # which may take its time.
+                if decoding is not None:
+                    wanted = decoding.arrived(read.received)
+                seconds = self._seconds(started)
         finally:
             self._release(response, read is not None and read.whole)
         if read.trouble is not None:
@@ -1118,10 +1144,17 @@ class HttpTransport:
             return reply if read.trouble in _OURS else self._noted(host, reply, read)
         codes = request.for_[1] if request.for_ is not None else ALL
         batched = isinstance(codes, tuple) and len(set(codes)) > 1
-        reply = decode_reply(status=read.status, headers=read.pairs, body=read.body,
-                             expects="table" if request.endpoint == "data" else "document", credentials=context.credentials,
-                             url_bytes=len(full.encode("ascii")), batched=batched, seconds=self._seconds(started), now=self._now(),
-                             divisible=divisible(request))
+        if read.body and not wanted:
+            return self._without_reply("in_flight", started, received=read.received)
+        # No body, nothing to take a turn for: a throttled host's pause is
+        # noted at once.
+        with decoding.turn() if decoding is not None and read.body else contextlib.nullcontext():
+            if decoding is not None and read.body and context.cancelled:  # while it waited
+                return self._without_reply("in_flight", started, received=read.received)
+            reply = decode_reply(status=read.status, headers=read.pairs, body=read.body,
+                                 expects="table" if request.endpoint == "data" else "document", credentials=context.credentials,
+                                 url_bytes=len(full.encode("ascii")), batched=batched, seconds=seconds, now=self._now(),
+                                 divisible=divisible(request))
         return self._noted(host, reply, read)
 
     def _noted(self, host: str, reply: Reply, read: Optional[_Read] = None) -> Reply:
@@ -1162,7 +1195,7 @@ class HttpTransport:
         body = bytearray()
 
         def check() -> None:
-            trouble = self._interrupted(context, started)
+            trouble = self._interrupted(context, started, True)
             if trouble is not None:
                 raise _Interrupted(trouble)
 
@@ -1199,14 +1232,14 @@ class HttpTransport:
         except _TooLarge:
             return _Read("too_large", received=len(body))
         except Exception as exc:  # noqa: BLE001 - every problem of reading is a failed reply
-            return _Read(self._interrupted(context, started) or _trouble_of_reading(exc), received=len(body))
+            return _Read(self._interrupted(context, started, True) or _trouble_of_reading(exc), received=len(body))
         finally:
             if touched:
                 restored = sock.restore()  # the connection may serve another request: its own timeout again
         if expected is not None and str(wire) != expected:
             return _Read("cut_short", received=len(body))
         # A socket that did not take its own timeout back is closed, not reused.
-        trouble = self._interrupted(context, started)
+        trouble = self._interrupted(context, started, True)
         if trouble is not None:
             return _Read(trouble, received=len(body), whole=restored)
         return _Read(None, status, pairs, body, len(body), whole=restored)
@@ -1215,11 +1248,14 @@ class HttpTransport:
         with self._lock:
             self.unbounded_reads += 1
 
-    def _interrupted(self, context: SendContext, started: float) -> Optional[str]:
+    def _interrupted(self, context: SendContext, started: float, in_flight: bool = False) -> Optional[str]:
+        """Why the send stops now, if it does. ``in_flight``: the request
+        was handed to the network, so a cancel no longer means that nothing
+        was sent."""
         if self._closed:
             return "closed"
         if context.cancelled:
-            return "cancelled"
+            return "in_flight" if in_flight else "cancelled"
         if self._clock.monotonic() - started > context.deadline:
             return "deadline"
         return None

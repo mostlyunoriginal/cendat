@@ -109,6 +109,7 @@ from .store import (
     held_bytes,
     open_segment_problems,
 )
+from .permit import aside, permit_of, stepped
 from .resolve import _evidence
 from .work import _Cancelled, _Internal, _WorkState, _failure, _issue, _redacted
 
@@ -145,8 +146,11 @@ class _Provenance:
         return cls(result.plan_digest, policy, result.capability_version, result.catalog_generation)
 
 
-#: How many boundary features are read between two steps of the pacer.
-PACE_FEATURES = 64
+#: How many boundary features are read between two steps of the pacer (one of
+#: some hundreds of points takes about a millisecond).
+PACE_FEATURES = 4
+#: How many rows a join reads, or makes, between two steps of the permit.
+JOIN_STEP = 128
 
 
 def _boundary_pairs(document: Any, capability: Any) -> Optional[list]:
@@ -362,7 +366,7 @@ class _Chunk:
         """The largest encoded data row, measured once without decoding it."""
         if self._largest is None:
             body = R._join_body(self.table) if self.table is not None else None
-            self._largest = 0 if body is None else max((b - a for a, b in R._row_spans(body)), default=0)
+            self._largest = 0 if body is None else max((b - a for a, b in stepped(R._row_spans(body), 1024)), default=0)
         return self._largest
 
     @classmethod
@@ -1155,7 +1159,8 @@ class _Execution:
                 ws.state = "answered"
                 self.expandable = expandable
 
-        builder.commit(intake.staged, partition=pid, work=wid, publish=publish)
+        with self._turn():
+            builder.commit(intake.staged, partition=pid, work=wid, publish=publish)
         self._held_changed(builder.nbytes - before - reserved)
         return None
 
@@ -1523,7 +1528,8 @@ class _Execution:
             intakes[-1].close()
             intakes.append(self._intake(p, header, None, store=True, nbytes=None, work=w))
 
-        grant = _join_workspace(chunks, self.account.left("bytes_in_flight"))
+        with self._turn():
+            grant = _join_workspace(chunks, self.account.left("bytes_in_flight"))
         workspace = self.account.reserve({"bytes_in_flight": grant})
         if not workspace:
             self._keep_fragments(p, chunks)
@@ -1535,8 +1541,9 @@ class _Execution:
                 # Joined rows have no single reply size. They are staged
                 # and committed the same way as a reply's rows.
                 intakes.append(self._intake(p, header, None, store=True, nbytes=None, work=w))
-                problem = _join_tables(chunks, target, lambda rows: intakes[-1].feed(rows), restart=restart,
-                                       workspace_bytes=grant)
+                with self._turn():
+                    problem = _join_tables(chunks, target, lambda rows: intakes[-1].feed(rows), restart=restart,
+                                           workspace_bytes=grant)
             intake = intakes[-1]
             if isinstance(problem, B.Refused):
                 self._keep_fragments(p, chunks)
@@ -1625,6 +1632,10 @@ class _Execution:
     def _fragment(self, p: Partition, wid: str, cols: tuple, chunk: "_Chunk") -> Optional[StoredFragment]:
         """One chunk as a fragment, its storage charged as retained; None
         (and nothing held) when it does not fit."""
+        with self._turn():
+            return self._staged_fragment(p, wid, cols, chunk)
+
+    def _staged_fragment(self, p: Partition, wid: str, cols: tuple, chunk: "_Chunk") -> Optional[StoredFragment]:
         # The check allowed permutations and agreeing repeats. Project each
         # batch into the work's order before measuring or writing it.
         positions = {name: i for i, name in enumerate(chunk.header)}
@@ -1662,6 +1673,13 @@ class _Execution:
                     self.fragments[pid] = keep
                 else:
                     del self.fragments[pid]
+
+    def _turn(self) -> Any:
+        """A turn of the engine's permit for the run's own long work. That
+        work must be finished once begun (rows half committed, the result of
+        a cancelled run), so a cancel ends a wait for the permit and nothing
+        else. No send is asked for, and no event emitted, inside one."""
+        return permit_of(self.driver.engine._timers).turn(self.control.cancel_token)
 
     # -- geometry ------------------------------------------------------------
 
@@ -1707,7 +1725,8 @@ class _Execution:
         # boundary, and so does a second, different shape for an identifier,
         # in this reply or an earlier one (one rule, in the checks).
         held = self.features.get(p.target, {})
-        merged, refused = C.reconcile_features(held, self.refused_features.get(p.target), pairs)
+        with self._turn():
+            merged, refused = C.reconcile_features(held, self.refused_features.get(p.target), pairs)
         n = len({g for g, _ in pairs if isinstance(g, str) and g in merged})
         quantity = ("features", p.target)
         grown = len(merged) - self.account.used(quantity)
@@ -1770,6 +1789,10 @@ class _Execution:
 
         A result with every obligation met is ``COMPLETED`` even if a cancel
         arrived: nothing was left to cancel."""
+        with self._turn():
+            return self._assembled(started_at, finished_at, digest=digest, cancelled_lookups=cancelled_lookups, safe=safe)
+
+    def _assembled(self, started_at: Any, finished_at: Any, *, digest: Any, cancelled_lookups: bool, safe: bool) -> tuple:
         result = self._build(started_at, finished_at, digest, {}, safe)
         try:
             # Published storage is sealed storage, on every path that comes
@@ -1796,7 +1819,7 @@ class _Execution:
                         if pc.data == "answered":
                             broken.setdefault(pc.id, message)
                 self._log_mismatch("rows that disagree with its ledger", [m for _, m in problems])
-                result.close()
+                self._close(result)
                 result = self._build(started_at, finished_at, digest, broken, safe)
                 again = (L.result_problems(result) + tuple((None, m) for m in open_segment_problems(result.sets))
                          + tuple(geography_problems(result.sets)))
@@ -1804,14 +1827,14 @@ class _Execution:
                     self._log_mismatch("a rebuilt result that still disagrees with its ledger", [m for _, m in again])
                     raise _Internal("the run's rebuilt result still disagrees with its ledger")
         except BaseException:
-            result.close()
+            self._close(result)
             raise
         # The account holds what the published result holds, and is given
         # it back when the result's storage is released.
         try:
             result._charged(self.account)
         except BaseException:
-            result.close()
+            self._close(result)
             raise
         if cancelled_lookups or digest is None:
             state = RunState.CANCELLED
@@ -1821,8 +1844,17 @@ class _Execution:
             state = RunState.CANCELLED if self.cancelled else RunState.INCOMPLETE
         return result, state
 
+    @staticmethod
+    def _close(result: Any) -> None:
+        """Close a result that is not published: it may hold the last use of
+        a loaded parent's files."""
+        with aside():
+            result.close()
+
     def _log_mismatch(self, what: str, problems: Sequence) -> None:
-        logger.error("cendat: run %s stored %s: %s", self.control.run_id, what, self.ctx.redact("; ".join(list(problems)[:5])))
+        text = self.ctx.redact("; ".join(list(problems)[:5]))
+        with aside():  # the logging handlers are the caller's
+            logger.error("cendat: run %s stored %s: %s", self.control.run_id, what, text)
 
     def final_progress(self, result: Any) -> None:
         """The last ``Progress`` describes the result as published: when the
@@ -2280,7 +2312,7 @@ def _first_index(chunk: Any, pos: list) -> tuple:
     hashes = array("q", [0]) * n
     null = False
     r = 0
-    for _, row in chunk.indexed():
+    for _, row in stepped(chunk.indexed(), JOIN_STEP):
         codes = [row[q] for q in pos]
         if None in codes:
             null = True
@@ -2292,19 +2324,19 @@ def _first_index(chunk: Any, pos: list) -> tuple:
     size = 1 << max(0, (n // 2).bit_length())
     mask = size - 1
     counts = array("I", [0]) * (size + 1)
-    for h in hashes:
+    for h in stepped(hashes, 8192):
         counts[(h & mask) + 1] += 1
     starts = array("I", itertools.accumulate(counts))
     del counts
     fill = starts[:-1]
     rows = array("I", [0]) * n
-    for r, h in enumerate(hashes):
+    for r, h in enumerate(stepped(hashes, 8192)):
         b = h & mask
         rows[fill[b]] = r
         fill[b] += 1
     del fill
     if not null:
-        for b in range(size):
+        for b in stepped(range(size), 4096):
             a, z = starts[b], starts[b + 1]
             # Keep the temporary set and each lookup bounded even for a
             # pathological hash distribution.
@@ -2342,7 +2374,7 @@ def _join_indexed(chunks: Sequence, target: Any, feed: Any, batch: int, *, key_r
         seen = bytearray(n) if k else None
         foreign: set = set()
         key_bytes = first_bytes
-        for r, (offset, row) in enumerate(chunk.indexed()):
+        for r, (offset, row) in enumerate(stepped(chunk.indexed(), JOIN_STEP)):
             codes = [row[q] for q in pos]
             if None in codes:
                 null = True
@@ -2419,7 +2451,7 @@ def _produce(chunks: Sequence, headers: list, ident: list, positions: list, orde
     streams = [chunk.ordered(order) for (_, chunk), order in zip(chunks, orders)]
     first_pos = positions[0]
     out: list = []
-    for _ in range(n_first):
+    for _ in stepped(range(n_first), JOIN_STEP):
         parts = [next(stream) for stream in streams]
         first = parts[0]
         if verify:

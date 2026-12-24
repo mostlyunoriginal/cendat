@@ -73,7 +73,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl, urlsplit
 
-from cendat.contracts.transport import UNTHROTTLED, cancelled_reply, divisible, request_url
+from cendat.contracts.transport import UNTHROTTLED, cancelled_in_flight_reply, cancelled_reply, divisible, request_url
 from cendat.engine.replies import decode_reply
 
 from .fake_api import HttpRequest, HttpResponse
@@ -667,7 +667,7 @@ class TigerWebTransport:
         if gate is not None:
             while not gate.wait(0.01):
                 if context.cancelled:
-                    return cancelled_reply()
+                    return cancelled_in_flight_reply()  # it was sent: only its answer is not waited for
         reply = self._answer(request, url, context)
         with self._lock:
             self.replies.append((url, reply))

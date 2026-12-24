@@ -78,7 +78,7 @@ import threading
 from typing import Any, Optional
 
 from cendat.contracts import FailureInfo, Reply, ReplyTable
-from cendat.contracts.transport import MAX_RETRY_WAIT, UNTHROTTLED, HostThrottle, cancelled_reply
+from cendat.contracts.transport import MAX_RETRY_WAIT, UNTHROTTLED, HostThrottle, cancelled_in_flight_reply, cancelled_reply
 from cendat.engine.checks import lookup_columns
 from cendat.engine.credential import reply_echoes
 from cendat.engine.inflight import Wire, hold
@@ -106,9 +106,9 @@ __all__ = ["ABANDONED", "InjectedInternalError", "OTHER_SHAPE", "ScenarioTranspo
 OTHER_SHAPE = '{"type":"Polygon","coordinates":[[[-179,-89],[-178,-89],[-178,-88],[-179,-88],[-179,-89]]]}'
 
 #: What a test transport returns for a held send it drops because the
-#: send's run was cancelled (the run has stopped waiting for it).
-ABANDONED = Reply(outcome="retryable", failure=FailureInfo(kind="connection_error", retryable=True,
-                                                          reason="The run was cancelled while the send was on the wire."))
+#: send's run was cancelled (the run has stopped waiting for it): what every
+#: transport returns for a send cancelled in flight.
+ABANDONED = cancelled_in_flight_reply()
 
 
 class InjectedInternalError(SendDefect):

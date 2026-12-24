@@ -83,6 +83,7 @@ from cendat.contracts.transport import MAX_RETRY_WAIT, SendFacts, classify
 
 from .credential import reply_echoes
 from .jsonpieces import PIECEWISE_BYTES, decode_document, decode_utf8
+from .permit import step
 
 __all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "MAX_ROW_BYTES", "body_kind", "decode_reply", "header_value", "is_invalid_key",
            "is_key_refusal", "is_size_refusal", "reply_bytes", "retry_after", "table_batches"]
@@ -185,7 +186,11 @@ def _holdable(value: Any) -> bool:
     :data:`MAX_REPLY_DEPTH` deep, and every text (mapping keys included)
     Unicode text. Read without recursion."""
     stack = [(value, 0)]
+    seen = 0
     while stack:
+        seen += 1
+        if not seen % 4096:
+            step()
         item, depth = stack.pop()
         if depth > MAX_REPLY_DEPTH:
             return False
@@ -377,6 +382,7 @@ def _read_table(body: Any, echo: Any = None) -> Optional[ReplyTable]:
             n += len(rows)
             if echo is not None and not found:
                 found = echo(rows)
+            step()
     except _NotTable:
         return None, found
     return ReplyTable.from_body(header=header, n_rows=n, body=body, read=table_batches), found
@@ -402,7 +408,8 @@ def body_kind(body: bytes) -> tuple:
     white space is ``[`` is read row by row: each row is found in the bytes
     (its cells text or null, nothing nested), held to
     :data:`MAX_ROW_BYTES`, and only then parsed by the standard library,
-    a batch of rows at a time; nothing of a row outlives its check. Such a
+    a batch of rows at a time (a step of the permit after each,
+    :mod:`cendat.engine.permit`); nothing of a row outlives its check. Such a
     body that is not a table is ``other`` and nothing (``parsed`` None):
     the general parser is never given it."""
     return _body_kind(body, None)[:2]

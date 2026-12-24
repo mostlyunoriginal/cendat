@@ -90,6 +90,7 @@ from .clock import Clock
 from . import credential as _credential
 from .credential import CancelToken
 from .dispatch import EventDispatcher
+from .permit import put_down
 
 _FORWARD = {
     RunState.PENDING: (RunState.RESOLVING, RunState.PLANNED),
@@ -253,12 +254,14 @@ class Run:
             except Exception:  # noqa: BLE001 - the flag is set; only those callbacks are lost
                 pass
 
+    @put_down
     def wait(self, timeout: Optional[float] = None) -> bool:
         """Wait until the run ends. Returns whether it has."""
         core = self._core
         with core.cond:
             return core.cond.wait_for(lambda: core.state.terminal, timeout)
 
+    @put_down
     def plan(self, timeout: Optional[float] = None) -> Plan:
         """The plan, once the state is ``PLANNED`` or later. Raises
         ``RunStateError`` when the run ended without one, and
@@ -272,6 +275,7 @@ class Run:
                 raise _bad_state(f"Run {core.run_id} ended {shown_text(core.state.name)} before it had a plan.")
             return core.plan
 
+    @put_down
     def result(self, timeout: Optional[float] = None) -> Result:
         """The result, once the run has ended; ``TimeoutError`` when
         ``timeout`` passes first. Does not wait for the callback to receive

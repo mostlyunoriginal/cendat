@@ -6,13 +6,83 @@ shortly after the test is a failure. At the end of the session, no thread
 the engine named (``cendat-...``, its timer included) may still be alive.
 """
 
+import functools
+import os
+import sys
 import threading
 import time
 
 import pytest
 
 from cendat.engine import Credential
+from cendat.engine import permit as permit_module
+from cendat.engine.catalog import MetadataCatalog
+from cendat.engine.clock import Timers
+from cendat.engine.dispatch import EventDispatcher
+from cendat.engine.supervisor import Supervisor, ThreadLife
 from cendat.testing import TEST_KEY, ReferenceHarness, WorldHarness
+
+
+#: Every crossing made while a permit was held, whoever swallowed the error.
+CROSSED: list = []
+#: How often each kind of crossing was looked at.
+LOOKED: dict = {}
+
+
+@pytest.fixture(scope="session", autouse=True)
+def permit_is_checked():
+    """No permit is held across a wait, a file, a post or a thread's start,
+    in any test: the engine's own marks are checked, and so are the crossings
+    in modules that have none. How many were looked at is written to the file
+    the environment names (``CENDAT_TEST_CROSSINGS``), if it names one."""
+    patch = pytest.MonkeyPatch()
+    real = permit_module.crossing
+
+    @functools.wraps(real)
+    def crossing(what):
+        LOOKED[what] = LOOKED.get(what, 0) + 1
+        try:
+            real(what)
+        except AssertionError:
+            CROSSED.append((what, threading.current_thread().name))
+            raise
+
+    for module in list(sys.modules.values()):
+        if getattr(module, "crossing", None) is real:
+            patch.setattr(module, "crossing", crossing)
+    patch.setattr(permit_module, "CHECKED", True)
+
+    def marked(cls, name, what):
+        call = getattr(cls, name)
+
+        @functools.wraps(call)
+        def checked(*args, **kwargs):
+            crossing(what)
+            return call(*args, **kwargs)
+
+        patch.setattr(cls, name, checked)
+
+    marked(Timers, "wait", "a wait for a time")
+    marked(Timers, "parked", "a parked owner")
+    marked(Supervisor, "wait_for_change", "a wait for a place")
+    marked(Supervisor, "wait_changed", "a wait for a place")
+    marked(ThreadLife, "start", "the start of a thread")
+    marked(EventDispatcher, "join", "a wait for a delivery")
+    marked(MetadataCatalog, "_until_settled", "a wait for a fetch")
+    yield
+    patch.undo()
+    if os.environ.get("CENDAT_TEST_CROSSINGS"):
+        with open(os.environ["CENDAT_TEST_CROSSINGS"], "a", encoding="utf-8") as f:
+            f.write(f"looked at {sum(LOOKED.values())}: {dict(sorted(LOOKED.items()))}\n")
+
+
+@pytest.fixture(autouse=True)
+def no_permit_held_across_a_wait(permit_is_checked):
+    CROSSED.clear()
+    yield
+    crossed = list(CROSSED)
+    CROSSED.clear()
+    assert not crossed, f"a permit was held across: {crossed}"
 
 
 @pytest.fixture

@@ -68,6 +68,8 @@ from urllib.parse import unquote
 from cendat.contracts import CredentialError, Issue
 from cendat.contracts.transport import MAX_KEY_LENGTH, MIN_KEY_LENGTH
 
+from .permit import step as permit_step
+
 _KEY_RE = re.compile(r"[A-Za-z0-9]{%d,%d}" % (MIN_KEY_LENGTH, MAX_KEY_LENGTH))
 REDACTED = "[redacted]"
 
@@ -478,6 +480,7 @@ def _windows(length: int, window: int, overlap: int) -> Iterable:
     start = 0
     while True:
         yield start, min(length, start + window)
+        permit_step()
         if start + window >= length:
             return
         start += step
@@ -551,6 +554,7 @@ def _parsed_texts(texts: Iterable, secrets: list, overlap: int) -> bool:
             if _found("\x00".join(batch), secrets):
                 return True
             batch, size = [], 0
+            permit_step()
     return bool(batch) and _found("\x00".join(batch), secrets)
 
 

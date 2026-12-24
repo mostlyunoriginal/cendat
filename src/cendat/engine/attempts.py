@@ -10,7 +10,8 @@ own thread between them:
   sends in flight, and issues the send on the owner's mailbox
   (:class:`~cendat.engine.inflight.Mailbox`). It never waits for the send;
 * on the send's thread, :meth:`_Call.examine` checks a reply that came in
-  time, writes the rows it settles to storage of its own, and makes one value
+  time, in a turn of the engine's permit (:mod:`cendat.engine.permit`),
+  writes the rows it settles to storage of its own, and makes one value
   of it, :class:`Examined`: facts that never change, and a :class:`Handle` to
   what the check made, which has one owner at every moment;
 * :func:`settle` takes what the attempt came to, counts the bytes that
@@ -32,6 +33,7 @@ accounts for it.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import threading
 from dataclasses import dataclass
@@ -226,15 +228,22 @@ class _Call:
     """One ``Transport.send``, made on the send's own thread. Before the
     send's claim, the engine's observer (when there is one) is told what
     the send is for. The claim supplies the time left to :meth:`prepare`.
-    With a ``check`` the reply is examined there too (:meth:`examine`)."""
+    With a ``check`` the reply is examined there too (:meth:`examine`).
+    ``decoding`` is what its mailbox lent it (:meth:`lend`): given to the
+    transport, and the permit it is examined under."""
 
-    __slots__ = ("transport", "request", "context", "observer", "what", "send_reservation", "name", "check", "drop")
+    __slots__ = ("transport", "request", "context", "observer", "what", "send_reservation", "name", "check", "drop",
+                 "decoding")
 
     def __init__(self, transport: Any, request: Any, context: Any, observe: Any, what: tuple, reservation: Any,
                  name: str = "a send", check: Any = None, drop: Any = None) -> None:
         self.transport, self.request, self.context, self.observer, self.what = transport, request, context, observe, what
         self.send_reservation = reservation
         self.name, self.check, self.drop = name, check, drop
+        self.decoding: Any = None
+
+    def lend(self, decoding: Any) -> None:
+        self.decoding = decoding
 
     @property
     def examines(self) -> bool:
@@ -248,14 +257,16 @@ class _Call:
         """The send, given ``cancel`` (the attempt's) and ``left`` seconds:
         its deadline is the time left (and its inactivity timeout no
         longer)."""
-        context = dataclasses.replace(self.context, cancel=cancel, deadline=left,
+        context = dataclasses.replace(self.context, cancel=cancel, deadline=left, decoding=self.decoding,
                                       timeout=min(self.context.timeout, left))
         transport, request = self.transport, self.request
 
         def send() -> Any:
             reply = transport.send(request, context)
-            # The transport's own last look can refuse a claimed attempt.
-            # Refund here even if the run has already stopped waiting.
+            # The transport's own last look can refuse a claimed attempt:
+            # nothing went out. (One cancelled in flight says something else,
+            # and stays counted.) Refund here even if the run has already
+            # stopped waiting.
             if (reply.outcome == "retryable" and reply.failure.kind == "connection_error"
                     and reply.failure.reason == CANCELLED_REASON):
                 self.send_reservation.refund_send()
@@ -264,19 +275,23 @@ class _Call:
 
         return send
 
+    def _turn(self, cancel: Any) -> Any:
+        return self.decoding.permit.turn(cancel) if self.decoding is not None else contextlib.nullcontext()
+
     def examine(self, reply: Any, cancel: Any, at: Optional[float], *, stopped: bool = False) -> Examined:
         """What the check makes of ``reply``, recorded at ``at``. A pacer
         over ``cancel`` (the attempt's) is installed while it runs; its stop
         is a finding like any other, and so is an exception. Whatever is not
         in the finding's handle holds nothing: a check that fails gives back
-        what it held."""
+        what it held. The check runs in a turn of the permit; a cancel ends
+        the wait for it, and the check then stops where it always does."""
         if reply.outcome not in ("table", "document", "empty") or _over_ceiling(reply, self.context.max_reply_bytes):
             return Examined(reply, "unchecked", at)
         if stopped:
             return Examined(reply, "stopped", at)
         made: Any = None
         try:
-            with Pacer(cancel, what="check").installed():
+            with self._turn(cancel), Pacer(cancel, what="check").installed():
                 made = self.check(reply)
             if isinstance(made, C.ReplyProblem):
                 return Examined(reply, "problem", at, problem=made)

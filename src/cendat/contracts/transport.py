@@ -379,7 +379,20 @@ class SendContext:
       nothing. A transport may also stop a send already on the wire when
       the token is set, and then returns the failed reply :func:`classify`
       gives for a send without a complete reply; it need not: a send
-      already on the wire may run to its end.
+      already on the wire may run to its end, and one that stops it returns
+      :func:`cancelled_in_flight_reply`.
+    * ``decoding``: None, or what lets a transport say when the reply had
+      arrived and share the interpreter while it decodes it. It has two
+      members. ``arrived(received)`` is called once, with the body bytes read
+      (decompressed), as soon as the reply has been read to its end (its
+      status and headers alone when its body is not read) and before anything
+      else is done, the connection given back included: this is the moment ``deadline`` is held against, so what
+      comes after it cannot make the reply late. It returns whether the reply
+      is still wanted; one that is not need not be decoded, and is returned
+      as cancelled in flight. ``turn()`` is a context manager to decode a
+      body in; entering it may wait, so it is entered holding nothing
+      another send needs. A transport that uses neither is judged by when
+      :meth:`Transport.send` returned.
 
     **What a transport can and cannot interrupt.** Between the steps of a
     send, a cancel, the deadline and the transport's ``close`` are noticed
@@ -409,6 +422,7 @@ class SendContext:
     cancel: Any = None
     held: Any = ()
     trace: Optional[SendTrace] = None
+    decoding: Any = None
 
     def __post_init__(self) -> None:
         _require(not isinstance(self.credential, (str, bytes, bytearray)), "SendContext.credential is a credential object, never the key as text")
@@ -422,6 +436,8 @@ class SendContext:
             isinstance(self.max_reply_bytes, int) and not isinstance(self.max_reply_bytes, bool) and self.max_reply_bytes >= 1,
             "SendContext.max_reply_bytes is a positive whole number",
         )
+        _require(self.decoding is None or all(callable(getattr(self.decoding, name, None)) for name in ("arrived", "turn")),
+                 "SendContext.decoding has the functions 'arrived' and 'turn', or is None")
         _require(self.cancel is None or hasattr(self.cancel, "cancelled"), "SendContext.cancel has a 'cancelled' flag")
 
     @classmethod
@@ -477,8 +493,13 @@ class HostThrottle:
 #: What a transport that never throttles reports for every host.
 UNTHROTTLED = HostThrottle()
 
-#: The reason of a send that was cancelled before it was sent.
+#: The reason of a send that was refused before it was sent, because its
+#: cancellation was set: nothing went out. Kept for that alone: an engine
+#: does not count such an attempt.
 CANCELLED_REASON = "No reply: the send's run was cancelled."
+#: The reason of a send that stopped for its cancellation once the request had
+#: been handed to the network: it may have reached the service, and counts.
+IN_FLIGHT_REASON = "No complete reply: the send was cancelled while it was in flight."
 
 
 class Transport(Protocol):
@@ -613,12 +634,26 @@ def _wait(value: Optional[float]) -> Optional[float]:
 
 
 def cancelled_reply(*, seconds: float = 0.0) -> Reply:
-    """The reply of a send that was cancelled before it went out (or before
-    any reply arrived): a retryable ``connection_error`` with
-    :data:`CANCELLED_REASON`, by :func:`classify`. Every transport returns
-    it for a send whose cancellation is set when it enters."""
+    """The reply of a send that was refused before it went out: a retryable
+    ``connection_error`` with :data:`CANCELLED_REASON`, by :func:`classify`.
+    Every transport returns it for a send whose cancellation is set when it
+    enters, or at its last look before the request is handed to the network,
+    and for no other: it says that nothing was sent, and the attempt is not
+    counted. After that moment a cancelled send is
+    :func:`cancelled_in_flight_reply`'s."""
     verdict = classify(SendFacts(error="connection"))
     return Reply(outcome=verdict.outcome, failure=verdict.failure(CANCELLED_REASON), seconds=seconds, retry_after=verdict.retry_after)
+
+
+def cancelled_in_flight_reply(*, seconds: float = 0.0, received: int = 0) -> Reply:
+    """The reply of a send that a transport stopped for its cancellation
+    once the request had been handed to the network, whether or not anything
+    had come back (``received`` body bytes): a retryable
+    ``connection_error`` with :data:`IN_FLIGHT_REASON`. The request may have
+    reached the service: the attempt stays counted."""
+    verdict = classify(SendFacts(error="connection"))
+    return Reply(outcome=verdict.outcome, failure=verdict.failure(IN_FLIGHT_REASON), bytes=received, seconds=seconds,
+                 retry_after=verdict.retry_after)
 
 
 def classify(facts: SendFacts) -> Classification:
@@ -665,6 +700,7 @@ __all__ = [
     "Classification",
     "HOSTS",
     "HostThrottle",
+    "IN_FLIGHT_REASON",
     "MAX_KEY_LENGTH",
     "MIN_KEY_LENGTH",
     "OVER_LONG_URL",
@@ -676,6 +712,7 @@ __all__ = [
     "TRACE_KINDS",
     "Transport",
     "UNTHROTTLED",
+    "cancelled_in_flight_reply",
     "cancelled_reply",
     "classify",
     "divisible",
