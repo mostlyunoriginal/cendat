@@ -47,21 +47,37 @@ def _seconds_in(problems: E.Problems, owner: Any, name: str, high: float) -> Non
         )
 
 
+_BUDGET_HIGH = 10**15
+#: The default of :attr:`EngineSettings.bytes_in_flight`.
+DEFAULT_BYTES_IN_FLIGHT = 1024 * 1024 * 1024
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class EngineSettings:
-    """Settings shared by every run of one engine."""
+    """Settings shared by every run of one engine.
+
+    * ``max_in_flight``: the most requests on the wire at once;
+    * ``connect_timeout``: the seconds a connection may take;
+    * ``bytes_in_flight``: the memory for replies of every run, preview and
+      metadata read together: for each request that is out, the most its
+      reply may be; then its body, until its rows are stored. A request waits
+      while there is no room. A run whose own limits
+      (``Budgets.bytes_in_flight`` and one ``Budgets.reply_bytes`` more)
+      could never fit is refused when it is started, naming this setting. The
+      default (1 GiB) is provisional, to be replaced by a measured one."""
 
     max_in_flight: int = 32
     connect_timeout: float = 10.0
+    bytes_in_flight: int = DEFAULT_BYTES_IN_FLIGHT
 
     def __post_init__(self) -> None:
         problems = E.Problems("settings")
         _int_in(problems, self, "max_in_flight", 1, 256)
         _seconds_in(problems, self, "connect_timeout", 300.0)
+        _int_in(problems, self, "bytes_in_flight", 1024 * 1024, _BUDGET_HIGH)
         problems.raise_if_any()
 
 
-_BUDGET_HIGH = 10**15
 #: The default limit on one reply as decompressed: the run's budget
 #: (:attr:`Budgets.reply_bytes`) and a send's ceiling
 #: (:attr:`cendat.contracts.transport.SendContext.max_reply_bytes`).
@@ -100,7 +116,9 @@ class Budgets:
     * ``reply_bytes``: one HTTP reply as decompressed, a failed one
       included. The transport enforces it while reading and the engine
       checks planned replies before processing or retrying them.
-    * ``bytes_in_flight``: the bodies of table replies that have arrived
+    * ``bytes_in_flight``: for each send that is out, the most its reply may
+      be (or what is left, when nothing else of the run is out); the bodies
+      of table replies that have arrived
       and are not yet settled (a reply's until its rows are committed or
       let go, a chunk's until its join is settled), and the workspace of
       comparing evidence, sealing stored rows and joining chunks, each

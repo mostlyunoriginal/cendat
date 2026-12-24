@@ -6,9 +6,10 @@ come. An attempt is made in two halves on its owner's thread, with the send's
 own thread between them:
 
 * :func:`begin` takes the attempt's count from the run's account
-  (:mod:`cendat.engine.budget`) and then a place under the engine's limit on
-  sends in flight, and issues the send on the owner's mailbox
-  (:class:`~cendat.engine.inflight.Mailbox`). It never waits for the send;
+  (:mod:`cendat.engine.budget`) and then asks for a place to send and room
+  for the reply (:mod:`cendat.engine.scheduler`); once they are granted the
+  send is issued on the owner's mailbox
+  (:class:`~cendat.engine.inflight.Mailbox`). It waits for neither;
 * on the send's thread, :meth:`_Call.examine` checks a reply that came in
   time, in a turn of the engine's permit (:mod:`cendat.engine.permit`),
   writes the rows it settles to storage of its own, and makes one value
@@ -45,6 +46,7 @@ from cendat.contracts.transport import CANCELLED_REASON, SendContext, SendTrace,
 from . import budget as B
 from . import checks as C
 from .inflight import AttemptCancel
+from .scheduler import Want
 from .store import Pacer
 from .work import SendDefect, SentRequest, _Cancelled, _Failure, _Internal
 
@@ -111,16 +113,20 @@ class Sending:
     attempt is cancelled. ``drop`` gives back what the check returned, when
     that holds anything (None: it holds nothing). ``ended`` is when the last
     reply came. A data request whose URL is longer than ``url_budget`` is not
-    sent."""
+    sent. ``join``: ``(work id, number of chunks)`` of the join its reply
+    will wait for, or None. ``grant``: what the attempt that is out was
+    granted (:class:`~cendat.engine.scheduler.Grant`)."""
 
     __slots__ = ("ws", "kind", "target", "path", "codes", "chunk", "request", "check", "url_budget", "n", "started",
-                 "reservation", "result", "drop", "ended")
+                 "reservation", "result", "drop", "ended", "join", "grant")
 
     def __init__(self, ws: Any, kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None, *,
                  request: Any = None, check: Any = None, url_budget: Optional[int] = None, drop: Any = None) -> None:
         self.ws, self.kind, self.target, self.path, self.codes, self.chunk = ws, kind, target, path, codes, chunk
         self.request, self.check, self.url_budget = request, check, url_budget
         self.drop = drop
+        self.join: Optional[tuple] = None
+        self.grant: Any = None
         self.n = 0
         self.started = 0.0
         self.ended: Optional[float] = None
@@ -144,10 +150,16 @@ class Sending:
 
     def let_go(self) -> None:
         """Its attempt is no longer out: a send never dispatched gives its
-        count back."""
+        count back, and what the run reserved for a reply nobody holds is
+        free."""
+        grant, self.grant = self.grant, None
         reservation, self.reservation = self.reservation, None
-        if reservation is not None:
-            reservation.close()
+        try:
+            if grant is not None:
+                grant.let_go()
+        finally:
+            if reservation is not None:
+                reservation.close()
 
 
 class Handle:
@@ -330,18 +342,20 @@ def _over_budget(ctx: Any, request: Any, url_budget: Optional[int]) -> bool:
 
 def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
     """Issue the next attempt of ``sending`` for the run whose context is
-    ``ctx``, on ``ctx.mailbox``. None: it is out, and the mailbox will hand
-    its outcome over for :func:`settle`. An :class:`Outcome`: it ended here,
-    nothing sent.
+    ``ctx``, on ``ctx.mailbox``. None: it is out, or waits for its place and
+    will be, and the mailbox will hand its outcome over for :func:`settle`. An
+    :class:`Outcome`: it ended here, nothing sent.
 
     In order: a data request whose URL with the key in use passes
     ``url_budget`` is ``toolong``; the attempt takes its expansion's reserved
     first send or reserves one from the run's account (``attempts``, and
-    during execution the plan's ``planned_sends``) before it takes a place,
-    and is ``limit`` when it does not fit; it then takes a place under the
-    engine's limit on sends in flight, and the transport carries the send.
+    during execution the plan's ``planned_sends``) before it asks for a place,
+    and is ``limit`` when it does not fit; it then asks for a place and for
+    room for its reply (:meth:`~cendat.engine.inflight.Mailbox.ask`); and once
+    they are granted, here or while the owner is parked, the transport
+    carries the send.
 
-    Raises ``_Cancelled`` at a checkpoint, or while it waits for a place, and
+    Raises ``_Cancelled`` at a checkpoint, or once the engine is closing, and
     ``_Internal`` when the send cannot be handed to its thread
     (:class:`~cendat.engine.inflight.SendNotHandedOver`: nothing was sent, or,
     when its start was interrupted after its thread took it, it may be on the
@@ -356,19 +370,50 @@ def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
     if not counted:
         return Outcome("limit", counted, ctx.clock.monotonic())
     # From here the attempt's count is the sending's: settle() or unwind()
-    # lets it go, once the attempt is decided. Dispatch commits it under the
-    # attempt's lock.
+    # lets it go, once the attempt is decided or its place is no longer
+    # waited for. Dispatch commits it under the attempt's lock.
     sending.reservation = counted
     try:
         box = ctx.mailbox
+        requester = box.requester if box.requester is not None else _join_queue(ctx, box)
         name = send_name(ctx.run_id, ws, request, attempt_no)
         # The attempt's own cancel: set when the run's is, or when the
         # attempt is given up; it is what the transport is given.
         token = AttemptCancel(ctx.cancel)
-        # A place under the engine's limit is a send on its register, taken
-        # before Transport.send is entered and held until it returns. From
-        # here until _put has it, this function owns it.
-        activity = ctx.engine._take_place(name, ctx.run_id, token)
+        want = Want(name, cancel=token, ceiling=ctx.settings.budgets.reply_bytes, run_id=ctx.run_id, account=ctx.account,
+                    host=requester.grants.host(ctx.engine._transport, request, ctx.clock),
+                    keep=None if sending.join is None else ((ctx.run_id, sending.join[0]), sending.join[1]))
+        # A place under the engine's limit is a send on its register, granted
+        # before Transport.send is entered and held until it returns.
+        grant = box.ask(sending, want, lambda grant: _go(ctx, sending, name, attempt_no, counted, token, grant))
+        if grant is not None:
+            _go(ctx, sending, name, attempt_no, counted, token, grant)
+    except BaseException:
+        sending.let_go()
+        raise
+    return None
+
+
+def _join_queue(ctx: Any, box: Any) -> Any:
+    """The run (or preview) takes its turns for places as one requester. What
+    there is to tell of a host goes out before the events that end its stream
+    or fix its plan."""
+    grants = ctx.engine._supervisor.grants
+    requester = box.requester = grants.requester(ctx.run_id, limit=ctx.account.limit("bytes_in_flight"), tell=ctx.emit,
+                                                 wake=box.wake, clock=ctx.clock)
+    dispatcher = getattr(ctx.emitter, "dispatcher", None)
+    if dispatcher is not None:
+        dispatcher.before_last(requester.flush)
+    return requester
+
+
+def _go(ctx: Any, sending: Sending, name: str, attempt_no: int, counted: Any, token: Any, grant: Any) -> None:
+    """The second half of :func:`begin`, on the owner's thread, once the
+    attempt was granted its place: owns ``grant`` from its entry."""
+    ws, request, box = sending.ws, sending.request, ctx.mailbox
+    sending.grant = grant
+    activity = grant.activity
+    try:
         try:
             ctx.checkpoint()
             sending.started = started = ctx.clock.monotonic()
@@ -381,7 +426,7 @@ def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
                 credential=ctx.credential,
                 timeout=ctx.settings.timeout,
                 deadline=ctx.settings.deadline,
-                max_reply_bytes=ctx.settings.budgets.reply_bytes,
+                max_reply_bytes=ctx.settings.budgets.reply_bytes,  # what was granted
                 cancel=token,
                 held=ctx.keys,
                 trace=SendTrace(run=ctx.run_id, work=None if ws is None else ws.work.id, attempt=attempt_no,
@@ -396,7 +441,8 @@ def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
         try:
             # _put owns the activity from its entry: it ends it, or hands it
             # to the send's thread.
-            ctx.engine._put(box, sending, activity, call, started + ctx.settings.deadline, ctx.credential, token=token)
+            ctx.engine._put(box, sending, activity, call, started + ctx.settings.deadline, ctx.credential, token=token,
+                            grant=grant)
         except RuntimeError as exc:
             # The send could not be handed to its thread: either nothing was
             # sent (it has ended), or its start was interrupted after its
@@ -406,7 +452,6 @@ def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
     except BaseException:
         sending.let_go()
         raise
-    return None
 
 
 def settle(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
@@ -539,8 +584,9 @@ def send(ctx: Any, sending: Sending) -> tuple:
 
 
 def unwind(ctx: Any, *, cancelled: bool = False) -> None:
-    """The owner stops with attempts out: give each up, or discard its
-    outcome when it had come. A discarded reply's bytes are counted, as every
+    """The owner stops with attempts out, or waiting for their places: give
+    each up (one never sent gives its count back, and leaves no record), or
+    discard its outcome when it had come. A discarded reply's bytes are counted, as every
     body's that arrived, and nothing else of it is kept. Returns once nothing
     of any of them is held, by this thread or a send's. ``cancelled``: the
     run was cancelled, and each attempt is recorded so, once, with the status

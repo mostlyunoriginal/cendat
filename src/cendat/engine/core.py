@@ -87,7 +87,11 @@ not a reply and are not counted; they are measured as their JSON table
 (:mod:`cendat.engine.supervisor`) from before ``Transport.send`` is entered
 until it returns or raises, and that register's count of sends is what the
 engine's shared limit (``EngineSettings.max_in_flight``) is checked
-against: an attempt waits for a place while every one is held. The send
+against. Every place is given by one queue
+(:mod:`cendat.engine.scheduler`), in turn among the runs, previews, key
+checks and the catalog's fetches, together with room for the reply; an
+attempt waits there while there is none, or while its host asked for a
+pause. The send
 runs on a thread of its own, and its outcome is posted to the run's
 mailbox (:class:`cendat.engine.inflight.Mailbox`). A run that is cancelled stops waiting at once (the
 attempt is ``cancelled``); a send that has been on the wire for the run's
@@ -269,6 +273,7 @@ from cendat.contracts.transport import SendContext, SendTrace
 from . import credential as K
 from . import ledger as L
 from .base import Engine, KeyCheck, check_settings, check_what
+from .budget import engine_refusal
 from .clock import Clock, VirtualClock
 from .credential import CancelToken, Credential, Redactor
 from .dispatch import EventDispatcher
@@ -283,6 +288,7 @@ from .inflight import AttemptCancel, Mailbox, SendNotHandedOver, send_one
 from .metadata import MetadataSource, QueryFacts
 from .permit import Turn, permit_of, put_down
 from .resolve import _Context, _evidence, _Resolution, key_error
+from .scheduler import Want
 from .supervisor import Activity, Handoff, Supervisor, SupervisorClosing
 from .work import SentRequest, _Cancelled, _CancelledBeforePlan, _internal_error, _issue
 
@@ -372,7 +378,10 @@ class CoreEngine(Engine):
         #: Everything the engine owns while it works, and admission: its
         #: own, or one it shares (with its catalog, whose fetches and sends
         #: then count against the same limit on sends in flight).
-        self._supervisor = supervisor if supervisor is not None else Supervisor(settings.max_in_flight)
+        self._supervisor = (supervisor if supervisor is not None
+                            else Supervisor(settings.max_in_flight, settings.bytes_in_flight))
+        #: Who every key check is in the queue for places to send.
+        self._key_checks = self._supervisor.grants.requester("a key check", clock=clock)
         #: What the engine was given to own and closes once nothing of it is
         #: outstanding (the transport ``create_engine`` made), each once.
         self._closes = list(closes)
@@ -429,6 +438,28 @@ class CoreEngine(Engine):
         """The most requests that may be in flight at once, shared by
         everything :attr:`sends_in_flight` counts."""
         return self._supervisor.send_limit
+
+    def set_sends_limit(self, limit: int) -> None:
+        """Change :attr:`sends_limit`: see
+        :meth:`cendat.engine.Engine.set_sends_limit`."""
+        limit = EngineSettings(max_in_flight=limit).max_in_flight  # refuses what the setting refuses
+        self._check_open()
+        # A transport that keeps a limit of its own for each host, started at
+        # the engine's, moves it along, and first: the look that follows
+        # reads it.
+        move = getattr(self._transport, "set_max_in_flight", None)
+        if move is not None:
+            self._supervisor.grants.refit(self._transport, move, limit)
+        self._supervisor.set_send_limit(limit)
+
+    def _check_room(self, settings: RunSettings) -> None:
+        """Refuse a run whose replies the engine's limit on bytes in flight
+        could never hold: the bodies its own limit lets it keep, and one more
+        being read. So no run ever waits for room there will never be."""
+        limit = self._supervisor.grants.bytes.limit
+        needed = settings.budgets.bytes_in_flight + settings.budgets.reply_bytes
+        if limit is not None and needed > limit:
+            raise engine_refusal(needed, limit)
 
     def _credential_now(self) -> Optional[Credential]:
         """The engine's key now (None when none is set, and after
@@ -555,18 +586,22 @@ class CoreEngine(Engine):
             attempt = AttemptCancel(token)
             with self._timers.joined("a key check"):
                 try:
-                    activity = self._take_place(KEY_CHECK_NAME, None, attempt)
-                except _Cancelled:
+                    grant = self._supervisor.grants.wait(self._key_checks, Want(
+                        KEY_CHECK_NAME, cancel=attempt, ceiling=KEY_CHECK_BYTES,
+                        host=self._supervisor.grants.host(self._transport, KEY_CHECK_REQUEST, self._clock)), self._timers)
+                except (_Cancelled, SupervisorClosing):
                     return KeyCheck("unchecked", "The check was cancelled before it was sent.")
                 started = self._clock.monotonic()
                 context = SendContext(credential=key, timeout=min(settings.timeout, timeout), deadline=timeout,
                                       max_reply_bytes=KEY_CHECK_BYTES, cancel=attempt, held=self._redactor.credentials,
                                       trace=SendTrace(run=KEY_CHECK_RUN, attempt=1, kind="data"))
                 try:
-                    verdict, value = self._carry(activity, _KeyCheckCall(self._transport, context), token,
-                                                 started + timeout, key, token=attempt)
+                    verdict, value = self._carry(grant.activity, _KeyCheckCall(self._transport, context), token,
+                                                 started + timeout, key, token=attempt, grant=grant)
                 except RuntimeError:
                     return KeyCheck("unchecked", "The check could not be sent.")
+                finally:
+                    grant.let_go()
         finally:
             _quietly(release)
             _quietly(unlink)
@@ -667,6 +702,7 @@ class CoreEngine(Engine):
         if not hasattr(query, "targets") or isinstance(query, Plan):
             raise QueryError(_issue("query.bad_value", "plan() takes a Query.", field="targets"))
         check_settings(settings)
+        self._check_room(settings)
         run_id = self._new_run_id()
         token = CancelToken()
         preview: Optional[Activity] = None
@@ -874,6 +910,7 @@ class CoreEngine(Engine):
         self._check_open()
         check_what(what)
         check_settings(settings)
+        self._check_room(settings)
         if settings.plan.version != PlanPolicy().version or (isinstance(what, Plan) and what.policy.version != PlanPolicy().version):
             raise RunStateError(_issue("retry.incompatible", "This planner policy version is unsupported. Use the current policy."))
         resolution = None
@@ -911,6 +948,7 @@ class CoreEngine(Engine):
         if not isinstance(which, RetrySelector):
             raise QueryError(_issue("settings.out_of_range", "which is a RetrySelector.", field="settings"))
         settings = check_settings(settings if settings is not None else RunSettings())
+        self._check_room(settings)
         # A nominal check, not the Result protocol: what a runtime protocol
         # check accepts differs between Python versions. Only a result that
         # can lease its rows to the engine can be retried.
@@ -1135,41 +1173,18 @@ class CoreEngine(Engine):
             finally:
                 driver.activity.end()
 
-    def _take_place(self, name: str, run_id: str, cancel: Any) -> Activity:
-        """Register a send under the engine's limit on sends in flight,
-        waiting for a place while every one is held (lingering sends
-        included). Raises ``_Cancelled`` when the run is cancelled meanwhile
-        or the engine is closing. The wait is woken by the change itself (a
-        send ending, close() beginning) or by the cancel, never missed: the
-        register's version is read before each look. It is the one wait of an
-        owner outside its mailbox, right only while an owner has at most one
-        attempt out (see :mod:`cendat.engine.inflight`)."""
-        supervisor = self._supervisor
-        while True:
-            if cancel.cancelled:
-                raise _Cancelled()
-            since = supervisor.version
-            try:
-                activity = supervisor.admit_send(name, run_id=run_id, cancel=cancel)
-            except SupervisorClosing:
-                raise _Cancelled() from None
-            if activity is not None:
-                return activity
-            with self._timers.parked(lambda: cancel.cancelled or supervisor.changed_since(since), "a place to send"):
-                supervisor.wait_for_change(since, cancel)
-
     def _carry(self, activity: Activity, call: Any, cancel: Any, deadline: float, credential: Optional[Credential], *,
-               token: Any = None) -> tuple:
+               token: Any = None, grant: Any = None) -> tuple:
         """Make one attempt and wait for it
         (:func:`cendat.engine.inflight.send_one`), its credential held as
         :meth:`_put` holds it: for a caller with a single request. Owns
         ``activity`` from its entry."""
         release, late = self._send_hooks(activity, credential)
         return send_one(activity, call, cancel=cancel, timers=self._timers, deadline=deadline, release=release, late=late,
-                        token=token)
+                        token=token, grant=grant)
 
     def _put(self, box: Mailbox, item: Any, activity: Activity, call: Any, deadline: float,
-             credential: Optional[Credential], *, token: Any) -> None:
+             credential: Optional[Credential], *, token: Any, grant: Any = None) -> None:
         """Put one send on the wire for ``item``
         (:meth:`cendat.engine.inflight.Mailbox.launch`): its credential stays
         held for redaction until the send truly ends. Owns ``activity`` from
@@ -1178,7 +1193,7 @@ class CoreEngine(Engine):
         :class:`~cendat.engine.inflight.SendNotHandedOver` (nothing was
         sent)."""
         release, late = self._send_hooks(activity, credential)
-        box.launch(item, activity, call, deadline, token=token, release=release, late=late)
+        box.launch(item, activity, call, deadline, token=token, release=release, late=late, grant=grant)
 
     def _send_hooks(self, activity: Activity, credential: Optional[Credential]) -> tuple:
         """The release of a send's hold on ``credential``, taken here, and

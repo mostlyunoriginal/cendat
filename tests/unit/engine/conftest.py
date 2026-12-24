@@ -16,7 +16,6 @@ import pytest
 
 from cendat.engine import Credential
 from cendat.engine import permit as permit_module
-from cendat.engine.catalog import MetadataCatalog
 from cendat.engine.clock import Timers
 from cendat.engine.dispatch import EventDispatcher
 from cendat.engine.supervisor import Supervisor, ThreadLife
@@ -64,11 +63,10 @@ def permit_is_checked():
 
     marked(Timers, "wait", "a wait for a time")
     marked(Timers, "parked", "a parked owner")
-    marked(Supervisor, "wait_for_change", "a wait for a place")
-    marked(Supervisor, "wait_changed", "a wait for a place")
+    marked(Supervisor, "wait_for_change", "a wait for the register")
+    marked(Supervisor, "wait_changed", "a wait for the register")
     marked(ThreadLife, "start", "the start of a thread")
     marked(EventDispatcher, "join", "a wait for a delivery")
-    marked(MetadataCatalog, "_until_settled", "a wait for a fetch")
     yield
     patch.undo()
     if os.environ.get("CENDAT_TEST_CROSSINGS"):

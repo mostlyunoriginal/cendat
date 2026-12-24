@@ -10,20 +10,20 @@ runs on a thread of its own, named after the send's activity.
 
 **The owner.** Each attempt has one owner: the thread that issues it and
 decides it (a run's thread, or the caller of a preview or a key check). The
-owner never blocks on a send or a wait. It parks on its one
-:class:`Mailbox`, which four things wake: an outcome posted, a time it armed
-falling due (:class:`~cendat.engine.clock.Timers`), its cancel, and close,
-which reaches it as its cancel. Nothing else wakes it but a net: every
+owner never blocks on a send, a wait or a place. It parks on its one
+:class:`Mailbox`, which these wake: an outcome posted, a time it armed
+falling due (:class:`~cendat.engine.clock.Timers`), a place granted or
+refused (:mod:`cendat.engine.scheduler`), something to tell of a host, its
+cancel, and close, which reaches it as its cancel. Nothing else wakes it but a net: every
 :data:`_RECHECK` seconds it looks again by itself, which nothing depends on
 (it lets Ctrl-C reach a caller on the main thread of some systems, and bounds
 the cost of a timer that could not start).
 
-**One wait is outside the mailbox**: the wait for a place under the engine's
-limit (``CoreEngine._take_place``), on the owner's thread. That is right only
-while an owner has at most one attempt out: it then has nothing out and no
-time armed when it waits there, so a place, its cancel and close are all
-that can concern it. An owner with several out would leave their outcomes
-unread; that wait must be replaced before any owner has more than one.
+**A place to send** is asked for through the mailbox (:meth:`Mailbox.ask`),
+with what to do once it is granted. That is done on the owner's thread, by
+the owner: at once when the grant is, else as it next parks. An owner that is
+cancelled or stops withdraws what it asked for (:meth:`Mailbox.stop`), and
+gives back what was granted and not taken.
 
 **An attempt's life.** Its states, who changes them, and what each owns. Each
 change is made under the attempt's one lock, so which came first is decided
@@ -110,8 +110,11 @@ arrived, finds the account as if the examination had never been.
 **What an owner looks at, in order**, each time it wakes: outcomes posted, in
 the order posted; its cancel (what is on the wire is given up; what was
 recorded before it is waited for until it is posted, and handed over);
-attempts past their deadline; waits that fell due, in the order they did. Then it parks. An owner with nothing
-out and nothing armed could never be woken: the mailbox refuses that park and
+attempts past their deadline; places granted, in the order asked; waits that
+fell due, in the order they did. Then it emits what there is to tell of a
+host (but while an attempt of its own is recorded and not posted, whose
+outcome comes first), and parks. An owner with nothing
+out, nothing asked for and nothing armed could never be woken: the mailbox refuses that park and
 raises. A wait dropped by a close that has not set the owner's cancel yet is
 still the owner's: it parks, and the cancel ends it.
 
@@ -151,6 +154,8 @@ from typing import Any, Callable, Optional
 from .clock import Entry, Outstanding, Timers
 from .credential import CancelToken
 from .permit import Decoding, crossing, permit_of
+from .scheduler import Pause
+from .supervisor import SupervisorClosing
 from .work import _Cancelled
 
 __all__ = ["AttemptCancel", "Mailbox", "SendNotHandedOver", "Wire", "hold", "send_one"]
@@ -623,6 +628,16 @@ class _Out:
         self.count = count
 
 
+class _Asked:
+    """A place asked for, as the mailbox files it: for whom (``item``), its
+    waiter, what to do once it is granted, and its wait for a pause."""
+
+    __slots__ = ("item", "waiter", "go", "pause")
+
+    def __init__(self, item: Any, waiter: Any, go: Any, pause: Pause) -> None:
+        self.item, self.waiter, self.go, self.pause = item, waiter, go, pause
+
+
 class Mailbox:
     """What one owner parks on (see the module docstring): the attempts it
     has out, the outcomes posted to it, and the waits it asked for. Every
@@ -640,6 +655,10 @@ class Mailbox:
         self._out: dict = {}  # generation -> _Out, in the order issued
         self._posted: deque = deque()
         self._waits: list = []
+        self._asked: list = []  # places asked for and not granted yet, in the order asked
+        #: Who the owner is in the queue for places
+        #: (:class:`~cendat.engine.scheduler.Requester`), once it has asked.
+        self.requester: Any = None
         self._generation = 0
         self._own: Any = None  # the participant made here, to leave
         self._unlink: Optional[Callable[[], Any]] = None
@@ -663,8 +682,43 @@ class Mailbox:
 
     # -- issuing ------------------------------------------------------------------
 
+    def ask(self, item: Any, want: Any, go: Callable[[Any], None]) -> Any:
+        """Ask for a place for ``item`` as :attr:`requester`. The grant when
+        it is given at once: the caller's to use. Else None: :meth:`next`
+        calls ``go(grant)`` once it is, and what that raises is handed over
+        as what the attempt raised. ``go`` owns the grant from its entry.
+        Raises ``_Cancelled`` once the register is closing."""
+        grants = self.requester.grants
+        try:
+            waiter = grants.ask(self.requester, want, self.wake)
+        except SupervisorClosing:
+            raise _Cancelled() from None
+        if waiter.state == "granted":
+            return grants.take(waiter)
+        self._asked.append(_Asked(item, waiter, go, Pause(self.timers, self.wake, self._me)))
+        return None
+
+    def _heard(self, asked: _Asked) -> Any:
+        """What became of a place asked for: what :meth:`next` hands over,
+        True when it was granted and used, None to go on waiting."""
+        waiter = asked.waiter
+        asked.pause.attend(waiter, self.cancel)
+        if waiter.state == "waiting":
+            return None
+        self._asked.remove(asked)
+        asked.pause.drop()
+        if waiter.state != "granted":
+            self.requester.grants.withdraw(waiter)
+            return "settled", asked.item, "raised", waiter.error if waiter.error is not None else _Cancelled()
+        try:
+            asked.go(self.requester.grants.take(waiter))
+        except BaseException as exc:  # noqa: BLE001 - raised where the owner's work waits for the attempt
+            return "settled", asked.item, "raised", exc
+        return True
+
     def launch(self, item: Any, activity: Any, call: Any, deadline: float, *, token: Optional[AttemptCancel] = None,
-               release: Callable[[], None] = lambda: None, late: Any = None) -> int:
+               release: Callable[[], None] = lambda: None, late: Any = None,
+               grant: Any = None) -> int:
         """Put ``call`` (one ``Transport.send``) on a thread of its own, named
         after the send's ``activity``, for ``item``; returns the attempt's
         generation. Never waits for it: :meth:`next` hands its outcome over.
@@ -689,7 +743,13 @@ class Mailbox:
         end, are the last acts of the send's thread. ``late(exception or
         None)``, when given, is told how a send that was given up on the wire
         ended (it raised, or it returned), on the send's thread, just before
-        those; always, once.
+        those; always, once. ``grant``, when given, is the attempt's
+        :class:`~cendat.engine.scheduler.Grant`: on the send's thread, holding
+        no permit, it is told how long the reply's body is as the transport
+        says the reply arrived (``shrink``), and again once the attempt is
+        recorded, before anything is made of the reply (``answered``; 0: there
+        is no body). Only the second looks who may send next: by then the
+        transport has said what the reply means for its host.
 
         From its entry this owns ``activity`` until the send's thread has
         taken it over: a failure or an interruption before that undoes what
@@ -710,7 +770,7 @@ class Mailbox:
                                examines=bool(getattr(call, "examines", False)), filed=True)
             count = self._me.issue()
             life = activity.life()
-            thread = threading.Thread(target=life.wrap(self._carry), args=(attempt, call, activity, count, release, late),
+            thread = threading.Thread(target=life.wrap(self._carry), args=(attempt, call, activity, count, release, late, grant),
                                       name=activity.name, daemon=True)
             activity.thread = thread
             out = _Out(item, attempt, activity, count)
@@ -740,7 +800,7 @@ class Mailbox:
             raise SendNotHandedOver(True) from None
 
     def _carry(self, attempt: _Attempt, call: Any, activity: Any, count: Outstanding, release: Callable[[], None],
-               late: Any) -> None:
+               late: Any, grant: Any = None) -> None:
         """The send's own thread."""
         if not attempt.take():
             return  # its owner took it back and ended it: nothing to do
@@ -750,10 +810,13 @@ class Mailbox:
                 activity.running()
                 lend = getattr(call, "lend", None)
                 if lend is not None:
-                    lend(Decoding(self.permit, attempt.token, attempt.arrive))
+                    lend(Decoding(self.permit, attempt.token,
+                                  attempt.arrive if grant is None else _arriving(attempt, grant)))
                 tell = _send(attempt, call)
             except BaseException as exc:  # noqa: BLE001 - recorded for the owner (or discarded if it lingers)
                 tell = attempt.broke(exc)
+            if grant is not None:
+                _quietly(lambda: grant.answered(_body_bytes(attempt.outcome)))
             if attempt.provisional is not None:
                 try:
                     self._examine(attempt, call)
@@ -822,12 +885,14 @@ class Mailbox:
     def next(self) -> tuple:
         """Park until something happened, and hand it over: ``("settled",
         item, verdict, value)`` for an attempt that is no longer out, or
-        ``("due", item)`` for a wait that is over. The verdicts:
+        ``("due", item)`` for a wait that is over. Places granted meanwhile
+        are used here (:meth:`ask`). The verdicts:
         ``("reply", value)``, ``("raised", exception)``, ``("cancelled",
         None)``, ``("deadline", None)``. Raises ``_Cancelled`` when the owner
         is cancelled and nothing is out any more (a reply recorded before the
-        cancel is waited for until its examination has stopped), and ``RuntimeError`` when nothing is
-        out and nothing is armed."""
+        cancel is waited for until its examination has stopped); what was
+        asked for then stays filed, for :meth:`stop`. And ``RuntimeError``
+        when nothing is out, asked for or armed."""
         crossing("a wait for a mailbox")
         while True:
             self.wake.clear()
@@ -835,17 +900,30 @@ class Mailbox:
             for out in self._arrived() or list(self._out.values()):
                 verdict = self._decided(out, now)
                 if verdict is not None:
+                    if self.requester is not None:
+                        self.requester.catch_up()  # what its reply said of its host is known before it is settled
                     return ("settled", out.item, *verdict)
             cancelled = self._cancelled()
             if cancelled and not self._out:
                 raise _Cancelled()
+            used = False
+            for asked in list(self._asked) if self._asked and not cancelled else ():
+                heard = self._heard(asked)
+                if heard is True:
+                    used = True
+                elif heard is not None:
+                    return heard
+            if used:
+                continue
             for entry in sorted(self._waits, key=Entry._order) if self._waits and not cancelled else ():
                 if self.timers.is_due(entry):
                     self._waits.remove(entry)
                     return "due", entry.item
-            if not self._out and not self._waits:
+            if not self._out and not self._waits and not self._asked:
                 raise RuntimeError(f"{self.name} would wait for an outcome or a time to try again, but it has no attempt "
                                    "out and nothing armed: nothing could ever wake it")
+            if self._may_tell():
+                self.requester.flush()
             with self.timers.parked(self._stirred, self._waiting_for):
                 self.wake.wait(_RECHECK)
 
@@ -899,13 +977,22 @@ class Mailbox:
     def _cancelled(self) -> bool:
         return self.cancel is not None and self.cancel.cancelled
 
+    def _may_tell(self) -> bool:
+        """Whether there is something to tell of a host, and no outcome of
+        the owner's own on its way, which is told first."""
+        return self.requester is not None and self.requester.has_news and not any(
+            out.attempt.outcome is not None and not out.attempt.posted for out in self._out.values())
+
     def _stirred(self) -> bool:
-        """Read under a virtual clock's lock, with the marks of the entries:
-        one marked due since the owner looked has not set ``wake`` yet."""
-        return self.wake.is_set() or self._cancelled() or any(e.state == "due" for e in self._waits)
+        """Read under a virtual clock's lock, with the marks of the entries
+        and of the places asked for: one marked since the owner looked has
+        not set ``wake`` yet."""
+        return (self.wake.is_set() or self._cancelled() or any(e.state == "due" for e in self._waits)
+                or any(a.pause.stirred(a.waiter) for a in self._asked) or self._may_tell())
 
     def _waiting_for(self) -> str:
-        return ", ".join([out.activity.name for out in self._out.values()] + [f"the time {e.due:g}" for e in self._waits])
+        return ", ".join([out.activity.name for out in self._out.values()] + ["a place to send" for _ in self._asked]
+                         + [f"the time {e.due:g}" for e in self._waits])
 
     # -- ending -------------------------------------------------------------------------
 
@@ -913,17 +1000,22 @@ class Mailbox:
         """The owner unwinds: every wait is dropped and every attempt out is
         given up, or, when its outcome is recorded, ended: ``(item, verdict,
         value, moment)`` for each, in the order issued (the verdict of one
-        given up is ``"withdrawn"``). A posted value is the caller's to
+        given up is ``"withdrawn"``; of one that waited for its place, last,
+        ``"raised"`` with nothing: it was never sent). A posted value is the caller's to
         discard; one not posted is given as the bare reply, for its facts.
         Returns once no thread holds anything of an examination."""
         for entry in self._waits:
             _quietly(entry.drop)
         self._waits = []
+        asked, self._asked = self._asked, []
+        for one in asked:
+            _quietly(one.pause.drop)
+            _quietly(lambda one=one: self.requester.grants.withdraw(one.waiter))
         outs = list(self._out.values())
         ended = [(out.item, *self._detach(out)) for out in outs]  # every one told first
         for out in outs:
             self._await_release(out)
-        return ended
+        return ended + [(one.item, "raised", None, None) for one in asked]
 
     def _detach(self, out: _Out) -> tuple:
         """Take ``out`` off the file for an owner that stops: its verdict,
@@ -959,6 +1051,8 @@ class Mailbox:
         """Nothing of the owner's stays out, armed or subscribed. Safe to
         repeat; what is posted afterwards is dropped."""
         self.stop()
+        if self.requester is not None:
+            self.requester.leave()
         _unsubscribe(self.cancel, self.wake, self._unlink)
         self._unlink = None
         if self._own is not None:
@@ -966,7 +1060,8 @@ class Mailbox:
 
 
 def send_one(activity: Any, call: Any, *, cancel: Any, timers: Timers, deadline: float,
-             release: Callable[[], None] = lambda: None, late: Any = None, token: Optional[AttemptCancel] = None) -> tuple:
+             release: Callable[[], None] = lambda: None, late: Any = None, token: Optional[AttemptCancel] = None,
+             grant: Any = None) -> tuple:
     """Make one attempt and wait for it, on a mailbox of its own: what a
     caller with a single request does (a key check). Returns the verdict as
     :meth:`Mailbox.next` gives it, ``(verdict, value)``. The arguments, and
@@ -981,9 +1076,27 @@ def send_one(activity: Any, call: Any, *, cancel: Any, timers: Timers, deadline:
             activity.end()
         raise SendNotHandedOver(False) from None
     with box:
-        box.launch(None, activity, call, deadline, token=token, release=release, late=late)
+        box.launch(None, activity, call, deadline, token=token, release=release, late=late, grant=grant)
         _, _, verdict, value = box.next()
         return verdict, value
+
+
+def _arriving(attempt: _Attempt, grant: Any) -> Callable[[Optional[int]], bool]:
+    """The attempt's arrival, which leaves the grant only the body to count."""
+
+    def arrive(received: Optional[int] = None) -> bool:
+        wanted = attempt.arrive(received)
+        if isinstance(received, int) and received >= 0:
+            _quietly(lambda: grant.shrink(received))
+        return wanted
+
+    return arrive
+
+
+def _body_bytes(outcome: Any) -> int:
+    """How long the body of a recorded outcome's reply is."""
+    n = getattr(outcome[1], "bytes", 0) if outcome is not None and outcome[0] == "reply" else 0
+    return n if isinstance(n, int) and n > 0 else 0
 
 
 def _late_failure(attempt: _Attempt) -> Any:

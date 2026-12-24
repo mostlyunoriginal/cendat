@@ -112,18 +112,18 @@ def test_after_close_the_catalog_holds_no_key(fake):
 
 
 def _counting_refusals(supervisor, name_part):
-    """An event set when ``supervisor`` refuses a place to a send whose name
-    holds ``name_part`` (every place held)."""
+    """An event set when a send whose name holds ``name_part`` is not granted
+    a place at once (every place held)."""
     refused = threading.Event()
-    admit = supervisor.admit_send
+    real = supervisor.grants.ask
 
-    def admit_send(name, **kwargs):
-        place = admit(name, **kwargs)
-        if place is None and name_part in name:
+    def ask(requester, want, wake):
+        waiter = real(requester, want, wake)
+        if waiter.state == "waiting" and name_part in want.name:
             refused.set()
-        return place
+        return waiter
 
-    supervisor.admit_send = admit_send
+    supervisor.grants.ask = ask
     return refused
 
 

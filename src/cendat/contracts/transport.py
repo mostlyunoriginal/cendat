@@ -476,7 +476,8 @@ class HostThrottle:
     """One consistent observation of a host's throttle, from
     :meth:`Transport.throttle`: ``limit``, the most sends to the host at
     once (None: no limit), and ``pause_until``, the instant on the
-    transport's monotonic clock before which nothing should be sent to it
+    transport's monotonic clock, which is its engine's (a transport that
+    keeps another clock converts), before which nothing should be sent to it
     (None: no pause pending). :data:`UNTHROTTLED` is "no limit, no pause"."""
 
     limit: Optional[int] = None
@@ -520,14 +521,17 @@ class Transport(Protocol):
       throttled reply (HTTP 429 or 503), at the lowest limit too: a wait
       the reply asks for (``Retry-After``) moves the pause whatever else
       the reply is classified as. A transport that never throttles returns
-      :data:`UNTHROTTLED`.
+      :data:`UNTHROTTLED`. An engine asks before every send and once each
+      reply is in, from any thread, and nothing is sent meanwhile: it must
+      not block.
     * :meth:`on_throttle` registers a callback told of changes of the
       limit on requests in flight to one host (halved on a 429 or a 503,
       never below one; raised by one after twenty healthy replies); it
       returns a function that unregisters it. The callbacks are
       **advisory**: called on the threads of the sends whose replies made
       the changes, they may arrive out of order, and they are not told of
-      a pause; :meth:`throttle` is the truth. The callback must not block.
+      a pause; :meth:`throttle` is the truth, and all an engine needs. The
+      callback must not block.
     * :meth:`close` closes the connections; a send in progress returns.
     """
 

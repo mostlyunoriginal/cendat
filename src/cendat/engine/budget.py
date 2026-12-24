@@ -29,9 +29,10 @@ and the two byte limits tracked by the account. The transport enforces
 ``reply_bytes`` while reading. The engine checks it on planned replies.
 
 ===================  =====================================================
-``bytes_in_flight``  the bodies of table replies held and not yet settled:
-                     a data or confirmation reply's from the moment it
-                     arrives until its rows are committed or discarded, and
+``bytes_in_flight``  for each send that is out, the most its reply may be;
+                     the bodies of table replies held and not yet settled:
+                     a data or confirmation reply's until its rows are
+                     committed or discarded, and
                      a chunk's until its join is settled; and the workspace
                      of sealing a segment of stored rows and of joining a
                      leaf's chunks, reserved before it is used
@@ -62,6 +63,16 @@ reservation's ``with`` block releases whatever is left, so nothing stays
 reserved after the work that asked for it. :meth:`Account.outstanding` is
 what is reserved and not yet settled. The account is safe to use from
 several threads: each operation holds its lock for its whole decision.
+
+**A reply's body** is counted before it is sent for: the grant of a send
+(:mod:`cendat.engine.scheduler`) reserves ``bytes_in_flight`` for the most
+the reply may be (or what is left, when nothing else of the run is out), and
+shrinks it to the body when that is in. Whoever holds the body then takes that
+reservation over (:meth:`Account.hold_body`): it is never made twice.
+
+**The engine's bytes** are a :class:`Promises`: what the replies of every run,
+preview and fetch may take of the process at once
+(``EngineSettings.bytes_in_flight``).
 """
 
 from __future__ import annotations
@@ -97,6 +108,17 @@ _WHAT = {
     "bytes_in_flight": "bytes in flight",
     "reply_bytes": "bytes of one reply",
 }
+
+
+#: On a send's thread: the grant whose reply's body is there to be held.
+_OFFERED = threading.local()
+_TAKEN: Any = object()
+
+
+def offer_body(grant: Any) -> None:
+    """On this thread, :meth:`Account.hold_body` takes over what ``grant``
+    reserved."""
+    _OFFERED.grant = grant
 
 
 def family(quantity: Hashable) -> str:
@@ -281,6 +303,28 @@ class Account:
         with self._lock:
             return self._reserve(amounts)
 
+    def reserve_up_to(self, quantity: Hashable, n: int) -> "Reservation":
+        """Reserve ``n`` of ``quantity``, or what is left when that is
+        less."""
+        with self._lock:
+            left = self._left(quantity)
+            return self._reserve({quantity: n if left is None else min(n, left)})
+
+    def hold_body(self, nbytes: int) -> Any:
+        """Hold a reply's body of ``nbytes`` (``bytes_in_flight``): what its
+        send reserved is taken over, on the send's own thread, once; anywhere
+        else it is reserved. What is returned has ``release()``; or the
+        :class:`Refused`."""
+        grant = getattr(_OFFERED, "grant", None)
+        if grant is _TAKEN:
+            raise RuntimeError("a reply's body is held once")
+        held = grant.adopt(self, nbytes) if grant is not None else None
+        if held is None:
+            return self.reserve({"bytes_in_flight": nbytes})
+        if held:
+            _OFFERED.grant = _TAKEN
+        return held
+
     def reserve_expansion(self, amounts: dict, sends: int, retiring: Sequence[str]) -> Any:
         """Reserve logical work and all first sends together. A nested
         division replaces any unsent sibling chunks. Transfer their
@@ -392,6 +436,136 @@ def _amount(n: Any) -> int:
     return n
 
 
+class Part:
+    """What one body, or one send that is out, counts for among
+    :class:`Promises`. ``amount``: how much."""
+
+    __slots__ = ("_of", "_group", "amount", "_open", "_lingers")
+
+    def __init__(self, of: "Promises", group: Hashable, amount: int) -> None:
+        self._of, self._group, self.amount = of, group, amount
+        self._open = True
+        self._lingers = False
+
+    def set(self, amount: int) -> None:
+        """It counts for ``amount`` from here."""
+        self._of._change(self, amount, False)
+
+    def close(self) -> None:
+        """It counts for nothing any more. Safe to repeat."""
+        self._of._change(self, 0, True)
+
+    def linger(self) -> None:
+        """Nobody waits for it any more, and it still takes its room: its
+        group goes on without it, inside the same promise."""
+        self._of._linger(self)
+
+
+class Promises:
+    """Bytes held, and promised, under one ``limit`` (None: no limit).
+
+    A part belongs to a *group*, or to none. A group is what is kept until
+    more of the same group has come (the chunks of one join): its first part
+    promises the group's worst case, and the group counts for the larger of
+    that and what it holds, until nothing is left of it but parts that linger:
+    they count for themselves. So while what
+    :meth:`fits` is all that is taken, the :attr:`total` never passes the
+    limit, and a group with nothing lingering can always take what it was
+    promised. Safe to use from several threads."""
+
+    def __init__(self, limit: Optional[int]) -> None:
+        self.limit = limit
+        self._lock = threading.Lock()
+        self._plain = 0
+        self._groups: dict = {}  # group -> [promise, held, parts, of them lingering]
+        #: The largest total there has been.
+        self.peak = 0
+
+    @property
+    def total(self) -> int:
+        """What is held, and promised beyond that."""
+        with self._lock:
+            return self._total()
+
+    @property
+    def held(self) -> int:
+        with self._lock:
+            return self._plain + sum(g[1] for g in self._groups.values())
+
+    def _total(self) -> int:
+        if not self._groups:
+            return self._plain
+        return self._plain + sum(max(g[0], g[1]) for g in self._groups.values())
+
+    def promised(self, group: Hashable) -> bool:
+        """Whether ``group`` holds a promise."""
+        with self._lock:
+            record = self._groups.get(group) if group is not None else None
+            return record is not None and record[0] > 0
+
+    def fits(self, amount: int, group: Hashable = None, promise: int = 0, *, spare: int = 0) -> bool:
+        """Whether ``amount`` can be taken, for ``group`` (whose worst case is
+        ``promise``) or for none; with ``spare`` more left free when another
+        group is promised."""
+        if self.limit is None:
+            return True
+        with self._lock:
+            total = self._total()
+            if group is None:
+                return total + amount <= self.limit
+            before, held = self._groups.get(group, (0, 0))[:2]
+            more = max(before or promise, held + amount) - max(before, held)
+            others = any(g[0] for key, g in self._groups.items() if key != group)
+            return total + more + (spare if others else 0) <= self.limit
+
+    def take(self, amount: int, group: Hashable = None, promise: int = 0) -> Part:
+        """Count ``amount``, whether or not it :meth:`fits`."""
+        with self._lock:
+            if group is None:
+                self._plain += amount
+            else:
+                record = self._groups.setdefault(group, [0, 0, 0, 0])
+                record[0] = record[0] or promise
+                record[1] += amount
+                record[2] += 1
+            self.peak = max(self.peak, self._total())
+            return Part(self, group, amount)
+
+    def _change(self, part: Part, amount: int, close: bool) -> None:
+        with self._lock:
+            if not part._open:
+                return
+            by = amount - part.amount
+            part.amount = amount
+            if part._group is None:
+                self._plain += by
+            else:
+                record = self._groups[part._group]
+                record[1] += by
+                if close:
+                    record[2] -= 1
+                    record[3] -= part._lingers
+                    self._settle_group(part._group, record)
+            part._open = not close
+            if by > 0:
+                self.peak = max(self.peak, self._total())
+
+    def _linger(self, part: Part) -> None:
+        with self._lock:
+            if part._open and not part._lingers:
+                part._lingers = True
+                if part._group is not None:
+                    record = self._groups[part._group]
+                    record[3] += 1
+                    self._settle_group(part._group, record)
+
+    def _settle_group(self, group: Hashable, record: list) -> None:
+        if not record[2]:
+            del self._groups[group]
+        elif record[2] == record[3]:
+            record[0] = 0  # only what lingers is left: nothing more is to come for it to wait for
+
+
 # --------------------------------------------------------------------------
 # What a limit stops
 # --------------------------------------------------------------------------
@@ -426,6 +600,16 @@ def plan_refusal(refused: Refused, *, what: str = "The plan") -> PlanLimitError:
         issue = Issue(code="plan.too_large", value=limit,
                       message=f"{subject} needs {needed:,} {counted}; there is room for {refused.left:,}.")
     return PlanLimitError(issue)
+
+
+def engine_refusal(needed: int, limit: int, *, what: str = "The run") -> PlanLimitError:
+    """The error of what the engine's own limit on bytes in flight could
+    never hold, however long it waited."""
+    return PlanLimitError(Issue(
+        code="plan.too_large", field="settings", path=("engine", "bytes_in_flight"), value="bytes_in_flight",
+        message=f"{shown_text(what)} may need {needed:,} bytes for replies at once; the engine's limit for every run together "
+                f"(EngineSettings.bytes_in_flight) is {limit:,}. Raise it, or lower budgets.reply_bytes or "
+                "budgets.bytes_in_flight."))
 
 
 def admit_plan(account: Account, plan: Any, retries: int, *, listings: int = 0) -> None:

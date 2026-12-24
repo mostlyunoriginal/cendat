@@ -146,6 +146,10 @@ OPERATION_CANCELLED = "operation.cancelled"
 TRANSPORT_POLICY = "transport.policy"
 ENGINE_INTERNAL = "engine.internal"
 ENGINE_TEMPORARY_STORAGE = "engine.temporary_storage"
+#: A ``Notice`` event only: nothing can be sent, because requests that were
+#: given up on (a cancelled run's, or past their deadline) hold every place
+#: until they return.
+ENGINE_SENDS_LINGERING = "engine.sends_lingering"
 SETTINGS_OUT_OF_RANGE = "settings.out_of_range"
 
 #: Kinds of recorded failure: what a ``FailureRecord`` or a failed attempt
@@ -249,6 +253,7 @@ NOTICE_CODES = frozenset(
         PLAN_REQUEST_TOO_LONG,
         PLAN_LOOKUP_FAILED,
         CONVERT_SET_LEFT_OUT,
+        ENGINE_SENDS_LINGERING,
     }
 )
 

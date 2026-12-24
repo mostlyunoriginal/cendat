@@ -526,6 +526,5 @@ class Decoding:
 
 def decoding(timers: Any, cancel: Any) -> Decoding:
     """What a sender with no attempt of its own (a catalog's fetch, a boundary
-    service's page) puts in ``SendContext.decoding``. Neither does so yet:
-    their replies are decoded outside the permit."""
+    service's page) puts in ``SendContext.decoding``."""
     return Decoding(permit_of(timers), cancel)

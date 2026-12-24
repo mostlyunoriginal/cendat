@@ -867,6 +867,30 @@ class _Throttle:
             limit, _, until = self._state(host)
         return HostThrottle(limit=limit, pause_until=until if until is not None and until > now else None)
 
+    def set_ceiling(self, ceiling: int) -> None:
+        """Move the full limit. A host at it goes along; one that is lowered
+        stays where it is, never above the new one, which it climbs to by
+        healthy replies. A pause stays."""
+        changes = []
+        with self._lock:
+            before, self._ceiling = self._ceiling, ceiling
+            for host, state in self._hosts.items():
+                now = ceiling if state[0] >= before else min(state[0], ceiling)
+                if now != state[0]:
+                    changes.append((host, now, "recovered" if now > state[0] else "throttled"))
+                    state[0] = now
+            callbacks = list(self._callbacks.values()) if changes else []
+        self._tell(callbacks, changes)
+
+    @staticmethod
+    def _tell(callbacks: list, changes: list) -> None:
+        for change in changes:
+            for callback in callbacks:
+                try:
+                    callback(*change)
+                except Exception:  # noqa: BLE001 - a callback never breaks a send
+                    pass
+
     def register(self, callback: Callable[[str, int, str], None]) -> Callable[[], None]:
         with self._lock:
             token = self._next
@@ -904,11 +928,7 @@ class _Throttle:
             else:
                 state[1] = 0
             callbacks = list(self._callbacks.values()) if change else []
-        for callback in callbacks:
-            try:
-                callback(change[0], change[1], change[2])
-            except Exception:  # noqa: BLE001 - a callback never breaks a send
-                pass
+        self._tell(callbacks, [change] if change else [])
 
 
 # --------------------------------------------------------------------------
@@ -992,6 +1012,16 @@ class HttpTransport:
         be sent to it (None when no pause is pending). The authority the
         callbacks only advise of."""
         return self._throttle.observe(host, self._clock.monotonic())
+
+    def set_max_in_flight(self, limit: int) -> None:
+        """Change the limit every host starts at and recovers to
+        (``max_in_flight``). A host that is throttled now stays so: its limit
+        is only ever cut to the new one, and climbs to it by healthy replies.
+        The connection pools keep the size they were made with: a pool never
+        makes a send wait, and what goes past its size is only not reused."""
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError("limit is a whole number of 1 or more")
+        self._throttle.set_ceiling(limit)
 
     def throttle_limit(self, host: str) -> int:
         """The limit on requests in flight to ``host`` now."""

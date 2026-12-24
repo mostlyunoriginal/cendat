@@ -112,7 +112,10 @@ from cendat.contracts.transport import MAX_RETRY_WAIT, SendContext, SendTrace, r
 
 from .clock import Clock
 from .credential import CancelToken, Credential
+from .permit import crossing, decoding, put_down
+from .scheduler import Want
 from .supervisor import Handoff, Supervisor, SupervisorClosing
+from .work import _Cancelled as _NoPlace
 
 __all__ = [
     "BoundaryService",
@@ -498,6 +501,8 @@ class BoundaryService:
         self._rng = rng if rng is not None else random.Random()
         self._target = min(target_bytes, max(1, self._settings.budgets.reply_bytes // 4))
         self._max_expected = max_expected_bytes
+        #: Every fetch takes its turns for a place to send as one requester.
+        self._requester = self._supervisor.grants.requester("the boundary service", clock=self._clock)
         self._lock = threading.Lock()
         self._current = _Generation(1)
         self._names = 0
@@ -577,6 +582,7 @@ class BoundaryService:
             raise QueryError(Issue(code="query.bad_value", message="max_sends and max_features are whole numbers of 1 or more."))
         return _Job(request, clock=self._clock, deadline=deadline, max_sends=max_sends, max_features=max_features)
 
+    @put_down
     def _carry_and_wait(self, job: _Job, work: Callable[[], Any], cancel: Any) -> Any:
         check_cancel(cancel)
         with self._lock:
@@ -641,6 +647,7 @@ class BoundaryService:
         its next step. The wait is woken by the job's end, and by a cancel
         token that notifies (``on_cancel``, as the engine's do); a token
         that cannot is looked at every :data:`_POLL` seconds."""
+        crossing("a wait for a fetch")
         subscribe = getattr(cancel, "on_cancel", None)
         unlink = None
         if callable(subscribe):
@@ -709,6 +716,7 @@ class BoundaryService:
         """Wait until ``pending`` is settled, woken by its reader or by the
         job's cancel (never by a tick; the job's deadline bounds the wait),
         then look at the job (its cancel and its deadline)."""
+        crossing("a wait for a fetch")
         wake = threading.Event()
         with self._lock:
             if pending.done:
@@ -789,41 +797,44 @@ class BoundaryService:
         held = self._held() if callable(self._held) else self._held
         return tuple(c for c in (held or ()) if isinstance(c, Credential))
 
-    def _send(self, job: _Job, request: Request, attempt: int, kind: str) -> Any:
-        """One send, holding a place under the supervisor's limit until the
-        transport returns."""
-        settings = self._settings
-        left = job.left()
-        deadline = settings.deadline if left is None else max(0.001, min(settings.deadline, left))
-        context = SendContext(credential=None, timeout=min(settings.timeout, deadline), deadline=deadline,
-                              max_reply_bytes=min(settings.budgets.reply_bytes, REPLY_CEILING), cancel=job.token,
-                              held=self._held_now, trace=SendTrace(run=_TRACE_RUN, attempt=attempt, kind=kind))
-        name = f"cendat-send-boundaries-{job.sends}-{attempt}"
-        place = None
+    @contextlib.contextmanager
+    def _sent(self, job: _Job, request: Request, attempt: int, kind: str) -> Iterator[Any]:
+        """One send, its reply given inside the block: it holds a place under
+        the supervisor's limit until the transport returns, and the reply's
+        bytes until the block ends. The wait for the place ends with the
+        fetch's cancel, its deadline, or the register closing."""
+        settings, supervisor = self._settings, self._supervisor
+        ceiling = min(settings.budgets.reply_bytes, REPLY_CEILING)
+        if supervisor.grants.bytes.limit is not None:
+            ceiling = min(ceiling, supervisor.grants.bytes.limit)  # a larger one could not be sent
+        job.check()
+        want = Want(f"cendat-send-boundaries-{job.sends}-{attempt}", cancel=job.token, ceiling=ceiling,
+                    host=supervisor.grants.host(self._transport, request, self._clock))
         try:
-            while place is None:
-                job.check()
-                since = self._supervisor.version
-                try:
-                    place = self._supervisor.admit_send(name, run_id=None, cancel=job.token)
-                except SupervisorClosing:
-                    raise _Cancelled() from None
-                if place is None:
-                    # Woken by a place freed, the register closing, the
-                    # cancel, or the job's own deadline.
-                    left = job.left()
-                    wake = threading.Event()
-                    with self._woken_at_its_deadline(job, wake) as passed, self._supervisor.timers(self._clock).parked(
-                            lambda: job.token.cancelled or self._supervisor.changed_since(since) or passed(),
-                            "a place to send"):
-                        self._supervisor.wait_for_change(
-                            since, job.token, _INTERRUPTIBLE if left is None else max(0.0, min(_INTERRUPTIBLE, left)),
-                            wake=wake)
-            place.running()
-            return self._transport.send(request, context)
+            grant = supervisor.grants.wait(self._requester, want, supervisor.timers(self._clock), ends_at=job.ends_at)
+        except (_NoPlace, SupervisorClosing):
+            raise _Cancelled() from None
+        if grant is None:
+            job.check()
+            raise _Stop("the fetch's deadline passed before it was settled")
+        body = None
+        try:
+            try:
+                left = job.left()  # what the wait for the place left of the fetch's time
+                deadline = settings.deadline if left is None else max(0.001, min(settings.deadline, left))
+                context = SendContext(credential=None, timeout=min(settings.timeout, deadline), deadline=deadline,
+                                      max_reply_bytes=ceiling, cancel=job.token, held=self._held_now,
+                                      decoding=decoding(supervisor.timers(self._clock), job.token),
+                                      trace=SendTrace(run=_TRACE_RUN, attempt=attempt, kind=kind))
+                grant.activity.running()
+                reply = self._transport.send(request, context)
+                body = grant.keep(reply.bytes)
+            finally:
+                grant.abandon()
+            yield reply
         finally:
-            if place is not None:
-                place.end()
+            if body is not None:
+                body.release()
 
     def _exchange(self, job: _Job, request: Request, *, kind: str = "geometry_page", batch: Optional[_Batch] = None,
                   check: Optional[Callable[[Any], Any]] = None) -> Any:
@@ -835,23 +846,23 @@ class BoundaryService:
         limit = 1 + self._settings.retries
         for attempt in range(1, limit + 1):
             job.spend_send()
-            reply = self._send(job, request, attempt, kind)
-            job.bytes += reply.bytes
-            if batch is not None:
-                batch.sends += 1
-                batch.bytes += reply.bytes
-            if job.token.cancelled:
-                raise _Cancelled()
-            retry = reply.outcome == "retryable"
-            wait = reply.retry_after
-            if not retry and check is not None:
-                problem = check(reply)
-                if problem is not None:
-                    retry, wait = True, None
-                    if attempt == limit:
-                        return _Malformed(problem, reply)
-            if not retry or attempt == limit:
-                return reply
+            with self._sent(job, request, attempt, kind) as reply:
+                job.bytes += reply.bytes
+                if batch is not None:
+                    batch.sends += 1
+                    batch.bytes += reply.bytes
+                if job.token.cancelled:
+                    raise _Cancelled()
+                retry = reply.outcome == "retryable"
+                wait = reply.retry_after
+                if not retry and check is not None:
+                    problem = check(reply)
+                    if problem is not None:
+                        retry, wait = True, None
+                        if attempt == limit:
+                            return _Malformed(problem, reply)
+                if not retry or attempt == limit:
+                    return reply
             delay = min(MAX_RETRY_WAIT, wait) if wait is not None else self._backoff(attempt)
             left = job.left()
             if left is not None and delay >= left:

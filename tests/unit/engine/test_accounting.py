@@ -17,6 +17,7 @@ from cendat.contracts import Budgets, Clause, Options, PlanLimitError, PlanPolic
 from cendat.contracts.transport import encoded_length
 from cendat.engine import Credential
 from cendat.engine import planner as P
+from cendat.engine import scheduler as scheduler_module
 from cendat.testing import ReferenceHarness
 from cendat.testing.fake_api import FakeCensusAPI, HttpRequest
 from cendat.testing.harness import Fault
@@ -441,13 +442,13 @@ def test_a_lookup_that_cannot_be_made_fails_resolving_naming_the_limit(h):
 
 def test_the_register_name_of_a_metadata_send_says_what_it_reads(h, monkeypatch):
     names = []
-    real = type(h.engine)._take_place
+    real = scheduler_module.Grants.ask
 
-    def taking(self, name, run_id, cancel):
-        names.append(name)
-        return real(self, name, run_id, cancel)
+    def asking(self, requester, want, wake):
+        names.append(want.name)
+        return real(self, requester, want, wake)
 
-    monkeypatch.setattr(type(h.engine), "_take_place", taking)
+    monkeypatch.setattr(scheduler_module.Grants, "ask", asking)
     run = h.engine.start(case_query("two_products"))
     run.result(timeout=WAIT).close()
     metadata = [n for n in names if "-metadata-" in n]

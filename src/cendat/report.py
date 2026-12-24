@@ -261,7 +261,11 @@ def event_line(event: Event, *, verbose: bool = False) -> Optional[str]:
     if isinstance(event, RetryScheduled):
         return _clip(f"    {event.work_id} will be tried again ({event.reason})")
     if isinstance(event, ThrottleChanged):
-        return _clip(f"    At most {event.limit} requests at once to {event.host} ({event.reason})")
+        line = f"No limit on requests at once to {event.host}" if event.limit is None else (
+            f"At most {event.limit} requests at once to {event.host}")
+        if event.pause is not None:
+            line += f", none for {event.pause:.1f} s"
+        return _clip(f"    {line} ({event.reason})")
     if isinstance(event, EventsDropped):
         return f"    ({_plural(event.count, 'request line')} not shown: the run outpaced the console)"
     return None

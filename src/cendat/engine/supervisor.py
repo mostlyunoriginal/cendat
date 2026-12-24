@@ -47,7 +47,8 @@ The kinds:
   whose run stopped waiting for it (the run was cancelled, or the send
   passed its deadline) stays on the register, *lingering*, until it really
   returns; it keeps its place under the engine's limit on sends in flight
-  meanwhile. Only :meth:`Supervisor.admit_send` registers one;
+  meanwhile. Only a grant (:attr:`Supervisor.grants`), or
+  :meth:`Supervisor.admit_send`, registers one;
 * ``timer``: the engine's one timer, ``cendat-timer``, which wakes whoever
   waits for a time on the engine's clock, a send's deadline or a backoff
   (:class:`~cendat.engine.clock.Timers`);
@@ -90,6 +91,11 @@ closer (:meth:`Supervisor.closer`); another closer does not wait for the
 activity that thread carries (a delivery thread whose callback is closing
 the engine), and names it.
 
+**Places to send.** The register's :attr:`Supervisor.grants`
+(:class:`~cendat.engine.scheduler.Grants`) gives every place under the limit,
+in turn, in one decision with the register's own state. Closing refuses at
+once whoever waits there.
+
 **The timers.** Whoever shares a register and a clock shares one queue of
 timed waits (:meth:`Supervisor.timers`, :class:`~cendat.engine.clock.Timers`).
 Closing drops every entry of it and ends its thread; what waited there is
@@ -104,6 +110,7 @@ import time
 from typing import Any, Callable, Iterator, Optional
 
 from cendat.contracts import RunStateError
+from cendat.contracts.settings import DEFAULT_BYTES_IN_FLIGHT
 
 from .work import _issue
 
@@ -242,7 +249,7 @@ class Activity:
     thread that carries it, when known: ``close()`` never waits for the
     caller's own activity."""
 
-    __slots__ = ("kind", "name", "run_id", "cancel", "thread", "state", "lingering", "_supervisor")
+    __slots__ = ("kind", "name", "run_id", "cancel", "thread", "state", "lingering", "grant", "_supervisor")
 
     def __init__(self, supervisor: "Supervisor", kind: str, name: str, run_id: Optional[str], cancel: Any,
                  thread: Optional[threading.Thread]) -> None:
@@ -254,6 +261,7 @@ class Activity:
         self.thread = thread
         self.state = "registered"
         self.lingering = False
+        self.grant: Any = None  # what a send was granted (cendat.engine.scheduler), given back as it ends
 
     def __repr__(self) -> str:
         extra = ", lingering" if self.lingering else ""
@@ -285,14 +293,18 @@ class Activity:
 class Supervisor:
     """The register of one engine and its admission (see the module
     docstring). ``send_limit`` is the most sends that may be on the register
-    at once, lingering ones included (``EngineSettings.max_in_flight``)."""
+    at once, lingering ones included (``EngineSettings.max_in_flight``);
+    ``bytes_in_flight`` the engine's limit on bytes for replies
+    (``EngineSettings.bytes_in_flight``)."""
 
     #: How often, in real seconds, a wait looks again by itself: a thread's
     #: return, and what a predicate reads beyond the register, announce
     #: nothing.
     TICK = 0.01
 
-    def __init__(self, send_limit: int) -> None:
+    def __init__(self, send_limit: int, bytes_in_flight: int = DEFAULT_BYTES_IN_FLIGHT) -> None:
+        from .scheduler import Grants
+
         self._lock = threading.Lock()
         self._changed = threading.Condition(self._lock)
         self._state = OPEN
@@ -316,6 +328,9 @@ class Supervisor:
         self._version = 0
         #: The queues of timed waits, one for each clock.
         self._timers: list = []
+        #: The one queue that gives every place to send
+        #: (:class:`~cendat.engine.scheduler.Grants`), under this lock.
+        self.grants = Grants(self, bytes_in_flight)
 
     # -- reading ---------------------------------------------------------------
 
@@ -333,6 +348,14 @@ class Supervisor:
     @property
     def send_limit(self) -> int:
         return self._send_limit
+
+    def set_send_limit(self, limit: int) -> None:
+        """Change the limit: whoever waits for a place is granted it at once
+        when it is raised; no send is interrupted when it is lowered."""
+        with self._lock:
+            self._send_limit = int(limit)
+            self._changed_now()
+        self.grants.look()
 
     def snapshot(self) -> tuple:
         """Every activity on the register now, in the order registered."""
@@ -378,7 +401,8 @@ class Supervisor:
             self._ending = [t for t in self._ending if t.is_alive()]
         if self._lives:
             self._lives = [life for life in self._lives if life.alive()]
-        if self._state == CLOSING and not self._register and not self._ending and not self._lives:
+        if (self._state == CLOSING and not self._register and not self._ending and not self._lives
+                and not self.grants._refused):
             self._state = CLOSED
             self._changed_now()
 
@@ -397,6 +421,10 @@ class Supervisor:
             timers = Timers(clock, self, closed=self._state != OPEN)
             self._timers.append(timers)
             return timers
+
+    def _virtual_timers(self) -> list:
+        """One queue of each virtual clock. Called with the lock held."""
+        return [t for t in self._timers if t._virtual is not None]
 
     # -- the threads' lives ------------------------------------------------------
 
@@ -498,7 +526,10 @@ class Supervisor:
     def admit_send(self, name: str, *, run_id: Optional[str], cancel: Any) -> Optional[Activity]:
         """Register a send while open and under the limit; None when the
         limit is reached (every place is held, lingering sends included);
-        :class:`SupervisorClosing` once closing or closed."""
+        :class:`SupervisorClosing` once closing or closed. For tests and
+        tools that take a place directly: it stands in no queue, and counts
+        for no host and no bytes. The engine's own requests ask
+        :attr:`grants`."""
         with self._lock:
             if self._state != OPEN:
                 raise SupervisorClosing()
@@ -526,7 +557,10 @@ class Supervisor:
         with self._lock:
             if activity.state != "ended":
                 activity.lingering = True
+                if activity.grant is not None:
+                    activity.grant.linger()
                 self._changed_now()
+        self.grants.look()
 
     def _end(self, activity: Activity) -> None:
         with self._changed:
@@ -535,6 +569,7 @@ class Supervisor:
             activity.state = "ended"
             if activity.kind == "send":
                 self._sends -= 1
+                self.grants._ended(activity)
             thread = activity.thread
             # The thread is the engine's until it returns: tracked whether
             # it ends its own activity (its last act) or its starter took
@@ -546,6 +581,8 @@ class Supervisor:
                 self._ending.append(thread)
             self._changed_now()
             self._settle()
+        if activity.kind == "send":
+            self.grants.look()
 
     # -- closing -----------------------------------------------------------------
 
@@ -560,11 +597,14 @@ class Supervisor:
         (a name) is given and some token returned is not cancelled yet, a
         ``helper`` activity registered for the closer's cancel callbacks:
         the supervisor cannot reach ``closed`` before the closer has ended
-        it (started its thread, or found nothing to run). Every timed wait
+        it (started its thread, or found nothing to run). Whoever waits for a
+        place to send is refused in that step too. Every timed wait
         is then dropped. Returns ``(tokens, helper activity or None)``."""
+        wakes: list = []
         with self._changed:
             if self._state == OPEN:
                 self._state = CLOSING
+                wakes = self.grants._close()
                 self._changed_now()
                 self._settle()
             tokens, seen = [], set()
@@ -577,7 +617,9 @@ class Supervisor:
             if helper is not None and self._state == CLOSING and any(not t.cancelled for t in tokens):
                 reserved = self._add("helper", helper, None, None, None)
             queues = tuple(self._timers)
-        for timers in queues:  # outside the lock
+        for wake in wakes:  # outside the lock
+            wake.set()
+        for timers in queues:
             timers.close()
         return tuple(tokens), reserved
 
@@ -623,13 +665,16 @@ class Supervisor:
         outside it. Returns the names of everything still registered then,
         but the caller's own, in the order registered: the activity of
         another closer, and a preview whose events the caller (or another
-        closer) delivers, are not waited for, and are reported."""
+        closer) delivers, are not waited for, and are reported. A send that
+        waited for its place and was refused is waited for, and named last,
+        until whoever asked for it has seen that."""
         caller = caller or threading.current_thread()
         while True:
             with self._changed:
                 own, unwaited = self._excluded(caller)
-                waited = any(key not in own and key not in unwaited for key in self._register)
-                names = tuple(a.name for key, a in self._register.items() if key not in own)
+                refused = tuple(w.want.name for w in self.grants._refused)
+                waited = bool(refused) or any(key not in own and key not in unwaited for key in self._register)
+                names = tuple(a.name for key, a in self._register.items() if key not in own) + refused
                 version = self._version
             if not waited:
                 return names

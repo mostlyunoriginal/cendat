@@ -183,7 +183,22 @@ class Engine(abc.ABC):
     def sends_limit(self) -> int:
         """The most requests that may be in flight at once: the limit
         everything :attr:`sends_in_flight` counts shares
-        (``EngineSettings.max_in_flight``)."""
+        (``EngineSettings.max_in_flight``, until :meth:`set_sends_limit`
+        changes it)."""
+
+    @abc.abstractmethod
+    def set_sends_limit(self, limit: int) -> None:
+        """Change :attr:`sends_limit` while the engine runs. Raised: requests
+        that wait for a place are sent at once. Lowered: no request is
+        interrupted, and none is sent until fewer than ``limit`` are out. Never
+        waits. ``QueryError`` (``settings.out_of_range``) for what
+        ``EngineSettings.max_in_flight`` refuses; ``RunStateError``
+        (``run.bad_state``) once the engine is closing.
+
+        A transport that keeps a limit of its own for each host, as the HTTP
+        transport does, moves it to this one; a host it has slowed stays
+        slowed, and recovers up to the new limit. A transport shared with
+        another engine is moved for both."""
 
     @abc.abstractmethod
     def turn(self, *, cancel: Optional[CancelToken] = None) -> ContextManager[Any]:
@@ -205,9 +220,8 @@ class Engine(abc.ABC):
         :meth:`check_credential`, :meth:`start`, :meth:`retry`,
         :meth:`close`, a run's ``wait``, ``plan`` and ``result``) may be made
         inside a turn: it holds nothing meanwhile, keeps its own time limit,
-        and the turn is taken up again at its next step. A call of
-        :attr:`catalog` that may read the service is made outside a turn, or
-        inside ``aside()``.
+        and the turn is taken up again at its next step. So may a call of
+        :attr:`catalog`, or of a scan of it, that reads the service.
 
         ``cancel`` (anything with ``cancelled``) ends a wait, and is looked at
         at every step: ``OperationCancelled``. However the block is left, the

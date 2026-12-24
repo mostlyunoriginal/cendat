@@ -631,14 +631,13 @@ def test_the_register_never_holds_more_sends_than_the_limit_lingering_ones_inclu
     c.on("data", Stall(gc))
     e = make(a, b, c, settings=EngineSettings(max_in_flight=2))
     e.supervisor.peak_sends(reset=True)
-    refused, real_admit = threading.Event(), e.supervisor.admit_send
-    waiting_for = []
+    refused, real_ask = threading.Event(), e.supervisor.grants.ask
 
-    def admit_send(name, *, run_id, cancel):
-        activity = real_admit(name, run_id=run_id, cancel=cancel)
-        if activity is None and run_id in waiting_for:
-            refused.set()  # a send of run c asked for a place and was refused
-        return activity
+    def ask(requester, want, wake):
+        waiter = real_ask(requester, want, wake)
+        if waiter.state == "waiting":
+            refused.set()  # a send of run c asked for a place and has to wait
+        return waiter
     try:
         ra = e.start(a.query)
         assert ga.wait_entered(WAIT)
@@ -650,10 +649,9 @@ def test_the_register_never_holds_more_sends_than_the_limit_lingering_ones_inclu
         assert lingering.lingering and e.in_flight() == 1
         rb = e.start(b.query)
         assert gb.wait_entered(WAIT) and e.in_flight() == 2
-        e.supervisor.admit_send = admit_send
+        e.supervisor.grants.ask = ask
         rc = e.start(c.query)
-        waiting_for.append(rc.id)
-        assert refused.wait(WAIT), "run c's send was never refused a place"
+        assert refused.wait(WAIT), "run c's send never waited for a place"
         assert not gc.entered, "a third send went out under a limit of two"
         assert e.in_flight() == 2 and e.supervisor.peak_sends() == 2
         ga.release()  # the lingering send returns: its place is free

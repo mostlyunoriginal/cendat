@@ -114,13 +114,14 @@ follows, offered to whoever plans listings of its own.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import random
 import threading
 import time
 import weakref
 from collections.abc import Mapping
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from cendat.contracts import (
     ALL,
@@ -173,7 +174,10 @@ from .checks import ReplyProblem, check_lookup
 from .clock import Clock
 from .credential import CancelToken, Credential, reply_echoes
 from .planner import url_length
+from .permit import aside, crossing, decoding, put_down
+from .scheduler import Want
 from .supervisor import Handoff, Supervisor, SupervisorClosing
+from .work import _Cancelled
 
 __all__ = [
     "CatalogSnapshot",
@@ -255,10 +259,8 @@ _URL_BUDGET = PlanPolicy().url_budget
 #: at one level, remembered listings included; counted before they are built.
 _MAX_PATHS = 100_000
 #: How often a waiting caller without a token that can notify looks at its
-#: cancel token, in seconds; and how often a send waiting for a place under
-#: the supervisor's limit looks again.
+#: cancel token, in seconds.
 _POLL = 0.02
-_PLACE_POLL = 0.05
 #: The longest a caller's thread blocks at once while waiting (so that an
 #: interruption such as Ctrl+C reaches it on every platform); waking is
 #: never by this timeout but by the fetch or the token.
@@ -927,6 +929,8 @@ class MetadataCatalog(_Reader):
         self._credential = credential
         self._held = held
         self._rng = rng if rng is not None else random.Random()
+        #: Every fetch takes its turns for a place to send as one requester.
+        self._requester = self._supervisor.grants.requester("the catalog", clock=self._clock)
         self._lock = threading.Lock()
         self._current = _Generation(1)
         self._generations: Any = weakref.WeakValueDictionary({1: self._current})
@@ -1072,7 +1076,8 @@ class MetadataCatalog(_Reader):
                     generation.fetching[key] = fetch
                 counted, fetch.waiters = fetch, fetch.waiters + 1
             if mine is not None:
-                self._start(mine, work)
+                with aside(lazy=True):  # a caller's turn is not held across a thread's start
+                    self._start(mine, work)
                 mine = None  # handed over (or already ended by _start): from here its thread ends it
             return self._wait(fetch, cancel)
         except BaseException:
@@ -1192,6 +1197,7 @@ class MetadataCatalog(_Reader):
         for wake in wakes:
             wake.set()
 
+    @put_down
     def _wait(self, fetch: _Fetch, cancel: Any) -> Any:
         """The outcome of ``fetch`` for one caller. The caller wakes when the
         fetch is settled or its token is cancelled (at once, for a token
@@ -1213,6 +1219,7 @@ class MetadataCatalog(_Reader):
 
     def _until_settled(self, fetch: _Fetch, cancel: Any) -> None:
         """Wait until ``fetch`` is settled or ``cancel`` is cancelled."""
+        crossing("a wait for a fetch")
         if cancel is None:
             while not fetch.done.wait(_INTERRUPTIBLE):
                 pass
@@ -1243,46 +1250,49 @@ class MetadataCatalog(_Reader):
     def _context(self, token: Any, attempt: int, kind: str, credential: Any = None,
                  max_bytes: Optional[int] = None) -> SendContext:
         settings = self._settings
+        most = settings.budgets.reply_bytes if max_bytes is None else max_bytes
+        # Never more than the engine could hold: a larger one could not be sent.
+        room = self._supervisor.grants.bytes.limit
         return SendContext(credential=credential, timeout=settings.timeout, deadline=settings.deadline,
-                           max_reply_bytes=settings.budgets.reply_bytes if max_bytes is None else max_bytes,
-                           cancel=token, held=self._held_now,
+                           max_reply_bytes=most if room is None else min(most, room),
+                           cancel=token, held=self._held_now, decoding=decoding(self._supervisor.timers(self._clock), token),
                            trace=SendTrace(run=_TRACE_RUN, attempt=attempt, kind=kind))
 
     def _backoff(self, attempt: int) -> float:
         return min(MAX_RETRY_WAIT, float(2 ** (attempt - 1))) * (0.5 + 0.5 * self._rng.random())
 
-    def _send(self, fetch: _Fetch, request: Request, attempt: int, context: SendContext) -> Any:
-        """One send, holding a place under the supervisor's limit on sends in
-        flight (the engine's sends and the catalog's share it) until the
-        transport returns. Waiting for a place, while every one is held,
-        ends with ``OperationCancelled`` when the fetch is cancelled or the
-        register is closing."""
+    @contextlib.contextmanager
+    def _sent(self, fetch: _Fetch, request: Request, attempt: int, context: SendContext) -> Iterator[Any]:
+        """One send, its reply given inside the block: it holds a place under
+        the supervisor's limit on sends in flight (the engine's sends and the
+        catalog's share it, in turn) until the transport returns, and the
+        reply's bytes until the block ends. Waiting for a place ends with
+        ``OperationCancelled`` when the fetch is cancelled or the register is
+        closing."""
         supervisor = self._supervisor
-        name = f"cendat-send-{fetch.name[len('cendat-'):]}-{attempt:d}"
-        token = fetch.token
-        place = None
+        want = Want(f"cendat-send-{fetch.name[len('cendat-'):]}-{attempt:d}", cancel=fetch.token,
+                    ceiling=context.max_reply_bytes, host=supervisor.grants.host(self._transport, request, self._clock))
         try:
-            while place is None:
-                if token.cancelled:
-                    raise cancelled_error("The metadata fetch was cancelled.")
-                since = supervisor.version
-                try:
-                    # The one moment no Python code can protect: an
-                    # interruption after admit_send has registered the send
-                    # and before its result is assigned leaves the send on
-                    # the register. Everything after the assignment ends it.
-                    place = supervisor.admit_send(name, run_id=None, cancel=token)
-                except SupervisorClosing:
-                    raise cancelled_error("The metadata fetch was cancelled: the engine is closing.") from None
-                if place is None:
-                    with supervisor.timers(self._clock).parked(
-                            lambda: token.cancelled or supervisor.changed_since(since), "a place to send"):
-                        supervisor.wait_changed(_PLACE_POLL)
-            place.running()
-            return self._transport.send(request, context)
+            # The one moment no Python code can protect: an interruption after
+            # the grant is returned and before it is assigned leaves the send
+            # on the register. Everything after the assignment ends it.
+            grant = supervisor.grants.wait(self._requester, want, supervisor.timers(self._clock))
+        except _Cancelled:
+            raise cancelled_error("The metadata fetch was cancelled.") from None
+        except SupervisorClosing:
+            raise cancelled_error("The metadata fetch was cancelled: the engine is closing.") from None
+        body = None
+        try:
+            try:
+                grant.activity.running()
+                reply = self._transport.send(request, context)
+                body = grant.keep(reply.bytes)
+            finally:
+                grant.abandon()
+            yield reply
         finally:
-            if place is not None:
-                place.end()
+            if body is not None:
+                body.release()
 
     def _attempts(self, request: Request, fetch: _Fetch, interpret: Callable[[Any], Any], *, what: str,
                   product: Optional[ProductRef], kind: str = "metadata", credential: Any = None,
@@ -1301,14 +1311,14 @@ class MetadataCatalog(_Reader):
                 raise cancelled_error("The metadata fetch was cancelled.")
             if budget is not None:
                 budget.spend()
-            reply = self._send(fetch, request, attempt, self._context(token, attempt, kind, credential, max_bytes))
-            if reply.outcome == "retryable":
-                reason, wait = reply.failure.kind, reply.retry_after
-            else:
-                try:
-                    return interpret(reply)
-                except _Retry as again:
-                    reason, wait = again.reason, again.wait
+            with self._sent(fetch, request, attempt, self._context(token, attempt, kind, credential, max_bytes)) as reply:
+                if reply.outcome == "retryable":
+                    reason, wait = reply.failure.kind, reply.retry_after
+                else:
+                    try:
+                        return interpret(reply)
+                    except _Retry as again:
+                        reason, wait = again.reason, again.wait
             if attempt == limit:
                 raise _unavailable(f"The {clipped(what)}{_of(product)} could not be read after {limit:d} attempts: "
                                    f"{clipped(reason)}.",

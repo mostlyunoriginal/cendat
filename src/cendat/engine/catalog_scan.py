@@ -93,6 +93,7 @@ from .catalog import (
     variable_record,
 )
 from .credential import CancelToken
+from .permit import crossing, put_down
 from .supervisor import Supervisor
 
 __all__ = ["CatalogScan", "MAX_SCAN_PRODUCTS", "ProductBatch", "SCAN_PREFIX", "waiting_reads"]
@@ -267,6 +268,7 @@ class CatalogScan:
 
     # -- the calls ---------------------------------------------------------------
 
+    @put_down
     def products(self, *, cancel: Any = None) -> tuple:
         """Every listed product, as :class:`~cendat.contracts.ProductRecord`
         sorted by dataset then vintage (what the catalog's ``products()``
@@ -291,6 +293,7 @@ class CatalogScan:
         finally:
             self._directory_lock.release()
 
+    @put_down
     def read(self, product: Any, *, cancel: Any = None) -> ProductBatch:
         """``product``'s levels, groups and variables (its
         ``geography.json``, ``groups.json`` and ``variables.json``, in that
@@ -440,6 +443,7 @@ class CatalogScan:
                 fetch.wakes.add(wake)
         unlinks = [stop.on_cancel(wake.set), fetch.token.on_cancel(wake.set)]
         try:
+            crossing("a wait for a fetch")
             while not wake.wait(_POLL if polled else _INTERRUPTIBLE):
                 self._look(stop, polled)
         finally:

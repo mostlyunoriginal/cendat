@@ -10,7 +10,8 @@ is delivered (its ``delivery``):
 * ``"always"``: always queued. These events are few per run by design.
 * ``"droppable"``: queued while fewer than ``capacity`` events are waiting;
   otherwise dropped and counted.
-* ``"coalesced"``: at most one event of the class waits. A newer one
+* ``"coalesced"``: at most one event of the class waits (for
+  ``ThrottleChanged``, one of each host). A newer one
   replaces it, and takes the place in the order of its own emission (the
   end of the queue): a coalesced event is always delivered after every event
   emitted before it, with the latest content. ``Progress`` is also paced to
@@ -23,9 +24,9 @@ is delivered (its ``delivery``):
 
 **What ``capacity`` bounds.** Only droppable events: one is queued only
 while fewer than ``capacity`` events are waiting. Events delivered always,
-the one waiting event of each coalesced class and the capped notices are
+the one waiting event of each coalesced class (and host) and the capped notices are
 queued regardless, so at most ``capacity`` + ``notice_cap`` + (one per
-coalesced class) + (the always-delivered events of the run, which an engine
+coalesced class and host) + (the always-delivered events of the run, which an engine
 keeps few) events wait at once.
 
 **Order and time.** Events are delivered in the order they were queued,
@@ -69,7 +70,7 @@ import traceback
 from collections import deque
 from typing import Any, Callable, Optional
 
-from cendat.contracts import Event, EventsDropped, Progress, RunFinished
+from cendat.contracts import Event, EventsDropped, PlanReady, Progress, RunFinished, ThrottleChanged
 
 from . import credential as _credential
 
@@ -103,12 +104,14 @@ def _quietly(fn: Callable[[], None]) -> None:
 
 
 class _Slot:
-    """The place of a coalesced event in the queue."""
+    """The place of a coalesced event in the queue: of the latest with its
+    ``key``, its class (and host)."""
 
-    __slots__ = ("cls", "live")
+    __slots__ = ("cls", "key", "live")
 
-    def __init__(self, cls: type) -> None:
+    def __init__(self, cls: type, key: Any) -> None:
         self.cls = cls
+        self.key = key
         self.live = True
 
 
@@ -150,7 +153,8 @@ class EventDispatcher:
         self._queue: deque = deque()
         self._waiting = 0  # live entries in the queue
         self._stale = 0  # superseded coalesced slots still in the queue
-        self._latest: dict = {}  # coalesced class -> (slot, latest event)
+        self._latest: dict = {}  # key of a coalesced event -> (slot, latest event)
+        self._before_last: Optional[Callable[[], None]] = None
         self._held: Optional[Event] = None  # a Progress set aside until due
         self._dropped = 0
         self._notices = 0
@@ -241,6 +245,13 @@ class EventDispatcher:
         with self._cond:
             self._life = life
 
+    def before_last(self, fn: Callable[[], None]) -> None:
+        """Call ``fn`` on the producer's thread just before a ``PlanReady``
+        or a ``RunFinished`` is queued: what it emits comes before that. The
+        producer may hold its run's lock: ``fn`` waits for nothing and calls
+        nothing of a transport's or a caller's."""
+        self._before_last = fn
+
     def on_exit(self, fn: Callable[[], None]) -> None:
         """Call ``fn`` once, as the last act of the delivery thread, or when
         delivery stops without a thread ever having run (never started, or a
@@ -273,6 +284,8 @@ class EventDispatcher:
         """Queue ``event``. Never blocks on the callback."""
         if not isinstance(event, Event):
             raise TypeError("emit takes an Event")
+        if self._before_last is not None and isinstance(event, (PlanReady, RunFinished)):
+            _quietly(self._before_last)
         event = self._redacted(event)
         with self._cond:
             if self._closed:
@@ -314,13 +327,14 @@ class EventDispatcher:
         if cls is Progress and self._held is not None:
             self._held = event  # still set aside; only its content changes
             return
-        previous = self._latest.get(cls)
+        key = (cls, event.host) if cls is ThrottleChanged else cls  # one host's news never hides another's
+        previous = self._latest.get(key)
         if previous is not None:
             previous[0].live = False
             self._waiting -= 1
             self._stale += 1
-        slot = _Slot(cls)
-        self._latest[cls] = (slot, event)
+        slot = _Slot(cls, key)
+        self._latest[key] = (slot, event)
         self._append(slot)
         if self._stale >= _SWEEP and self._stale > self._waiting:
             self._queue = deque(x for x in self._queue if not isinstance(x, _Slot) or x.live)
@@ -442,7 +456,7 @@ class EventDispatcher:
                         self._stale -= 1
                         continue
                     self._waiting -= 1
-                    _, event = self._latest.pop(item.cls)
+                    _, event = self._latest.pop(item.key)
                     if item.cls is Progress:
                         if not self._due():
                             self._held = event  # later events go past it

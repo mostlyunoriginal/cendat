@@ -975,25 +975,29 @@ def no_ticks(monkeypatch):
     monkeypatch.setattr(clock_module.Timers, "NET", 3600.0)
 
 
-def _waiting_for_a_place(monkeypatch):
+def _waiting_for_a_place(e):
+    """Set once a send of ``e`` was not granted its place at once."""
     waiting = threading.Event()
-    real = Supervisor.wait_for_change
+    grants = e.supervisor.grants
+    real = grants.ask
 
-    def wait_for_change(self, since, cancel=None, timeout=None):
-        waiting.set()
-        return real(self, since, cancel, timeout)
+    def ask(*args):
+        waiter = real(*args)
+        if waiter.state == "waiting":
+            waiting.set()
+        return waiter
 
-    monkeypatch.setattr(Supervisor, "wait_for_change", wait_for_change)
+    grants.ask = ask
     return waiting
 
 
 @pytest.mark.parametrize("by", ["the place coming free", "the run's cancel", "close() beginning"])
-def test_a_send_waiting_for_a_place_is_woken_by_the_change_itself(make, monkeypatch, no_ticks, by):
+def test_a_send_waiting_for_a_place_is_woken_by_the_change_itself(make, no_ticks, by):
     a, b = county_case({"10": ["001"]}, name="a"), county_case({"44": ["001"]}, name="b")
     gate = Gate("a")
     a.on("data", Stall(gate, ignore_cancel=True))
     e = make(a, b, settings=EngineSettings(max_in_flight=1))
-    waiting = _waiting_for_a_place(monkeypatch)
+    waiting = _waiting_for_a_place(e)
     ra = e.start(a.query)
     try:
         assert gate.wait_entered(WAIT)

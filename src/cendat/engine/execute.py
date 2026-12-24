@@ -261,7 +261,7 @@ class _Intake:
     def hold(self, nbytes: int) -> Optional[str]:
         """Reserve a reply's body as it arrives: None, or the name of the
         limit that refused it."""
-        held = self.account.reserve({"bytes_in_flight": nbytes})
+        held = self.account.hold_body(nbytes)
         if not held:
             return held.limit
         self.body = held
@@ -586,11 +586,9 @@ class _Execution:
     ledger, the storage and every event, in one order, with times that never
     go back."""
 
-    #: How many works are in hand at once. One: a coordinator waits for a
-    #: place to send outside its mailbox (``CoreEngine._take_place``), which
-    #: is right only while nothing else of its own can happen meanwhile.
-    #: :class:`_Step`'s snapshot assumes one work in hand as well: its restore
-    #: truncates lists that several works would share.
+    #: How many works are in hand at once. One: :class:`_Step`'s snapshot
+    #: assumes one work in hand: its restore truncates lists that several
+    #: works would share.
     WIDTH = 1
 
     def __init__(self, driver: _Driver, *, plan: Optional[Plan], intents: tuple, columns: tuple, partitions: list,
@@ -1010,6 +1008,8 @@ class _Execution:
                             stores=not siblings, no_content=self._request_header(w, p))
         sending = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request, check=check,
                                 url_budget=self.policy.url_budget, drop=_drop_checked)
+        if join is not None:  # its body is kept until the join's other chunks have come
+            sending.join = join.work.id, len(join.work.depends_on)
         try:
             yield sending
         except BaseException:

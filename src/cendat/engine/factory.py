@@ -11,7 +11,8 @@ from the production pieces:
   here and given to both the engine and its catalog, so that the catalog's
   fetches are activities of the engine (``close()`` names and cancels them)
   and the catalog's sends take their place under the same limit on sends in
-  flight (``EngineSettings.max_in_flight``) as the runs' sends;
+  flight (``EngineSettings.max_in_flight``) as the runs' sends, and their
+  replies count against the same bytes (``EngineSettings.bytes_in_flight``);
 * a :class:`~cendat.engine.catalog.MetadataCatalog` over that transport,
   whose key is the engine's key at the moment of each keyed send (so
   :meth:`~cendat.engine.core.CoreEngine.set_credential` takes effect for
@@ -75,7 +76,7 @@ def create_engine(credential: Optional[Credential] = None, *, settings: EngineSe
 
         transport = HttpTransport.from_settings(settings, clock=clock)
         closes = (transport.close,)
-    supervisor = Supervisor(settings.max_in_flight)
+    supervisor = Supervisor(settings.max_in_flight, settings.bytes_in_flight)
     made: list = []  # the engine, once made: the catalog reads its key and its held keys
 
     def key_now() -> Optional[Credential]:

@@ -80,14 +80,14 @@ stays counted). In ``AttemptFinished`` (and an attempt's record), ``rows`` and `
 are one reply's, ``bytes`` after decompression: a number is the size of
 the body the attempt received, whatever its outcome, and None means it
 received no body, or an empty one. ``ThrottleChanged`` names the host
-whose limit changed (:data:`~.transport.HOSTS`).
+whose limit changed or that asked for a pause (:data:`~.transport.HOSTS`).
 """
 
 from __future__ import annotations
 
 import enum
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Any, ClassVar, Optional
 
 from . import errors as E
@@ -279,18 +279,32 @@ class WorkFinished(Event):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ThrottleChanged(Event):
-    """The limit on requests in flight to ``host`` changed, and why."""
+    """The limit on requests in flight to ``host`` changed, or the host asked
+    for a pause, and why (``reason``: an engine writes ``throttled`` or
+    ``recovered``). ``limit`` is None when there is no limit. ``pause`` is how
+    many seconds from ``at`` nothing is sent to the host (None: no pause is
+    pending); that it is over is not an event. The latest for each host is
+    delivered."""
 
     delivery: ClassVar[str] = "coalesced"
 
     host: str
-    limit: int
+    limit: Optional[int]
     reason: str
+    pause: Optional[float] = None
 
     def _check(self) -> None:
         _require(isinstance(self.host, str) and self.host != "" and "/" not in self.host, "host is a host name")
-        _require(_is_int(self.limit) and self.limit >= 1, "limit is 1 or more")
+        _require(self.limit is None or (_is_int(self.limit) and self.limit >= 1), "limit is 1 or more, or None")
         _require(isinstance(self.reason, str), "reason is text")
+        if self.pause is not None:
+            _nonneg_number(self.pause, "pause")
+            _require(self.pause > 0, "pause is more than 0 seconds, or None")
+
+    def __setstate__(self, state: Any) -> None:
+        # A copy pickled before the last fields were added has fewer values.
+        for f, value in zip(fields(self), tuple(state) + (None,) * (len(fields(self)) - len(state))):
+            object.__setattr__(self, f.name, value)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
