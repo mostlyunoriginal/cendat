@@ -416,6 +416,10 @@ class JobRunner:
             except BaseException:  # noqa: BLE001 - an execute() whose function raised: logged, the pool goes on
                 log.exception("a pool function raised")
             finally:
+                # Let go before waiting (and outside the lock: this may free
+                # a lot): these names would otherwise keep the last job, and
+                # what it read, for as long as this worker is idle.
+                _handle = fn = _abandon = None
                 with self._cond:
                     self._busy -= 1
                     self._busy_lane[lane] -= 1

@@ -6,7 +6,7 @@ from concurrent.futures import Future
 
 import pytest
 
-from cendat_gui.jobs import JobRunner, Owner
+from cendat_gui.jobs import GENERAL, PAGES, JobRunner, Owner
 
 BOUND = 10.0
 
@@ -414,3 +414,37 @@ def test_a_fetch_queued_at_shutdown_ends_cancelled_and_a_late_one_is_refused():
     with pytest.raises(RuntimeError):
         runner.page_executor().submit(lambda: None)  # a refusal: the model clears the page's pending columns
     runner.page_executor()(lambda: None)  # the plain callable swallows it
+
+
+@pytest.mark.parametrize("lane", [GENERAL, PAGES])
+@pytest.mark.parametrize("ends", ["returns", "raises"])
+def test_an_idle_worker_lets_go_of_its_last_job(lane, ends, monkeypatch):
+    import gc
+    import logging
+    import weakref
+
+    # The test run's own log keeps the traceback of what is logged.
+    monkeypatch.setattr(logging.getLogger("cendat_gui.jobs"), "disabled", True)
+
+    class Big:
+        pass
+
+    def let_go(ref):
+        gc.collect()
+        return ref() is None
+
+    runner = JobRunner(workers=1, page_workers=1)
+    try:
+        held, spare = Big(), Big()
+        refs = [weakref.ref(held), weakref.ref(spare)]
+
+        def work(value=held):
+            assert ends == "returns"
+
+        runner.execute("hold", work, lambda value=spare: value, lane=lane)
+        del held, spare, work
+        assert runner.wait_idle(5)
+        # Let go of before it is idle: nothing else is sent to it.
+        assert all(let_go(ref) for ref in refs)
+    finally:
+        assert runner.close(timeout=5)

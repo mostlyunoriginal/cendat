@@ -52,6 +52,11 @@ before a source is taken.
 **A page that cannot be read** is asked for once more when it is next needed;
 if that fails too its cells say so (state ``failed``) and it is not asked for
 again until :meth:`TableModel.retry_failed`.
+
+**No exception is kept.** An exception holds the frames it passed through,
+and so the view, its files and the buffers of the read. What is kept of a
+failure is a :class:`FailureNote` (text and numbers only), the newest
+:data:`NOTES_KEPT` of them.
 """
 
 from __future__ import annotations
@@ -60,12 +65,17 @@ import threading
 import time
 from collections import OrderedDict, deque
 from concurrent.futures import Future
+from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional, Sequence
 
 from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QTableView, QWidget
 
-from .rowindex import ABSENT, RowIndex
+from cendat.contracts import CendatError
+
+from .controller import ControllerError
+from .errors import describe
+from .rowindex import ABSENT, IndexTooLarge, RowIndex
 from .rowwindow import MAX_PIXELS, WINDOW_ROWS, RowWindow, safe_rows
 from .wakeup import Wakeup
 
@@ -90,10 +100,55 @@ ABSENT_TEXT = "—"
 FAILED_TEXT = "not read"
 #: How often a page is asked for before its cells say it could not be read.
 READ_ATTEMPTS = 2
+#: How many failures are remembered, the newest.
+NOTES_KEPT = 20
+#: The longest text kept of one.
+NOTE_TEXT = 300
+#: How many pages are remembered as failed, or as failed once: a page
+#: forgotten is only asked for again when it is next needed.
+FAILED_PAGES = 1_000
+#: How many wake-ups :attr:`TableModel.drain_turns` remembers, the newest.
+DRAIN_TURNS_KEPT = 1_000
 #: A role answering "loading", "value", "null", "absent" or "failed" for a cell.
 CellStateRole = Qt.ItemDataRole.UserRole + 1
 #: A role answering the cell's raw value (None when not loaded).
 RawValueRole = Qt.ItemDataRole.UserRole + 2
+
+
+# --------------------------------------------------------------------------
+# What is remembered of a failure
+# --------------------------------------------------------------------------
+
+
+def plain_reason(error: BaseException) -> Optional[str]:
+    """An error the app expects, in the user's words; None for any other
+    (its own text may say anything, and is for the log)."""
+    if isinstance(error, MemoryError):
+        return "There is not enough memory for it."
+    if isinstance(error, IndexTooLarge):
+        return str(error)
+    if isinstance(error, (CendatError, ControllerError, OSError)):
+        return describe(error)
+    return None
+
+
+@dataclass(frozen=True, slots=True)
+class FailureNote:
+    """A failure, without the exception: its ``kind`` (the exception's class
+    name, or ``refused``), a plain ``message``, the rows it concerned
+    (``first`` to ``stop`` of the whole index) and when (``at``, seconds
+    since the epoch)."""
+
+    kind: str
+    message: str
+    first: int
+    stop: int
+    at: float = field(default_factory=time.time)
+
+    @classmethod
+    def of(cls, error: BaseException, first: int, stop: int) -> "FailureNote":
+        message = plain_reason(error) or "An error the app does not expect."
+        return cls(type(error).__name__, message[:NOTE_TEXT], first, stop)
 
 
 # --------------------------------------------------------------------------
@@ -185,6 +240,7 @@ class PageFetcher:
     def __init__(self, name: str = "cendat-pages") -> None:
         self._cond = threading.Condition()
         self._stack: deque = deque()
+        self._busy = False
         self._closed = False
         self._thread = threading.Thread(target=self._loop, daemon=True, name=name)
         self._thread.start()
@@ -212,12 +268,24 @@ class PageFetcher:
                 if self._closed:
                     return
                 future, fn = self._stack.pop()
-            if not future.set_running_or_notify_cancel():
-                continue
-            try:
-                future.set_result(fn())
-            except BaseException as exc:  # noqa: BLE001 - the call reports its own failure
-                future.set_exception(exc)
+                self._busy = True
+            if future.set_running_or_notify_cancel():
+                try:
+                    future.set_result(fn())
+                except BaseException as exc:  # noqa: BLE001 - the call reports its own failure
+                    future.set_exception(exc)
+            # Let go before waiting, outside the lock, whether it ran or was
+            # cancelled: a call holds the view it reads.
+            future = fn = None
+            with self._cond:
+                self._busy = False
+                self._cond.notify_all()
+
+    def wait_idle(self, timeout: Optional[float] = None) -> bool:
+        """Wait until no call is queued or running and the worker has let go
+        of the last one (its future ends a little before that)."""
+        with self._cond:
+            return self._cond.wait_for(lambda: not self._stack and not self._busy, timeout)
 
     def close(self) -> None:
         with self._cond:
@@ -340,7 +408,11 @@ class TableModel(QAbstractTableModel):
         self._sent: dict = {}  # page -> columns, in flight
         self._attempts: dict = {}  # page -> {column: failed reads}, below READ_ATTEMPTS
         self._failed: dict = {}  # page -> columns not asked for again until retry_failed()
-        self.failure: Optional[Exception] = None  # why the first of them could not be read
+        self._failed_span: Optional[tuple] = None  # the first and last page that failed, forgotten ones too
+        self.failure: Optional[str] = None  # why the first of them could not be read, for the user
+        #: Says why a page could not be read (asked once for the pages that
+        #: failed together; the error is not kept).
+        self.explain: Callable[[Exception], str] = lambda error: plain_reason(error) or "It could not be read."
         self._visible: Optional[set] = None
         self._dispatch_queued = False
         # Answers come back through a thread-safe queue and one wake-up per
@@ -351,8 +423,10 @@ class TableModel(QAbstractTableModel):
         self.stale_answers = 0
         self.requests_sent = 0
         self.requests_dropped = 0
-        self.drain_turns: list = []  # (pages handled, seconds) of each wake-up, for tests and measurements
-        self.failures: list = []
+        #: (pages handled, seconds) of the newest wake-ups, for tests and measurements.
+        self.drain_turns: deque = deque(maxlen=DRAIN_TURNS_KEPT)
+        #: The newest failed reads, as :class:`FailureNote`.
+        self.failures: deque = deque(maxlen=NOTES_KEPT)
 
     # -- what is shown --------------------------------------------------------
 
@@ -457,6 +531,7 @@ class TableModel(QAbstractTableModel):
         self.set_source(None)  # a fetch still running keeps its reader until it returns
         self._wakeup.close()
         self._arrivals.clear()
+        self._arrivals = deque()  # an answer still to come goes with its fetch, not into this model
         if self._own_fetcher:
             self._executor.close()
 
@@ -563,17 +638,21 @@ class TableModel(QAbstractTableModel):
         self.requests_sent += 1
 
         def fetch() -> None:
-            if not source.begin():  # the model moved on before this started
-                arrivals.append((source, revision, page_no, cols, None))
-                wake()
-                return
-            try:
-                answer: Any = fetch_page(view, window, start, stop, cols, maybe_absent=maybe_absent)
-            except Exception as exc:  # noqa: BLE001 - delivered and recorded
-                answer = exc
-            finally:
-                source.end()
+            nonlocal source, view, window, maybe_absent
+            answer: Any = None
+            if source.begin():  # else the model moved on before this started
+                try:
+                    answer = fetch_page(view, window, start, stop, cols, maybe_absent=maybe_absent)
+                except Exception as exc:  # noqa: BLE001 - delivered and noted
+                    answer = exc
+                finally:
+                    source.end()
             arrivals.append((source, revision, page_no, cols, answer))
+            # Only the arrival holds these now. A finished future and the
+            # callbacks on it refer to each other, and an error to this
+            # frame: names left here would keep the view and what was read
+            # until a collection.
+            source = view = window = maybe_absent = answer = None
             wake()
 
         submit = getattr(self._executor, "submit", None)
@@ -645,7 +724,6 @@ class TableModel(QAbstractTableModel):
             if not sent:
                 del self._sent[page_no]
         if isinstance(answer, Exception):
-            self.failures.append(answer)
             self._read_failed(page_no, cols, answer)
             return True
         attempts = self._attempts.get(page_no)
@@ -683,6 +761,8 @@ class TableModel(QAbstractTableModel):
         """A page's read failed. The cells are announced, so that a view
         showing them asks again; the last attempt's failure is final, so the
         view then finds nothing to ask for."""
+        first = self._source.window.start + page_no * self._page_rows
+        self.failures.append(FailureNote.of(error, first, first + self._page_length(page_no)))
         attempts = self._attempts.setdefault(page_no, {})
         final = set()
         for j in cols:
@@ -692,10 +772,16 @@ class TableModel(QAbstractTableModel):
                 final.add(j)
         if not attempts:
             del self._attempts[page_no]
+        elif len(self._attempts) > FAILED_PAGES:
+            del self._attempts[next(iter(self._attempts))]
         if final:
             if self.failure is None:
-                self.failure = error
+                self.failure = self.explain(error)
             self._failed.setdefault(page_no, set()).update(final)
+            low, high = self._failed_span or (page_no, page_no)
+            self._failed_span = (min(low, page_no), max(high, page_no))
+            if len(self._failed) > FAILED_PAGES:
+                del self._failed[next(iter(self._failed))]
         self._announce(page_no, cols, self._page_length(page_no))
         if final:
             self.failedChanged.emit()
@@ -703,9 +789,9 @@ class TableModel(QAbstractTableModel):
     def failed_rows(self) -> Optional[tuple]:
         """The rows of the whole index that could not be read: ``(first,
         stop, whether every row between is one)``; None for none."""
-        if not self._failed:
+        if self._failed_span is None:
             return None
-        low, high = min(self._failed), max(self._failed)
+        low, high = self._failed_span
         start = self._source.window.start
         return (start + low * self._page_rows, start + high * self._page_rows + self._page_length(high),
                 len(self._failed) == high - low + 1)
@@ -721,8 +807,9 @@ class TableModel(QAbstractTableModel):
 
     def _clear_failed(self) -> None:
         self.failure = None
-        if self._failed:
-            self._failed.clear()
+        self._failed.clear()
+        if self._failed_span is not None:
+            self._failed_span = None
             self.failedChanged.emit()
 
     # -- for tests and measurements ---------------------------------------------

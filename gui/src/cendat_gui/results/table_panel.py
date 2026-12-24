@@ -27,30 +27,31 @@
   The count, a sort and an export are of every row all the same. Moving to
   other rows clears the selection: Qt's selection is of the rows it was
   shown, and those are no longer there. Below that size there is no bar.
-* **What fails is said**: a sort that cannot be done (refused before it
-  starts when the table is too large for one) leaves the rows in the order
-  they were in, and rows that could not be read say so in their cells and in
-  a notice with Try again.
+* **What fails is said**: a sort that was asked for and does not happen
+  (refused before it starts, failed, or overtaken by a newer result) says why
+  and leaves the rows in the order they were in; only a sort the user cancels
+  or replaces with another says nothing. Rows that could not be read say so
+  in their cells and in a notice with Try again. No error is kept, only the
+  newest few as notes (see :class:`~cendat_gui.table_model.FailureNote`).
 """
 
 from __future__ import annotations
 
 import functools
 import textwrap
+from collections import deque
 from typing import Any, Optional
 
-from cendat.contracts import CendatError
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QLineEdit, QStackedWidget, QWidget
 
 from ..applog import log_unexpected
 from ..controller import ControllerError
-from ..errors import describe
 from ..rowindex import IndexTooLarge, SortKey, build_index, check_capacity
 from ..rowwindow import describe_window, parse_row
 from ..shell.widgets import Notice, box, button, label, plain_tip
-from ..table_model import FAILED_TEXT, Table, TableModel
+from ..table_model import FAILED_TEXT, NOTES_KEPT, FailureNote, Table, TableModel, plain_reason
 from ..jobs import Outcome, Owner
 from ..theme.tokens import METRICS
 from . import Panel
@@ -136,6 +137,7 @@ class TablePanel(Panel):
         self.owner = Owner(f"table of tab {tab.id}")
         self.model = LabelledModel(self, executor=ctx.jobs.page_executor())
         self.model.headers = ctx.settings.headers
+        self.model.explain = lambda error: self._why(error, "reading rows of a table")
         self._stop_listening = ctx.listen_settings(self._settings_changed)
         self._shown: Any = None  # the Held object whose rows the table shows (or is about to)
         self._op = 0  # operation number: a completion of any other is stale
@@ -143,7 +145,9 @@ class TablePanel(Panel):
         self.view_job: Any = None
         self._waiting_jobs: list = []
         self.dropped = 0
-        self.sort_failures: list = []
+        #: The newest sorts that did not happen, as notes.
+        self.sort_failures: deque = deque(maxlen=NOTES_KEPT)
+        self._sort_lost = False  # a sort asked for was overtaken by a newer result: said when that is shown
         self._fitted: set = set()  # columns fitted to their headers since the headers last changed
         self._fit_queued = False
         #: Passes of fitting that finished (tests).
@@ -175,7 +179,6 @@ class TablePanel(Panel):
         self.retry_read_button.setAccessibleName("Try again to read the rows that could not be read")
         self.retry_read_button.clicked.connect(self.model.retry_failed)
         col.addWidget(self.read_notice)
-        self._read_failure: tuple = (None, "")  # (the error, what is said of it)
         self.stack = QStackedWidget()
         self.empty = label("", name="tableEmpty", muted=True, wrap=True)
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -268,7 +271,13 @@ class TablePanel(Panel):
     def note(self, update: Any = None) -> None:
         super().note(update)
         if update is not None:  # a sort that ended while hidden is applied when shown
-            self._waiting_jobs.extend(job for job in update.jobs if job.name == "index")
+            for job in update.jobs:
+                if job.name != "index":
+                    continue
+                if self._sort is not None and job is self._sort[0]:
+                    self._waiting_jobs = [job]
+                else:
+                    self._sorted(job)  # an earlier sort's: only counted
 
     def refresh(self, update: Any = None) -> None:
         jobs, self._waiting_jobs = self._waiting_jobs, []
@@ -370,33 +379,44 @@ class TablePanel(Panel):
     def _why(self, error: BaseException, where: str) -> str:
         """An error in the user's words; one the app does not expect is
         logged."""
-        if isinstance(error, MemoryError):
-            return "There is not enough memory for it."
-        if isinstance(error, (IndexTooLarge, CendatError, ControllerError, OSError)):
-            return str(error) if isinstance(error, IndexTooLarge) else describe(error)
-        return log_unexpected(error, self.ctx.log, where)
+        return plain_reason(error) or log_unexpected(error, self.ctx.log, where)
 
-    def _sort_failed(self, error: BaseException) -> None:
-        self.sort_failures.append(error)
-        self.sort_notice.say(f"The table was not sorted: its rows stay in the order they were in.\n"
-                             f"{self._why(error, 'a sort')}", "warn")
+    def _sort_failed(self, error: BaseException, rows: int) -> None:
+        self.sort_failures.append(FailureNote.of(error, 0, rows))
+        self._say_not_sorted(self._why(error, "a sort"))
+
+    def _sort_refused(self, reason: str) -> None:
+        """A sort that could not start, for a reason that is no error."""
+        view = self.model.view
+        self.sort_failures.append(FailureNote("refused", reason, 0, 0 if view is None else view.n_rows))
+        if view is None:
+            self.sort_notice.say(reason, "warn")
+        else:
+            self._say_not_sorted(reason)
+
+    def _say_not_sorted(self, reason: str) -> None:
+        self.sort_notice.say(f"The table was not sorted: its rows stay in the order they were in.\n{reason}", "warn")
+
+    def _say_sort_lost(self) -> None:
+        """A newer table is shown: say so if it overtook a sort."""
+        lost, self._sort_lost = self._sort_lost, False
+        self.sort_notice.say("The table was not sorted: a newer result took its place. Choose the column again to "
+                             "sort it." if lost else None, "warn")
 
     def _say_reads(self) -> None:
         """Rows could not be read, or all that could not are asked for again."""
-        failed, error = self.model.failed_rows(), self.model.failure
+        failed = self.model.failed_rows()
         if failed is None:
-            self._read_failure = (None, "")
             self.read_notice.say(None)
             return
-        if error is not self._read_failure[0]:  # said (and logged) once, however many pages fail
-            self._read_failure = (error, self._why(error, "reading rows of a table"))
         first, stop, solid = failed
         rows = f"Rows {first + 1:,} to {stop:,}" if solid else f"Some of rows {first + 1:,} to {stop:,}"
-        self.read_notice.say(f"{rows} could not be read; their cells say \"{FAILED_TEXT}\".\n{self._read_failure[1]}",
+        self.read_notice.say(f"{rows} could not be read; their cells say \"{FAILED_TEXT}\".\n{self.model.failure}",
                              "bad")
 
     def _show(self, held: Any) -> None:
         self._op += 1
+        self._sort_lost = self._sort_lost or self._sort is not None
         self._drop_sort()
         try:
             reader = self.tab.controller.acquire()
@@ -414,7 +434,7 @@ class TablePanel(Panel):
             if outcome.ok and self._current(key):
                 self.model.sorted_by = None
                 self.model.busy_section = -1
-                self.sort_notice.say(None)
+                self._say_sort_lost()
                 self.model.set_source(outcome.value, reader=reader)
                 self._fit_columns()
                 self._say()
@@ -466,6 +486,7 @@ class TablePanel(Panel):
 
     def _hide(self) -> None:
         self._op += 1
+        self._sort_lost = self._sort_lost or self._sort is not None
         self._drop_sort()
         self._shown = None
         self.sort_notice.say(None)
@@ -478,17 +499,26 @@ class TablePanel(Panel):
     # -- sorting ------------------------------------------------------------------
 
     def sort(self, column: int) -> Any:
-        """Sort by ``column`` (again: the other way). Returns the job."""
+        """Sort by ``column`` (again: the other way). Returns the job, or None
+        when it could not start; the reason is then shown."""
         view = self.model.view
         held = self._held_now()
-        if view is None or held is None or held is not self._shown:
+        if view is None:
+            self._sort_refused("There is no table to sort yet.")
+            return None
+        if held is None:
+            self._sort_refused("The result it shows is no longer open.")
+            return None
+        if held is not self._shown:
+            self._sort_lost = True  # said again on the table that takes this one's place
+            self._sort_refused("A newer result is about to take its place. Sort that one when it is shown.")
             return None
         descending = self.model.sorted_by == (column, False)
         keys = (SortKey(column, descending),)
         try:
             check_capacity(view.n_rows, sort=keys)
         except IndexTooLarge as exc:  # said now: nothing is started
-            self._sort_failed(exc)
+            self._sort_failed(exc, view.n_rows)
             return None
         self.sort_notice.say(None)
         self._op += 1
@@ -499,7 +529,11 @@ class TablePanel(Panel):
 
         try:
             job = self.tab.controller.submit("index", work)
-        except (ControllerError, RuntimeError):
+        except Exception as exc:  # noqa: BLE001 - refused, by the controller or by the runner: said
+            if self.ctx.jobs.closed:
+                self._sort_refused("The app is closing.")
+            else:
+                self._sort_failed(exc, view.n_rows)
             return None
         self._sort = (job, self._op, view, held, column, descending)
         self.model.busy_section = column
@@ -508,6 +542,16 @@ class TablePanel(Panel):
         return job
 
     def _sorted(self, job: Any) -> None:
+        """A sort's job ended."""
+        try:
+            self._use_sort(job)
+        finally:
+            if job.error is not None:
+                # The job holds its error, and the error the frames of the
+                # job: without them neither keeps the view.
+                job.error.__traceback__ = job.error.__cause__ = job.error.__context__ = None
+
+    def _use_sort(self, job: Any) -> None:
         sort = self._sort
         if sort is None or job is not sort[0]:
             self.dropped += 1  # an earlier sort's late answer
@@ -516,11 +560,12 @@ class TablePanel(Panel):
         self._sort = None
         self._busy_off()
         if op != self._op or view is not self.model.view or held is not self._held_now():
+            self._sort_lost = self._sort_lost or (op == self._op and held is not self._held_now())
             self.dropped += 1
             return
         if job.error is not None or job.cancelled:
             if not job.cancelled:
-                self._sort_failed(job.error)
+                self._sort_failed(job.error, view.n_rows)
             self.dropped += 1
             return
         self.model.set_row_index(job.value)  # a table shown in parts goes to the first of them
@@ -557,5 +602,6 @@ class TablePanel(Panel):
         self._stop_listening()
         self.owner.close()
         self._drop_sort()
+        self._waiting_jobs = []
         self._shown = None
         self.model.close()

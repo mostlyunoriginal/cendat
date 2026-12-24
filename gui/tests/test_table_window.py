@@ -2,9 +2,12 @@
 what cannot be sorted or read is said. The row counts are made up: a view
 here makes the rows it is asked for and holds none."""
 
+import gc
 import threading
 import tracemalloc
+import weakref
 from array import array
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +20,8 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QLineEdit  # noqa: 
 from cendat.contracts import Column, Page, PositionPage  # noqa: E402
 from cendat.testing import Scenario, county_case  # noqa: E402
 
+from cendat_gui import table_model  # noqa: E402
+from cendat_gui.controller import ControllerError  # noqa: E402
 from cendat_gui.results import table_panel as table_module  # noqa: E402
 from cendat_gui.rowindex import RowIndex, SORT_MAX_ROWS  # noqa: E402
 from cendat_gui.table_model import (  # noqa: E402
@@ -25,6 +30,7 @@ from cendat_gui.table_model import (  # noqa: E402
     NULL_TEXT,
     PLACEHOLDER,
     CellStateRole,
+    PageFetcher,
     Table,
     TableModel,
 )
@@ -460,8 +466,10 @@ def test_a_sort_of_too_many_rows_is_refused_at_once_and_the_order_stays(panel):
     assert not panel.sort_notice.isVisible()
 
 
-@pytest.mark.parametrize("error, says", [(MemoryError(), "not enough memory"), (KeyError("x"), "Something went wrong")])
-def test_a_sort_that_fails_is_said_and_the_order_stays(harness, panel, monkeypatch, error, says):  # noqa: F811
+@pytest.mark.parametrize("error, says, noted", [
+    (MemoryError(), "not enough memory", "There is not enough memory for it."),
+    (KeyError("text of its own"), "Something went wrong", "An error the app does not expect.")])
+def test_a_sort_that_fails_is_said_and_the_order_stays(harness, panel, monkeypatch, error, says, noted):  # noqa: F811
     show(panel, Tall(1_000))
     panel.sort(1)
     harness.pump(lambda: not panel.sorting)
@@ -473,7 +481,9 @@ def test_a_sort_that_fails_is_said_and_the_order_stays(harness, panel, monkeypat
     monkeypatch.setattr(table_module, "build_index", fail)
     panel.sort(0)
     harness.pump(lambda: not panel.sorting)
-    assert says in panel.sort_notice.text.text() and panel.sort_failures == [error]
+    assert says in panel.sort_notice.text.text()
+    (note,) = panel.sort_failures
+    assert (note.kind, note.message, note.first, note.stop) == (type(error).__name__, noted, 0, 1_000)
     assert panel.model.row_index is before and panel.model.sorted_by == (1, False)
     monkeypatch.undo()
     panel.sort(0)
@@ -503,6 +513,90 @@ def test_a_late_sort_of_a_table_since_replaced_is_dropped(harness, panel):  # no
         view.go_on.set()
     harness.pump(lambda: panel.dropped == dropped + 1)
     assert panel.model.window.start == 2_000_000 and panel.model.row_index.is_identity
+
+
+def held_none(panel, monkeypatch):
+    monkeypatch.setattr(panel, "_held_now", lambda: None)
+
+
+def held_newer(panel, monkeypatch):
+    monkeypatch.setattr(panel, "_held_now", object)
+
+
+def controller_refuses(panel, monkeypatch):
+    def refuse(*_args):
+        raise ControllerError("There is no result to read.")
+
+    monkeypatch.setattr(panel.tab.controller, "submit", refuse)
+
+
+def runner_refuses(panel, monkeypatch):
+    def refuse(*_args):
+        raise RuntimeError("text of its own")
+
+    monkeypatch.setattr(panel.tab.controller, "_executor", refuse)
+
+
+def runner_closed(panel, monkeypatch):
+    runner_refuses(panel, monkeypatch)
+    monkeypatch.setattr(panel, "ctx", SimpleNamespace(jobs=SimpleNamespace(closed=True), log=None))
+
+
+@pytest.mark.parametrize("refuse, kind, says", [
+    (held_none, "refused", "The result it shows is no longer open."),
+    (held_newer, "refused", "A newer result is about to take its place."),
+    (controller_refuses, "ControllerError", "There is no result to read."),
+    (runner_refuses, "RuntimeError", "Something went wrong inside the app"),
+    (runner_closed, "refused", "The app is closing.")], ids=lambda v: getattr(v, "__name__", None))
+def test_a_sort_that_cannot_start_is_said_and_the_order_stays(harness, panel, monkeypatch, refuse, kind, says):  # noqa: F811
+    show(panel, Tall(1_000))
+    panel.sort(1)
+    harness.pump(lambda: not panel.sorting)
+    before, readers = panel.model.row_index, panel.tab.controller.readers()
+    with monkeypatch.context() as patch:
+        refuse(panel, patch)
+        assert panel.sort(0) is None
+        assert panel.sort_notice.isVisible()
+        text = panel.sort_notice.text.text()
+        assert says in text and "stay in the order they were in" in text and "text of its own" not in text
+    assert panel.model.row_index is before and panel.model.sorted_by == (1, False)
+    assert not panel.sorting and panel.model.busy_section == -1 and not panel.cancel_sort_button.isVisible()
+    assert panel.sort_failures[-1].kind == kind and "text of its own" not in panel.sort_failures[-1].message
+    assert panel.tab.controller.readers() == readers and not panel.tab.controller.jobs()
+    panel.sort(0)
+    harness.pump(lambda: not panel.sorting)
+    assert panel.model.sorted_by == (0, False) and not panel.sort_notice.isVisible()
+
+
+def test_a_sort_with_no_table_is_said(panel):
+    panel.model.set_source(None)
+    assert panel.sort(0) is None
+    assert panel.sort_notice.text.text() == "There is no table to sort yet."
+
+
+def test_a_sort_overtaken_by_a_newer_result_is_said_on_the_new_table(harness, panel, monkeypatch):  # noqa: F811
+    entered, go_on = threading.Event(), threading.Event()
+    real = table_module.build_index
+
+    def held(*args, **kwargs):
+        entered.set()
+        assert go_on.wait(BOUND)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(table_module, "build_index", held)
+    (_ctx, window, _engine), tab, old = harness.made[-1], panel.tab, panel.model.view
+    panel.sort(0)
+    try:
+        assert entered.wait(BOUND)
+        run_checked(harness, window, tab)
+        harness.pump(lambda: panel.model.view not in (None, old))
+        assert "a newer result took its place" in panel.sort_notice.text.text() and panel.sort_notice.isVisible()
+        assert panel.model.sorted_by is None and not panel.sorting
+    finally:
+        go_on.set()
+    panel.sort(0)
+    harness.pump(lambda: not panel.sorting)
+    assert panel.model.sorted_by == (0, False) and not panel.sort_notice.isVisible()
 
 
 # --------------------------------------------------------------------------
@@ -588,4 +682,221 @@ def test_loading_null_absent_and_failed_are_four_different_things(qapp):  # noqa
     shown = [cell(model, local, 1) for local in (1, 2, 4)]
     assert states == ["null", "absent", "failed"] and shown == [NULL_TEXT, ABSENT_TEXT, FAILED_TEXT]
     assert len({PLACEHOLDER, *shown}) == 4 and model.failed_rows() == (4, 8, True)
+    model.close()
+
+
+# --------------------------------------------------------------------------
+# What is let go of
+# --------------------------------------------------------------------------
+
+
+class Buffer:
+    """Stands for what a read holds: a file, a block."""
+
+
+class Leaky(Tall):
+    """Reads fail, each with a buffer in its frame, until :attr:`mended`."""
+
+    mended = False
+
+    def __init__(self, n_rows):
+        super().__init__(n_rows)
+        self.buffers = []
+
+    def _fail(self):
+        buffer = Buffer()
+        self.buffers.append(weakref.ref(buffer))
+        raise OSError(5, "Input/output error")
+
+    def page(self, *args, **kwargs):
+        return super().page(*args, **kwargs) if self.mended else self._fail()
+
+    def order(self, *args, **kwargs):
+        return super().order(*args, **kwargs) if self.mended else self._fail()
+
+
+def alive(refs):
+    gc.collect()
+    return sum(ref() is not None for ref in refs)
+
+
+def fail_pages(qapp, model, executor, pages):  # noqa: F811
+    """Fail each page for good."""
+    for page in pages:
+        for _ in range(table_model.READ_ATTEMPTS):
+            cell(model, page * 4)
+            read(qapp, executor)
+
+
+@pytest.mark.parametrize("how", ["retry", "source", "window", "close"])
+def test_a_failed_read_keeps_neither_its_buffer_nor_its_view(qapp, how):  # noqa: F811
+    executor = Manual()
+    model = TableModel(executor=executor, page_rows=4)
+    model.set_row_limit(lambda: 100)
+    view = Leaky(1_000)
+    buffers, kept = view.buffers, weakref.ref(view)
+    model.set_source(view)
+    fail_pages(qapp, model, executor, range(3))
+    assert len(buffers) == 6 and model.failed_rows() == (0, 12, True)
+    if how == "retry":
+        view.mended = True
+        model.retry_failed()
+        cell(model, 0)
+        read(qapp, executor)
+        assert cell(model, 0) == "0"
+    elif how == "source":
+        model.set_source(Tall(5))
+    elif how == "window":
+        model.show_row(500)
+    else:
+        model.close()
+    assert alive(buffers) == 0
+    if how in ("retry", "window"):
+        model.set_source(None)
+    del view
+    assert alive([kept]) == 0
+    assert len(model.failures) == 6 and model.failures[-1].first == 8
+    model.close()
+
+
+def test_what_is_kept_of_failures_is_bounded_and_plain(qapp):  # noqa: F811
+    class Secret(Tall):
+        def page(self, *args, **kwargs):
+            raise KeyError("text of its own")
+
+    executor = Manual()
+    model = TableModel(executor=executor, page_rows=4)
+    model.set_source(Secret(1_000))
+    fail_pages(qapp, model, executor, range(50))
+    assert len(model.failures) == table_model.NOTES_KEPT < 50
+    last = model.failures[-1]
+    assert (last.kind, last.first, last.stop) == ("KeyError", 196, 200) and last.at > 0
+    for note in model.failures:
+        for name in note.__slots__:
+            assert type(getattr(note, name)) in (str, int, float)
+        assert "text of its own" not in note.message
+    assert isinstance(model.failure, str) and "text of its own" not in model.failure
+    model.close()
+
+
+def test_the_pages_remembered_as_failed_are_bounded_and_the_rows_said_stay_true(qapp, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(table_model, "FAILED_PAGES", 5)
+    executor = Manual()
+    model = TableModel(executor=executor, page_rows=4)
+    view = Leaky(1_000)
+    model.set_source(view)
+    for page in range(12):  # each fails once, and is scrolled past
+        cell(model, page * 4)
+        read(qapp, executor)
+    assert len(model._attempts) == 5 and model.failed_rows() is None
+    fail_pages(qapp, model, executor, range(12))
+    assert len(model._failed) == 5 and model.failed_rows() == (0, 48, False)
+    view.mended = True
+    model.retry_failed()
+    assert model.failed_rows() is None and not model._failed and not model._attempts
+    model.close()
+
+
+def test_the_wake_ups_remembered_are_bounded(qapp, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(table_model, "DRAIN_TURNS_KEPT", 10)
+    executor = Manual()
+    model = TableModel(executor=executor, page_rows=4)
+    model.set_source(Tall(1_000))
+    for page in range(30):
+        cell(model, page * 4)
+        read(qapp, executor)
+    assert model._wakeup.drains >= 30 and len(model.drain_turns) == 10
+    model.close()
+
+
+@pytest.mark.parametrize("rows", [1_000, SORT_MAX_ROWS + 1], ids=["failed", "refused"])
+def test_a_sort_that_did_not_happen_keeps_neither_its_view_nor_its_error(harness, panel, rows):  # noqa: F811
+    view = Leaky(rows)
+    buffers, kept = view.buffers, weakref.ref(view)
+    show(panel, view)
+    del view
+    for _ in range(table_model.NOTES_KEPT + 5):
+        panel.sort(1)
+        harness.pump(lambda: not panel.sorting)
+    assert len(panel.sort_failures) == table_model.NOTES_KEPT and panel.sort_notice.isVisible()
+    harness.pump(lambda: panel.model.pending() == 0)
+    show(panel, Tall(5))
+    harness.pump(lambda: alive([kept]) == 0 and alive(buffers) == 0)
+    assert {note.kind for note in panel.sort_failures} == {"OSError" if rows == 1_000 else "IndexTooLarge"}
+
+
+def test_a_hidden_table_holds_no_sort_but_the_last(panel):
+    class Ended:
+        name, value, error, cancelled = "index", None, None, False
+
+        def cancel(self):
+            pass
+
+    jobs = [Ended() for _ in range(5)]
+    refs = [weakref.ref(job) for job in jobs]
+    panel._sort = (jobs[-1], panel._op, None, None, 0, False)
+    dropped = panel.dropped
+    panel.note(SimpleNamespace(jobs=tuple(jobs)))
+    assert panel._waiting_jobs == [jobs[-1]] and panel.dropped == dropped + 4
+    jobs.clear()
+    assert alive(refs) == 1
+    panel._drop_sort()
+
+
+# --------------------------------------------------------------------------
+# A worker with nothing to do holds nothing
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture(params=["page lane", "fetcher"])
+def lane(request):
+    """A worker that reads pages, as ``(executor, wait_idle)``. A future ends
+    before its worker lets go of the call: ``wait_idle`` returns after."""
+    from cendat_gui.jobs import JobRunner
+
+    if request.param == "fetcher":
+        fetcher = PageFetcher()
+        yield fetcher, fetcher.wait_idle
+        fetcher.close()
+        return
+    runner = JobRunner(workers=1, page_workers=1)
+    yield runner.page_executor(), runner.wait_idle
+    assert runner.close(timeout=BOUND)
+
+
+def shown_by(executor):
+    view, positions = Tall(1_000), array("I", range(1_000))
+    model = TableModel(executor=executor, page_rows=8)
+    model.set_source(view, RowIndex(positions, 1_000))
+    return model, (weakref.ref(view), weakref.ref(positions))
+
+
+@pytest.mark.parametrize("how", ["source", "close"])
+def test_an_idle_worker_does_not_keep_the_view_it_last_read(qapp, lane, how):  # noqa: F811
+    executor, wait_idle = lane
+    model, refs = shown_by(executor)
+    cell(model, 0)
+    pump(qapp, lambda: cell(model, 0) == "0")
+    if how == "source":
+        model.set_source(None)
+    else:
+        model.close()
+    assert wait_idle(BOUND) and alive(refs) == 0  # nothing else was sent to the worker
+    model.close()
+
+
+def test_a_read_cancelled_before_it_began_is_not_kept_by_the_worker(qapp, lane):  # noqa: F811
+    entered, go_on = threading.Event(), threading.Event()
+    executor, wait_idle = lane
+    executor.submit(lambda: (entered.set(), go_on.wait(BOUND)))
+    try:
+        assert entered.wait(BOUND)
+        model, refs = shown_by(executor)
+        cell(model, 0)
+        pump(qapp, lambda: model.requests_sent == 1)
+        model.set_source(None)  # cancels it, queued
+    finally:
+        go_on.set()
+    pump(qapp, lambda: model.requests_dropped == 1)
+    assert wait_idle(BOUND) and alive(refs) == 0
     model.close()
