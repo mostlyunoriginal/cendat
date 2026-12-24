@@ -21,6 +21,16 @@
   is dropped unless all three are current.
 * When the result has something missing, a notice above the table says what,
   always.
+* **A table with more rows than Qt can count is shown in parts** (see
+  :mod:`cendat_gui.rowwindow`): a bar above it says which rows are shown and
+  of how many, with Previous, Next and a field that goes to a row by number.
+  The count, a sort and an export are of every row all the same. Moving to
+  other rows clears the selection: Qt's selection is of the rows it was
+  shown, and those are no longer there. Below that size there is no bar.
+* **What fails is said**: a sort that cannot be done (refused before it
+  starts when the table is too large for one) leaves the rows in the order
+  they were in, and rows that could not be read say so in their cells and in
+  a notice with Try again.
 """
 
 from __future__ import annotations
@@ -29,13 +39,18 @@ import functools
 import textwrap
 from typing import Any, Optional
 
+from cendat.contracts import CendatError
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QStackedWidget, QWidget
+from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtWidgets import QAbstractItemView, QHeaderView, QLineEdit, QStackedWidget, QWidget
 
+from ..applog import log_unexpected
 from ..controller import ControllerError
-from ..rowindex import SortKey, build_index
+from ..errors import describe
+from ..rowindex import IndexTooLarge, SortKey, build_index, check_capacity
+from ..rowwindow import describe_window, parse_row
 from ..shell.widgets import Notice, box, button, label, plain_tip
-from ..table_model import Table, TableModel
+from ..table_model import FAILED_TEXT, Table, TableModel
 from ..jobs import Outcome, Owner
 from ..theme.tokens import METRICS
 from . import Panel
@@ -148,6 +163,19 @@ class TablePanel(Panel):
         row.addWidget(self.count, 1)
         row.addWidget(self.cancel_sort_button)
         col.addWidget(bar)
+        self.window_bar = self._make_window_bar()
+        col.addWidget(self.window_bar)
+        self.sort_notice = Notice("sortNotice")
+        self.dismiss_sort_button = self.sort_notice.add_button(button("Dismiss", name="dismissSortNotice"))
+        self.dismiss_sort_button.setAccessibleName("Dismiss the message about the sort")
+        self.dismiss_sort_button.clicked.connect(lambda: self.sort_notice.say(None))
+        col.addWidget(self.sort_notice)
+        self.read_notice = Notice("readNotice")
+        self.retry_read_button = self.read_notice.add_button(button("Try again", name="retryRead"))
+        self.retry_read_button.setAccessibleName("Try again to read the rows that could not be read")
+        self.retry_read_button.clicked.connect(self.model.retry_failed)
+        col.addWidget(self.read_notice)
+        self._read_failure: tuple = (None, "")  # (the error, what is said of it)
         self.stack = QStackedWidget()
         self.empty = label("", name="tableEmpty", muted=True, wrap=True)
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -174,7 +202,48 @@ class TablePanel(Panel):
         self.stack.addWidget(self.empty)
         self.stack.addWidget(self.table)
         col.addWidget(self.stack, 1)
+        self.model.modelReset.connect(self._say_window)
+        self.model.failedChanged.connect(self._say_reads)
         self.refresh()
+
+    def _make_window_bar(self) -> QWidget:
+        """The controls of a table shown in parts; hidden for any other."""
+        bar = QWidget()
+        bar.setObjectName("windowBar")
+        rows = box("v", spacing=None, parent=bar)
+        rows.setContentsMargins(METRICS["gap"], 0, METRICS["gap"], METRICS["gap"])
+        row = box("h", spacing="gap")
+        self.window_line = label("", name="windowRows", wrap=True)
+        self.previous_button = button("Previous", name="previousRows", tip="The rows before these (Alt+Page Up)")
+        self.previous_button.setAccessibleName("Previous rows")
+        self.previous_button.setShortcut(QKeySequence("Alt+PgUp"))
+        self.previous_button.clicked.connect(self.previous_rows)
+        self.next_button = button("Next", name="nextRows", tip="The rows after these (Alt+Page Down)")
+        self.next_button.setAccessibleName("Next rows")
+        self.next_button.setShortcut(QKeySequence("Alt+PgDown"))
+        self.next_button.clicked.connect(self.next_rows)
+        self.row_field = QLineEdit()
+        self.row_field.setObjectName("goToRow")
+        self.row_field.setAccessibleName("Go to row")
+        self.row_field.setPlaceholderText("Go to row")
+        self.row_field.setToolTip(plain_tip("The number of the row to show (Ctrl+G)"))
+        self.row_field.setFixedWidth(METRICS["row_field"])
+        self.row_field.returnPressed.connect(self.go_to_typed_row)
+        self.row_field.textEdited.connect(lambda _text: self._say_row(None))
+        self.go_button = button("Go", name="goToRowButton")
+        self.go_button.setAccessibleName("Go to the row typed")
+        self.go_button.clicked.connect(self.go_to_typed_row)
+        row.addWidget(self.window_line, 1)
+        for widget in (self.previous_button, self.next_button, self.row_field, self.go_button):
+            row.addWidget(widget)
+        rows.addLayout(row)
+        self.row_message = label("", name="goToRowMessage", wrap=True, need="urgent")
+        self.row_message.hide()
+        rows.addWidget(self.row_message)
+        self._to_field = QShortcut(QKeySequence("Ctrl+G"), bar)
+        self._to_field.activated.connect(self._focus_row_field)
+        bar.hide()
+        return bar
 
     @staticmethod
     def _pad() -> int:
@@ -226,7 +295,9 @@ class TablePanel(Panel):
         else:
             self.notice.say(None)
         if self.model.view is not None:
-            self.count.setText(f"{self.model.rowCount():,} rows · {self.model.columnCount():,} columns"
+            total, source = self.model.total_rows, self.model.row_index.source_rows
+            rows = f"{total:,}" if total == source else f"{total:,} of {source:,}"
+            self.count.setText(f"{rows} rows · {self.model.columnCount():,} columns"
                                + (" · from an earlier version of the query" if tab.stale else ""))
             self.stack.setCurrentWidget(self.table)
         else:
@@ -241,6 +312,88 @@ class TablePanel(Panel):
                 text = "Run the query to see its table."
             self.empty.setText(text)
             self.stack.setCurrentWidget(self.empty)
+
+    # -- a table shown in parts -----------------------------------------------------
+
+    def _say_window(self) -> None:
+        """Which rows are shown, after every change of them."""
+        window = self.model.window
+        line = describe_window(window) if self.model.view is not None else None
+        self._say_row(None)
+        if line is None:
+            self.window_bar.hide()
+            return
+        self.window_line.setText(line)
+        self.previous_button.setEnabled(window.start > 0)
+        self.next_button.setEnabled(window.stop < window.total)
+        self.window_bar.show()
+
+    def _say_row(self, text: Optional[str]) -> None:
+        """What is wrong with the row number typed (None: nothing)."""
+        self.row_message.setText(text or "")
+        self.row_message.setVisible(bool(text))
+        self.row_field.setAccessibleDescription(text or "")
+
+    def _focus_row_field(self) -> None:
+        self.row_field.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.row_field.selectAll()
+
+    def previous_rows(self) -> None:
+        window = self.model.window
+        if window.start > 0:
+            self.model.show_row(window.start - 1)
+            self.table.scrollToTop()
+
+    def next_rows(self) -> None:
+        window = self.model.window
+        if window.stop < window.total:
+            self.model.show_row(window.stop)
+            self.table.scrollToTop()
+
+    def go_to_typed_row(self) -> None:
+        """Show the row whose number was typed, selected, with the keyboard
+        in the table; or say what is wrong with the number."""
+        row, problem = parse_row(self.row_field.text(), self.model.total_rows)
+        if row is None:
+            self._say_row(problem)
+            self._focus_row_field()
+            return
+        hint = QAbstractItemView.ScrollHint.PositionAtCenter
+        self.table.setCurrentIndex(self.table.bring(row, hint))  # which may scroll by itself, to an edge
+        self.table.bring(row, hint)
+        self.row_field.clear()
+        self._say_row(None)
+        self.table.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    # -- what failed -----------------------------------------------------------------
+
+    def _why(self, error: BaseException, where: str) -> str:
+        """An error in the user's words; one the app does not expect is
+        logged."""
+        if isinstance(error, MemoryError):
+            return "There is not enough memory for it."
+        if isinstance(error, (IndexTooLarge, CendatError, ControllerError, OSError)):
+            return str(error) if isinstance(error, IndexTooLarge) else describe(error)
+        return log_unexpected(error, self.ctx.log, where)
+
+    def _sort_failed(self, error: BaseException) -> None:
+        self.sort_failures.append(error)
+        self.sort_notice.say(f"The table was not sorted: its rows stay in the order they were in.\n"
+                             f"{self._why(error, 'a sort')}", "warn")
+
+    def _say_reads(self) -> None:
+        """Rows could not be read, or all that could not are asked for again."""
+        failed, error = self.model.failed_rows(), self.model.failure
+        if failed is None:
+            self._read_failure = (None, "")
+            self.read_notice.say(None)
+            return
+        if error is not self._read_failure[0]:  # said (and logged) once, however many pages fail
+            self._read_failure = (error, self._why(error, "reading rows of a table"))
+        first, stop, solid = failed
+        rows = f"Rows {first + 1:,} to {stop:,}" if solid else f"Some of rows {first + 1:,} to {stop:,}"
+        self.read_notice.say(f"{rows} could not be read; their cells say \"{FAILED_TEXT}\".\n{self._read_failure[1]}",
+                             "bad")
 
     def _show(self, held: Any) -> None:
         self._op += 1
@@ -261,6 +414,7 @@ class TablePanel(Panel):
             if outcome.ok and self._current(key):
                 self.model.sorted_by = None
                 self.model.busy_section = -1
+                self.sort_notice.say(None)
                 self.model.set_source(outcome.value, reader=reader)
                 self._fit_columns()
                 self._say()
@@ -314,6 +468,7 @@ class TablePanel(Panel):
         self._op += 1
         self._drop_sort()
         self._shown = None
+        self.sort_notice.say(None)
         self.model.set_source(None)
 
     def _settings_changed(self, _before: Any, after: Any) -> None:
@@ -329,9 +484,15 @@ class TablePanel(Panel):
         if view is None or held is None or held is not self._shown:
             return None
         descending = self.model.sorted_by == (column, False)
+        keys = (SortKey(column, descending),)
+        try:
+            check_capacity(view.n_rows, sort=keys)
+        except IndexTooLarge as exc:  # said now: nothing is started
+            self._sort_failed(exc)
+            return None
+        self.sort_notice.say(None)
         self._op += 1
         self._drop_sort()
-        keys = (SortKey(column, descending),)
 
         def work(_result: Any, token: Any) -> Any:
             return build_index(view, sort=keys, cancel=token)
@@ -359,10 +520,12 @@ class TablePanel(Panel):
             return
         if job.error is not None or job.cancelled:
             if not job.cancelled:
-                self.sort_failures.append(job.error)
+                self._sort_failed(job.error)
             self.dropped += 1
             return
-        self.model.set_row_index(job.value)
+        self.model.set_row_index(job.value)  # a table shown in parts goes to the first of them
+        if self.model.windowed:
+            self.table.scrollToTop()
         self.model.sorted_by = (column, descending)
         self.model.announce_header()
         self._say()

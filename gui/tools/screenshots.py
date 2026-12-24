@@ -14,7 +14,11 @@ name kept where available, the request plan opened, the plan when the
 service refused the key, made again once a key is entered, and when a
 list of places could not be read (also at the window's minimum height),
 the question a change of product asks, and the Large sample's variable
-chips (``--pane`` takes only those). It
+chips (``--pane`` takes only those); and a table with more rows than Qt can
+count, shown a million at a time: its first rows, a row gone to by number,
+the short last rows, a number past the end, a refused sort, and rows that
+could not be read (``--tall`` takes only those; the rows are the large
+sample's, repeated, and the count is made up). It
 uses ``--demo``'s context (the test kit's engine over the fake API, a
 fabricated key, a keychain held in memory, a throwaway folder): no network,
 no system keychain. Offscreen font rendering is crude: judge structure,
@@ -178,6 +182,95 @@ def shoot(app: QApplication, out: Path, theme: str, rows: int) -> list:
     save("11-settings-lower-sections", with_dialog(window, settings, theme))
     settings.attributes_check.setChecked(False)
     settings.reject()
+
+    window.begin_quit()
+    pump(app, lambda: window.finished, 30.0)
+    window.deleteLater()
+    app.processEvents()
+    return written
+
+
+class Repeated:
+    """``n_rows`` made-up rows: those of a real view, over and over. Reads
+    fail while ``broken``."""
+
+    def __init__(self, view, n_rows: int) -> None:
+        self.view = view
+        self.columns = view.columns
+        self.n_rows = n_rows
+        self.broken = False
+
+    def column_sources(self, which):
+        return self.view.column_sources(which)
+
+    def present(self, which, start, stop):
+        return (True,) * (stop - start)
+
+    def page(self, start, stop, *, columns=None, typed=False):
+        if self.broken:
+            raise OSError(5, "Input/output error")
+        return self.view.take([i % self.view.n_rows for i in range(start, stop)], columns=columns, typed=typed)
+
+
+def shoot_tall(app: QApplication, out: Path, theme: str) -> list:
+    """A table taller than Qt can count."""
+    import dataclasses
+
+    written = []
+    ctx = for_demo(large_rows=5000)
+    apply_theme(app, theme)
+    window = MainWindow(ctx, confirm=lambda *_: True, choose_file=lambda: "")
+    window.resize(METRICS["window_width"], METRICS["window_height"])
+    window.show()
+    pump(app, lambda: ctx.tabs.restored and ctx.tabs.tabs)
+    tab = ctx.tabs.active
+    window.choose(tab, ctx.samples[0].query, ctx.samples[0].name)
+    pump(app, lambda: window.views[tab.id].page is not None)
+    run_when_checked(app, window, tab)
+    page = window.views[tab.id].page
+    pump(app, lambda: not tab.running and not tab.controller.jobs() and table_ready(page), settle=0.2)
+    panel = page.panels["table"]
+    tall = Repeated(panel.model.view, 97_810_002)
+    tab.facts = dataclasses.replace(tab.facts, rows=tall.n_rows)
+    reader = tab.controller.acquire()  # the real rows stay open under the made-up ones
+
+    def save(name: str) -> None:
+        pump(app, lambda: panel.model.pending() == 0, settle=0.2)
+        path = out / f"{theme}-{name}.png"
+        window.grab().save(str(path))
+        written.append(path)
+        print(f"  {path.name}", flush=True)
+
+    def go(text: str) -> None:
+        panel.row_field.setText(text)
+        panel.go_button.click()
+
+    panel.model.set_source(tall, reader=reader)
+    page.refresh()
+    save("40-tall-first-rows")
+    go("83,500,000")
+    save("41-tall-row-gone-to")
+    go("97810002")
+    save("42-tall-short-last-rows")
+    go("97810003")
+    save("43-tall-row-past-the-end")
+    panel.row_field.clear()
+    panel._say_row(None)
+    panel.sort(4)
+    save("44-tall-refused-sort")
+    panel.dismiss_sort_button.click()
+    tall.broken = True
+    go("50,000,000")
+    pump(app, panel.read_notice.isVisible)
+    save("45-tall-rows-not-read")
+    size = window.size()
+    window.resize(METRICS["window_min_width"], METRICS["window_min_height"])
+    pump(app, lambda: window.width() == METRICS["window_min_width"], settle=0.3)
+    save("46-tall-at-the-minimum-size")
+    window.resize(size)
+    tall.broken = False
+    panel.retry_read_button.click()
+    pump(app, lambda: panel.model.pending() == 0 and not panel.read_notice.isVisible(), settle=0.2)
 
     window.begin_quit()
     pump(app, lambda: window.finished, 30.0)
@@ -379,6 +472,7 @@ def main(argv=None) -> int:
     parser.add_argument("--rows", type=int, default=50_000, help="rows per vintage of the large demo query")
     parser.add_argument("--themes", nargs="+", default=["dark", "light"], choices=sorted(THEMES))
     parser.add_argument("--pane", action="store_true", help="only the query pane's states")
+    parser.add_argument("--tall", action="store_true", help="only the table taller than Qt can count")
     args = parser.parse_args(argv)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -387,9 +481,12 @@ def main(argv=None) -> int:
     written = []
     for theme in args.themes:
         print(theme)
-        if not args.pane:
+        if not args.pane and not args.tall:
             written += shoot(app, out, theme, args.rows)
-        written += shoot_pane(app, out, theme)
+        if not args.tall:
+            written += shoot_pane(app, out, theme)
+        if not args.pane:
+            written += shoot_tall(app, out, theme)
     print(f"{len(written)} pictures in {out}")
     return 0
 

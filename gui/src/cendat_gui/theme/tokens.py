@@ -75,6 +75,8 @@ METRICS = {
     "column_width": 132,
     "column_max": 240,
     "row_height": 26,
+    # The field a row number is typed in, above a table shown in parts.
+    "row_field": 130,
     # The query pane (the prototype's .qf, .qchip, .qsugg, .qopt).
     "chip_radius": 11,
     "chip_height": 23,

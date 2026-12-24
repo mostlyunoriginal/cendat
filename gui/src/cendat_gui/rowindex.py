@@ -19,6 +19,10 @@ first, then the second ...), and missing values come last whatever the
 direction: a null first, then an **absent** cell (the row's result set does
 not have the column at all), which a filter sees as :data:`ABSENT`, never as
 ``None``.
+
+**What cannot be done is refused before memory is taken**
+(:func:`check_capacity`, :class:`IndexTooLarge`). The view's own order needs
+no positions and has no limit; a sort and a filter each have theirs.
 """
 
 from __future__ import annotations
@@ -27,15 +31,23 @@ import bisect
 import random
 from array import array
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 #: Rows read from the view at a time.
 PIECE_ROWS = 32_768
 #: Rows a step of the sort handles (the cancel token is checked between
 #: steps).
 SORT_RUN_ROWS = 32_768
-#: A display index holds at most this many rows (4-byte positions).
+#: A display index holds at most this many rows (4-byte positions), unless it
+#: is the view's own order, which holds none. This is the filter's limit: it
+#: keeps 4 bytes for each row it keeps, and nothing else.
 MAX_ROWS = 2**32 - 1
+#: A sort takes a table of at most this many rows. While it runs, the
+#: engine's ordering holds 60 to 130 bytes for every row of the table
+#: (measured over number and text columns), so a sort of this many rows takes
+#: about 5 to 11 GB; more is refused rather than left to run the computer out
+#: of memory. Every table that Qt can show whole is below it.
+SORT_MAX_ROWS = 85_000_000
 
 
 class _Absent:
@@ -60,6 +72,20 @@ ABSENT = _Absent()
 
 class IndexCancelled(Exception):
     """The build was cancelled; nothing was made."""
+
+
+class IndexTooLarge(ValueError):
+    """The table has more rows than can be sorted or filtered. Raised before
+    anything is read or held; the message is for the user."""
+
+
+def check_capacity(n_rows: int, *, sort: Sequence = (), filters: Sequence = ()) -> None:
+    """Raise :class:`IndexTooLarge` when a table of ``n_rows`` cannot be
+    sorted or filtered as asked. The view's own order is always possible."""
+    if sort and n_rows > SORT_MAX_ROWS:
+        raise IndexTooLarge(f"This table has {n_rows:,} rows, and the app can sort at most {SORT_MAX_ROWS:,}.")
+    if filters and n_rows > MAX_ROWS:
+        raise IndexTooLarge(f"This table has {n_rows:,} rows, and the app can filter at most {MAX_ROWS:,}.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,24 +173,56 @@ def _may_be_absent(view: Any, which: Any) -> bool:
     return any(own is None for _, own in view.column_sources(which))
 
 
-def read_column(view: Any, which: Any, *, cancel: Any = None, piece: int = PIECE_ROWS,
-                rows: Optional[Iterable[int]] = None) -> list:
-    """The typed cells of one column, every row, read ``piece`` rows at a
-    time; an absent cell is :data:`ABSENT`. Checks ``cancel`` between
-    pieces."""
+def _pieces(view: Any, which: Any, *, cancel: Any, piece: int, rows: Optional[array] = None) -> Iterator[tuple]:
+    """``(first row, typed cells)`` of one column, ``piece`` rows of the view
+    at a time, an absent cell as :data:`ABSENT`; ``cancel`` is checked before
+    each. With ``rows`` (ascending), a piece none of them is in is not
+    read."""
     n = view.n_rows
     absent = _may_be_absent(view, which)
-    out: list = []
     for a in range(0, n, piece):
         _check(cancel)
         b = min(n, a + piece)
+        if rows is not None:
+            at = bisect.bisect_left(rows, a)
+            if at == len(rows):
+                return
+            if rows[at] >= b:
+                continue
         cells = view.column(which, a, b, typed=True)
         if absent:
             present = view.present(which, a, b)
             cells = [c if p else ABSENT for c, p in zip(cells, present)]
+        yield a, cells
+
+
+def read_column(view: Any, which: Any, *, cancel: Any = None, piece: int = PIECE_ROWS) -> list:
+    """The typed cells of one column, every row, read ``piece`` rows at a
+    time; an absent cell is :data:`ABSENT`. Checks ``cancel`` between
+    pieces."""
+    out: list = []
+    for _first, cells in _pieces(view, which, cancel=cancel, piece=piece):
         out.extend(cells)
     _check(cancel)
     return out
+
+
+def _filtered(view: Any, filters: tuple, cancel: Any, piece: int) -> array:
+    """The rows every filter keeps, ascending. Each column is read and tested
+    a piece at a time: only the positions kept are held."""
+    kept: Optional[array] = None
+    for f in filters:
+        test = f.keep
+        found = array("I")
+        for first, cells in _pieces(view, f.column, cancel=cancel, piece=piece, rows=kept):
+            if kept is None:
+                found.extend(i for i, value in enumerate(cells, first) if test(value))
+            else:
+                a, b = bisect.bisect_left(kept, first), bisect.bisect_left(kept, first + len(cells))
+                found.extend(i for i in kept[a:b] if test(cells[i - first]))
+        kept = found
+    _check(cancel)
+    return kept if kept is not None else array("I")
 
 
 def _number_or_text(values: list, rows: list) -> Callable[[int], Any]:
@@ -222,7 +280,7 @@ def _stable_sort(rows: list, key: Callable[[int], Any], descending: bool, cancel
     return out
 
 
-def _sort_by(rows: list, values: list, descending: bool, cancel: Any, run: int) -> list:
+def _sort_by(rows: Sequence, values: list, descending: bool, cancel: Any, run: int) -> list:
     """Stable sort of ``rows`` by ``values``; nulls, then absent cells, last."""
     valued: list = []
     nulls: list = []
@@ -243,7 +301,7 @@ def _sort_by(rows: list, values: list, descending: bool, cancel: Any, run: int) 
     return valued
 
 
-def _engine_order(view: Any, sort: tuple, rows: Optional[list], cancel: Any) -> array:
+def _engine_order(view: Any, sort: tuple, rows: Optional[array], cancel: Any) -> array:
     """The view's own ordering (``TableView.order``) of ``rows`` (None:
     every row) by ``sort``, as 4-byte positions; a cancel is
     :class:`IndexCancelled`."""
@@ -255,7 +313,7 @@ def _engine_order(view: Any, sort: tuple, rows: Optional[list], cancel: Any) -> 
         positions = view.order(keys, rows=rows, cancel=cancel)
     except OperationCancelled:
         raise IndexCancelled("cancelled") from None
-    if positions.typecode != "I":  # pragma: no cover - a view of 2**32 rows or more cannot be indexed here
+    if positions.typecode != "I":  # pragma: no cover - check_capacity refuses a view of 2**32 rows or more
         raise ValueError("a table of more than 2**32 - 1 rows cannot be indexed")
     return positions
 
@@ -266,45 +324,27 @@ def build_index(view: Any, *, sort: Sequence[SortKey] = (), filters: Sequence[Ro
     first) and keeping the rows every filter keeps. Raises
     :class:`IndexCancelled` when ``cancel`` (anything with ``cancelled``) is
     set; the check runs between pieces of ``piece`` rows and between sort
-    runs of ``run`` rows. A view that offers ``order`` (the engine's) does
+    runs of ``run`` rows. A table too large for what is asked is refused with
+    :class:`IndexTooLarge` before anything is read. A view that offers ``order`` (the engine's) does
     the sort itself, in its own bounded steps (``piece`` and ``run`` then
     apply to the filters only)."""
     n = view.n_rows
-    if n > MAX_ROWS:
-        raise ValueError("a table of more than 2**32 - 1 rows cannot be indexed")
     sort = tuple(sort)
     filters = tuple(filters)
     if not sort and not filters:
         return RowIndex.identity(n)
-    cache: dict = {}
-
-    def values_of(which: Any) -> list:
-        if which not in cache:
-            cache[which] = read_column(view, which, cancel=cancel, piece=piece)
-        return cache[which]
-
-    if filters:
-        keep: Any = None
-        for f in filters:
-            values = values_of(f.column)
-            test = f.keep
-            candidates = range(n) if keep is None else keep
-            kept = []
-            for a in range(0, len(candidates), piece):
-                _check(cancel)
-                kept.extend(i for i in candidates[a:a + piece] if test(values[i]))
-            keep = kept
-            if not any(f.column == k.column for k in sort):
-                cache.pop(f.column, None)
-        rows = list(keep)
-    else:
-        rows = list(range(n))
+    check_capacity(n, sort=sort, filters=filters)
     _check(cancel)
-    if sort and callable(getattr(view, "order", None)):
-        return RowIndex(_engine_order(view, sort, None if not filters else rows, cancel), n, sort=sort, filters=filters)
+    kept = _filtered(view, filters, cancel, piece) if filters else None
+    if not sort:
+        return RowIndex(kept, n, filters=filters)
+    if callable(getattr(view, "order", None)):
+        # Nothing in proportion to the rows is made here: the view is asked
+        # for every row by naming none.
+        return RowIndex(_engine_order(view, sort, kept, cancel), n, sort=sort, filters=filters)
+    rows: Sequence = range(n) if kept is None else kept
     for key in reversed(sort):
-        rows = _sort_by(rows, values_of(key.column), key.descending, cancel, run)
-    cache.clear()
+        rows = _sort_by(rows, read_column(view, key.column, cancel=cancel, piece=piece), key.descending, cancel, run)
     positions = array("I")
     for a in range(0, len(rows), piece):
         _check(cancel)

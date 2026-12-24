@@ -240,3 +240,97 @@ def test_over_a_real_result_sort_by_a_measure():
         result.close()
     finally:
         engine.close(timeout=5)
+
+
+# --------------------------------------------------------------------------
+# What a sort and a filter hold, and what is refused before anything is held
+# --------------------------------------------------------------------------
+
+
+class OneByOne:
+    """Stands in for ``range`` in the module: walking many of its numbers
+    fails at once, so code that lists every row fails instead of filling
+    memory."""
+
+    def __init__(self, *_bounds):
+        pass
+
+    def __iter__(self):
+        for k in range(100_000):
+            yield k
+        raise AssertionError("every row of the table is being listed")
+
+
+class Untouched:
+    """A made-up view of any number of rows that only counts what is asked."""
+
+    columns = (Column(index=0, name="product", role="context"),)
+
+    def __init__(self, n_rows):
+        self.n_rows = n_rows
+        self.asked = []
+
+    def column(self, *args, **kwargs):
+        self.asked.append("column")
+        raise AssertionError("the view was read")
+
+    def column_sources(self, which):
+        return ((0, None),)
+
+    def order(self, keys, *, rows=None, cancel=None, progress=None):
+        import tracemalloc
+        from array import array
+
+        self.asked.append(("order", rows, tracemalloc.get_traced_memory()[0]))
+        return array("I", [2, 0, 1])
+
+
+def test_an_unfiltered_sort_by_the_view_lists_no_rows_first(monkeypatch):
+    import tracemalloc
+
+    from cendat_gui import rowindex
+
+    monkeypatch.setattr(rowindex, "range", OneByOne, raising=False)
+    view = Untouched(40_000_000)
+    tracemalloc.start()
+    try:
+        index = build_index(view, sort=[SortKey(0)])
+    finally:
+        tracemalloc.stop()
+    ((_, rows, held),) = view.asked
+    assert rows is None and held < 100_000  # bytes, whatever the number of rows
+    assert positions(index) == [2, 0, 1]
+
+
+def test_a_sort_cancelled_before_it_starts_does_not_reach_the_view():
+    view, token = Untouched(1_000), CancelToken()
+    token.cancel()
+    with pytest.raises(IndexCancelled):
+        build_index(view, sort=[SortKey(0)], cancel=token)
+    assert view.asked == []
+
+
+def test_the_views_own_order_has_no_limit():
+    index = build_index(Untouched(2**40))
+    assert index.is_identity and len(index) == 2**40 and index.source(2**40 - 1) == 2**40 - 1
+
+
+def test_a_sort_or_a_filter_of_too_many_rows_is_refused_before_anything_is_read():
+    from cendat_gui.rowindex import MAX_ROWS, SORT_MAX_ROWS, IndexTooLarge
+
+    view = Untouched(SORT_MAX_ROWS + 1)
+    with pytest.raises(IndexTooLarge, match="has 85,000,001 rows, and the app can sort at most 85,000,000"):
+        build_index(view, sort=[SortKey(0)])
+    huge = Untouched(MAX_ROWS + 1)
+    with pytest.raises(IndexTooLarge, match="can filter at most 4,294,967,295"):
+        build_index(huge, filters=[RowFilter(0, bool)])
+    assert view.asked == huge.asked == []
+    build_index(Untouched(SORT_MAX_ROWS), sort=[SortKey(0)])  # at the limit it is done
+
+
+def test_a_second_filter_reads_only_the_pieces_the_first_kept_rows_in():
+    view = FakeView(list(range(1000)))
+    index = build_index(view, piece=100, filters=[RowFilter(1, lambda v: v in (250, 251, 777)),
+                                                  RowFilter("name", lambda v: v != "n251")])
+    assert positions(index) == [250, 777] and index.nbytes == 8
+    assert [r for r in view.reads if r[0] == 2] == [(2, 200, 300), (2, 700, 800)]

@@ -43,6 +43,7 @@ PLAIN = (
     "cendat_gui.limits",
     "cendat_gui.openfiles",
     "cendat_gui.rowindex",
+    "cendat_gui.rowwindow",
     "cendat_gui.querytext",
     "cendat_gui.runlog",
     "cendat_gui.samples",

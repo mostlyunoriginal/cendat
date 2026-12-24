@@ -39,6 +39,19 @@ the view on the fetch worker, a column at a time, the first time a page
 needs it. One wake-up of the window's thread handles arrived pages for at
 most :data:`DRAIN_SECONDS` and :data:`DRAIN_PAGES` pages, announces those,
 and asks for one more wake-up if any are left.
+
+**A table with more rows than Qt can count is shown a window at a time**
+(:mod:`cendat_gui.rowwindow`). The model holds the whole row index and the
+window over it; every row number it gives Qt or takes from Qt (``rowCount``,
+``data``, ``dataChanged``, a page's number in the cache, ``row_ids``) is
+local to the window, and :meth:`TableModel.show_row` moves the window as a
+model reset, so answers for the earlier window are stale like any other. How
+many rows Qt can count is asked (:class:`Table` answers, from its row height)
+before a source is taken.
+
+**A page that cannot be read** is asked for once more when it is next needed;
+if that fails too its cells say so (state ``failed``) and it is not asked for
+again until :meth:`TableModel.retry_failed`.
 """
 
 from __future__ import annotations
@@ -49,10 +62,11 @@ from collections import OrderedDict, deque
 from concurrent.futures import Future
 from typing import Any, Callable, Iterable, Optional, Sequence
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, QTimer
+from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import QTableView, QWidget
 
 from .rowindex import ABSENT, RowIndex
+from .rowwindow import MAX_PIXELS, WINDOW_ROWS, RowWindow, safe_rows
 from .wakeup import Wakeup
 
 PAGE_ROWS = 128
@@ -72,7 +86,11 @@ PLACEHOLDER = "…"
 _DROPPED = object()
 NULL_TEXT = ""
 ABSENT_TEXT = "—"
-#: A role answering "loading", "value", "null" or "absent" for a cell.
+#: The text of a cell whose page could not be read.
+FAILED_TEXT = "not read"
+#: How often a page is asked for before its cells say it could not be read.
+READ_ATTEMPTS = 2
+#: A role answering "loading", "value", "null", "absent" or "failed" for a cell.
 CellStateRole = Qt.ItemDataRole.UserRole + 1
 #: A role answering the cell's raw value (None when not loaded).
 RawValueRole = Qt.ItemDataRole.UserRole + 2
@@ -216,8 +234,8 @@ class PageFetcher:
 
 
 class _Source:
-    """What the model shows: a view, its row index, and the reader that
-    keeps the result open.
+    """What the model shows: a view, its row index (through a window: the
+    rows Qt sees), and the reader that keeps the result open.
 
     A fetch that is running counts as a reader of its own: the model's
     reader is released only once the model no longer shows the view
@@ -226,9 +244,9 @@ class _Source:
     retired does not start (:meth:`begin` refuses it), so a result is never
     closed under a read and nobody waits."""
 
-    def __init__(self, view: Any, index: RowIndex, reader: Any) -> None:
+    def __init__(self, view: Any, window: RowWindow, reader: Any) -> None:
         self.view = view
-        self.index = index
+        self.window = window
         #: Per column, whether some row may lack it: asked of the view on
         #: the fetch worker, the first time a page needs the column, never
         #: on the window's thread (it grows with the result).
@@ -297,10 +315,15 @@ class TableModel(QAbstractTableModel):
     a :class:`concurrent.futures.Future` (see the module docstring); by
     default a :class:`PageFetcher` of the model's own. A plain callable
     ``executor(fn)`` (tests drive one by hand) is accepted too; it has no
-    future, so it must run every call it is given."""
+    future, so it must run every call it is given. ``window_rows`` is the
+    size of a window over a table Qt cannot show whole."""
+
+    #: Which pages could not be read changed (on the window's thread; see
+    #: :meth:`failed_rows` and :attr:`failure`).
+    failedChanged = Signal()
 
     def __init__(self, parent: Optional[QObject] = None, *, executor: Any = None,
-                 max_pages: int = MAX_PAGES, page_rows: int = PAGE_ROWS,
+                 max_pages: int = MAX_PAGES, page_rows: int = PAGE_ROWS, window_rows: int = WINDOW_ROWS,
                  clock: Callable[[], float] = time.perf_counter) -> None:
         super().__init__(parent)
         self._clock = clock
@@ -308,11 +331,16 @@ class TableModel(QAbstractTableModel):
         self._executor = executor or PageFetcher()
         self._max_pages = max_pages
         self._page_rows = page_rows
-        self._source = _Source(None, RowIndex.identity(0), None)
+        self._window_rows = window_rows
+        self._row_limit: Callable[[], int] = lambda: MAX_PIXELS
+        self._source = _Source(None, self._window(RowIndex.identity(0), 0), None)
         self._revision = 0
         self._cache: OrderedDict = OrderedDict()  # page -> {column: [cells]}
         self._wanted: dict = {}  # page -> columns, not yet sent
         self._sent: dict = {}  # page -> columns, in flight
+        self._attempts: dict = {}  # page -> {column: failed reads}, below READ_ATTEMPTS
+        self._failed: dict = {}  # page -> columns not asked for again until retry_failed()
+        self.failure: Optional[Exception] = None  # why the first of them could not be read
         self._visible: Optional[set] = None
         self._dispatch_queued = False
         # Answers come back through a thread-safe queue and one wake-up per
@@ -338,7 +366,58 @@ class TableModel(QAbstractTableModel):
 
     @property
     def row_index(self) -> RowIndex:
-        return self._source.index
+        """The whole display index, whatever part of it Qt sees."""
+        return self._source.window.full
+
+    @property
+    def window(self) -> RowWindow:
+        """The rows Qt sees."""
+        return self._source.window
+
+    @property
+    def total_rows(self) -> int:
+        """The rows of the whole display index (after a filter)."""
+        return self._source.window.total
+
+    @property
+    def windowed(self) -> bool:
+        return not self._source.window.whole
+
+    def _window(self, index: RowIndex, row: int) -> RowWindow:
+        return RowWindow.around(index, row, self._row_limit(), self._window_rows)
+
+    def set_row_limit(self, limit: Callable[[], int]) -> None:
+        """``limit()`` is how many rows the view can show. Asked each time
+        before rows are given to Qt, so it may change."""
+        self._row_limit = limit
+        self.check_limit()
+
+    def check_limit(self, row: Optional[int] = None) -> bool:
+        """Show again what the limit now allows, if that is other rows than
+        are shown: around ``row`` of the whole index (None: the window's
+        first). Whether anything changed."""
+        source = self._source
+        window = self._window(source.window.full, source.window.start if row is None else row)
+        if (window.start, window.n_rows) == (source.window.start, source.window.n_rows):
+            return False
+        self._move(window)
+        return True
+
+    def show_row(self, row: int) -> int:
+        """Bring row ``row`` of the whole index into the window, and return
+        its row there. A row already in it changes nothing; otherwise the
+        window moves, as a reset."""
+        if not 0 <= row < self.total_rows:
+            raise IndexError(row)
+        if not self._source.window.holds(row):
+            self._move(self._window(self._source.window.full, row))
+        return row - self._source.window.start
+
+    def _move(self, window: RowWindow) -> None:
+        self.beginResetModel()
+        self._source.window = window
+        self._forget()
+        self.endResetModel()
 
     def set_source(self, view: Any, index: Optional[RowIndex] = None, reader: Any = None) -> None:
         """Show ``view`` (None: nothing) through ``index`` (None: the view's
@@ -346,23 +425,22 @@ class TableModel(QAbstractTableModel):
         model no longer shows the view and no fetch reads it."""
         if index is None:
             index = RowIndex.identity(0 if view is None else view.n_rows)
+        window = self._window(index, 0)  # before Qt is told of any row
         self.beginResetModel()
         old = self._source
-        self._source = _Source(view, index, reader)
+        self._source = _Source(view, window, reader)
         self._forget()
         self.endResetModel()
         old.retire()
 
     def set_row_index(self, index: RowIndex) -> None:
-        """Show the same view in another order or filter."""
+        """Show the same view in another order or filter, from its first
+        row."""
         if self._source.view is None:
             raise ValueError("the model shows no view")
         if index.source_rows != self._source.view.n_rows:
             raise ValueError("the row index was made for another view")
-        self.beginResetModel()
-        self._source.index = index
-        self._forget()
-        self.endResetModel()
+        self._move(self._window(index, 0))
 
     def set_visible_columns(self, columns: Optional[Iterable[int]]) -> None:
         """The columns on screen (None: every column). Fetches ask for these
@@ -387,6 +465,8 @@ class TableModel(QAbstractTableModel):
         self._cache.clear()
         self._wanted.clear()
         self._sent.clear()
+        self._attempts.clear()
+        self._clear_failed()
         # Fetches for what is no longer shown are not wanted: those not yet
         # started are cancelled (their drop arrives stale and is ignored).
         for future in list(self._futures):
@@ -397,7 +477,7 @@ class TableModel(QAbstractTableModel):
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         if parent.isValid():
             return 0
-        return len(self._source.index) if self._source.view is not None else 0
+        return self._source.window.n_rows if self._source.view is not None else 0
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         if parent.isValid() or self._source.view is None:
@@ -412,7 +492,7 @@ class TableModel(QAbstractTableModel):
             if view is None or not 0 <= section < len(view.columns):
                 return None
             return view.columns[section].name
-        return str(section + 1)
+        return str(self._source.window.start + section + 1)
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole) -> Any:
         if not index.isValid() or role not in (Qt.ItemDataRole.DisplayRole, CellStateRole, RawValueRole):
@@ -423,6 +503,8 @@ class TableModel(QAbstractTableModel):
         page_no, offset = divmod(row, self._page_rows)
         page = self._cache.get(page_no)
         if page is None or col not in page:
+            if col in self._failed.get(page_no, ()):
+                return {Qt.ItemDataRole.DisplayRole: FAILED_TEXT, CellStateRole: "failed"}.get(role)
             self._want(page_no, col)
             if role == CellStateRole:
                 return "loading"
@@ -455,7 +537,9 @@ class TableModel(QAbstractTableModel):
         if wanted is not None:
             wanted.add(col)
             return
-        self._wanted[page_no] = {j for j in self._columns_for(col) if j not in have and j not in sent}
+        failed = self._failed.get(page_no, ())
+        self._wanted[page_no] = {j for j in self._columns_for(col)
+                                 if j not in have and j not in sent and j not in failed}
         if not self._dispatch_queued:
             self._dispatch_queued = True
             QTimer.singleShot(0, self._dispatch)
@@ -473,8 +557,8 @@ class TableModel(QAbstractTableModel):
 
     def _send(self, source: _Source, revision: int, page_no: int, cols: list) -> None:
         start = page_no * self._page_rows
-        stop = min(start + self._page_rows, len(source.index))
-        view, index, maybe_absent = source.view, source.index, source.maybe_absent
+        stop = min(start + self._page_rows, source.window.n_rows)
+        view, window, maybe_absent = source.view, source.window, source.maybe_absent
         arrivals, wake = self._arrivals, self._wakeup.request
         self.requests_sent += 1
 
@@ -484,7 +568,7 @@ class TableModel(QAbstractTableModel):
                 wake()
                 return
             try:
-                answer: Any = fetch_page(view, index, start, stop, cols, maybe_absent=maybe_absent)
+                answer: Any = fetch_page(view, window, start, stop, cols, maybe_absent=maybe_absent)
             except Exception as exc:  # noqa: BLE001 - delivered and recorded
                 answer = exc
             finally:
@@ -562,7 +646,14 @@ class TableModel(QAbstractTableModel):
                 del self._sent[page_no]
         if isinstance(answer, Exception):
             self.failures.append(answer)
+            self._read_failed(page_no, cols, answer)
             return True
+        attempts = self._attempts.get(page_no)
+        if attempts is not None:
+            for j in cols:
+                attempts.pop(j, None)
+            if not attempts:
+                del self._attempts[page_no]
         page = self._cache.get(page_no)
         if page is None:
             page = self._cache[page_no] = {}
@@ -570,14 +661,69 @@ class TableModel(QAbstractTableModel):
         page.update(answer)
         while len(self._cache) > self._max_pages:
             self._cache.popitem(last=False)
+        self._announce(page_no, cols, len(next(iter(answer.values()), ())))
+        return True
+
+    def _announce(self, page_no: int, cols: Iterable[int], rows: int) -> None:
+        """The first ``rows`` rows of a page changed, in ``cols``."""
         first = page_no * self._page_rows
-        last = first + len(next(iter(answer.values()), ())) - 1
+        last = first + rows - 1
         if last < first:
-            return True
+            return
         for a, b in _runs(cols):
             self.dataChanged.emit(self.index(first, a), self.index(last, b),
                                   [Qt.ItemDataRole.DisplayRole, CellStateRole, RawValueRole])
-        return True
+
+    # -- pages that could not be read --------------------------------------------
+
+    def _page_length(self, page_no: int) -> int:
+        return max(0, min(self._page_rows, self.rowCount() - page_no * self._page_rows))
+
+    def _read_failed(self, page_no: int, cols: list, error: Exception) -> None:
+        """A page's read failed. The cells are announced, so that a view
+        showing them asks again; the last attempt's failure is final, so the
+        view then finds nothing to ask for."""
+        attempts = self._attempts.setdefault(page_no, {})
+        final = set()
+        for j in cols:
+            attempts[j] = attempts.get(j, 0) + 1
+            if attempts[j] >= READ_ATTEMPTS:
+                del attempts[j]
+                final.add(j)
+        if not attempts:
+            del self._attempts[page_no]
+        if final:
+            if self.failure is None:
+                self.failure = error
+            self._failed.setdefault(page_no, set()).update(final)
+        self._announce(page_no, cols, self._page_length(page_no))
+        if final:
+            self.failedChanged.emit()
+
+    def failed_rows(self) -> Optional[tuple]:
+        """The rows of the whole index that could not be read: ``(first,
+        stop, whether every row between is one)``; None for none."""
+        if not self._failed:
+            return None
+        low, high = min(self._failed), max(self._failed)
+        start = self._source.window.start
+        return (start + low * self._page_rows, start + high * self._page_rows + self._page_length(high),
+                len(self._failed) == high - low + 1)
+
+    def retry_failed(self) -> None:
+        """Ask again for what could not be read, as it is next needed (at
+        once for what is on screen)."""
+        pages = {p: sorted(cols) for p, cols in self._failed.items()}
+        self._attempts.clear()
+        self._clear_failed()
+        for page_no, cols in pages.items():
+            self._announce(page_no, cols, self._page_length(page_no))
+
+    def _clear_failed(self) -> None:
+        self.failure = None
+        if self._failed:
+            self._failed.clear()
+            self.failedChanged.emit()
 
     # -- for tests and measurements ---------------------------------------------
 
@@ -591,15 +737,16 @@ class TableModel(QAbstractTableModel):
     # -- identifiers ----------------------------------------------------------
 
     def row_ids(self, rows: Iterable[int]) -> tuple:
-        """``(set index, row in the set)`` of display ``rows``, in order: how
+        """``(set index, row in the set)`` of ``rows`` (as Qt numbers them: of
+        the window), in order: how
         the table names its selection to the map. One read of the view
         (``TableView.row_ids_at``) for every row asked; call it off the
         window's thread for a large selection."""
         view = self._source.view
         if view is None:
             raise ValueError("the model shows no view")
-        index = self._source.index
-        positions = [index.source(r) for r in rows]
+        window = self._source.window
+        positions = [window.source(r) for r in rows]
         return view.row_ids_at(positions)
 
     def pending(self) -> int:
@@ -625,14 +772,91 @@ def _runs(columns: Iterable[int]) -> list:
 class Table(QTableView):
     """A table view that tells its :class:`TableModel` which columns are on
     screen, as it scrolls sideways and changes size, so pages are fetched
-    for those columns only."""
+    for those columns only; and how many rows it can show, from the height
+    of its rows, which are all of one height (:meth:`row_limit`)."""
+
+    #: The row height the rows shown were chosen for; and whether a check is
+    #: on its way. (On the class: Qt may lay the table out while it is made.)
+    _checked_height = 0
+    _check_queued = False
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._reported: Any = None
         self.horizontalHeader().sectionResized.connect(lambda *_: self._later())
 
+    # -- how many rows ------------------------------------------------------------
+
+    def row_limit(self) -> int:
+        """How many rows Qt can count at the table's row height."""
+        return safe_rows(self.verticalHeader().defaultSectionSize())
+
+    def set_row_height(self, height: int) -> None:
+        """Change the height of every row. When fewer rows fit in Qt's count
+        at the new height, the model shows fewer before the rows grow."""
+        header, model = self.verticalHeader(), self.model()
+        top = self.top_row()
+        height = max(header.minimumSectionSize(), min(height, header.maximumSectionSize()))
+        if isinstance(model, TableModel) and model.rowCount() > safe_rows(height):
+            model.set_row_limit(lambda: safe_rows(height))
+        header.setDefaultSectionSize(height)
+        if isinstance(model, TableModel):
+            model.set_row_limit(self.row_limit)
+            self._checked_height = height
+        self.scheduleDelayedItemsLayout()
+        if top is not None:
+            self.bring(top, QTableView.ScrollHint.PositionAtTop)
+
+    def top_row(self) -> Optional[int]:
+        """The row at the top of the table, in the whole index."""
+        model = self.model()
+        if not isinstance(model, TableModel) or not model.rowCount():
+            return None
+        return model.window.start + max(0, self.rowAt(0))
+
+    def bring(self, row: int, hint: Any) -> QModelIndex:
+        """Scroll to row ``row`` of the whole index, moving the model's
+        window when it is outside it; its index in the model."""
+        model = self.model()
+        index = model.index(model.show_row(row), max(0, self.columnAt(0)))
+        # After a reset Qt lays the table out later; until then the scroll
+        # bar has the earlier rows' range and would stop short.
+        self.executeDelayedItemsLayout()
+        self.scrollTo(index, hint)
+        return index
+
+    def _check_height(self) -> None:
+        """The row height may have changed (another style, a new default):
+        check the rows shown against it, once Qt has finished with the
+        event."""
+        if not self._check_queued:
+            self._check_queued = True
+            QTimer.singleShot(0, self, self._height_checked)
+
+    def _height_checked(self) -> None:
+        self._check_queued = False
+        self._checked_height = self.verticalHeader().defaultSectionSize()
+        model = self.model()
+        if isinstance(model, TableModel):
+            top = self.top_row()
+            if model.check_limit(top) and top is not None:
+                self.bring(top, QTableView.ScrollHint.PositionAtTop)
+
+    def changeEvent(self, event: Any) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.StyleChange, QEvent.Type.FontChange):
+            self._check_height()
+
+    def paintEvent(self, event: Any) -> None:  # noqa: N802
+        super().paintEvent(event)
+        # Qt says nothing of a new default height, so it is looked for here:
+        # a comparison of two numbers.
+        if self.verticalHeader().defaultSectionSize() != self._checked_height:
+            self._check_height()
+
     def setModel(self, model: Any) -> None:  # noqa: N802
+        if isinstance(model, TableModel):
+            model.set_row_limit(self.row_limit)  # before Qt counts its rows
         super().setModel(model)
         if model is not None:
             model.modelReset.connect(self._later)
