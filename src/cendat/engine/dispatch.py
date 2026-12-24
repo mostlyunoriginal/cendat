@@ -203,6 +203,7 @@ class EventDispatcher:
         thread has taken delivery over raises the interruption and leaves
         delivery to the thread, which ends it as usual."""
         marked = False
+        life: Any = None
         try:
             # Marking delivery started and starting its thread are covered
             # by one cleanup: a failure between them cannot leave delivery
@@ -227,6 +228,8 @@ class EventDispatcher:
             if mine:
                 self._stop("error")
                 self._exit()
+                if life is not None:
+                    life.withdrawn()
             raise
 
     def on_enter(self, fn: Callable[[], None]) -> None:
@@ -249,7 +252,9 @@ class EventDispatcher:
         """Call ``fn`` on the producer's thread just before a ``PlanReady``
         or a ``RunFinished`` is queued: what it emits comes before that. The
         producer may hold its run's lock: ``fn`` waits for nothing and calls
-        nothing of a transport's or a caller's."""
+        nothing of a transport's or a caller's. It is let go once
+        ``RunFinished`` is queued or delivery has stopped: whoever keeps the
+        dispatcher (a finished run's handle does) keeps nothing alive by it."""
         self._before_last = fn
 
     def on_exit(self, fn: Callable[[], None]) -> None:
@@ -284,8 +289,9 @@ class EventDispatcher:
         """Queue ``event``. Never blocks on the callback."""
         if not isinstance(event, Event):
             raise TypeError("emit takes an Event")
-        if self._before_last is not None and isinstance(event, (PlanReady, RunFinished)):
-            _quietly(self._before_last)
+        before_last = self._before_last
+        if before_last is not None and isinstance(event, (PlanReady, RunFinished)):
+            _quietly(before_last)
         event = self._redacted(event)
         with self._cond:
             if self._closed:
@@ -294,11 +300,13 @@ class EventDispatcher:
             if self._disabled:
                 if isinstance(event, RunFinished):
                     self._closed = True
+                    self._before_last = None
                 return
             delivery = event.delivery
             if isinstance(event, RunFinished):
                 self._append(event)
                 self._closed = self._finishing = True
+                self._before_last = None
             elif delivery == "always":
                 self._append(event)
             elif delivery == "coalesced":
@@ -345,6 +353,7 @@ class EventDispatcher:
         Used for event streams that do not end with ``RunFinished``."""
         with self._cond:
             self._closed = self._finishing = True
+            self._before_last = None
             self._cond.notify()
             unstarted = not self._started
         if unstarted:
@@ -355,6 +364,7 @@ class EventDispatcher:
         """Stop delivering at once: queued events are discarded."""
         with self._cond:
             self._disabled = self._closed = self._finishing = True
+            self._before_last = None
             self._clear()
             self._cond.notify()
             unstarted = not self._started

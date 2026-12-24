@@ -159,12 +159,16 @@ reply is :func:`~cendat.contracts.transport.cancelled_reply`'s. From the
 moment the request is handed to the adapter it may reach the service: a send
 then stopped for its cancel, by an exception or between two reads, with bytes
 received or without, is
-:func:`~cendat.contracts.transport.cancelled_in_flight_reply`'s.
+:func:`~cendat.contracts.transport.cancelled_in_flight_reply`'s. A deadline
+that passes before that moment has a reason of its own too
+(``EXPIRED_REASON``): nothing was sent.
 
 **When a reply arrived.** The reply's moment (``Reply.seconds``, and what
 ``SendContext.decoding`` is told) is taken as soon as it has been read, before
-its connection is given back. A body is then decoded in a turn of the
-engine's interpreter permit, taken once the connection is back; a reply
+its socket is given its own timeout back and its connection is given back. A
+body is then decoded in a turn of the
+engine's interpreter permit, taken once the connection is back and the keys
+the reply is searched for have been read; a reply
 without a body (a throttled one, whose body is not read, and the refusal of a
 key) takes none, so a host's pause is noted at once. A reply nobody wants any
 more is not decoded.
@@ -214,7 +218,8 @@ moved later by every 429 or 503 that asks for a wait (``Retry-After``, at
 most two minutes), whatever else the reply is classified as (one that
 repeats a key or refuses one included: such a reply itself carries no
 wait), at the lowest limit too. :meth:`HttpTransport.throttle` returns both
-as one consistent :class:`~cendat.contracts.transport.HostThrottle`: it is
+as one consistent :class:`~cendat.contracts.transport.HostThrottle`, with a
+version that grows at every change of either: it is
 the authority. Every change of the limit is also told to the callbacks
 registered with :meth:`HttpTransport.on_throttle`, as ``(host, limit,
 why)`` with ``why`` ``"throttled"`` or ``"recovered"``. They are advice: a
@@ -262,6 +267,7 @@ from cendat.contracts.errors import TRANSPORT_POLICY
 from cendat.contracts.transport import (
     API_ORIGIN,
     CANCELLED_REASON,
+    EXPIRED_REASON,
     HOSTS,
     IN_FLIGHT_REASON,
     KEY_PARAMETER,
@@ -276,6 +282,7 @@ from cendat.contracts.transport import (
 
 from .clock import Clock
 from .credential import Credential, Redactor, redact_record
+from .permit import crossing
 from .replies import decode_reply, header_value, retry_after
 
 __all__ = ["CHUNK", "HEALTHY_TO_RAISE", "LIBRARY_LOGGERS", "MAX_ENCODINGS", "MAX_GZIP_MEMBERS", "REQUEST_LOGGER", "USER_AGENT",
@@ -364,11 +371,12 @@ _TROUBLE = {
     "too_large": ("too_large", "The reply passed the ceiling on reply bytes; reading stopped there."),
     "closed": ("connection", "No reply: the transport was closed."),
     "cancelled": ("connection", CANCELLED_REASON),
+    "expired": ("deadline", EXPIRED_REASON),
     "in_flight": ("connection", IN_FLIGHT_REASON),
     "failed": ("connection", "No reply: the send failed."),
 }
 #: Troubles of the caller's making, which say nothing of the host.
-_OURS = ("closed", "cancelled", "in_flight")
+_OURS = ("closed", "cancelled", "expired", "in_flight")
 
 
 def _named(exc: BaseException, *names: str) -> bool:
@@ -716,14 +724,16 @@ class _Read:
     """What reading one response came to: ``trouble`` (None when the body
     is complete), the status and headers, the body (only when complete),
     how many body bytes were held, and whether the HTTP message was read to
-    its end (only then is its connection given back)."""
+    its end (only then is its connection given back). ``sock``: the socket
+    whose timeout the reading changed, to be given its own again."""
 
-    __slots__ = ("trouble", "status", "pairs", "body", "received", "whole")
+    __slots__ = ("trouble", "status", "pairs", "body", "received", "whole", "sock")
 
     def __init__(self, trouble: Optional[str], status: Optional[int] = None, pairs: tuple = (), body: Any = None,
                  received: int = 0, whole: bool = False) -> None:
         self.trouble, self.status, self.pairs, self.body = trouble, status, pairs, body
         self.received, self.whole = received, whole
+        self.sock: Optional[_Socket] = None
 
 
 # --------------------------------------------------------------------------
@@ -849,12 +859,13 @@ class _Throttle:
     def __init__(self, ceiling: int) -> None:
         self._ceiling = ceiling
         self._lock = threading.Lock()
-        self._hosts: dict = {}  # host -> [limit, healthy in a row, pause until (or None)]
+        self._hosts: dict = {}  # host -> [limit, healthy in a row, pause until (or None), version]
+        self._version = 0  # grows with every change of a limit or a pause
         self._callbacks: dict = {}
         self._next = 0
 
     def _state(self, host: str) -> list:
-        return self._hosts.get(host) or [self._ceiling, 0, None]
+        return self._hosts.get(host) or [self._ceiling, 0, None, 0]
 
     def limit(self, host: str) -> int:
         with self._lock:
@@ -864,8 +875,8 @@ class _Throttle:
         """One consistent observation of ``host``: its limit and its pause
         (None once ``now`` has reached it)."""
         with self._lock:
-            limit, _, until = self._state(host)
-        return HostThrottle(limit=limit, pause_until=until if until is not None and until > now else None)
+            limit, _, until, version = self._state(host)
+        return HostThrottle(limit=limit, pause_until=until if until is not None and until > now else None, version=version)
 
     def set_ceiling(self, ceiling: int) -> None:
         """Move the full limit. A host at it goes along; one that is lowered
@@ -879,8 +890,14 @@ class _Throttle:
                 if now != state[0]:
                     changes.append((host, now, "recovered" if now > state[0] else "throttled"))
                     state[0] = now
+                    self._changed(state)
             callbacks = list(self._callbacks.values()) if changes else []
         self._tell(callbacks, changes)
+
+    def _changed(self, state: list) -> None:
+        """Called with the lock held, in the step that changed ``state``."""
+        self._version += 1
+        state[3] = self._version
 
     @staticmethod
     def _tell(callbacks: list, changes: list) -> None:
@@ -910,20 +927,23 @@ class _Throttle:
         ends later."""
         change: tuple = ()
         with self._lock:
-            state = self._hosts.setdefault(host, [self._ceiling, 0, None])
+            state = self._hosts.setdefault(host, [self._ceiling, 0, None, 0])
             if reply.status in _THROTTLED:
                 state[1] = 0
                 if wait is not None and math.isfinite(now + wait) and (state[2] is None or now + wait > state[2]):
                     state[2] = now + wait
+                    self._changed(state)
                 lowered = max(1, state[0] // 2)
                 if lowered != state[0]:
                     state[0] = lowered
+                    self._changed(state)
                     change = (host, lowered, "throttled")
             elif _healthy(reply) and state[0] < self._ceiling:
                 state[1] += 1
                 if state[1] >= HEALTHY_TO_RAISE:
                     state[0] += 1
                     state[1] = 0
+                    self._changed(state)
                     change = (host, state[0], "recovered")
             else:
                 state[1] = 0
@@ -1162,13 +1182,17 @@ class HttpTransport:
         try:
             read = self._read(response, context, started)
             if read.trouble is None:
-                # The reply's moment: before its connection is given back,
-                # which may take its time.
+                # The reply's moment: before its connection is seen to (its
+                # socket given its own timeout back, then the connection
+                # given back), which may take its time.
                 if decoding is not None:
                     wanted = decoding.arrived(read.received)
                 seconds = self._seconds(started)
         finally:
-            self._release(response, read is not None and read.whole)
+            whole = read is not None and read.whole
+            if read is not None and read.sock is not None and not read.sock.restore():
+                whole = False  # a socket that did not take its own timeout back is closed, not reused
+            self._release(response, whole)
         if read.trouble is not None:
             reply = self._without_reply(read.trouble, started, received=read.received)
             return reply if read.trouble in _OURS else self._noted(host, reply, read)
@@ -1176,13 +1200,18 @@ class HttpTransport:
         batched = isinstance(codes, tuple) and len(set(codes)) > 1
         if read.body and not wanted:
             return self._without_reply("in_flight", started, received=read.received)
+        # The keys the reply is searched for: read now that it is in, and
+        # outside the turn, for the engine's list of them is not ours to run
+        # there.
+        crossing("a reading of the keys held")
+        credentials = context.credentials
         # No body, nothing to take a turn for: a throttled host's pause is
         # noted at once.
         with decoding.turn() if decoding is not None and read.body else contextlib.nullcontext():
             if decoding is not None and read.body and context.cancelled:  # while it waited
                 return self._without_reply("in_flight", started, received=read.received)
             reply = decode_reply(status=read.status, headers=read.pairs, body=read.body,
-                                 expects="table" if request.endpoint == "data" else "document", credentials=context.credentials,
+                                 expects="table" if request.endpoint == "data" else "document", credentials=credentials,
                                  url_bytes=len(full.encode("ascii")), batched=batched, seconds=seconds, now=self._now(),
                                  divisible=divisible(request))
         return self._noted(host, reply, read)
@@ -1210,7 +1239,9 @@ class HttpTransport:
     def _read(self, response: Any, context: SendContext, started: float) -> _Read:
         """The response read: its body read as it arrives and decompressed
         in steps into one buffer (see the module docstring); a throttled
-        reply's body is not read."""
+        reply's body is not read. The socket is left as the reading had it
+        (:attr:`_Read.sock`): whoever asked sees to it once the arrival was
+        told."""
         try:
             status = int(response.status_code)
             pairs = tuple((str(n), str(v)) for n, v in response.headers.items())
@@ -1233,7 +1264,12 @@ class HttpTransport:
         read = _reader(response.raw)
         sock = _Socket.find(response.raw)
         touched = False  # whether the socket's timeout was changed
-        restored = True
+
+        def ended(got: _Read) -> _Read:
+            if touched:
+                got.sock = sock  # the connection may serve another request: with its own timeout again
+            return got
+
         wire = 0  # bytes off the wire, before decompression
         try:
             while True:
@@ -1247,32 +1283,28 @@ class HttpTransport:
                 for piece in decoder.feed(data) if data else decoder.flush():
                     body += piece
                     if len(body) > ceiling:
-                        return _Read("too_large", received=len(body))
+                        return ended(_Read("too_large", received=len(body)))
                     check()
                 if not data:
                     break
         except _Interrupted as stop:
-            return _Read(stop.trouble, received=len(body))
+            return ended(_Read(stop.trouble, received=len(body)))
         except _Undecodable:
-            return _Read("undecodable", received=len(body))
+            return ended(_Read("undecodable", received=len(body)))
         except _TooManyMembers:
-            return _Read("members", received=len(body))
+            return ended(_Read("members", received=len(body)))
         except _Unaccepted:
-            return _Read("encoding", received=len(body))
+            return ended(_Read("encoding", received=len(body)))
         except _TooLarge:
-            return _Read("too_large", received=len(body))
+            return ended(_Read("too_large", received=len(body)))
         except Exception as exc:  # noqa: BLE001 - every problem of reading is a failed reply
-            return _Read(self._interrupted(context, started, True) or _trouble_of_reading(exc), received=len(body))
-        finally:
-            if touched:
-                restored = sock.restore()  # the connection may serve another request: its own timeout again
+            return ended(_Read(self._interrupted(context, started, True) or _trouble_of_reading(exc), received=len(body)))
         if expected is not None and str(wire) != expected:
-            return _Read("cut_short", received=len(body))
-        # A socket that did not take its own timeout back is closed, not reused.
+            return ended(_Read("cut_short", received=len(body)))
         trouble = self._interrupted(context, started, True)
         if trouble is not None:
-            return _Read(trouble, received=len(body), whole=restored)
-        return _Read(None, status, pairs, body, len(body), whole=restored)
+            return ended(_Read(trouble, received=len(body), whole=True))
+        return ended(_Read(None, status, pairs, body, len(body), whole=True))
 
     def _count_unbounded(self) -> None:
         with self._lock:
@@ -1287,7 +1319,7 @@ class HttpTransport:
         if context.cancelled:
             return "in_flight" if in_flight else "cancelled"
         if self._clock.monotonic() - started > context.deadline:
-            return "deadline"
+            return "deadline" if in_flight else "expired"
         return None
 
     @staticmethod

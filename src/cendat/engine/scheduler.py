@@ -19,13 +19,28 @@ is made once, under the register's lock, and sets the owner's event. A grant
 its owner has not taken holds its place; an owner that stops gives it back
 (:meth:`Grants.withdraw`).
 
-**Turns.** Each :class:`Requester` has a turn, a number from one counter, set
-when it is granted and when it begins to wait with nothing else waiting. The
-lowest goes first, and within one requester the oldest waiter that can go. So
-while a waiter can go but for a place, each other requester is granted at
-most one before it, and whoever comes later none. A waiter that only the
-engine's bytes stop is passed at most :data:`PASSED_OVER` times: then nothing
-behind it is granted until it has gone, but for a send inside a promise.
+**Turns.** They are the requesters', not the waiters'. Each :class:`Requester`
+has a turn, a number from one counter, set when it is granted and when it
+begins to wait with nothing else waiting. The lowest goes first, and within one
+requester the oldest waiter that can go. So while a requester's oldest waiter
+can go but for a place, each other requester is granted at most one before it,
+and a requester that begins to wait later none. A waiter with ``k`` of its own
+requester's ahead of it, among ``R`` requesters that all go on asking, sees at
+most ``(k + 1) * R - 1`` grants before its own, some of them perhaps to
+requesters that came after it.
+
+That bounds grants, not time, and only while the waiter could go but for a
+place. A waiter whose host is paused or at its limit, or whose run's own bytes
+are taken, is passed by any number until that ends; and nobody goes while sends
+that do not return hold every place. A waiter that only the engine's bytes stop
+is passed at most :data:`PASSED_OVER` times: then nothing behind it is granted
+until it has gone, but for a send inside a promise, which is never held back.
+
+**A grant that meets a pause.** A host may ask for a pause after a pass has
+read it and before the send goes out. So the pause is looked at once more just
+before a send is dispatched (:meth:`Grant.paused`): a grant that meets one is
+given back, and its owner asks again with the grant's :attr:`Grant.place`, the
+turn and the age it had.
 
 **The engine's bytes** (:class:`~cendat.engine.budget.Promises`). A send
 reserves, until its reply is in, the most the transport may read for it, so
@@ -45,11 +60,16 @@ that turns out larger is refused as it arrives
 **A pass** (:meth:`Grants.look`) is made when something may have changed. It
 reads each host's throttle outside every lock, for it is the transport's code,
 then decides under the register's lock. A host that was heard from in between
-(a send to it answered) is not granted to on that reading: it is read again.
+(a send to it answered), or of which a later state has been read since
+(``HostThrottle.version``), is not granted to on that reading: it is read again.
 One thread makes passes at a time; whoever else asks for one has it made by
 that thread, and never waits. While a pass is due or under way it is counted
 on every virtual clock of the register, so time cannot move past a grant that
-is about to be made.
+is about to be made; whoever ends a send or raises a limit is counted there
+from before the place is free (:meth:`Grants.counted`).
+
+**All or nothing.** Whatever interrupts the giving of a place, nothing of it
+stays reserved, registered or counted, and the waiter still waits.
 
 **Under the register's lock** only flags and numbers are read and written, and
 the accounts' own locks are taken. No event is set, no clock read and nothing
@@ -64,16 +84,17 @@ it and wakes the owner, which emits it on its own thread
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, NamedTuple, Optional
 
 from cendat.contracts import Issue, Notice, ThrottleChanged
 from cendat.contracts.errors import clipped
 from cendat.contracts.settings import DEFAULT_REPLY_BYTES
 from cendat.contracts.transport import HOSTS, MAX_RETRY_WAIT
 
-from .budget import Promises, engine_refusal, offer_body
+from .budget import Promises, Refused, engine_refusal, offer_body
 from .permit import aside, crossing
 from .supervisor import OPEN, SupervisorClosing
 from .work import _Cancelled
@@ -129,15 +150,18 @@ class _Host:
     """One host behind one transport: what the transport last said of it and
     how many sends of this engine are out to it. ``stamp`` changes when the
     host was heard from; ``known`` is the stamp ``limit`` and ``until`` were
-    read at, and ``fresh`` whether the pass under way may use them."""
+    read at, ``version`` the transport's own number of the last state read, and
+    ``fresh`` whether the pass under way may use them."""
 
-    __slots__ = ("transport", "name", "clock", "out", "stamp", "known", "fresh", "limit", "until", "highest", "listeners", "moving")
+    __slots__ = ("transport", "name", "clock", "out", "stamp", "known", "version", "fresh", "limit", "until", "highest",
+                 "listeners", "moving")
 
     def __init__(self, transport: Any, name: str, clock: Any) -> None:
         self.transport, self.name, self.clock = transport, name, clock
         self.out = 0
         self.stamp = 0
         self.known = -1
+        self.version = 0
         self.fresh = False
         self.limit: Optional[int] = None
         self.until: Optional[float] = None  # when the pause ends, on the clock; None: none pending
@@ -146,20 +170,22 @@ class _Host:
         self.moving = False  # its full limit is being changed (Grants.refit)
 
     def read(self) -> tuple:
-        """``(limit, until)`` now, or as last read when the transport cannot
-        say. Called outside every lock; a caller's turn is aside meanwhile."""
+        """``(limit, until, version)`` now, or as last read when the transport
+        cannot say. Called outside every lock; a caller's turn is aside
+        meanwhile."""
         try:
             with aside(lazy=True):
                 crossing("a reading of a host's throttle")
                 said = self.transport.throttle(self.name)
             now = self.clock.monotonic()
             until = said.pause_until
-            return said.limit, until if until is not None and until > now else None
+            return said.limit, until if until is not None and until > now else None, getattr(said, "version", 0)
         except Exception:  # noqa: BLE001 - what was last read stands
-            return self.limit, self.until if self.until is not None and self.until > self.clock.monotonic() else None
+            until = self.until if self.until is not None and self.until > self.clock.monotonic() else None
+            return self.limit, until, self.version
 
     def note(self, reading: tuple, stamp: int) -> None:
-        self.limit, self.until = reading
+        self.limit, self.until, self.version = reading
         self.known = stamp
         if self.highest is not None:
             self.highest = None if self.limit is None else max(self.highest, self.limit)
@@ -225,7 +251,7 @@ class Requester:
                 with self.grants._lock:
                     if stamp > host.known:
                         host.note(reading, stamp)
-                    self._hear(host, *reading)
+                    self._hear(host, *reading[:2])
 
     def _hear(self, host: _Host, limit: Optional[int], until: Optional[float]) -> bool:
         """Note what there is to tell of ``host``: whether there is anything.
@@ -244,8 +270,10 @@ class Requester:
         return True
 
     def leave(self) -> None:
-        """It asks for nothing more."""
+        """It asks for nothing more, and has nobody to tell: whoever keeps it
+        keeps nothing of its owner's alive."""
         with self.grants._lock:
+            self.tell = None
             for host in self.told:
                 host.listeners = [r for r in host.listeners if r is not self]
             self.told.clear()
@@ -256,16 +284,17 @@ class Requester:
 class Want:
     """What a send needs: its register ``name``, ``run_id`` and ``cancel``;
     ``host`` (:meth:`Grants.host`, or None); ``ceiling``, the most the
-    transport may read for it; the run's ``account`` (None: no run's); and
+    transport may read for it; the run's ``account`` (None: no run's);
     ``keep``, ``(group, sends)`` when its body is kept until that many sends
-    of the group have answered."""
+    of the group have answered; and ``place``, the :class:`Place` an earlier
+    grant of it had, when that met a pause and was given back."""
 
-    __slots__ = ("name", "run_id", "cancel", "host", "ceiling", "account", "keep")
+    __slots__ = ("name", "run_id", "cancel", "host", "ceiling", "account", "keep", "place")
 
     def __init__(self, name: str, *, cancel: Any, ceiling: int, run_id: Optional[str] = None, host: Optional[_Host] = None,
-                 account: Any = None, keep: Optional[tuple] = None) -> None:
+                 account: Any = None, keep: Optional[tuple] = None, place: Optional["Place"] = None) -> None:
         self.name, self.run_id, self.cancel, self.host = name, run_id, cancel, host
-        self.ceiling, self.account, self.keep = ceiling, account, keep
+        self.ceiling, self.account, self.keep, self.place = ceiling, account, keep, place
 
 
 class Waiter:
@@ -323,24 +352,50 @@ class Waiter:
                 and self.requester.bytes.fits(self.ceiling, self.group, self.run_promise))
 
 
+class Place(NamedTuple):
+    """Where a waiter stood in the queue: its requester's turn, its own age,
+    and how often it had been passed over."""
+
+    turn: int
+    seq: int
+    passed: int
+
+
+class _NoRoom(Refused):
+    """What refuses a body the engine has no room for. It holds nothing."""
+
+    __slots__ = ()
+
+    def release(self) -> None:
+        """Nothing to give back."""
+
+
 class Grant:
     """A place, and room for the reply. ``activity`` is the send on the
     register: whoever ends it gives the place back, and the engine's room with
-    it, unless the body was taken over (:meth:`adopt`, :meth:`keep`)."""
+    it, unless the body was taken over (:meth:`adopt`, :meth:`keep`).
+    ``place``: where it stood when it was granted."""
 
-    __slots__ = ("grants", "requester", "host", "activity", "_lock", "_run", "_reserved", "_part", "_engine", "_live")
+    __slots__ = ("grants", "requester", "host", "activity", "place", "_lock", "_run", "_reserved", "_part", "_engine", "_live")
 
     def __init__(self, grants: "Grants", waiter: Waiter, reservation: Any, part: Any, engine: Any) -> None:
         self.grants = grants
         self.requester = waiter.requester
         self.host = waiter.want.host
         self.activity: Any = None
+        self.place = Place(waiter.turn, waiter.seq, waiter.passed)
         self._lock = threading.Lock()
         self._run = reservation  # of the run's account, or None
         self._reserved = part.amount if part is not None else 0
         self._part = part  # the same, among the promises of the run
         self._engine = engine
         self._live = True
+
+    def paused(self) -> bool:
+        """Whether its host asks for a pause now. Looked at just before its
+        send is dispatched, holding no lock: a send never goes out into a pause
+        that was known by then."""
+        return self.grants.paused(self.host)
 
     def shrink(self, nbytes: int) -> None:
         """The reply is in, ``nbytes`` long: only that counts from here. Said
@@ -367,20 +422,28 @@ class Grant:
     def adopt(self, account: Any, nbytes: int) -> Any:
         """The body of ``nbytes`` is held from here by the caller, who
         releases the :class:`Body`; or the
-        :class:`~cendat.engine.budget.Refused` of the run's limit. None when
-        there is nothing to take over (another account's, or let go)."""
-        with self._lock:
+        :class:`~cendat.engine.budget.Refused` of the run's limit, or of the
+        engine's when its arrival had said less and the room was given to
+        others since. None when there is nothing to take over (another
+        account's, or let go)."""
+        engine, bytes_ = self._engine, self.grants.bytes
+        grows = engine is not None and nbytes > engine.amount
+        # The queue's own lock when it grows: nobody is granted between the
+        # look at what is left and the taking of it.
+        with self.grants._lock if grows else contextlib.nullcontext(), self._lock:
             run = self._run
             if run is None or run._account is not account:
                 return None
+            if grows and not bytes_.fits(nbytes - engine.amount, engine._group):
+                return _NoRoom("bytes_in_flight", nbytes, max(0, (bytes_.limit or 0) - bytes_.total + engine.amount))
             more = nbytes - self._reserved
             if more > 0:
                 refused = run.add({"bytes_in_flight": more})
                 if refused is not None:
                     return refused
                 self._part.set(nbytes)
-            if self._engine is not None and nbytes > self._engine.amount:
-                self._engine.set(nbytes)  # its arrival had said less
+            if grows:
+                engine.set(nbytes)
             body = Body(self.grants, run, self._part, self._engine)
             self._run = self._part = self._engine = None
             return body
@@ -536,9 +599,42 @@ class Grants:
         with self._lock:
             return tuple(w.want.name for w in self._waiters)
 
+    @contextlib.contextmanager
+    def counted(self) -> Iterator[None]:
+        """While inside, the calling thread is counted on every virtual clock
+        of the register: for whoever is about to make room for a send, from
+        before the room is there until who takes it is decided."""
+        with self._lock:
+            clocks = self._supervisor._virtual_timers()
+        counted: list = []
+        try:
+            for timers in clocks:
+                counted.append(timers.join("room about to be made for a send"))
+            yield
+        finally:
+            for participant in counted:
+                participant.leave()
+
+    def paused(self, host: Optional[_Host]) -> bool:
+        """Whether ``host`` asks for a pause now, read outside every lock. A
+        state later than the last one read is noted: no pass decides on an
+        older reading, and the next one tells of it."""
+        if host is None:
+            return False
+        _, until, version = host.read()
+        if version > host.version:
+            with self._lock:
+                if version > host.version:
+                    host.version = version
+                    host.stamp += 1
+        return until is not None
+
     def refit(self, transport: Any, move: Any, limit: int) -> None:
         """Move the full limit ``transport`` keeps for each host:
-        ``move(limit)``. What that changes is no news of a host."""
+        ``move(limit)``, the transport's code and its callbacks', called
+        with no permit held and outside the queue's lock. What that changes is
+        no news of a host."""
+        crossing("a change of a transport's limit")
         with self._lock:
             hosts = [h for h in self._hosts.values() if h.transport is transport]
             for host in hosts:
@@ -555,7 +651,7 @@ class Grants:
                     if host.highest is not None:
                         host.highest = limit
                     for requester in host.listeners:
-                        requester._hear(host, *reading)
+                        requester._hear(host, *reading[:2])
                     host.moving = False
 
     # -- the owner's side --------------------------------------------------------------
@@ -571,26 +667,29 @@ class Grants:
         need = max(want.ceiling, waiter.promise)
         if self.bytes.limit is not None and need > self.bytes.limit:
             raise engine_refusal(need, self.bytes.limit, what=f"The request {want.name}")
-        with self._lock:
-            if self._supervisor._state != OPEN:
-                raise SupervisorClosing()
-            self._counter += 1
-            waiter.seq = self._counter
-            if not requester.waiting:
-                requester.turn = self._counter
-            requester.waiting += 1
-            self._waiters.append(waiter)
-            host = want.host
-            if host is not None and requester.tell is not None and host not in requester.told:
-                requester.told[host] = None
-                host.listeners.append(requester)
         try:
+            with self._lock:
+                if self._supervisor._state != OPEN:
+                    raise SupervisorClosing()
+                self._counter += 1
+                waiter.seq = self._counter
+                if not requester.waiting:
+                    requester.turn = self._counter
+                if want.place is not None:
+                    turn, waiter.seq, waiter.passed = want.place
+                    requester.turn = min(turn, requester.turn)
+                self._waiters.append(waiter)
+                requester.waiting += 1
+                host = want.host
+                if host is not None and requester.tell is not None and host not in requester.told:
+                    requester.told[host] = None
+                    host.listeners.append(requester)
             self.look()
+            with self._lock:
+                waiter.asking = False
         except BaseException:
             self.withdraw(waiter)
             raise
-        with self._lock:
-            waiter.asking = False
         return waiter
 
     def take(self, waiter: Waiter) -> Grant:
@@ -610,6 +709,8 @@ class Grants:
             state, grant = waiter.state, waiter.grant
             waiter.grant = None
             if state == "waiting":
+                if waiter not in self._waiters:
+                    return  # it was never filed
                 self._waiters.remove(waiter)
                 waiter.requester.waiting -= 1
             elif state == "refused":
@@ -626,16 +727,38 @@ class Grants:
 
     def wait(self, requester: Requester, want: Want, timers: Any, *, ends_at: Optional[float] = None) -> Optional[Grant]:
         """Wait for a grant, parked: for an owner that has nothing else to
-        hear of meanwhile. None once ``ends_at`` is reached on the clock.
-        Raises ``_Cancelled``, or
+        hear of meanwhile. None once ``ends_at`` is reached on the clock, a
+        grant that came with it given back. A grant whose host asks for a pause
+        by the time it is taken is given back too, and waited for again in its
+        place. Raises ``_Cancelled``, or
         :class:`~cendat.engine.supervisor.SupervisorClosing`."""
         crossing("a wait for a place")
-        cancel = want.cancel
-        if cancel is not None and cancel.cancelled:
+        if want.cancel is not None and want.cancel.cancelled:
             raise _Cancelled()
-        wake = threading.Event()
         with timers.joined("a wait for a place") as me:
-            waiter = self.ask(requester, want, wake)
+            while True:
+                grant = self._waited(requester, want, timers, me, ends_at)
+                if grant is None:
+                    return None
+                try:
+                    over = ends_at is not None and timers.clock.monotonic() >= ends_at
+                    if not over and not grant.paused():
+                        return grant
+                    want.place = grant.place
+                except BaseException:
+                    grant.abandon()
+                    raise
+                grant.abandon()
+                if over:
+                    return None
+
+    def _waited(self, requester: Requester, want: Want, timers: Any, me: Any, ends_at: Optional[float]) -> Optional[Grant]:
+        """One wait of :meth:`wait`: what it was granted, None at
+        ``ends_at``. Left by an exception, nothing of it stays: no grant, no
+        waiter, no time armed."""
+        cancel, wake, grant = want.cancel, threading.Event(), None
+        waiter = self.ask(requester, want, wake)
+        try:
             pause = Pause(timers, wake, me)
             unlink = end = None
             try:
@@ -648,7 +771,8 @@ class Grants:
                     if cancel is not None and cancel.cancelled:
                         raise _Cancelled()
                     if waiter.state == "granted":
-                        return self.take(waiter)
+                        grant = self.take(waiter)
+                        return grant
                     if waiter.state == "refused":
                         raise SupervisorClosing()
                     if waiter.error is not None:
@@ -666,8 +790,15 @@ class Grants:
                 pause.drop()
                 if end is not None:
                     end.drop()
+                elif ends_at is not None:
+                    timers.forget(waiter)  # armed, perhaps, and never received
                 if unlink is not None:
                     unlink()
+        except BaseException:
+            self.withdraw(waiter)
+            if grant is not None:
+                grant.abandon()
+            raise
 
     # -- a pass ---------------------------------------------------------------------------
 
@@ -718,7 +849,7 @@ class Grants:
                 return False
             if not host.listeners:
                 return True
-        if host.read() != (host.limit, host.until):
+        if host.read()[:2] != (host.limit, host.until):
             return False
         with self._lock:
             if host.stamp == stamp:
@@ -729,28 +860,33 @@ class Grants:
         while True:
             with self._lock:
                 self._again = False
-                hosts = {h: h.stamp for h in self._hosts.values()
+                hosts = {h: (h.stamp, h.version) for h in self._hosts.values()
                          if (h.listeners and h.known != h.stamp) or any(w.want.host is h for w in self._waiters)}
-            readings = [(h, stamp, h.read()) for h, stamp in hosts.items()]
-            with self._lock:
-                wakes = self._decide(readings)
-                done = not self._again
-                if done:
-                    self._passing = False
-            for wake in wakes:
-                wake.set()
+            readings = [(h, *seen, h.read()) for h, seen in hosts.items()]
+            wakes: list = []
+            try:
+                with self._lock:
+                    self._decide(readings, wakes)
+                    done = not self._again
+                    if done:
+                        self._passing = False
+            finally:  # an interruption takes back no grant already given
+                for wake in wakes:
+                    wake.set()
             if done:
                 return
 
-    def _decide(self, readings: list) -> list:
-        """The decision on what was read: the events to set. Called with the
-        register's lock held."""
-        wakes: list = []
+    def _decide(self, readings: list, wakes: list) -> None:
+        """The decision on what was read, each reading with the stamp and the
+        version known before it; the events to set go to ``wakes``. Called
+        with the register's lock held."""
         for host in self._hosts.values():
             host.fresh = False
-        for host, stamp, reading in readings:
-            if host.stamp != stamp:
-                self._again = True  # heard from since: it is read again first
+        for host, stamp, version, reading in readings:
+            # Heard from since, or a later state was read since: it is read
+            # again first.
+            if host.stamp != stamp or (host.version != version and reading[2] < host.version):
+                self._again = True
                 continue
             host.note(reading, stamp)
             host.fresh = True
@@ -783,13 +919,17 @@ class Grants:
                     wakes.append(waiter.wake)
         if self._waiters:
             wakes.extend(self._note_stuck())
-        return wakes
 
     def _give(self, waiter: Waiter) -> bool:
         """Reserve, register and grant, all or nothing: whether it was
-        done (another thread may have used the run's room meanwhile)."""
-        want, requester = waiter.want, waiter.requester
-        run = part = engine = None
+        done (another thread may have used the run's room meanwhile). A
+        failure is the waiter's, whose owner raises it; an interruption is
+        raised here, and the waiter still waits."""
+        want, requester, host = waiter.want, waiter.requester, waiter.want.host
+        run = part = engine = grant = None
+        at = self._waiters.index(waiter)
+        before = requester.waiting, requester.live, requester.turn
+        out = host.out if host is not None else 0
         try:
             if want.account is not None:
                 run = (want.account.reserve({"bytes_in_flight": want.ceiling}) if requester.live
@@ -801,24 +941,38 @@ class Grants:
             grant = Grant(self, waiter, run, part, engine)
             grant.activity = self._supervisor._add("send", want.name, want.run_id, want.cancel, None)
             grant.activity.grant = grant
-        except Exception as exc:  # noqa: BLE001 - nothing of it stays; its owner raises it
+            self._waiters.remove(waiter)
+            self._counter += 1
+            requester.waiting -= 1
+            requester.live += 1
+            requester.turn = self._counter
+            self._out.add(grant)
+            if host is not None:
+                host.out += 1
+            waiter.grant, waiter.state = grant, "granted"
+            return True
+        except BaseException as exc:
+            waiter.grant, waiter.state = None, "waiting"
+            requester.waiting, requester.live, requester.turn = before
+            if host is not None:
+                host.out = out
+            if waiter not in self._waiters:
+                self._waiters.insert(at, waiter)
+            if grant is not None:
+                self._out.discard(grant)
+                if grant.activity is not None:
+                    grant.activity.grant = None
+                    self._supervisor._sends -= 1
+                    self._supervisor._take_off([grant.activity])
             for reserved in (run, part, engine):
                 if reserved:
                     reserved.close()
+            if not isinstance(exc, Exception):
+                raise
             waiter.error, waiter.state = exc, "failed"
             self._waiters.remove(waiter)
             requester.waiting -= 1
             return True
-        self._waiters.remove(waiter)
-        requester.waiting -= 1
-        requester.live += 1
-        self._counter += 1
-        requester.turn = self._counter
-        self._out.add(grant)
-        if want.host is not None:
-            want.host.out += 1
-        waiter.grant, waiter.state = grant, "granted"
-        return True
 
     def _ended(self, activity: Any) -> None:
         """A send left the register. Called with its lock held."""

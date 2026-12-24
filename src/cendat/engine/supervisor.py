@@ -182,9 +182,11 @@ class ThreadLife:
     made one: the life is kept until the thread, if there is one, marks
     itself returned. An interruption that arrives before the native thread
     was asked for (a few instructions at the top of ``Thread.start()``)
-    therefore leaves a life no thread will settle, and the engine stays
-    ``closing``, naming it: nothing observable tells that case from a
-    thread that has not been scheduled yet."""
+    therefore leaves a life no thread will settle. A starter whose thread
+    does nothing once its start was taken back (a send's, the timer's, a
+    delivery's, a helper's, a boundary fetch's) says so (:meth:`withdrawn`),
+    and the life of a thread that shows no sign of having come up is dropped.
+    Where a starter does not, the engine stays ``closing``, naming it."""
 
     __slots__ = ("_supervisor", "thread", "returned")
 
@@ -227,6 +229,16 @@ class ThreadLife:
         except Exception:
             self._supervisor._forget(self)
             raise
+
+    def withdrawn(self) -> None:
+        """The starter took the start back: the thread, if there is one, does
+        nothing but return. One that came up is still waited for. One that
+        shows no sign of it (no identity, not alive) is not: either there is
+        none, and nothing would ever settle its life, or the system has yet to
+        run its first instruction, and it returns as it does."""
+        thread = self.thread
+        if thread is not None and thread.ident is None and not thread.is_alive():
+            self._supervisor._forget(self)
 
     def alive(self) -> bool:
         """Started (or being started) and not yet returned."""
@@ -352,10 +364,11 @@ class Supervisor:
     def set_send_limit(self, limit: int) -> None:
         """Change the limit: whoever waits for a place is granted it at once
         when it is raised; no send is interrupted when it is lowered."""
-        with self._lock:
-            self._send_limit = int(limit)
-            self._changed_now()
-        self.grants.look()
+        with self.grants.counted():
+            with self._lock:
+                self._send_limit = int(limit)
+                self._changed_now()
+            self.grants.look()
 
     def snapshot(self) -> tuple:
         """Every activity on the register now, in the order registered."""
@@ -483,8 +496,8 @@ class Supervisor:
 
     def _take_off(self, activities: list) -> None:
         """Undo :meth:`_add` for ``activities`` that :meth:`admit` added in
-        the same locked step and never handed to anyone (never a send).
-        Called with the lock held."""
+        the same locked step and never handed to anyone (or the queue for
+        places, which counts its own send). Called with the lock held."""
         for activity in activities:
             del self._register[id(activity)]
             activity.state = "ended"
@@ -563,9 +576,18 @@ class Supervisor:
         self.grants.look()
 
     def _end(self, activity: Activity) -> None:
+        if activity.kind != "send":
+            self._ended(activity)
+            return
+        with self.grants.counted():  # before its place is free, until who takes it is decided
+            if self._ended(activity):
+                self.grants.look()
+
+    def _ended(self, activity: Activity) -> bool:
+        """Take ``activity`` off the register: whether it was there."""
         with self._changed:
             if self._register.pop(id(activity), None) is None:
-                return
+                return False
             activity.state = "ended"
             if activity.kind == "send":
                 self._sends -= 1
@@ -581,8 +603,7 @@ class Supervisor:
                 self._ending.append(thread)
             self._changed_now()
             self._settle()
-        if activity.kind == "send":
-            self.grants.look()
+            return True
 
     # -- closing -----------------------------------------------------------------
 

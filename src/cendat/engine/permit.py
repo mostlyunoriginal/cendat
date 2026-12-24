@@ -30,8 +30,14 @@ thread that has waited longest.
   its caller's turn aside for its whole length (:func:`put_down`). Only a leaf lock may be taken: one under which no
   thread waits. :func:`crossing` marks those places, and checks them when
   :data:`CHECKED` is set (the engine's tests set it).
-* **Nobody waits for the permit under a lock**, nor while its participant on a
-  virtual clock's register is parked (:mod:`cendat.engine.clock`): a thread that
+* **Nobody waits for the permit under a lock**: no lock is held across a step,
+  the beginning of a turn, or an :func:`aside`, whose end takes the permit
+  back. At a step the permit may go to a thread that wants that very lock, and
+  then neither goes on. So what is built once and kept (an index) is built
+  holding no lock, and only published under one. The engine's tests check
+  every step (:data:`LOCKS_HELD`). Nor does anybody wait here while its
+  participant on a virtual clock's register is parked
+  (:mod:`cendat.engine.clock`): a thread that
   waits here can still make something happen, so it holds time back. The permit
   reads no engine clock and arms no timer.
 
@@ -66,7 +72,7 @@ from typing import Any, Callable, Iterable, Iterator, Optional, TypeVar, cast
 
 from cendat.contracts import Issue, OperationCancelled
 
-__all__ = ["CHECKED", "Decoding", "NET", "Permit", "SLICE", "Turn", "aside", "crossing", "decoding", "held", "outside",
+__all__ = ["CHECKED", "Decoding", "LOCKS_HELD", "NET", "Permit", "SLICE", "Turn", "aside", "crossing", "decoding", "held", "outside",
            "permit_of", "put_down", "step", "stepped"]
 
 #: How long, in real seconds, a turn holds the permit before a step hands it to
@@ -75,8 +81,12 @@ SLICE = 0.002
 #: How long, in real seconds, a waiter waits before it looks again by itself:
 #: at a token that cannot call it, and at whether the holder's thread lives.
 NET = 0.25
-#: Whether :func:`crossing` checks. For tests.
+#: Whether :func:`crossing` checks, and every step that no lock is held. For
+#: tests.
 CHECKED = False
+#: What names the locks of the engine that the calling thread holds. For tests,
+#: which put one here that knows; asked only while :data:`CHECKED` is set.
+LOCKS_HELD: Callable[[], Iterable] = tuple
 
 #: The states of an outermost turn: it holds the permit; it does not and takes
 #: it back at its next step (or never, once an engine's own is cancelled);
@@ -91,6 +101,12 @@ _local = threading.local()  # .turn: the calling thread's current turn
 
 def _current() -> Optional["Turn"]:
     return getattr(_local, "turn", None)
+
+
+def _holds_no_lock(what: str) -> None:
+    held = tuple(LOCKS_HELD())
+    if held:
+        raise AssertionError(f"{what} is taken while a lock is held: {', '.join(map(str, held))}")
 
 
 def _is_set(cancel: Any) -> bool:
@@ -278,6 +294,8 @@ class Turn:
     def __enter__(self) -> "Turn":
         if self._state != NEW:
             raise RuntimeError("a turn is entered once")
+        if CHECKED:
+            _holds_no_lock("a turn")
         self._ident = threading.get_ident()
         self._outer = outer = _current()
         if outer is not None and outer.permit is self.permit:
@@ -321,6 +339,8 @@ class Turn:
         back in turn. Raises ``OperationCancelled`` when the turn's cancel is
         set."""
         self._check_thread()
+        if CHECKED:
+            _holds_no_lock("a step")
         self._step()
 
     def aside(self) -> "_Aside":
@@ -392,6 +412,8 @@ class _Aside:
     def __enter__(self) -> None:
         self._turn = turn = _current()
         if turn is not None:
+            if CHECKED and not self.lazy:
+                _holds_no_lock("a turn aside, which takes the permit back at its end,")
             _local.turn = None
             turn._put_down()
 
@@ -413,6 +435,8 @@ class _Aside:
 
 def step() -> None:
     """A step of the calling thread's current turn; nothing without one."""
+    if CHECKED:
+        _holds_no_lock("a step")
     turn = getattr(_local, "turn", None)
     if turn is not None:
         turn._step()

@@ -40,7 +40,8 @@ once.
   ``Transport.send``: it reads the cancel and the time left once, and commits
   the send reservation in the same step;
 * *abandoned*, by its thread, when it had been given up, was cancelled, or
-  had no time left at that moment: it never becomes a request;
+  had no time left at that moment, or its host had asked for a pause since the
+  place was granted: it never becomes a request;
 * *arrived*, by its thread, inside ``Transport.send``: a transport that can
   say so (``SendContext.decoding``) told that the reply had been read to its
   end. The attempt is still out; what is left is to decode it;
@@ -68,6 +69,9 @@ recorded, and the send, which was made, stays counted.
 * one whose moment is after the deadline is a timeout, whatever the owner saw first;
 * a completion recorded while the attempt was already cancelled is
   ``"cancelled"``;
+* an attempt whose host asked for a pause between its grant and its dispatch
+  is ``"paused"``: nothing was sent, and its owner asks for its place again
+  (:attr:`cendat.engine.scheduler.Grant.place`);
 * with nothing recorded, the owner gives the attempt up once it is cancelled
   or once the clock is past the deadline and no arrival in time was told. The
   timer only wakes it. Lateness is never a matter of when anyone looked: what has not completed at a moment
@@ -76,8 +80,8 @@ recorded, and the send, which was made, stays counted.
 The thread records its completion in one step: first whether the attempt was
 cancelled, then the moment on the engine's clock (a reply that truly
 completed before either reading is not made cancelled by a cancel that came
-between them). A completion whose moment cannot be read is given the owner's
-own reading of the clock when it decides, so a reply cannot pass as in time
+between them). A completion whose moment cannot be read is given a reading the
+owner makes after it has seen the record, so a reply cannot pass as in time
 after its deadline. A recorded outcome is never overridden.
 
 **The examination.** It cannot change the wire's verdict: a deadline that
@@ -95,9 +99,19 @@ recorded attempt that is not posted is not taken, whatever else wakes the
 owner, a deadline, a look or a cancel. Then the owner takes it whole, once; no
 code of the send's thread runs for it. A refused post (the attempt was given
 up or replaced, or its owner has stopped) leaves the finding with the thread,
-which discards it, says once how a send given up on the wire ended (``late``),
-gives back the credential and the place, and can reach nothing of a
-replacement.
+which discards it (all but its plain facts), says once how a send given up on
+the wire ended (``late``), gives back the credential and the place, and can
+reach nothing of a replacement. A post that *fails* (there is no memory to queue
+it) is accepted without its place in the order of posts, so the owner always
+learns how the attempt ended. Whatever happened, the thread's last acts, the
+credential, the place and its count on the clock, are done one after another,
+each whatever the one before raised.
+
+**A finding always has an owner.** The owner takes an attempt off its file and
+gives the finding to the attempt's ``item`` in one step (``item.hold(verdict,
+value)``, when it has one: :class:`cendat.engine.attempts.Sending`), so
+whatever is raised between that and the settling of it, whoever holds the item
+can give it back.
 
 **An owner that stops** (:meth:`Mailbox.stop`), or whose start of a thread
 failed after the thread took over, takes each generation off in one step under
@@ -146,10 +160,13 @@ at a gate. The engine reads neither.
 
 from __future__ import annotations
 
+import dataclasses
 import threading
 import time
 from collections import deque
 from typing import Any, Callable, Optional
+
+from cendat.contracts import Reply, ReplyTable
 
 from .clock import Entry, Outstanding, Timers
 from .credential import CancelToken
@@ -318,6 +335,20 @@ def _now() -> float:
     return time.monotonic()
 
 
+def bare(value: Any) -> Any:
+    """A reply's plain facts, for whoever does not need what it holds: the
+    reply itself without its rows or its document (a table keeps its header),
+    so that nobody keeps a body alive that nobody counts. Of a finding, its
+    reply's; anything else is given back as it is."""
+    value = getattr(value, "reply", value)
+    if not isinstance(value, Reply):
+        return value
+    if value.table is not None:
+        kept = value.table.n_rows or value.table.body_backed
+        return dataclasses.replace(value, table=ReplyTable(header=value.table.header, rows=())) if kept else value
+    return dataclasses.replace(value, document=()) if value.document is not None else value
+
+
 class _Attempt:
     """One attempt's decision (see the module docstring): its phase
     (``reserved``, ``dispatched``, ``completed``, ``abandoned`` or
@@ -334,11 +365,12 @@ class _Attempt:
     ``arrived_at`` and ``arrived_bytes``: the reply's arrival and the size of
     its body, when the transport told them.
     ``resolved``: there when the moment of the record could not be read; set
-    once the owner's reading stands in for it."""
+    once the owner's reading stands in for it. ``paused``: its thread, about to
+    dispatch it, saw that its host asks for a pause."""
 
     __slots__ = ("lock", "phase", "taken", "given_up", "outcome", "completed_at", "cancelled_then", "deadline",
                  "token", "clock", "send_reservation", "generation", "examines", "filed", "posted", "provisional",
-                 "resolved", "arrived_at", "arrived_bytes")
+                 "resolved", "arrived_at", "arrived_bytes", "paused")
 
     def __init__(self, token: AttemptCancel, clock: Any, deadline: float, send_reservation: Any = None,
                  generation: int = 0, *, examines: bool = False, filed: bool = False) -> None:
@@ -352,6 +384,7 @@ class _Attempt:
         self.send_reservation = send_reservation
         self.phase = "reserved"
         self.taken = False
+        self.paused = False
         self.given_up: Any = None
         self.outcome: Any = None
         self.completed_at: Any = None
@@ -394,9 +427,9 @@ class _Attempt:
             now = self.clock.monotonic()
             left = self.deadline - now
             cancelled = self.cancelled()
-            if cancelled or left <= 0:
+            if cancelled or left <= 0 or self.paused:
                 self.cancelled_then = cancelled
-                self.outcome = ("cancelled" if cancelled else "deadline", None)
+                self.outcome = ("cancelled" if cancelled else "deadline" if left <= 0 else "paused", None)
                 self.completed_at = now
                 self.phase = "abandoned"
                 return None
@@ -456,7 +489,8 @@ class _Attempt:
         """The run's decision, with ``now`` read from the clock just before:
         the verdict, or None to go on waiting. A recorded outcome is the
         verdict as it was recorded (cancelled then, late, or the outcome),
-        once its mailbox has accepted it; with nothing recorded, the attempt
+        once its mailbox has accepted it (one whose moment could not be read is
+        given a reading made here, after it was seen); with nothing recorded, the attempt
         is given up when it is cancelled, or past its deadline without an
         arrival in time."""
         with self.lock:
@@ -464,7 +498,9 @@ class _Attempt:
                 return self.given_up, None
             if self.outcome is not None:
                 if self.completed_at is None:
-                    self.completed_at = now  # unreadable: the run's reading stands in
+                    # Unreadable: the owner's reading stands in. It is made
+                    # here: ``now`` may be older than the record just seen.
+                    self.completed_at = float(self.clock.monotonic())
                     if self.resolved is not None:
                         self.resolved.set()
                 if self.filed and not self.posted:
@@ -530,12 +566,14 @@ class _Attempt:
         return self.given_up is not None
 
     def drop(self) -> None:
-        """The send's thread, its post refused: nothing of a reply is kept,
-        and what its examination held is given back."""
+        """The send's thread, its post refused: nothing of a reply is kept
+        but its plain facts (its owner may be about to ask for them), and what
+        its examination held is given back."""
         with self.lock:
             value = None
             if self.outcome is not None and self.outcome[0] == "reply":
-                value, self.outcome = self.outcome[1], ("taken", None)
+                value = self.outcome[1]
+                self.outcome = "reply", bare(value)
         _discard(value)
 
     def end(self, accepted: bool) -> tuple:
@@ -553,7 +591,7 @@ class _Attempt:
             if accepted:
                 self.outcome = ("taken", None)
             elif verdict == "reply":
-                value = getattr(value, "reply", value)
+                value = bare(value)
             return verdict, value, self.completed_at
 
     def clear(self) -> None:
@@ -601,6 +639,13 @@ def _discard(value: Any) -> None:
     discard = getattr(value, "discard", None)
     if discard is not None:
         discard()
+
+
+def _hold(item: Any, verdict: str, value: Any) -> None:
+    """``item`` (when it holds findings) owns what its attempt came to."""
+    hold = getattr(item, "hold", None)
+    if hold is not None:
+        hold(verdict, value)
 
 
 def _unsubscribe(cancel: Any, wake: threading.Event, unlink: Optional[Callable[[], Any]]) -> None:
@@ -693,10 +738,14 @@ class Mailbox:
             waiter = grants.ask(self.requester, want, self.wake)
         except SupervisorClosing:
             raise _Cancelled() from None
-        if waiter.state == "granted":
-            return grants.take(waiter)
-        self._asked.append(_Asked(item, waiter, go, Pause(self.timers, self.wake, self._me)))
-        return None
+        try:
+            if waiter.state == "granted":
+                return grants.take(waiter)
+            self._asked.append(_Asked(item, waiter, go, Pause(self.timers, self.wake, self._me)))
+            return None
+        except BaseException:
+            grants.withdraw(waiter)  # nobody else knows of it yet
+            raise
 
     def _heard(self, asked: _Asked) -> Any:
         """What became of a place asked for: what :meth:`next` hands over,
@@ -705,14 +754,16 @@ class Mailbox:
         asked.pause.attend(waiter, self.cancel)
         if waiter.state == "waiting":
             return None
-        self._asked.remove(asked)
-        asked.pause.drop()
-        if waiter.state != "granted":
-            self.requester.grants.withdraw(waiter)
-            return "settled", asked.item, "raised", waiter.error if waiter.error is not None else _Cancelled()
+        grants = self.requester.grants
         try:
-            asked.go(self.requester.grants.take(waiter))
+            self._asked.remove(asked)
+            asked.pause.drop()
+            if waiter.state != "granted":
+                grants.withdraw(waiter)
+                return "settled", asked.item, "raised", waiter.error if waiter.error is not None else _Cancelled()
+            asked.go(grants.take(waiter))
         except BaseException as exc:  # noqa: BLE001 - raised where the owner's work waits for the attempt
+            grants.withdraw(waiter)  # what was granted and not taken; nothing once it was
             return "settled", asked.item, "raised", exc
         return True
 
@@ -762,6 +813,7 @@ class Mailbox:
         attempt: Optional[_Attempt] = None
         out: Optional[_Out] = None
         count: Optional[Outstanding] = None
+        life: Any = None
         try:
             self._generation += 1
             generation = self._generation
@@ -789,13 +841,19 @@ class Mailbox:
                     try:
                         activity.end()
                     finally:
-                        if count is not None:
-                            count.given_up()
+                        try:
+                            if count is not None:
+                                count.given_up()
+                        finally:
+                            if life is not None:
+                                life.withdrawn()
                 raise SendNotHandedOver(False) from None
             # The thread has it, and may have posted already: it ends it.
-            # Its owner stops waiting, as when it unwinds.
-            _, value, _ = self._detach(out)
+            # Its owner stops waiting, as when it unwinds. What the service
+            # had sent by then is the item's to record.
+            verdict, value, _ = self._detach(out)
             self._await_release(out)
+            _quietly(lambda: _hold(item, verdict, bare(value)))
             _quietly(lambda: _discard(value))
             raise SendNotHandedOver(True) from None
 
@@ -804,6 +862,20 @@ class Mailbox:
         """The send's own thread."""
         if not attempt.take():
             return  # its owner took it back and ended it: nothing to do
+        try:
+            self._make(attempt, call, activity, late, grant)
+        finally:
+            try:
+                release()
+            finally:
+                try:
+                    activity.end()
+                finally:
+                    count.ended()  # the place is given back
+
+    def _make(self, attempt: _Attempt, call: Any, activity: Any, late: Any, grant: Any) -> None:
+        """The send's thread, but for what it gives back last: send, say what
+        the host answered, examine, and post."""
         tell = False
         try:
             try:
@@ -812,7 +884,7 @@ class Mailbox:
                 if lend is not None:
                     lend(Decoding(self.permit, attempt.token,
                                   attempt.arrive if grant is None else _arriving(attempt, grant)))
-                tell = _send(attempt, call)
+                tell = _send(attempt, call, grant)
             except BaseException as exc:  # noqa: BLE001 - recorded for the owner (or discarded if it lingers)
                 tell = attempt.broke(exc)
             if grant is not None:
@@ -827,23 +899,15 @@ class Mailbox:
             # given back here. Only then may an owner that stopped go on.
             try:
                 self.post(attempt.generation)
+            except BaseException:  # noqa: BLE001 - the owner is told all the same
+                self._post_unordered(attempt)
             finally:
                 if not attempt.posted:
                     _quietly(attempt.drop)
                 if attempt.provisional is not None:
                     attempt.provisional.set()
             if tell and late is not None:
-                try:
-                    late(_late_failure(attempt))
-                except BaseException:  # noqa: BLE001 - telling never stops the send's end
-                    pass
-            try:
-                release()
-            finally:
-                try:
-                    activity.end()
-                finally:
-                    count.ended()  # the place is given back
+                _quietly(lambda: late(_late_failure(attempt)))  # telling never stops the send's end
 
     def _examine(self, attempt: _Attempt, call: Any) -> None:
         """The send's thread: examine the reply just recorded, once its moment
@@ -863,10 +927,20 @@ class Mailbox:
             out = self._out.get(generation)
             if out is None:
                 return False
+            self._posted.append(generation)  # what can fail comes first: nothing is accepted by halves
             out.attempt.posted = True
-            self._posted.append(generation)
         self.wake.set()
         return True
+
+    def _post_unordered(self, attempt: _Attempt) -> None:
+        """The send's thread: its post failed. If the attempt is still out, it
+        is the owner's from here all the same, without a place in the order of
+        posts: the owner finds it as it looks through what is out. Nothing here
+        needs memory."""
+        with self._lock:
+            if attempt.generation in self._out:
+                attempt.posted = True
+        self.wake.set()
 
     def later(self, item: Any, seconds: float) -> None:
         """Hand ``item`` back once ``seconds`` have passed on the clock."""
@@ -888,7 +962,7 @@ class Mailbox:
         ``("due", item)`` for a wait that is over. Places granted meanwhile
         are used here (:meth:`ask`). The verdicts:
         ``("reply", value)``, ``("raised", exception)``, ``("cancelled",
-        None)``, ``("deadline", None)``. Raises ``_Cancelled`` when the owner
+        None)``, ``("deadline", None)``, ``("paused", None)``. Raises ``_Cancelled`` when the owner
         is cancelled and nothing is out any more (a reply recorded before the
         cancel is waited for until its examination has stopped); what was
         asked for then stays filed, for :meth:`stop`. And ``RuntimeError``
@@ -945,6 +1019,9 @@ class Mailbox:
         verdict = attempt.decide(now)
         if verdict is None:
             return None
+        # The finding is the item's before the attempt is off the file: from
+        # one moment to the next somebody can give it back.
+        _hold(out.item, *verdict)
         self._let_go(out)
         attempt.clear()
         return verdict
@@ -1104,12 +1181,14 @@ def _late_failure(attempt: _Attempt) -> Any:
     return outcome[1] if outcome is not None and outcome[0] == "raised" else None
 
 
-def _send(attempt: _Attempt, call: Any) -> bool:
-    """The send's thread, once it has taken the attempt over: observe, read
-    the time left at the claim, prepare and enter the transport. Returns whether
+def _send(attempt: _Attempt, call: Any, grant: Any = None) -> bool:
+    """The send's thread, once it has taken the attempt over: look at its
+    host's pause once more, observe, read the time left at the claim, prepare
+    and enter the transport. Returns whether
     the run had given the attempt up when its completion was recorded."""
+    attempt.paused = grant is not None and grant.paused()
     observe = getattr(call, "observe", None)
-    if observe is not None:
+    if observe is not None and not attempt.paused:
         observe()
     prepare = getattr(call, "prepare", None)
     left = attempt.dispatch()

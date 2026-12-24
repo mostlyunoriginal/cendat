@@ -46,7 +46,8 @@ class Throttles:
         if self.clock is None:
             raise ValueError("a transport that throttles needs its engine's clock")
         self._throttles = threading.Lock()
-        self._slowed: dict = {}  # host -> [limit, when its pause ends]
+        self._slowed: dict = {}  # host -> [limit, when its pause ends, version]
+        self._version = 0
         self._refusals: list = []
         self.on_read: Optional[Callable[[str, HostThrottle], None]] = None
         self.sent_at: list = []
@@ -56,7 +57,9 @@ class Throttles:
         limit; unchanged when not given), and none for ``pause`` seconds."""
         now = self.clock.monotonic()
         with self._throttles:
-            state = self._slowed.setdefault(host, [None, None])
+            state = self._slowed.setdefault(host, [None, None, 0])
+            self._version += 1
+            state[2] = self._version
             if limit is not _SAME:
                 state[0] = limit
             if pause is not None:
@@ -73,8 +76,8 @@ class Throttles:
     def throttle(self, host: str) -> HostThrottle:
         now = self.clock.monotonic()
         with self._throttles:
-            limit, until = self._slowed.get(host, (None, None))
-        reading = HostThrottle(limit=limit, pause_until=until if until is not None and until > now else None)
+            limit, until, version = self._slowed.get(host, (None, None, 0))
+        reading = HostThrottle(limit=limit, pause_until=until if until is not None and until > now else None, version=version)
         if self.on_read is not None:
             self.on_read(host, reading)
         return reading

@@ -69,7 +69,11 @@ class Engine(abc.ABC):
       blocking; it is cancellable through its token.
     * :meth:`start` returns a :class:`~cendat.engine.Run` at once. It raises
       at once only for: a malformed query, or a plan this engine cannot
-      start (``QueryError``); settings out of range; a query that holds a
+      start (``QueryError``); settings out of range; budgets whose replies
+      the engine could never hold at once, however long it waited
+      (``PlanLimitError``, ``plan.too_large`` with the path ``("engine",
+      "bytes_in_flight")``: :meth:`plan` and :meth:`retry` raise it too); a
+      query that holds a
       key the engine holds (``query.contains_key``); a missing key; a
       closed engine (``run.bad_state``); a run whose event delivery cannot
       be made (``engine.internal``); and an interruption of the calling
@@ -191,7 +195,9 @@ class Engine(abc.ABC):
         """Change :attr:`sends_limit` while the engine runs. Raised: requests
         that wait for a place are sent at once. Lowered: no request is
         interrupted, and none is sent until fewer than ``limit`` are out. Never
-        waits. ``QueryError`` (``settings.out_of_range``) for what
+        waits for a request; of two calls at once, one is made whole before the
+        other. A turn of the caller's (:meth:`turn`) is put aside meanwhile.
+        ``QueryError`` (``settings.out_of_range``) for what
         ``EngineSettings.max_in_flight`` refuses; ``RunStateError``
         (``run.bad_state``) once the engine is closing.
 
@@ -218,10 +224,12 @@ class Engine(abc.ABC):
 
         A call that waits for the engine (:meth:`plan`, :meth:`check`,
         :meth:`check_credential`, :meth:`start`, :meth:`retry`,
-        :meth:`close`, a run's ``wait``, ``plan`` and ``result``) may be made
-        inside a turn: it holds nothing meanwhile, keeps its own time limit,
-        and the turn is taken up again at its next step. So may a call of
-        :attr:`catalog`, or of a scan of it, that reads the service.
+        :meth:`close`, a run's ``wait``, ``plan`` and ``result``), and
+        :meth:`set_sends_limit`, may be made
+        inside a turn: it holds nothing meanwhile, keeps the time limit it was
+        given (which begins with the call, and which nothing it waits for
+        extends), and the turn is taken up again at its next step. So may a
+        call of :attr:`catalog`, or of a scan of it, that reads the service.
 
         ``cancel`` (anything with ``cancelled``) ends a wait, and is looked at
         at every step: ``OperationCancelled``. However the block is left, the
@@ -238,8 +246,11 @@ class Engine(abc.ABC):
         is on the wire (for redaction) and never kept. The request takes a
         place under the engine's limit on sends in flight like any other,
         and ``close()`` names it while it is out. ``cancel`` ends the check
-        (``unchecked``); so does ``timeout`` (seconds) passing, the send
-        given up as a cancelled one is and held by the transport to the
+        (``unchecked``); so does ``timeout`` (seconds) passing. That is one
+        instant, fixed as the call begins: waiting for a place, or for the end
+        of a pause the service asked for, is part of it. A check that cannot be
+        sent by then is not sent. One that was is given up as a cancelled one
+        is, and held by the transport to the
         same deadline, so that nothing of the check stays in flight longer
         than a cancelled send does. Raises ``CredentialError`` (``credential.missing``)
         when there is no key to check, and ``RunStateError``
@@ -322,11 +333,15 @@ class Engine(abc.ABC):
         returned, and only then is closed: a second call reports what is
         outstanding then, and reports nothing only once it has ended.
 
-        ``timeout`` bounds the call for everything the engine controls. Two
+        ``timeout`` bounds the call for everything the engine controls. Three
         things are outside it: the start of the thread that runs cancel
-        callbacks, and the logging handlers that write the warning about
+        callbacks; the logging handlers that write the warning about
         what is outstanding (they run on the calling thread, once the report
-        is made, and are the caller's).
+        is made, and are the caller's); and the closing of what the engine was
+        given to own (the connections of the transport it made), which happens
+        after the timed wait, once nothing is outstanding, on the calling
+        thread, and is not bounded. It happens once: a second call, made
+        meanwhile or later, does not wait for it and returns at once.
 
         From the moment it is called, :meth:`start`, :meth:`plan`,
         :meth:`retry` and :meth:`set_credential` raise ``RunStateError``

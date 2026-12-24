@@ -118,7 +118,7 @@ This module imports only the standard library and the contracts.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable, Optional, Protocol
 from urllib.parse import quote
 
@@ -478,10 +478,18 @@ class HostThrottle:
     once (None: no limit), and ``pause_until``, the instant on the
     transport's monotonic clock, which is its engine's (a transport that
     keeps another clock converts), before which nothing should be sent to it
-    (None: no pause pending). :data:`UNTHROTTLED` is "no limit, no pause"."""
+    (None: no pause pending). :data:`UNTHROTTLED` is "no limit, no pause".
+
+    ``version`` says which state of the throttle was observed: a transport
+    that throttles gives a larger number after every change of a host's limit
+    or pause, in the same step (a pause that merely ends is no change), so of
+    two observations the later state is known whichever was made last. It takes no
+    part in comparing two observations; a transport that does not count its
+    changes leaves it 0."""
 
     limit: Optional[int] = None
     pause_until: Optional[float] = None
+    version: int = field(default=0, compare=False)
 
     def __post_init__(self) -> None:
         _require(self.limit is None or (isinstance(self.limit, int) and not isinstance(self.limit, bool) and self.limit >= 1),
@@ -489,6 +497,8 @@ class HostThrottle:
         _require(self.pause_until is None or (isinstance(self.pause_until, (int, float)) and not isinstance(self.pause_until, bool)
                                               and math.isfinite(self.pause_until)),
                  "HostThrottle.pause_until is an instant on the transport's monotonic clock, or None")
+        _require(isinstance(self.version, int) and not isinstance(self.version, bool) and self.version >= 0,
+                 "HostThrottle.version is a whole number, 0 or more")
 
 
 #: What a transport that never throttles reports for every host.
@@ -498,6 +508,11 @@ UNTHROTTLED = HostThrottle()
 #: cancellation was set: nothing went out. Kept for that alone: an engine
 #: does not count such an attempt.
 CANCELLED_REASON = "No reply: the send's run was cancelled."
+#: The reason of a send that was refused before it was sent, because its
+#: deadline had passed by then: nothing went out, and an engine does not count
+#: it. Kept for that alone: a deadline that passes once the request was handed
+#: to the network has another reason.
+EXPIRED_REASON = "No reply: the send's deadline passed before it was sent."
 #: The reason of a send that stopped for its cancellation once the request had
 #: been handed to the network: it may have reached the service, and counts.
 IN_FLIGHT_REASON = "No complete reply: the send was cancelled while it was in flight."
@@ -514,14 +529,17 @@ class Transport(Protocol):
       error. It never follows a redirect, never stores or sends a cookie,
       and attaches the key to data requests only.
       A send whose cancellation is set when it enters is not sent
-      (:func:`cancelled_reply`).
+      (:func:`cancelled_reply`). One whose deadline passes before the request
+      is handed to the network is not sent either: a retryable
+      ``connection_error`` with :data:`EXPIRED_REASON`.
     * :meth:`throttle` is the authority on a host's throttle: one
       consistent :class:`HostThrottle`, the limit on sends at once and the
       instant before which nothing should be sent. It changes on every
       throttled reply (HTTP 429 or 503), at the lowest limit too: a wait
       the reply asks for (``Retry-After``) moves the pause whatever else
       the reply is classified as. A transport that never throttles returns
-      :data:`UNTHROTTLED`. An engine asks before every send and once each
+      :data:`UNTHROTTLED`. An engine asks before every send (as it grants the
+      send its place, and again just before it is dispatched) and once each
       reply is in, from any thread, and nothing is sent meanwhile: it must
       not block.
     * :meth:`on_throttle` registers a callback told of changes of the

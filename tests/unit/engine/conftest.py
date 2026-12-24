@@ -7,13 +7,17 @@ the engine named (``cendat-...``, its timer included) may still be alive.
 """
 
 import functools
+import importlib
 import os
+import pkgutil
 import sys
 import threading
 import time
+import types
 
 import pytest
 
+import cendat.engine
 from cendat.engine import Credential
 from cendat.engine import permit as permit_module
 from cendat.engine.clock import Timers
@@ -26,6 +30,109 @@ from cendat.testing import TEST_KEY, ReferenceHarness, WorldHarness
 CROSSED: list = []
 #: How often each kind of crossing was looked at.
 LOOKED: dict = {}
+#: Every step taken while one of the engine's locks was held, whoever swallowed
+#: the error: what, the locks by where they were made, and the thread.
+STEPPED_UNDER: list = []
+#: How often each lock of the engine was taken, by where it was made, and how
+#: many steps, turns and turns aside were looked at.
+TAKEN: dict = {}
+STEPS = [0]
+
+_holding = threading.local()
+
+
+class NamedLock:
+    """A lock of the engine's that knows who holds it."""
+
+    def __init__(self, lock, name):
+        self._lock, self._name = lock, name
+
+    def acquire(self, blocking=True, timeout=-1):
+        got = self._lock.acquire(blocking, timeout)
+        if got:
+            _holding.__dict__.setdefault("names", []).append(self._name)
+            TAKEN[self._name] = TAKEN.get(self._name, 0) + 1
+        return got
+
+    def release(self):
+        self._lock.release()
+        _holding.names.remove(self._name)
+
+    def locked(self):
+        return self._lock.locked()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+
+class NamingThreading(types.ModuleType):
+    """``threading`` as a module of the engine sees it: the same, but for the
+    locks it makes. What a test sets on it, it sets on the real one, and what
+    a test takes off again, or sets back, is there as it was."""
+
+    was: dict = {}
+
+    def __getattr__(self, name):
+        return getattr(threading, name)
+
+    def __setattr__(self, name, value):
+        self.was.setdefault(name, getattr(threading, name))
+        setattr(threading, name, value)
+
+    def __delattr__(self, name):
+        setattr(threading, name, self.was[name])
+
+    def Lock(self):
+        return self._named(threading.Lock())
+
+    def RLock(self):
+        return self._named(threading.RLock())
+
+    @staticmethod
+    def _named(lock):
+        made = sys._getframe(2)
+        return NamedLock(lock, f"{os.path.basename(made.f_code.co_filename)}:{made.f_lineno}")
+
+
+@pytest.fixture(scope="session", autouse=True)
+def steps_are_checked():
+    """No step of the permit is taken, no turn begun and none put aside while
+    a lock the engine made is held, in any test. How often each lock was taken
+    is written with the crossings."""
+    patch = pytest.MonkeyPatch()
+    modules = [importlib.import_module(f"cendat.engine.{m.name}") for m in pkgutil.iter_modules(cendat.engine.__path__)]
+    naming = NamingThreading("threading")
+    plain = type(threading.Lock())
+    for module in modules:
+        if getattr(module, "threading", None) is threading:
+            patch.setattr(module, "threading", naming)
+        for name, value in list(vars(module).items()):
+            if isinstance(value, plain):
+                patch.setattr(module, name, NamedLock(value, f"{module.__name__.rpartition('.')[2]}.{name}"))
+
+    def held():
+        STEPS[0] += 1
+        names = tuple(getattr(_holding, "names", ()))
+        if permit_module._current() is None:
+            # Outside a turn a step hands nothing over. It is refused all the
+            # same, for whoever calls that code next may be in one; but for a
+            # run's own locks, under which its thread, in no turn, redacts the
+            # event of a change of state.
+            names = tuple(name for name in names if not name.startswith("run.py:"))
+        if names:
+            STEPPED_UNDER.append((sys._getframe(2).f_code.co_name, ", ".join(names), threading.current_thread().name))
+        return names
+
+    patch.setattr(permit_module, "LOCKS_HELD", held, raising=False)  # an older source has none: nothing is checked
+    yield
+    patch.undo()
+    if os.environ.get("CENDAT_TEST_CROSSINGS"):
+        with open(os.environ["CENDAT_TEST_CROSSINGS"], "a", encoding="utf-8") as f:
+            f.write(f"steps looked at {STEPS[0]}; locks taken {sum(TAKEN.values())}: {dict(sorted(TAKEN.items()))}\n")
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -75,12 +182,16 @@ def permit_is_checked():
 
 
 @pytest.fixture(autouse=True)
-def no_permit_held_across_a_wait(permit_is_checked):
+def no_permit_held_across_a_wait(permit_is_checked, steps_are_checked):
     CROSSED.clear()
+    STEPPED_UNDER.clear()
+    NamingThreading.was.clear()
     yield
-    crossed = list(CROSSED)
+    crossed, stepped = list(CROSSED), list(STEPPED_UNDER)
     CROSSED.clear()
+    STEPPED_UNDER.clear()
     assert not crossed, f"a permit was held across: {crossed}"
+    assert not stepped, f"a step was taken under a lock: {stepped}"
 
 
 @pytest.fixture

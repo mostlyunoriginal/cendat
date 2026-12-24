@@ -2208,14 +2208,20 @@ class StoredGeometry:
         return 0 if index is None else index[1]
 
     def rows(self, geoid: str) -> tuple:
-        """The rows whose identifier is ``geoid``, in set order."""
+        """The rows whose identifier is ``geoid``, in set order. The index is
+        built holding no lock, for building it takes steps of the caller's
+        turn; of two readers that build it at once, the first to finish
+        publishes its own, and both use that one."""
         with self._set._read():
             self._held()
-            with self._index_lock:
-                if self._row_index is None:
-                    self._row_index = self._build_index()
-                positions = self._row_index[0]
-            return positions.get(geoid, ())
+            index = self._row_index
+            if index is None:
+                built = self._build_index()
+                with self._index_lock:
+                    if self._row_index is None:
+                        self._row_index = built
+                    index = self._row_index
+            return index[0].get(geoid, ())
 
     def __repr__(self) -> str:
         return f"GeometrySet(features={self.n_features}, matched={self.matched_rows}, unmatched={self.unmatched_rows})"

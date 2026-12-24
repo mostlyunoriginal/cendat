@@ -284,7 +284,7 @@ from .store import (
     lease_result,
 )
 from .driver import _Driver
-from .inflight import AttemptCancel, Mailbox, SendNotHandedOver, send_one
+from .inflight import AttemptCancel, Mailbox, SendNotHandedOver, bare, send_one
 from .metadata import MetadataSource, QueryFacts
 from .permit import Turn, permit_of, put_down
 from .resolve import _Context, _evidence, _Resolution, key_error
@@ -313,6 +313,8 @@ KEY_CHECK_NAME = "cendat-send-key-check-1"
 KEY_CHECK_RUN = "key-check"
 #: How long, in seconds, a key check waits for its answer by default.
 KEY_CHECK_TIMEOUT = 15.0
+#: Why a key check whose time was over before its send was made is unchecked.
+_TIMED_OUT = "The check timed out before it was sent."
 #: The most bytes its reply may hold (the answer is one row).
 KEY_CHECK_BYTES = 64 * 1024
 
@@ -375,6 +377,8 @@ class CoreEngine(Engine):
         clock = self._clock
         self._catalog = catalog
         self._lock = threading.Lock()  # credentials, plans, fingerprints, the runs listed
+        self._limit_lock = threading.RLock()  # held across one whole change of the limit on sends
+        self._limit_changes = 0
         #: Everything the engine owns while it works, and admission: its
         #: own, or one it shares (with its catalog, whose fetches and sends
         #: then count against the same limit on sends in flight).
@@ -439,18 +443,27 @@ class CoreEngine(Engine):
         everything :attr:`sends_in_flight` counts."""
         return self._supervisor.send_limit
 
+    @put_down
     def set_sends_limit(self, limit: int) -> None:
         """Change :attr:`sends_limit`: see
-        :meth:`cendat.engine.Engine.set_sends_limit`."""
+        :meth:`cendat.engine.Engine.set_sends_limit`. A turn of the caller's
+        is put aside meanwhile: the transport's code, and the callbacks it
+        calls, run here."""
         limit = EngineSettings(max_in_flight=limit).max_in_flight  # refuses what the setting refuses
         self._check_open()
         # A transport that keeps a limit of its own for each host, started at
         # the engine's, moves it along, and first: the look that follows
-        # reads it.
-        move = getattr(self._transport, "set_max_in_flight", None)
-        if move is not None:
-            self._supervisor.grants.refit(self._transport, move, limit)
-        self._supervisor.set_send_limit(limit)
+        # reads it. Both are one change: another begins once it is made. A
+        # callback of the transport's may make one of its own from inside this
+        # one, which is later, and stands.
+        with self._limit_lock, self._supervisor.grants.counted():
+            self._limit_changes += 1
+            change = self._limit_changes
+            move = getattr(self._transport, "set_max_in_flight", None)
+            if move is not None:
+                self._supervisor.grants.refit(self._transport, move, limit)
+            if change == self._limit_changes:
+                self._supervisor.set_send_limit(limit)
 
     def _check_room(self, settings: RunSettings) -> None:
         """Refuse a run whose replies the engine's limit on bytes in flight
@@ -557,10 +570,13 @@ class CoreEngine(Engine):
         send is ``cendat-send-key-check-1`` on the engine's register, under
         its limit on sends in flight. ``timeout`` (seconds,
         :data:`KEY_CHECK_TIMEOUT` by default) is its deadline on the
-        engine's clock, and the transport's hard deadline for the send: when
-        it passes, the check is given up as a cancelled one is
-        (``unchecked``, "timed out"), and the send leaves the register when
-        the transport, held to the same deadline, returns. A cancel (the
+        engine's clock, one instant fixed as the call begins: the wait for a
+        place, and for the end of a pause its host asked for, is part of it,
+        and the transport is given what is left of it. When it passes before
+        the send is dispatched, nothing is sent; when it passes afterwards, the
+        check is given up as a cancelled one is, and the send leaves the
+        register when the transport, held to the same deadline, returns
+        (``unchecked``, "timed out", in both). A cancel (the
         caller's, or ``close()``'s) stops the wait at once, and the send
         lingers on the register until it returns."""
         self._check_open()
@@ -569,7 +585,7 @@ class CoreEngine(Engine):
         if (not isinstance(timeout, (int, float)) or isinstance(timeout, bool) or timeout != timeout or timeout <= 0
                 or timeout == float("inf")):
             raise TypeError("timeout is a positive, finite number of seconds")
-        timeout = float(timeout)
+        ends_at = self._clock.monotonic() + float(timeout)  # one instant, whatever the time goes to
         key = credential if credential is not None else self._credential_now()
         if key is None:
             raise CredentialError(_issue("credential.missing", "There is no API key to check.", field="key"))
@@ -582,30 +598,52 @@ class CoreEngine(Engine):
             # Held while the request is out: a reply or a log line that
             # repeats it is refused or redacted, as for a run's key.
             release = self._redactor.hold(key)
-            settings = RunSettings()
-            attempt = AttemptCancel(token)
             with self._timers.joined("a key check"):
-                try:
-                    grant = self._supervisor.grants.wait(self._key_checks, Want(
-                        KEY_CHECK_NAME, cancel=attempt, ceiling=KEY_CHECK_BYTES,
-                        host=self._supervisor.grants.host(self._transport, KEY_CHECK_REQUEST, self._clock)), self._timers)
-                except (_Cancelled, SupervisorClosing):
-                    return KeyCheck("unchecked", "The check was cancelled before it was sent.")
-                started = self._clock.monotonic()
-                context = SendContext(credential=key, timeout=min(settings.timeout, timeout), deadline=timeout,
-                                      max_reply_bytes=KEY_CHECK_BYTES, cancel=attempt, held=self._redactor.credentials,
-                                      trace=SendTrace(run=KEY_CHECK_RUN, attempt=1, kind="data"))
-                try:
-                    verdict, value = self._carry(grant.activity, _KeyCheckCall(self._transport, context), token,
-                                                 started + timeout, key, token=attempt, grant=grant)
-                except RuntimeError:
-                    return KeyCheck("unchecked", "The check could not be sent.")
-                finally:
-                    grant.let_go()
+                verdict, value = self._checked(key, token, ends_at)
         finally:
             _quietly(release)
             _quietly(unlink)
         return _key_check(verdict, value)
+
+    def _checked(self, key: Credential, token: CancelToken, ends_at: float) -> tuple:
+        """The one send of a key check, over by ``ends_at`` on the clock:
+        its verdict and value, as :func:`_key_check` reads them. ``unsent``:
+        why it was never made."""
+        grants = self._supervisor.grants
+        attempt = AttemptCancel(token)
+        want = Want(KEY_CHECK_NAME, cancel=attempt, ceiling=KEY_CHECK_BYTES,
+                    host=grants.host(self._transport, KEY_CHECK_REQUEST, self._clock))
+        while True:
+            try:
+                grant = grants.wait(self._key_checks, want, self._timers, ends_at=ends_at)
+            except (_Cancelled, SupervisorClosing):
+                return "unsent", "The check was cancelled before it was sent."
+            if grant is None:
+                return "unsent", _TIMED_OUT
+            carried = False
+            try:
+                left = ends_at - self._clock.monotonic()
+                if left <= 0:
+                    return "unsent", _TIMED_OUT
+                context = SendContext(credential=key, timeout=min(RunSettings().timeout, left), deadline=left,
+                                      max_reply_bytes=KEY_CHECK_BYTES, cancel=attempt, held=self._redactor.credentials,
+                                      trace=SendTrace(run=KEY_CHECK_RUN, attempt=1, kind="data"))
+                call = _KeyCheckCall(self._transport, context)
+                carried = True  # from its entry _carry owns the send
+                try:
+                    verdict, value = self._carry(grant.activity, call, token, ends_at, key, token=attempt, grant=grant)
+                except RuntimeError:
+                    return "unsent", "The check could not be sent."
+            finally:
+                if carried:
+                    grant.let_go()
+                else:
+                    grant.abandon()
+            if verdict == "deadline" and not call.sent:
+                return "unsent", _TIMED_OUT
+            if verdict != "paused":
+                return verdict, value
+            want.place = grant.place  # its host asked for a pause meanwhile: it waits again, where it stood
 
     def _check_open(self) -> None:
         """A first, early refusal; admission itself is the supervisor's one
@@ -1250,7 +1288,12 @@ class CoreEngine(Engine):
         for each other's activity: each names the other's.
 
         Not promised: the time the cancel-callback helper's thread takes to
-        start is spent inside this call and cannot be cut short; and when
+        start is spent inside this call and cannot be cut short; what the
+        engine was given to own (the connections of the transport
+        ``create_engine`` made) is closed after the wait, once nothing is
+        outstanding, on the calling thread, and takes the time it takes; a
+        second ``close()`` finds it taken care of, or being taken care of, and
+        returns at once; and when
         something is still outstanding, a warning is logged after the report
         is made: the logging handlers run on the calling thread, are the
         caller's, and the time they take is outside the timeout (one that
@@ -1365,6 +1408,7 @@ class CoreEngine(Engine):
         logged; an interruption is raised once the helper is accounted
         for. Once the thread has taken it over, only the thread ends it."""
         handoff: Optional[Handoff] = None
+        life: Any = None
         try:
             if not pending:
                 activity.end()
@@ -1387,6 +1431,8 @@ class CoreEngine(Engine):
         except BaseException as exc:  # noqa: BLE001 - the flags are set; only their callbacks are lost
             if handoff is None or handoff.take_back():
                 activity.end()
+                if life is not None:
+                    life.withdrawn()
                 self._log_internal("cendat: the engine could not start a thread for cancel callbacks", exc)
             if not isinstance(exc, Exception):
                 raise
@@ -1406,22 +1452,29 @@ class _KeyCheckCall:
     """The key check's one ``Transport.send``: its reply is held to the
     deadline by its arrival, as any other's."""
 
-    __slots__ = ("transport", "context")
+    __slots__ = ("transport", "context", "sent")
 
     def __init__(self, transport: Any, context: SendContext) -> None:
         self.transport, self.context = transport, context
+        self.sent = False  # it was dispatched: it may have been sent
 
     def lend(self, decoding: Any) -> None:
         self.context = dataclasses.replace(self.context, decoding=decoding)
 
-    def __call__(self) -> Any:
-        return self.transport.send(KEY_CHECK_REQUEST, self.context)
+    def prepare(self, cancel: Any, left: float) -> Any:
+        """The send, given what is left of its deadline. Nobody counts its
+        body once it has ended: only the reply's plain facts are kept."""
+        context = dataclasses.replace(self.context, cancel=cancel, deadline=left, timeout=min(self.context.timeout, left))
+        self.sent = True
+        return lambda: bare(self.transport.send(KEY_CHECK_REQUEST, context))
 
 
 def _key_check(verdict: str, value: Any) -> KeyCheck:
     """What one key check's send came to, as a :class:`KeyCheck`. Nothing
     in it comes from the reply's text: only its outcome, its failure's
     kind and its status."""
+    if verdict == "unsent":
+        return KeyCheck("unchecked", value)
     if verdict == "cancelled":
         return KeyCheck("unchecked", "The check was cancelled.")
     if verdict == "deadline":

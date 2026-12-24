@@ -611,6 +611,7 @@ class Timers:
         # the thread has taken it over, only the thread ends it.
         handoff = None
         activity = None
+        life = None
         try:
             handoff = Handoff()
             activity = self._supervisor.register("timer", self.NAME)
@@ -623,6 +624,8 @@ class Timers:
                 self._stopped()
                 if activity is not None:
                     activity.end()
+                if life is not None:
+                    life.withdrawn()
 
     def _stopped(self) -> None:
         with self._cond:

@@ -416,6 +416,12 @@ class _Job:
             raise _Stop(f"the fetch's budget of {self.max_sends:,} sends was spent before it was settled")
         self.sends += 1
 
+    def unsent(self) -> BaseException:
+        """The deadline came before the send last spent was made: it is not
+        spent. What to raise."""
+        self.sends -= 1
+        return _Cancelled() if self.token.cancelled else _Stop("the fetch's deadline passed before it was settled")
+
     def open(self) -> list:
         """The identifiers asked for that are neither held nor settled."""
         return sorted(g for g in self.asked if g not in self.held and g not in self.ended)
@@ -602,19 +608,13 @@ class BoundaryService:
             life.start(thread)
         except BaseException as exc:
             # The thread never took the fetch over: it is ended here, and the
-            # caller is told. A start that failed made no thread and is no
-            # longer tracked (ThreadLife.start forgets it); one that was
-            # interrupted is tracked until its thread returns, so when no
-            # thread came up at all (it has no identity and is not alive) its
-            # life is settled here, else nothing would ever settle it. A
-            # thread that did come up finds the fetch taken back, returns at
-            # once, and settles its own life (settling twice is harmless).
-            taken_back = job.handoff.take_back()
-            if taken_back:
+            # caller is told. A thread that did come up finds the fetch taken
+            # back, returns at once, and settles its own life; one that never
+            # did is no longer waited for (ThreadLife.withdrawn).
+            if job.handoff.take_back():
                 job.activity.end()
                 job.me.leave()
-            if thread.ident is None and not thread.is_alive():
-                life.mark_returned()
+                life.withdrawn()
             if isinstance(exc, Exception):
                 raise RunStateError(Issue(code="run.bad_state", message="The boundary fetch could not be started.")) from exc
             raise
@@ -703,14 +703,16 @@ class BoundaryService:
         """While inside, the job's own deadline (when it has one) sets
         ``wake`` on the service's clock; gives what says whether it did."""
         entry = None
-        if job.ends_at is not None:
-            timers = self._supervisor.timers(self._clock)
-            entry = timers.arm(job.ends_at, wake, participant=timers.current())
+        timers = self._supervisor.timers(self._clock) if job.ends_at is not None else None
         try:
+            if timers is not None:
+                entry = timers.arm(job.ends_at, wake, item=wake, participant=timers.current())
             yield lambda: entry is not None and entry.state == "due"
         finally:
             if entry is not None:
                 entry.drop()
+            elif timers is not None:
+                timers.forget(wake)
 
     def _until(self, job: _Job, pending: "_Pending") -> None:
         """Wait until ``pending`` is settled, woken by its reader or by the
@@ -815,13 +817,14 @@ class BoundaryService:
         except (_NoPlace, SupervisorClosing):
             raise _Cancelled() from None
         if grant is None:
-            job.check()
-            raise _Stop("the fetch's deadline passed before it was settled")
+            raise job.unsent()
         body = None
         try:
             try:
                 left = job.left()  # what the wait for the place left of the fetch's time
-                deadline = settings.deadline if left is None else max(0.001, min(settings.deadline, left))
+                if left is not None and left <= 0:
+                    raise job.unsent()
+                deadline = settings.deadline if left is None else min(settings.deadline, left)
                 context = SendContext(credential=None, timeout=min(settings.timeout, deadline), deadline=deadline,
                                       max_reply_bytes=ceiling, cancel=job.token, held=self._held_now,
                                       decoding=decoding(supervisor.timers(self._clock), job.token),

@@ -30,6 +30,16 @@ lookup, for a run that resolves or a preview) uses :func:`send`: up to
 ``1 + retries`` attempts of it, parked on the same mailbox for each outcome
 and each wait. When an owner unwinds with something out, :func:`unwind`
 accounts for it.
+
+**A send that met a pause** was granted its place before its host asked for
+one, and is not sent: it waits for a place again, in the turn it had, and is
+the same attempt (nothing is counted or recorded twice).
+
+**Who can give a finding back.** From the step that takes an attempt off the
+mailbox's file, its finding is the :class:`Sending`'s (:meth:`Sending.hold`),
+with the reply's plain facts; :func:`settle` takes it from there.
+:func:`give_up` gives back whatever a sending still holds, and counts the
+bytes of a reply that was never settled.
 """
 
 from __future__ import annotations
@@ -41,11 +51,11 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 from cendat.contracts import FailureInfo, OperationCancelled, Reply, RetryScheduled
-from cendat.contracts.transport import CANCELLED_REASON, SendContext, SendTrace, encoded_length
+from cendat.contracts.transport import CANCELLED_REASON, EXPIRED_REASON, SendContext, SendTrace, encoded_length
 
 from . import budget as B
 from . import checks as C
-from .inflight import AttemptCancel
+from .inflight import AttemptCancel, bare
 from .scheduler import Want
 from .store import Pacer
 from .work import SendDefect, SentRequest, _Cancelled, _Failure, _Internal
@@ -75,8 +85,9 @@ class Outcome:
 
     ``status`` is one of :data:`OUTCOMES`:
 
-    * ``ok``: an answer; ``value`` is what ``check`` made of it (the reply
-      itself without a check);
+    * ``ok``: an answer; ``value`` is what ``check`` made of it (without a
+      check the reply, its plain facts alone:
+      :func:`~cendat.engine.inflight.bare`);
     * ``failed``: a failure that ends the work (a :class:`~cendat.engine.work._Failure`
       or a :class:`~cendat.engine.checks.ReplyProblem` in ``value``), the
       attempt recorded;
@@ -115,10 +126,14 @@ class Sending:
     reply came. A data request whose URL is longer than ``url_budget`` is not
     sent. ``join``: ``(work id, number of chunks)`` of the join its reply
     will wait for, or None. ``grant``: what the attempt that is out was
-    granted (:class:`~cendat.engine.scheduler.Grant`)."""
+    granted (:class:`~cendat.engine.scheduler.Grant`). ``found``: the finding
+    taken from the mailbox and not settled yet; ``facts``: ``(status, bytes)``
+    of the attempt's reply (bytes None when no body arrived), while no record
+    of the attempt says them; ``uncounted``: its bytes, while they are not
+    among those the run received."""
 
     __slots__ = ("ws", "kind", "target", "path", "codes", "chunk", "request", "check", "url_budget", "n", "started",
-                 "reservation", "result", "drop", "ended", "join", "grant")
+                 "reservation", "result", "drop", "ended", "join", "grant", "found", "facts", "uncounted", "logged")
 
     def __init__(self, ws: Any, kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None, *,
                  request: Any = None, check: Any = None, url_budget: Optional[int] = None, drop: Any = None) -> None:
@@ -131,9 +146,23 @@ class Sending:
         self.started = 0.0
         self.ended: Optional[float] = None
         self.reservation: Any = None
+        self.found: Any = None
+        self.facts: Optional[tuple] = None
+        self.uncounted = 0
+        self.logged = False  # the attempt under way was told to the engine's log
         #: What it came to, ``(status, value, started)``, for whoever waits
         #: for it to :meth:`take`.
         self.result: Any = None
+
+    def hold(self, verdict: str, value: Any) -> None:
+        """Its attempt is over: what it came to is the sending's from here
+        (:meth:`~cendat.engine.inflight.Mailbox.next`), until it is settled or
+        given back."""
+        self.found = value if isinstance(value, Examined) else None
+        self.facts, self.uncounted = None, 0
+        if verdict == "reply":
+            reply = getattr(value, "reply", value)
+            self.facts, self.uncounted = (reply.status, reply.bytes or None), reply.bytes
 
     def take(self) -> tuple:
         """What it came to, once: nothing else keeps the reply alive while
@@ -142,11 +171,20 @@ class Sending:
         return result
 
     def give_back(self) -> None:
-        """Whoever waited stops before it took the result: what an answer's
-        check made is given back."""
-        result = self.take()
-        if result is not None and result[0] == "ok" and self.drop is not None:
-            self.drop(result[1])
+        """Whoever waited stops before it took the result: what its attempt
+        was granted, a finding not settled and what an answer's check made are
+        given back. Safe to repeat."""
+        try:
+            self.let_go()
+        finally:
+            found, self.found = self.found, None
+            try:
+                if found is not None:
+                    found.discard()
+            finally:
+                result = self.take()
+                if result is not None and result[0] == "ok" and self.drop is not None:
+                    self.drop(result[1])
 
     def let_go(self) -> None:
         """Its attempt is no longer out: a send never dispatched gives its
@@ -205,7 +243,9 @@ EXAMINED = ("unchecked", "passed", "problem", "stopped", "raised")
 @dataclass(frozen=True)
 class Examined:
     """A reply as its send's thread hands it over. ``reply`` is what the wire
-    gave, at ``ended`` on the engine's clock (None: that could not be read).
+    gave, at ``ended`` on the engine's clock (None: that could not be read):
+    its plain facts (:func:`~cendat.engine.inflight.bare`), for nobody counts
+    its body from here but what the check made of it, when that holds it.
     ``state`` is one of :data:`EXAMINED`:
 
     * ``unchecked``: there was nothing to check (a failure, or a body over the
@@ -279,11 +319,15 @@ class _Call:
             # nothing went out. (One cancelled in flight says something else,
             # and stays counted.) Refund here even if the run has already
             # stopped waiting.
-            if (reply.outcome == "retryable" and reply.failure.kind == "connection_error"
-                    and reply.failure.reason == CANCELLED_REASON):
-                self.send_reservation.refund_send()
-                cancel.abandon()
-            return reply
+            # So can one whose deadline passed before that look.
+            if reply.outcome == "retryable" and reply.failure.kind == "connection_error":
+                if reply.failure.reason in (CANCELLED_REASON, EXPIRED_REASON):
+                    self.send_reservation.refund_send()
+                if reply.failure.reason == CANCELLED_REASON:
+                    cancel.abandon()
+            # Without a check nobody reads the reply but for its facts, and
+            # nobody counts its body once this send has ended.
+            return reply if self.examines else bare(reply)
 
         return send
 
@@ -298,22 +342,22 @@ class _Call:
         what it held. The check runs in a turn of the permit; a cancel ends
         the wait for it, and the check then stops where it always does."""
         if reply.outcome not in ("table", "document", "empty") or _over_ceiling(reply, self.context.max_reply_bytes):
-            return Examined(reply, "unchecked", at)
+            return Examined(bare(reply), "unchecked", at)
         if stopped:
-            return Examined(reply, "stopped", at)
+            return Examined(bare(reply), "stopped", at)
         made: Any = None
         try:
             with self._turn(cancel), Pacer(cancel, what="check").installed():
                 made = self.check(reply)
             if isinstance(made, C.ReplyProblem):
-                return Examined(reply, "problem", at, problem=made)
-            return Examined(reply, "passed", at, handle=Handle(self.name, made, self.drop))
+                return Examined(bare(reply), "problem", at, problem=made)
+            return Examined(bare(reply), "passed", at, handle=Handle(self.name, made, self.drop))
         except BaseException as exc:  # noqa: BLE001 - the owner's to raise
             if made is not None and self.drop is not None:
                 self.drop(made)
             if isinstance(exc, OperationCancelled) and cancel.cancelled:
-                return Examined(reply, "stopped", at)
-            return Examined(reply, "raised", at, error=exc)
+                return Examined(bare(reply), "stopped", at)
+            return Examined(bare(reply), "raised", at, error=exc)
 
 
 def send_name(run_id: str, ws: Any, request: Any, attempt_no: int) -> str:
@@ -362,10 +406,11 @@ def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
     wire)."""
     ws, request = sending.ws, sending.request
     sending.n += 1
+    sending.logged = False
+    sending.found = sending.facts = None
     if _over_budget(ctx, request, sending.url_budget):
         return Outcome("toolong", _OVER_BUDGET, ctx.clock.monotonic())
     ctx.checkpoint()
-    attempt_no = len(ws.attempts) + 1 if ws is not None else sending.n
     counted = ctx.account.reserve_send(ws.work.id if ws is not None else None, ctx.send_quantities())
     if not counted:
         return Outcome("limit", counted, ctx.clock.monotonic())
@@ -373,7 +418,17 @@ def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
     # lets it go, once the attempt is decided or its place is no longer
     # waited for. Dispatch commits it under the attempt's lock.
     sending.reservation = counted
+    _ask(ctx, sending)
+    return None
+
+
+def _ask(ctx: Any, sending: Sending, place: Any = None) -> None:
+    """Ask for the attempt's place, and send once it is granted. ``place``:
+    where it stood in the queue, for an attempt whose grant met a pause."""
+    ws, request, counted = sending.ws, sending.request, sending.reservation
     try:
+        ctx.checkpoint()
+        attempt_no = len(ws.attempts) + 1 if ws is not None else sending.n
         box = ctx.mailbox
         requester = box.requester if box.requester is not None else _join_queue(ctx, box)
         name = send_name(ctx.run_id, ws, request, attempt_no)
@@ -382,7 +437,7 @@ def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
         token = AttemptCancel(ctx.cancel)
         want = Want(name, cancel=token, ceiling=ctx.settings.budgets.reply_bytes, run_id=ctx.run_id, account=ctx.account,
                     host=requester.grants.host(ctx.engine._transport, request, ctx.clock),
-                    keep=None if sending.join is None else ((ctx.run_id, sending.join[0]), sending.join[1]))
+                    keep=None if sending.join is None else ((ctx.run_id, sending.join[0]), sending.join[1]), place=place)
         # A place under the engine's limit is a send on its register, granted
         # before Transport.send is entered and held until it returns.
         grant = box.ask(sending, want, lambda grant: _go(ctx, sending, name, attempt_no, counted, token, grant))
@@ -391,7 +446,6 @@ def begin(ctx: Any, sending: Sending) -> Optional[Outcome]:
     except BaseException:
         sending.let_go()
         raise
-    return None
 
 
 def _join_queue(ctx: Any, box: Any) -> Any:
@@ -417,7 +471,8 @@ def _go(ctx: Any, sending: Sending, name: str, attempt_no: int, counted: Any, to
         try:
             ctx.checkpoint()
             sending.started = started = ctx.clock.monotonic()
-            if ws is not None:
+            if ws is not None and not sending.logged:
+                sending.logged = True
                 ctx.engine._log(
                     SentRequest(ctx.run_id, ws.work.id, ws.work.kind, sending.target, sending.path, sending.codes,
                                 tuple(request.get) if request is not None else (), tuple(ws.work.partitions))
@@ -454,11 +509,12 @@ def _go(ctx: Any, sending: Sending, name: str, attempt_no: int, counted: Any, to
         raise
 
 
-def settle(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
+def settle(ctx: Any, sending: Sending, verdict: str, value: Any) -> Optional[Outcome]:
     """What the attempt of ``sending`` that is no longer out came to, given
     its verdict (:meth:`cendat.engine.inflight.Mailbox.next`); the value of a
     ``reply`` is an :class:`Examined`, or the bare reply of a request without
-    a check.
+    a check. None when it met a pause before it was sent: it waits for its
+    place again, or is out, as after :func:`begin`.
 
     Every reply body that arrives is counted once (``ctx.received_bytes``),
     whatever its kind and outcome, and a failed attempt records its reply's
@@ -473,8 +529,22 @@ def settle(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
     send keeps its place until it returns), or with one whose check the
     cancel stopped, which is recorded ``cancelled`` with the status and the
     bytes it had. Raises what the check raised, and ``_Internal`` when the transport raised
-    :class:`~cendat.engine.work.SendDefect`."""
+    :class:`~cendat.engine.work.SendDefect`. When it raises what ends the
+    work, nobody has recorded the attempt: ``sending.facts`` stays."""
+    if verdict == "paused":
+        grant, sending.grant = sending.grant, None
+        if grant is not None:
+            grant.let_go()
+        _ask(ctx, sending, None if grant is None else grant.place)
+        return None
     sending.let_go()
+    outcome = _settled(ctx, sending, verdict, value)
+    sending.found = sending.facts = None
+    return outcome
+
+
+def _settled(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
+    """:func:`settle`, of an attempt that was sent."""
     ws, n, started = sending.ws, sending.n, sending.started
     found = value if isinstance(value, Examined) else None
     sending.ended = ended = found.ended if found is not None else None
@@ -493,6 +563,7 @@ def settle(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
     reply = _PAST_DEADLINE if verdict != "reply" else value if found is None else found.reply
     # Every reply body is counted once, here, as it arrives: used, failed or
     # refused (by a check here, or a budget later).
+    sending.uncounted = 0
     ctx.received_bytes += reply.bytes
     # What a failed attempt records: its reply's bytes, None when no body
     # arrived.
@@ -533,7 +604,7 @@ def settle(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
     if found.state == "passed":
         # What the check made may hold reserved bytes and staged rows: from
         # here the sending keeps it until whoever waits for it takes it.
-        sending.result = "ok", found.handle.take(), started
+        sending.result, sending.found = ("ok", found.handle.take(), started), None
         return Outcome("ok", sending.result[1], started)
     checked = found.problem
     if not checked.retryable:
@@ -557,15 +628,16 @@ def _retry(ctx: Any, ws: Any, n: int, kind: str, failure: Any, status: Optional[
 def attempt(ctx: Any, sending: Sending) -> Outcome:
     """One attempt of ``sending``, begun, waited for and settled: for an
     owner with nothing else out."""
-    outcome = begin(ctx, sending)
-    if outcome is not None:
-        return outcome
     try:
-        _, _, verdict, value = ctx.mailbox.next()
+        outcome = begin(ctx, sending)
+        while outcome is None:
+            _, _, verdict, value = ctx.mailbox.next()
+            outcome = settle(ctx, sending, verdict, value)
+        return outcome
     except BaseException:
         unwind(ctx)
+        give_up(ctx, sending)
         raise
-    return settle(ctx, sending, verdict, value)
 
 
 def send(ctx: Any, sending: Sending) -> tuple:
@@ -583,6 +655,17 @@ def send(ctx: Any, sending: Sending) -> tuple:
         ctx.mailbox.next()
 
 
+def give_up(ctx: Any, sending: Sending) -> Optional[tuple]:
+    """Nobody goes on with ``sending``: what it still holds is given back, and
+    a reply it never settled is counted among the bytes received. What that
+    reply was, ``(status, bytes)``, when no record says it yet. Safe to
+    repeat."""
+    received, sending.uncounted = sending.uncounted, 0
+    ctx.received_bytes += received
+    sending.give_back()
+    return sending.facts
+
+
 def unwind(ctx: Any, *, cancelled: bool = False) -> None:
     """The owner stops with attempts out, or waiting for their places: give
     each up (one never sent gives its count back, and leaves no record), or
@@ -595,13 +678,12 @@ def unwind(ctx: Any, *, cancelled: bool = False) -> None:
         return  # it never sent
     for sending, verdict, value, ended in ctx._mailbox.stop():
         sending.let_go()
-        if verdict == "reply":
-            reply = value.reply if isinstance(value, Examined) else value
-            ctx.received_bytes += reply.bytes
-            if isinstance(value, Examined):
-                value.discard()
+        sending.hold(verdict, value)
+        facts = give_up(ctx, sending)
+        if facts is not None:
             if cancelled:
-                ctx.attempt(sending.ws, "cancelled", status=reply.status, nbytes=reply.bytes or None,
-                            started=sending.started, ended=ended)
-        elif verdict != "raised" and cancelled:
+                status, nbytes = facts
+                ctx.attempt(sending.ws, "cancelled", status=status, nbytes=nbytes, started=sending.started, ended=ended)
+                sending.facts = None
+        elif verdict not in ("raised", "paused") and cancelled:
             ctx.attempt(sending.ws, "cancelled", started=sending.started)

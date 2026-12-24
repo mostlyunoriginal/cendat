@@ -1355,7 +1355,10 @@ def _read_fd(fd: int, size: int, relative: str) -> bytearray:
     buffer = bytearray(size)
     view = memoryview(buffer)
     pacer = current_pacer()
-    with os.fdopen(fd, "rb", buffering=0, closefd=False) as f:
+    with aside():
+        crossing("the opening of a file")
+        opened = os.fdopen(fd, "rb", buffering=0, closefd=False)
+    with opened as f:
         pos = 0
         while pos < size:
             with aside():
@@ -1386,9 +1389,10 @@ def _read_manifest(folder: _Folder) -> tuple:
     try:
         if info.st_size > MAX_MANIFEST_BYTES:
             raise _too_large(f"manifest.json is larger than {MAX_MANIFEST_BYTES:,} bytes.", info.st_size)
-        with os.fdopen(fd, "rb", buffering=0, closefd=False) as f:
-            data = bytearray()
-            with aside():
+        data = bytearray()
+        with aside():
+            crossing("the opening of a file")
+            with os.fdopen(fd, "rb", buffering=0, closefd=False) as f:
                 while len(data) <= MAX_MANIFEST_BYTES:
                     chunk = f.read(min(_CHUNK, MAX_MANIFEST_BYTES + 1 - len(data)))
                     if not chunk:

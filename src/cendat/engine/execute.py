@@ -937,14 +937,22 @@ class _Execution:
             hand.failure = exc
         return True
 
-    def _put_down(self, *, cancelled: bool = False) -> None:
+    def _put_down(self, *, cancelled: bool = False) -> dict:
         """The run stops: every attempt still out is decided and accounted
-        for, every wait dropped, and nothing is in hand."""
+        for, every wait dropped, what a finding nobody settled holds is given
+        back, and nothing is in hand. What the service had sent for each work
+        in hand, ``(status, bytes)`` by the work's id, where no attempt
+        recorded says it."""
         self.current = None
         A.unwind(self.ctx, cancelled=cancelled)
         hands, self.hand = list(self.hand.values()), {}
+        sent = {}
         for hand in hands:
             hand.steps.close()
+            facts = A.give_up(self.ctx, hand.sending) if hand.sending is not None else None
+            if facts is not None:
+                sent[hand.ws.work.id] = facts
+        return sent
 
     def _note_conflicts(self) -> None:
         """One ``geometry.conflicting_feature`` notice per target whose
@@ -960,12 +968,14 @@ class _Execution:
         """Wind the work up after an internal error: the work whose steps or
         attempt raised it fails with kind ``exception`` (when none was
         running, every work in hand does), what else was not finished is
-        ``not_attempted``, and everything that arrived is kept."""
+        ``not_attempted``, and everything that arrived is kept. The attempt
+        recorded for the failure says what the service had sent for it, when
+        nothing else does."""
         self.interrupted = True
         if not isinstance(exc, _Internal):
             self.ctx.engine._log_internal(f"cendat: run {self.control.run_id} interrupted by an internal error", exc)
         stopped = [self.current] if self.current is not None else [hand.ws for hand in self.hand.values()]
-        self._put_down()
+        sent = self._put_down()
         for ws in stopped:
             if ws.children and not ws.finished:
                 # All children were published before the interruption. They
@@ -979,8 +989,10 @@ class _Execution:
             pass
         for ws in stopped:
             if not ws.finished:
+                status, nbytes = sent.get(ws.work.id, (None, None))
                 ws.attempts.append(
-                    Attempt(n=len(ws.attempts) + 1, at=self.control.elapsed(), seconds=0.0, outcome="fatal", kind="exception")
+                    Attempt(n=len(ws.attempts) + 1, at=self.control.elapsed(), seconds=0.0, outcome="fatal", kind="exception",
+                            status=status, bytes=nbytes)
                 )
                 self._end(ws, "failed", kind="exception", reason=f"An internal error interrupted this work: {_describe(exc)}.")
         for ws in self.states.values():
