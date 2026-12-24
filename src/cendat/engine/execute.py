@@ -145,6 +145,10 @@ class _Provenance:
         return cls(result.plan_digest, policy, result.capability_version, result.catalog_generation)
 
 
+#: How many boundary features are read between two steps of the pacer.
+PACE_FEATURES = 64
+
+
 def _boundary_pairs(document: Any, capability: Any) -> Optional[list]:
     """A boundary reply's features as ``(GEO_ID, geometry text)`` pairs: the
     identifier is the capability's prefix and the feature's identifier
@@ -159,7 +163,7 @@ def _boundary_pairs(document: Any, capability: Any) -> Optional[list]:
     prefix = capability.id_prefix if capability is not None else ""
     id_field = capability.id_field if capability is not None else "GEOID"
     pairs = []
-    for feature in features:
+    for feature in C.paced(features, PACE_FEATURES, skip=PACE_FEATURES):
         if not isinstance(feature, Mapping):
             continue
         props = feature.get("properties")
@@ -450,13 +454,84 @@ class _Step:
                               redact=run.ctx.redact)
 
 
-def _give_back(result: Optional[tuple]) -> None:
-    """Close the intake a data request's result holds, if it has one: its
-    body, its reserved rows and its staged storage."""
-    if result is not None and result[0] == "ok" and isinstance(result[1], tuple):
-        intake = result[1][1]
-        if intake is not None:
+def _drop_checked(made: Any) -> None:
+    """Give back what a data reply's check made (:func:`_data_check`): the
+    intake's body, its reserved rows and its staged storage."""
+    if isinstance(made, tuple) and made[1] is not None:
+        made[1].close()
+
+
+def _data_check(*, account: Any, columns: Sequence, level: str, expectation: Any, p: Partition, work: Work,
+                stores: bool, no_content: list) -> Any:
+    """The check of a data reply, for the send's thread. It is given plain
+    values, and never the run: what else it uses is private to the reply, or
+    the locked ``account``. ``stores``: the rows settle ``p`` (else they are
+    only checked, a chunk's). ``no_content``: the header an HTTP 204 is
+    written with, the request's, for the bookkeeping of chunks.
+
+    It returns ``(header, intake, reply)``, the intake its caller's to close
+    (None for an HTTP 204); an :class:`_Over`; or a
+    :class:`~cendat.engine.checks.ReplyProblem`. When it raises, or returns
+    either of the last two, nothing is held."""
+
+    def check(reply: Any) -> Any:
+        if reply.outcome == "empty":
+            return no_content, None, reply  # no content: no header to check
+        if reply.outcome != "table":
+            return C.ReplyProblem("malformed_reply", "The reply is not a table.")
+        # Every table is checked, a header with no rows included, before
+        # anything settles: only then is it an empty answer. Its rows are
+        # read a batch at a time, checked, and (for a reply that settles
+        # a leaf) written to private storage, committed only once every
+        # check has passed (_settle_rows). The pacer steps before each batch,
+        # and as the rows are read again to tell two places apart.
+        header, table = reply.table.header, reply.table
+        intake = _new_intake(account, columns, level, p, header,
+                             C.TableCheck(header, expectation, reread=lambda: C.paced(table.batches())),
+                             store=stores, nbytes=reply.bytes, work=work)
+        try:
+            over = intake.hold(reply.bytes)
+            if over is not None:
+                intake.close()
+                return _Over(over, reply.bytes, reply.status)
+            for batch in C.paced(table.batches()):
+                intake.feed(batch)
+                if intake.decided:
+                    break
+            problem = intake.verdict()
+        except BaseException:
             intake.close()
+            raise
+        if problem is not None:
+            intake.close()
+            return problem
+        return list(header), intake, reply
+
+    return check
+
+
+def _positions(columns: Sequence, header: Sequence[str]) -> list:
+    """Where each of a set's ``columns`` is in a reply's ``header``."""
+    index: dict = {}
+    seen: dict = {}
+    for i, h in enumerate(header):
+        seen[h] = seen.get(h, 0) + 1
+        index[(h, seen[h])] = i
+    return [index.get((c.name, c.occurrence)) for c in columns]
+
+
+def _new_intake(account: Any, columns: Sequence, level: str, p: Partition, header: Sequence[str],
+                check: Optional[C.TableCheck], *, store: bool, nbytes: Optional[int], work: Work) -> _Intake:
+    """An intake for a table's rows (:class:`_Intake`), of a set of
+    ``columns`` at ``level``; ``store``: the rows settle ``p`` (else they are
+    only checked: a chunk). ``work`` is the item whose rows they are: the
+    codes it asked for are noted, and, for the primary request of a wildcard
+    leaf, the places the leaf expects."""
+    positions = _positions(columns, header) if store else None
+    codes = work.expects.codes if work.expects.codes is not None else ALL
+    expect = p.expect if p.codes is ALL and _asks_whole(work, p) else ()
+    return _Intake(account, header=header, p=p, level=level, check=check, positions=positions,
+                   width=len(columns) if store else 0, nbytes=nbytes, codes=codes, expect=expect)
 
 
 class _InHand:
@@ -498,7 +573,8 @@ class _Execution:
     plan order, at most :attr:`WIDTH` in hand at once. Each runs its own
     steps until it needs a send; the coordinator begins it and turns to
     whatever its mailbox hands over next (:mod:`cendat.engine.inflight`): an
-    attempt no longer out, which it settles, or a wait that is over, whose
+    attempt no longer out, its reply checked and its rows staged on its send's
+    thread (:mod:`cendat.engine.attempts`), which it settles, or a wait that is over, whose
     next attempt it begins. A send that has its result resumes the steps of
     its work. It never blocks on a send or a backoff.
 
@@ -924,50 +1000,18 @@ class _Execution:
         siblings = [join] if join is not None else []
         chunk = join.work.depends_on.index(w.id) + 1 if join is not None else None
         kind = "confirm" if w.kind == "confirm" else "data"
-        expectation = self._expectation(w, p)
-
-        def check(reply: Any) -> Any:
-            if reply.outcome == "empty":
-                # No content: no header to check (the one written here is the
-                # request's, for the bookkeeping of chunks).
-                return self._request_header(w, p), None, reply
-            if reply.outcome != "table":
-                return C.ReplyProblem("malformed_reply", "The reply is not a table.")
-            # Every table is checked, a header with no rows included, before
-            # anything settles: only then is it an empty answer. Its rows are
-            # read a batch at a time, checked, and (for a reply that settles
-            # a leaf) written to private storage, committed only once every
-            # check has passed (_settle_rows).
-            header = reply.table.header
-            intake = self._intake(p, header, C.TableCheck(header, expectation, reread=reply.table.batches),
-                                  store=not siblings, nbytes=reply.bytes, work=w)
-            try:
-                over = intake.hold(reply.bytes)
-                if over is not None:
-                    intake.close()
-                    return _Over(over, reply.bytes, reply.status)
-                for batch in reply.table.batches():
-                    self.ctx.checkpoint()
-                    intake.feed(batch)
-                    if intake.decided:
-                        break
-                problem = intake.verdict()
-            except BaseException:
-                intake.close()
-                raise
-            if problem is not None:
-                intake.close()
-                return problem
-            return list(header), intake, reply
-
+        # The check runs on the send's thread: it is given values, not the run.
+        check = _data_check(account=self.account, columns=self.columns[p.target],
+                            level=self.query.targets[p.target].level.name, expectation=self._expectation(w, p), p=p, work=w,
+                            stores=not siblings, no_content=self._request_header(w, p))
         sending = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request, check=check,
-                                url_budget=self.policy.url_budget)
+                                url_budget=self.policy.url_budget, drop=_drop_checked)
         try:
             yield sending
         except BaseException:
             # Stopped where it waits. A reply already checked and not taken
             # is still these steps' to give back.
-            _give_back(sending.take())
+            sending.give_back()
             raise
         status, outcome, started = sending.take()
         if status == "limit":
@@ -991,7 +1035,8 @@ class _Execution:
             return
         if isinstance(outcome, _Over):
             # The reply arrived (and was counted); a limit refused to hold it.
-            self.ctx.attempt(ws, "ok", status=outcome.status, nbytes=outcome.nbytes or None, started=started)
+            self.ctx.attempt(ws, "ok", status=outcome.status, nbytes=outcome.nbytes or None, started=started,
+                             ended=sending.ended)
             self._limited(ws, outcome.limit)
             return
         header, intake, reply = outcome
@@ -1000,14 +1045,15 @@ class _Execution:
             n = intake.n_rows if intake is not None else 0
             nbytes = reply.bytes
             if not n:
-                self.ctx.attempt(ws, "empty", status=reply.status, rows=0, nbytes=nbytes, started=started)
+                self.ctx.attempt(ws, "empty", status=reply.status, rows=0, nbytes=nbytes, started=started,
+                                 ended=sending.ended)
                 if siblings:
                     self._end(ws, "empty", rows=0)
                     self.chunks[w.id] = _Chunk(header)
                     return
                 self._settled_empty(ws, p)
                 return
-            self.ctx.attempt(ws, "ok", status=reply.status, rows=n, nbytes=nbytes, started=started)
+            self.ctx.attempt(ws, "ok", status=reply.status, rows=n, nbytes=nbytes, started=started, ended=sending.ended)
             if siblings:
                 # The chunk waits for its join as its reply's body, still
                 # reserved.
@@ -1051,28 +1097,11 @@ class _Execution:
 
     # -- settling rows -------------------------------------------------------
 
-    def _positions(self, target: int, header: Sequence[str]) -> list:
-        index: dict = {}
-        seen: dict = {}
-        for i, h in enumerate(header):
-            seen[h] = seen.get(h, 0) + 1
-            index[(h, seen[h])] = i
-        return [index.get((c.name, c.occurrence)) for c in self.columns[target]]
-
     def _intake(self, p: Partition, header: Sequence[str], check: Optional[C.TableCheck], *, store: bool,
                 nbytes: Optional[int], work: Work) -> _Intake:
-        """An intake for a table's rows (:class:`_Intake`); ``store``: the
-        rows settle ``p`` (else they are only checked: a chunk). ``work`` is
-        the item whose rows they are: the codes it asked for are noted, and,
-        for the primary request of a wildcard leaf, the places the leaf
-        expects."""
-        level = self.query.targets[p.target].level.name
-        positions = self._positions(p.target, header) if store else None
-        width = len(self.columns[p.target]) if store else 0
-        codes = work.expects.codes if work.expects.codes is not None else ALL
-        expect = p.expect if p.codes is ALL and _asks_whole(work, p) else ()
-        return _Intake(self.account, header=header, p=p, level=level, check=check, positions=positions, width=width,
-                       nbytes=nbytes, codes=codes, expect=expect)
+        """An intake for the rows a join makes (:func:`_new_intake`)."""
+        return _new_intake(self.account, self.columns[p.target], self.query.targets[p.target].level.name, p, header, check,
+                           store=store, nbytes=nbytes, work=work)
 
     def _store(self, pid: str, wid: str, target: int, intake: _Intake) -> Optional[str]:
         """Commit the rows an intake staged as ``pid``'s piece, in one step:
@@ -1647,6 +1676,8 @@ class _Execution:
         capability = self.ctx.facts.targets[p.target].capability
 
         def check(reply: Any) -> Any:
+            # On the send's thread. What the run holds is not its business:
+            # _geometry reconciles the pairs with it.
             if reply.outcome == "empty":
                 return [], reply
             pairs = _boundary_pairs(reply.document, capability)
@@ -1655,9 +1686,10 @@ class _Execution:
             return pairs, reply
 
         sent = yield self.ctx.send(ws, "geometry", p.target, p.path, codes, None, request=w.request, check=check)
-        self._geometry(ws, p, *sent.take())
+        self._geometry(ws, p, *sent.take(), sent.ended)
 
-    def _geometry(self, ws: _WorkState, p: Partition, status: str, outcome: Any, started: float) -> None:
+    def _geometry(self, ws: _WorkState, p: Partition, status: str, outcome: Any, started: float,
+                  ended: Optional[float]) -> None:
         """Settle a boundary work by what its request came to."""
         if status == "limit":
             self._limited(ws, outcome)
@@ -1690,7 +1722,7 @@ class _Execution:
         over = self.account.charge(charge) if charge else None
         if over is not None:
             # The reply arrived (and was counted); the limit refuses it.
-            self.ctx.attempt(ws, "ok", status=http, rows=n, nbytes=reply.bytes, started=started)
+            self.ctx.attempt(ws, "ok", status=http, rows=n, nbytes=reply.bytes, started=started, ended=ended)
             self._limited(ws, over)
             return
         if grown < 0:
@@ -1700,7 +1732,8 @@ class _Execution:
         self.features[p.target] = merged
         self.refused_features[p.target] = refused
         nbytes = reply.bytes
-        self.ctx.attempt(ws, "ok" if n else "empty", status=http, rows=n, nbytes=nbytes, started=started)
+        self.ctx.attempt(ws, "ok" if n else "empty", status=http, rows=n, nbytes=nbytes, started=started,
+                         ended=ended)
         self._end(ws, "answered" if n else "empty", rows=n)
 
     # -- the result ----------------------------------------------------------

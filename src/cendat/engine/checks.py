@@ -68,10 +68,12 @@ from __future__ import annotations
 import operator
 from array import array
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Iterator, Optional
 
 from cendat.contracts import ALL, Feature, Request, is_code
 from cendat.contracts.result import BOUNDARY_TYPES, MIN_RING_POSITIONS, boundary_bounds, parse_boundary
+
+from .store import current_pacer
 
 __all__ = [
     "BOUNDARY_TYPES",
@@ -91,6 +93,25 @@ __all__ = [
     "reconcile_features",
 ]
 
+
+#: How many rows a check reads between two steps of the pacer, where it does
+#: not read them a batch at a time; nothing shorter has a step.
+PACE_LONG = 4096
+
+
+def paced(items: Iterable, every: int = 1, *, skip: int = 0) -> Iterator:
+    """``items``, with a step of the pacer installed on this thread
+    (:func:`cendat.engine.store.current_pacer`), if any, before every
+    ``every``-th from the ``skip``-th on: how a long check stays
+    cancellable."""
+    pacer = current_pacer()
+    if pacer is None:
+        yield from items
+        return
+    for i, item in enumerate(items):
+        if i >= skip and i % every == 0:
+            pacer.step()
+        yield item
 
 
 #: The types a cell may have.
@@ -185,7 +206,7 @@ def _shape(header: Any, rows: Any) -> Any:
         return ReplyProblem("malformed_reply", "The reply's rows are not a list.")
     width = len(header)
     out = []
-    for r in rows:
+    for r in paced(rows, PACE_LONG, skip=PACE_LONG):
         if not isinstance(r, (tuple, list)) or len(r) != width:
             return ReplyProblem("malformed_reply", "A row is not as long as the header.")
         if not all(c is None or isinstance(c, str) for c in r):
@@ -199,7 +220,7 @@ def _repeats_agree(header: tuple, rows: tuple) -> Optional[ReplyProblem]:
     for i, h in enumerate(header):
         if h in first:
             j = first[h]
-            if any(r[i] != r[j] for r in rows):
+            if any(r[i] != r[j] for r in paced(rows, PACE_LONG, skip=PACE_LONG)):
                 return ReplyProblem("schema_mismatch", f"The repeated column {h} holds different values.")
         else:
             first[h] = i
@@ -417,7 +438,7 @@ class TableCheck:
         (when the rows can be read again) two equal codes among the rows
         with such a hash."""
         same: set = set()
-        for bucket in self._places:
+        for bucket in paced(self._places, 8) if self.rows > PACE_LONG else self._places:
             if len(set(bucket)) != len(bucket):
                 seen: set = set()
                 for h in bucket:
@@ -502,7 +523,7 @@ def check_lookup(header: Any, rows: Any, request: Request, *, one_per_place: boo
     for name, codes in tuple(request.in_) + (request.for_,):
         q = header.index(name)
         allowed = None if codes is ALL else set(codes)
-        for r in rows:
+        for r in paced(rows, PACE_LONG, skip=PACE_LONG):
             if r[q] is None or r[q] == "":
                 return ReplyProblem("malformed_reply", f"The lookup's reply holds a null or empty {name} code.")
             if not is_code(r[q]):
@@ -510,15 +531,19 @@ def check_lookup(header: Any, rows: Any, request: Request, *, one_per_place: boo
             if allowed is not None and r[q] not in allowed:
                 return ReplyProblem("malformed_reply", f"The lookup's reply holds a {name} code that was not asked for.")
     k = header.index(level)
-    codes = [r[k] for r in rows]
     # A row is named by its whole key, every parent and then the level: a
     # code may repeat under different parents (a wildcard parent), never
     # under the same ones.
-    places = [n for n, _ in request.in_] + [level]
-    keys = [tuple(r[header.index(n)] for n in places) for r in rows]
-    if one_per_place and len(set(keys)) != len(keys):
+    at = [header.index(n) for n in [n for n, _ in request.in_] + [level]]
+    found, places, repeated = set(), set(), False
+    for r in paced(rows, PACE_LONG, skip=PACE_LONG):
+        found.add(r[k])
+        place = tuple(r[q] for q in at)
+        repeated = repeated or place in places
+        places.add(place)
+    if one_per_place and repeated:
         return ReplyProblem("malformed_reply", f"The lookup's reply names a {level} more than once under the same parents.")
-    return tuple(sorted(set(codes)))
+    return tuple(sorted(found))
 
 
 # --------------------------------------------------------------------------

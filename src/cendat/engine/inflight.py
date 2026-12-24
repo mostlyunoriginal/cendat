@@ -42,7 +42,12 @@ once.
 * *abandoned*, by its thread, when it had been given up, was cancelled, or
   had no time left at that moment: it never becomes a request;
 * *completed*, by its thread, the moment ``Transport.send`` returned or
-  raised;
+  raised: the wire's verdict, recorded once and final;
+* *being examined*, by its thread: a reply in time whose call examines it
+  (checks it and stages its rows, :meth:`cendat.engine.attempts._Call.examine`).
+  It begins in the same step as the record, so nobody ever sees a reply that
+  is still to be examined as one to take;
+* *posted*, by its thread, when the mailbox accepted it (below);
 * *given up*, by its owner only, while nothing is recorded.
 
 **The verdict** is what the wire came to, and is recorded when it happened:
@@ -65,19 +70,37 @@ between them). A completion whose moment cannot be read is given the owner's
 own reading of the clock when it decides, so a reply cannot pass as in time
 after its deadline. A recorded outcome is never overridden.
 
-**The post.** Having recorded, the thread posts the attempt's *generation*, a
-number its mailbox never uses twice. The mailbox takes a post only for a
-generation that is out. The owner then takes the finished record whole, once;
-no code of the send's thread runs for it. A post of an attempt that was given
-up, or replaced by another, finds its generation gone and changes nothing:
-the thread drops what it received, says once how the send ended (``late``),
-gives back the credential and the place, and can reach nothing of the
+**The examination.** It cannot change the wire's verdict: a deadline that
+passes meanwhile is nothing to a reply that came before it. When the moment of
+the reply could not be read, the owner's reading must stand in for it first:
+the thread wakes its owner and waits, cancellably, until that is done. A
+cancel, or the attempt being given up, stops the examination at its next
+checkpoint. Whatever happens in it, it ends in one finding.
+
+**The post, and who owns what was found.** Last, the thread posts the
+attempt's *generation*, a number its mailbox never uses twice. The mailbox
+accepts it only for a generation that is out, in one step under its lock.
+**An accepted post is the only thing that gives the finding to the owner**: a
+recorded attempt that is not posted is not taken, whatever else wakes the
+owner, a deadline, a look or a cancel. Then the owner takes it whole, once; no
+code of the send's thread runs for it. A refused post (the attempt was given
+up or replaced, or its owner has stopped) leaves the finding with the thread,
+which discards it, says once how a send given up on the wire ended (``late``),
+gives back the credential and the place, and can reach nothing of a
 replacement.
 
+**An owner that stops** (:meth:`Mailbox.stop`), or whose start of a thread
+failed after the thread took over, takes each generation off in one step under
+the same lock. What was posted is its own to discard. What was not is the
+thread's: the owner has only the wire's facts, tells the thread to stop, and
+**waits until it has given back what its examination held** before it goes on,
+outside every lock. So whatever it does next, sealing storage or keeping what
+arrived, finds the account as if the examination had never been.
+
 **What an owner looks at, in order**, each time it wakes: outcomes posted, in
-the order posted; its cancel (what was recorded before it is still handed
-over, everything else out is given up); attempts past their deadline; waits
-that fell due, in the order they did. Then it parks. An owner with nothing
+the order posted; its cancel (what is on the wire is given up; what was
+recorded before it is waited for until it is posted, and handed over);
+attempts past their deadline; waits that fell due, in the order they did. Then it parks. An owner with nothing
 out and nothing armed could never be woken: the mailbox refuses that park and
 raises. A wait dropped by a close that has not set the owner's cancel yet is
 still the owner's: it parks, and the cancel ends it.
@@ -286,14 +309,27 @@ class _Attempt:
     thread recorded, when, and whether the attempt was cancelled then, and
     whether the run gave it up. Every change is made under :attr:`lock`; the
     clock is read under it by the send's own thread at the claim and when
-    it records its completion."""
+    it records its completion.
+
+    ``examines``: a reply in time is examined before it is posted.
+    ``filed``: a mailbox has it, so a record is a verdict only once
+    ``posted``. ``provisional``: there from the record of a reply to examine;
+    set once its thread holds nothing of the examination any more.
+    ``resolved``: there when the moment of the record could not be read; set
+    once the owner's reading stands in for it."""
 
     __slots__ = ("lock", "phase", "taken", "given_up", "outcome", "completed_at", "cancelled_then", "deadline",
-                 "token", "clock", "send_reservation", "generation")
+                 "token", "clock", "send_reservation", "generation", "examines", "filed", "posted", "provisional",
+                 "resolved")
 
     def __init__(self, token: AttemptCancel, clock: Any, deadline: float, send_reservation: Any = None,
-                 generation: int = 0) -> None:
+                 generation: int = 0, *, examines: bool = False, filed: bool = False) -> None:
         self.lock = threading.Lock()
+        self.examines = examines
+        self.filed = filed
+        self.posted = False
+        self.provisional: Optional[threading.Event] = None
+        self.resolved: Optional[threading.Event] = None
         self.generation = generation
         self.send_reservation = send_reservation
         self.phase = "reserved"
@@ -356,14 +392,21 @@ class _Attempt:
         """The send's thread, once ``Transport.send`` returned or raised
         (or the send could not be prepared): record, in one step, whether
         the attempt was cancelled, then the moment on the engine's clock,
-        and the outcome. Returns whether the run had given the attempt up
+        and the outcome; and, for a reply that is to be examined, that it
+        now is. Called once. Returns whether the run had given the attempt up
         (its end is then told)."""
         with self.lock:
+            if self.outcome is not None:
+                raise RuntimeError("an attempt's completion is recorded once")
             cancelled = self.cancelled()
             try:
                 at: Any = float(self.clock.monotonic())
             except BaseException:  # noqa: BLE001 - the run's own reading stands in for it
                 at = None
+            if (self.examines and outcome[0] == "reply" and self.given_up is None and not cancelled
+                    and (at is None or at <= self.deadline)):
+                self.resolved = threading.Event() if at is None else None
+                self.provisional = threading.Event()
             self.cancelled_then = cancelled
             self.completed_at = at
             self.outcome = outcome
@@ -373,17 +416,21 @@ class _Attempt:
     def decide(self, now: float) -> Any:
         """The run's decision, with ``now`` read from the clock just before:
         the verdict, or None to go on waiting. A recorded outcome is the
-        verdict as it was recorded (cancelled then, late, or the outcome);
-        with nothing recorded, the attempt is given up when it is cancelled
-        or past its deadline."""
+        verdict as it was recorded (cancelled then, late, or the outcome),
+        once its mailbox has accepted it; with nothing recorded, the attempt
+        is given up when it is cancelled or past its deadline."""
         with self.lock:
             if self.given_up is not None:
                 return self.given_up, None
             if self.outcome is not None:
-                if self.cancelled_then:
-                    return "cancelled", None
                 if self.completed_at is None:
                     self.completed_at = now  # unreadable: the run's reading stands in
+                    if self.resolved is not None:
+                        self.resolved.set()
+                if self.filed and not self.posted:
+                    return None  # its thread still has it
+                if self.cancelled_then:
+                    return "cancelled", None
                 if self.outcome[0] != "deadline" and self.completed_at > self.deadline:
                     return "deadline", None  # completed, but after its deadline
                 return self.outcome
@@ -402,6 +449,72 @@ class _Attempt:
         with self.lock:
             if self.given_up is None and self.outcome is None:
                 self.given_up = "withdrawn"
+
+    def may_begin(self, wake: threading.Event) -> bool:
+        """The send's thread, before it examines a reply: whether the reply
+        is known to be in time. When its moment could not be read, wait until
+        the owner, woken by ``wake``, has put its own in its place, or the
+        attempt is cancelled (then it may not)."""
+        if self.resolved is None:
+            return True
+        unlink = self.token.on_cancel(self.resolved.set)
+        try:
+            wake.set()
+            while not self.resolved.wait(_RECHECK) and not self.cancelled():
+                pass
+        finally:
+            _quietly(unlink)
+        with self.lock:
+            return self.completed_at is not None and self.completed_at <= self.deadline and self.given_up is None
+
+    @property
+    def late(self) -> bool:
+        """Whether the recorded moment is after the deadline."""
+        return self.completed_at is not None and self.completed_at > self.deadline
+
+    def found(self, outcome: tuple) -> None:
+        """The send's thread: what the examination of the recorded reply came
+        to stands in the reply's place."""
+        with self.lock:
+            self.outcome = outcome
+
+    def broke(self, exc: BaseException) -> bool:
+        """The send's thread met ``exc`` outside the transport: recorded as
+        what the send raised, unless something is recorded. Whether the run
+        had given the attempt up."""
+        if self.outcome is None:
+            try:
+                return self.complete(("raised", exc))
+            except BaseException:  # noqa: BLE001 - what follows cannot fail
+                self.outcome = ("raised", exc)
+        return self.given_up is not None
+
+    def drop(self) -> None:
+        """The send's thread, its post refused: nothing of a reply is kept,
+        and what its examination held is given back."""
+        with self.lock:
+            value = None
+            if self.outcome is not None and self.outcome[0] == "reply":
+                value, self.outcome = self.outcome[1], ("taken", None)
+        _discard(value)
+
+    def end(self, accepted: bool) -> tuple:
+        """The owner stops with the attempt off its file: the verdict, its
+        value and the moment. Without an ``accepted`` post the value of a
+        reply is the reply itself, for its facts alone."""
+        with self.lock:
+            if self.given_up is not None:
+                return self.given_up, None, None
+            if self.cancelled_then:
+                return "cancelled", None, None
+            if self.outcome[0] != "deadline" and self.late:
+                return "deadline", None, None
+            verdict, value = self.outcome
+            if accepted:
+                self.outcome = ("taken", None)
+            elif verdict == "reply":
+                value = getattr(value, "reply", value)
+            return verdict, value, self.completed_at
 
     def clear(self) -> None:
         """The owner has taken the record: the attempt no longer keeps the
@@ -441,6 +554,13 @@ def _quietly(fn: Callable[[], Any]) -> None:
         fn()
     except BaseException:  # noqa: BLE001 - cleanup never replaces the verdict
         pass
+
+
+def _discard(value: Any) -> None:
+    """Give back what a posted value holds, if it can hold anything."""
+    discard = getattr(value, "discard", None)
+    if discard is not None:
+        discard()
 
 
 def _unsubscribe(cancel: Any, wake: threading.Event, unlink: Optional[Callable[[], Any]]) -> None:
@@ -518,7 +638,11 @@ class Mailbox:
         claim and returns that function (it is given the attempt's own cancel
         and the seconds left of its deadline); its ``observe()``, when it has
         one, is called before the time left is read. If the call carries a
-        ``send_reservation``, claiming dispatch commits it. ``deadline`` is
+        ``send_reservation``, claiming dispatch commits it. If it has
+        ``examines`` set, its ``examine(reply, cancel, at)`` is called on the
+        send's thread with a reply that came in time (``at`` that moment, or
+        None and ``stopped`` true when there is no time to begin); it never
+        raises, and what it returns is the reply verdict's value. ``deadline`` is
         absolute, on the engine's clock. ``token`` is the attempt's cancel
         (:class:`AttemptCancel` over the mailbox's by default).
 
@@ -542,7 +666,8 @@ class Mailbox:
             self._generation += 1
             generation = self._generation
             attempt = _Attempt(token if token is not None else AttemptCancel(self.cancel), self.clock, deadline,
-                               getattr(call, "send_reservation", None), generation)
+                               getattr(call, "send_reservation", None), generation,
+                               examines=bool(getattr(call, "examines", False)), filed=True)
             count = self._me.issue()
             life = activity.life()
             thread = threading.Thread(target=life.wrap(self._carry), args=(attempt, call, activity, count, release, late),
@@ -555,9 +680,9 @@ class Mailbox:
             life.start(thread)
             return generation
         except BaseException:  # noqa: BLE001 - the library's error, after the send is accounted for
-            if out is not None:
-                self._unfile(out)
             if attempt is None or attempt.take_back():
+                if out is not None:
+                    self._unfile(out)
                 try:
                     release()
                 finally:
@@ -567,11 +692,11 @@ class Mailbox:
                         if count is not None:
                             count.given_up()
                 raise SendNotHandedOver(False) from None
-            # The thread has it: it ends it. Its owner stops waiting.
-            attempt.give_up()
-            _quietly(attempt.token.abandon)
-            activity.linger()
-            count.given_up()
+            # The thread has it, and may have posted already: it ends it.
+            # Its owner stops waiting, as when it unwinds.
+            _, value, _ = self._detach(out)
+            self._await_release(out)
+            _quietly(lambda: _discard(value))
             raise SendNotHandedOver(True) from None
 
     def _carry(self, attempt: _Attempt, call: Any, activity: Any, count: Outstanding, release: Callable[[], None],
@@ -579,22 +704,33 @@ class Mailbox:
         """The send's own thread."""
         if not attempt.take():
             return  # its owner took it back and ended it: nothing to do
-        failure = None
         tell = False
         try:
-            activity.running()
-            tell = _send(attempt, call)
-        except BaseException as exc:  # noqa: BLE001 - recorded for the owner (or discarded if it lingers)
-            failure = exc
-            tell = attempt.complete(("raised", exc))
+            try:
+                activity.running()
+                tell = _send(attempt, call)
+            except BaseException as exc:  # noqa: BLE001 - recorded for the owner (or discarded if it lingers)
+                tell = attempt.broke(exc)
+            if attempt.provisional is not None:
+                try:
+                    self._examine(attempt, call)
+                except BaseException as exc:  # noqa: BLE001 - as above
+                    attempt.found(("raised", exc))
         finally:
-            self.post(attempt.generation)
+            # One end, whatever happened: posted to the owner, or, refused,
+            # given back here. Only then may an owner that stopped go on.
+            try:
+                self.post(attempt.generation)
+            finally:
+                if not attempt.posted:
+                    _quietly(attempt.drop)
+                if attempt.provisional is not None:
+                    attempt.provisional.set()
             if tell and late is not None:
                 try:
-                    late(failure if failure is not None else _late_failure(attempt))
+                    late(_late_failure(attempt))
                 except BaseException:  # noqa: BLE001 - telling never stops the send's end
                     pass
-            failure = None
             try:
                 release()
             finally:
@@ -603,12 +739,24 @@ class Mailbox:
                 finally:
                     count.ended()  # the place is given back
 
+    def _examine(self, attempt: _Attempt, call: Any) -> None:
+        """The send's thread: examine the reply just recorded, once its moment
+        is known to be in time."""
+        reply = attempt.outcome[1]
+        if attempt.may_begin(self.wake):
+            attempt.found(("reply", call.examine(reply, attempt.token, attempt.completed_at)))
+        elif not attempt.late:
+            attempt.found(("reply", call.examine(reply, attempt.token, None, stopped=True)))
+
     def post(self, generation: int) -> bool:
-        """The send's thread: the attempt's record is made. Whether the
-        attempt was still out; if not, nothing changes."""
+        """The send's thread: the attempt is recorded, and examined. Whether
+        it was still out: then, from this step on, it is the owner's; if not,
+        nothing changes."""
         with self._lock:
-            if generation not in self._out:
+            out = self._out.get(generation)
+            if out is None:
                 return False
+            out.attempt.posted = True
             self._posted.append(generation)
         self.wake.set()
         return True
@@ -633,7 +781,8 @@ class Mailbox:
         ``("due", item)`` for a wait that is over. The verdicts:
         ``("reply", value)``, ``("raised", exception)``, ``("cancelled",
         None)``, ``("deadline", None)``. Raises ``_Cancelled`` when the owner
-        is cancelled with nothing out, and ``RuntimeError`` when nothing is
+        is cancelled and nothing is out any more (a reply recorded before the
+        cancel is waited for until its examination has stopped), and ``RuntimeError`` when nothing is
         out and nothing is armed."""
         while True:
             self.wake.clear()
@@ -642,9 +791,10 @@ class Mailbox:
                 verdict = self._decided(out, now)
                 if verdict is not None:
                     return ("settled", out.item, *verdict)
-            if self._cancelled():
+            cancelled = self._cancelled()
+            if cancelled and not self._out:
                 raise _Cancelled()
-            for entry in sorted(self._waits, key=Entry._order) if self._waits else ():
+            for entry in sorted(self._waits, key=Entry._order) if self._waits and not cancelled else ():
                 if self.timers.is_due(entry):
                     self._waits.remove(entry)
                     return "due", entry.item
@@ -716,21 +866,48 @@ class Mailbox:
 
     def stop(self) -> list:
         """The owner unwinds: every wait is dropped and every attempt out is
-        given up, or, when its outcome is recorded, taken: ``(item, verdict,
-        value)`` for each, in the order issued (the verdict of one given up
-        is ``"withdrawn"``)."""
+        given up, or, when its outcome is recorded, ended: ``(item, verdict,
+        value, moment)`` for each, in the order issued (the verdict of one
+        given up is ``"withdrawn"``). A posted value is the caller's to
+        discard; one not posted is given as the bare reply, for its facts.
+        Returns once no thread holds anything of an examination."""
         for entry in self._waits:
             _quietly(entry.drop)
         self._waits = []
-        ended = []
-        for out in list(self._out.values()):
-            attempt = out.attempt
-            attempt.give_up()  # an attempt not yet dispatched is never sent
-            verdict = attempt.decide(attempt.deadline)
-            self._let_go(out)
-            attempt.clear()
-            ended.append((out.item, *verdict))
+        outs = list(self._out.values())
+        ended = [(out.item, *self._detach(out)) for out in outs]  # every one told first
+        for out in outs:
+            self._await_release(out)
         return ended
+
+    def _detach(self, out: _Out) -> tuple:
+        """Take ``out`` off the file for an owner that stops: its verdict,
+        value and moment (:meth:`_Attempt.end`). Whose the value is was
+        decided under the lock: the owner's when it had been posted."""
+        attempt = out.attempt
+        with self._lock:
+            self._out.pop(attempt.generation, None)
+            accepted = attempt.posted
+        self._unfile(out)
+        attempt.give_up()  # an attempt not yet dispatched is never sent
+        _quietly(attempt.token.abandon)  # an examination stops, the transport's last look refuses it
+        if attempt.live:
+            _quietly(out.activity.linger)
+        ended = attempt.end(accepted)
+        if attempt.given_up is None:
+            out.count.taken()
+        else:
+            out.count.given_up()
+        return ended
+
+    def _await_release(self, out: _Out) -> None:
+        """Wait, outside every lock, until the send's thread has given back
+        what its examination held; not for a finding it had posted, which is
+        this thread's already."""
+        released = out.attempt.provisional if not out.attempt.posted else None
+        while released is not None and not released.is_set():
+            with self.timers.parked(released.is_set, f"the examination of {out.activity.name} to stop"):
+                released.wait(_RECHECK)
 
     def close(self) -> None:
         """Nothing of the owner's stays out, armed or subscribed. Safe to

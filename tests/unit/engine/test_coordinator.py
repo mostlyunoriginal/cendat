@@ -837,9 +837,9 @@ def test_what_a_reply_was_checked_into_is_given_back_if_its_steps_never_get_it(m
 def test_a_cancel_just_after_a_reply_was_recorded_is_pinned_as_it_is(make, monkeypatch, answer):
     """The reply came first, so it stands. An HTTP 204 settles its leaf as
     empty, and its attempt is recorded. A table meets the cancel at the first
-    batch of its check: its bytes are counted and its work ends cancelled,
-    but no attempt is recorded, though a request was made and answered. That
-    is a known gap in the record, kept here until it is changed on purpose."""
+    batch of its check: its bytes are counted, its work ends cancelled, and
+    its attempt is recorded as cancelled with the status and the bytes the
+    service gave: a request was made and answered, and not used."""
     case, runs, ready, events = county_case(TWO), [], threading.Event(), []
     if answer == "no content":
         case.on("data", Empty(), where={"state": "10"})
@@ -864,8 +864,9 @@ def test_a_cancel_just_after_a_reply_was_recorded_is_pinned_as_it_is(make, monke
     records = [(w.work.id, w.state, [(a.outcome, a.status, a.bytes) for a in w.attempts]) for w in result.coverage.work]
     assert run.state == RunState.CANCELLED and result[0].n_rows == 0
     if answer == "a table":
-        assert records == [("w000001", "cancelled", []), ("w000002", "cancelled", [])] and size == 135
-        assert ends == [("WorkFinished", "w000001", "cancelled"), ("WorkFinished", "w000002", "cancelled")]
+        assert records == [("w000001", "cancelled", [("cancelled", 200, 135)]), ("w000002", "cancelled", [])] and size == 135
+        assert ends == [("AttemptFinished", "w000001", "cancelled"), ("WorkFinished", "w000001", "cancelled"),
+                        ("WorkFinished", "w000002", "cancelled")]
     else:
         assert records == [("w000001", "empty", [("empty", 204, 0)]), ("w000002", "cancelled", [])] and size == 0
         assert ends == [("AttemptFinished", "w000001", "empty"), ("WorkFinished", "w000001", "empty"),
@@ -922,7 +923,8 @@ def test_an_outcome_posted_and_not_taken_is_discarded_with_its_bytes_counted(mak
 
 def test_a_cancelled_unwinding_records_each_attempt_given_up_once(make):
     """What a coordinator with several attempts out does at a cancel, asked
-    of its parts: one was answered and not taken, one is on the wire."""
+    of its parts: one was answered and not taken, one is on the wire. The
+    answer is recorded with what the service gave."""
     from cendat.engine import attempts as A
 
     s, clock, token = Supervisor(4), VirtualClock(), CancelToken()
@@ -932,11 +934,11 @@ def test_a_cancelled_unwinding_records_each_attempt_given_up_once(make):
         received_bytes = 0
         _mailbox = inflight.Mailbox(s.timers(clock), token)
 
-        def attempt(self, ws, outcome, *, started):
-            recorded.append((ws, outcome, started))
+        def attempt(self, ws, outcome, *, started, status=None, nbytes=None, ended=None):
+            recorded.append((ws, outcome, status, nbytes, started, ended))
 
     ctx, box = Context(), Context._mailbox
-    reply = Reply(outcome="empty", status=204, bytes=0)
+    reply = Reply(outcome="document", status=200, bytes=7, document={})
     answered, held = A.Sending("answered", "data", 0, (), None), A.Sending("held", "data", 0, (), None)
     waiting = A.Sending("waiting", "data", 0, (), None)
     try:
@@ -947,7 +949,8 @@ def test_a_cancelled_unwinding_records_each_attempt_given_up_once(make):
         token.cancel()
         A.unwind(ctx, cancelled=True)
         A.unwind(ctx, cancelled=True)  # nothing is left to account for
-        assert recorded == [("held", "cancelled", 0.0)] and s.timers(clock).entries() == ()
+        assert recorded == [("answered", "cancelled", 200, 7, 0.0, 0.0), ("held", "cancelled", None, None, 0.0, None)]
+        assert ctx.received_bytes == 7 and s.timers(clock).entries() == ()
     finally:
         go.set()
         box.close()

@@ -46,6 +46,7 @@ from cendat.contracts import (
     leaf_partitions,
 )
 from cendat.contracts.errors import clipped, quoted
+from cendat.contracts.plan import REPLY_BATCH_ROWS
 from cendat.contracts.scope_walk import explicit_cost, walk
 
 from . import attempts as A
@@ -278,11 +279,13 @@ class _Context:
 
     def attempt(self, ws: Optional[_WorkState], outcome: str, *, status: Optional[int] = None, kind: Optional[str] = None,
                 rows: Optional[int] = None, nbytes: Optional[int] = None, started: float = 0.0,
-                wait: Optional[float] = None) -> None:
+                ended: Optional[float] = None, wait: Optional[float] = None) -> None:
+        """Record an attempt of ``ws``, and say so: begun at ``started``, its
+        reply there at ``ended`` (None: now), on the engine's clock."""
         if ws is None:
             return
         at = max(0.0, started - self.emitter_start())
-        seconds = max(0.0, self.clock.monotonic() - started)
+        seconds = max(0.0, (self.clock.monotonic() if ended is None else ended) - started)
         ws.attempts.append(
             Attempt(n=len(ws.attempts) + 1, at=at, seconds=seconds, outcome=outcome, status=status, kind=kind,
                     rows=rows, bytes=nbytes, wait_before_next=wait)
@@ -298,11 +301,12 @@ class _Context:
         return {"attempts": 1, B.PLANNED_SENDS: 1} if self.executing else {"attempts": 1}
 
     def send(self, ws: Optional[_WorkState], kind: str, target: int, path: tuple, codes: Any, chunk: Optional[int] = None,
-             request: Any = None, check: Any = None, url_budget: Optional[int] = None) -> A.Sending:
+             request: Any = None, check: Any = None, url_budget: Optional[int] = None, drop: Any = None) -> A.Sending:
         """One request of the run (:class:`cendat.engine.attempts.Sending`):
         every one is described here, and nothing is sent yet. A run executing
         its work issues it among the others; :meth:`ask` waits for it."""
-        return A.Sending(ws, kind, target, path, codes, chunk, request=request, check=check, url_budget=url_budget)
+        return A.Sending(ws, kind, target, path, codes, chunk, request=request, check=check, url_budget=url_budget,
+                         drop=drop)
 
     def ask(self, sending: A.Sending) -> tuple:
         """Attempt a request until it gives an answer, fails for good, runs
@@ -450,17 +454,21 @@ class _Context:
             # for: a missing or extra column, a null or a repeated code is a
             # malformed reply, sent again within the budget; it never makes a
             # shorter list. A header with no rows is checked the same way;
-            # only HTTP 204 is empty without a header. ``(codes, reply)``.
+            # only HTTP 204 is empty without a header. ``(codes, reply)``. On
+            # the send's thread: it reads only its request.
             if reply.outcome == "empty":
                 return (), reply
             if reply.outcome != "table":
                 return C.ReplyProblem("malformed_reply", "The lookup's reply is not a table.")
-            checked = C.check_lookup(reply.table.header, reply.table.rows, request, one_per_place=one_per_place)
+            rows: list = []
+            for batch in C.paced(reply.table.batches(), skip=C.PACE_LONG // REPLY_BATCH_ROWS):
+                rows.extend(batch)
+            checked = C.check_lookup(reply.table.header, rows, request, one_per_place=one_per_place)
             return checked if isinstance(checked, C.ReplyProblem) else (checked, reply)
 
+        sending = self.send(ws, "lookup", target_index, path, None, request=ws.work.request, check=check)
         try:
-            status, outcome, started = self.ask(self.send(ws, "lookup", target_index, path, None, request=ws.work.request,
-                                                            check=check))
+            status, outcome, started = self.ask(sending)
         except _Cancelled:
             ws.state = "cancelled"
             ws.failure = _failure(ws, "cancelled", "The run was cancelled during this lookup.", redact=self.redact)
@@ -487,7 +495,8 @@ class _Context:
             return ws
         found, reply = outcome
         nbytes = reply.bytes  # counted as it arrived (see send)
-        self.attempt(ws, "ok" if found else "empty", status=reply.status, rows=len(found), nbytes=nbytes, started=started)
+        self.attempt(ws, "ok" if found else "empty", status=reply.status, rows=len(found), nbytes=nbytes, started=started,
+                     ended=sending.ended)
         ws.found = found
         ws.state = "answered" if found else "empty"
         ws.rows = len(found)
