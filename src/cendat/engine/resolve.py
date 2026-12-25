@@ -176,6 +176,11 @@ class _Context:
         #: The account of the run's counted limits: every send is counted
         #: against ``attempts`` before it takes a place.
         self.account = account if account is not None else B.Account.for_budgets(settings.budgets)
+        #: What it may take of the engine's memory for replies: its budgets'
+        #: limits, or less where the engine has not that much.
+        self.allowed = B.allowance(settings.budgets, engine._supervisor.grants.bytes.limit)
+        if account is None and self.allowed.flight != settings.budgets.bytes_in_flight:
+            self.account.set_limit("bytes_in_flight", self.allowed.flight)
         #: Set when the run executes its plan: from then on each send also
         #: counts against the plan's ceiling (``planned_sends``).
         self.executing = False

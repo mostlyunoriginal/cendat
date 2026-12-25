@@ -205,7 +205,7 @@ def test_a_cancel_joins_a_leaf_whose_chunks_are_all_there_and_keeps_a_chunk_that
     b.hold(STATES[1], chunk=1)
     if not whole:
         b.hold(STATES[2], chunk=2)
-    run = b.start(settings=RunSettings(max_workers=2))
+    run = b.start(settings=RunSettings(max_workers=2, budgets=Budgets(reply_bytes=64 * 2**20)))  # given: two leaves in parts at once
     b.quiet(1 if whole else 2)
     run.cancel()
     got = b.ended(run)

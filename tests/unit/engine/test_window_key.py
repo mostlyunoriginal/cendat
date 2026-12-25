@@ -120,13 +120,13 @@ def test_a_reply_refused_before_it_was_checked_proves_nothing(bench):
     from cendat.engine import execute as X
 
     b = bench(counties(4))
-    checks, real = [], X._Intake.hold
+    checks, real = [], X._DataCheck.arrived
 
-    def hold(self, nbytes):
-        checks.append(nbytes)
-        return "bytes_in_flight" if len(checks) == 1 else real(self, nbytes)
+    def arrived(self, reply, intake, over):
+        checks.append(reply.bytes)
+        return real(self, reply, intake, "bytes_in_flight" if len(checks) == 1 else over)
 
-    X._Intake.hold = hold
+    X._DataCheck.arrived = arrived
     try:
         b.hold(STATES[1])
         run = b.start(settings=WIDE)
@@ -135,7 +135,7 @@ def test_a_reply_refused_before_it_was_checked_proves_nothing(bench):
         b.release(STATES[1])
         got = b.ended(run)
     finally:
-        X._Intake.hold = real
+        X._DataCheck.arrived = real
     assert [s for s, _ in works(got).values()] == ["limit_exceeded"] + ["answered"] * 3
 
 

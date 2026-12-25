@@ -91,6 +91,7 @@ from cendat.contracts.errors import describe_value, quoted, shown_text
 from cendat.contracts.convert import not_available
 from cendat.contracts.retry import retry_eligibility
 
+from . import backend as _backend
 from .permit import aside, step, stepped
 
 NULL32 = 1 << 31
@@ -787,7 +788,8 @@ def _column_chunks(blocks: Sequence, j: int) -> Iterator[list]:
         yield out
 
 
-def _encode_blocks(blocks: Sequence, j: int, n: int, forms: tuple = ("dict", "int", "text")) -> Any:
+def _encode_blocks(blocks: Sequence, j: int, n: int, forms: tuple = ("dict", "int", "text"), *,
+                   step: Callable[[], None] = step) -> Any:
     """Column ``j`` of ``blocks`` (``n`` rows in all) in the smallest of the
     ``forms``, read and written a bounded number of rows at a time
     (:func:`_column_chunks`): no more of the column is ever held as Python
@@ -799,7 +801,9 @@ def _encode_blocks(blocks: Sequence, j: int, n: int, forms: tuple = ("dict", "in
     (or cannot be at all). The smallest form is then made: the dictionary
     or the integers from what the first pass built, the text and offsets
     by copying each block's text and offsets into place. Ties go to the
-    dictionary, then the integers."""
+    dictionary, then the integers. ``step`` is called every
+    :data:`STEP_ROWS` rows or so; what it raises ends the work, and nothing is
+    left of it."""
     text = text_bytes(blocks, j)
     wide = text >= NULL32 - 1
     text_size = text + n * (8 if wide else 4)
@@ -1104,6 +1108,10 @@ def staged_bound(nbytes: int, width: int) -> int:
     return held + segments * (SEGMENT_FIXED + COLUMN_BYTES * width + PIECE_BYTES)
 
 
+#: What encoding a segment comes to when its workspace is not free.
+NO_WORKSPACE: Any = object()
+
+
 def _sealed_error() -> RunStateError:
     return RunStateError(Issue(code="run.bad_state", message="A sealed segment does not change."))
 
@@ -1123,7 +1131,7 @@ class Segment:
     sealed."""
 
     __slots__ = ("columns", "n_rows", "partition", "work", "holder", "sealed", "blocks", "starts", "_held",
-                 "_workspace", "__weakref__")
+                 "_workspace", "encoded_by", "__weakref__")
 
     def __init__(self, columns: tuple, n_rows: int, partition: Optional[str] = None, work: Optional[str] = None,
                  holder: Any = None) -> None:
@@ -1142,6 +1150,9 @@ class Segment:
         #: that says nothing of its size counts none).
         self._held = sum(getattr(c, "nbytes", 0) for c in columns)
         self._workspace: Any = None
+        #: The backend that encoded its columns when it was sealed here (None:
+        #: none did, or it was read from a file).
+        self.encoded_by: Optional[str] = None
 
     @classmethod
     def from_rows(cls, rows: Sequence, positions: Sequence, *, partition: Optional[str] = None,
@@ -1241,10 +1252,29 @@ class Segment:
         with no workspace at all."""
         self._seal(encode=False)
 
+    def sealing(self, step: Callable[[], None] = step) -> Iterator[None]:
+        """:meth:`seal` a column at a time: a step of this iterator each, for
+        whoever has something else to do between two (a reply to read). The
+        workspace is held from the first to the last. Stopped before that
+        (closed, or by what ``step`` raises, which is called every few
+        thousand cells), the segment is open as it was. When there is no
+        workspace it stays open too, for a later seal."""
+        if self.sealed:
+            return
+        if self.n_rows:
+            columns = yield from self._encoding(step)
+            if columns is NO_WORKSPACE:
+                return
+        else:
+            columns = None
+        self._sealed_as(columns)
+
     def _seal(self, *, encode: bool) -> None:
         if self.sealed:
             return
-        columns = self._encoded() if self.n_rows and encode else None
+        self._sealed_as(self._encoded() if self.n_rows and encode else None)
+
+    def _sealed_as(self, columns: Optional[tuple]) -> None:
         width = len(self.columns)
         if columns is None:
             blocks = tuple(self.blocks)
@@ -1260,19 +1290,31 @@ class Segment:
 
     def _encoded(self) -> Optional[tuple]:
         """Every column encoded, or None: no workspace, or no smaller."""
+        steps = self._encoding(step)
+        while True:
+            try:
+                next(steps)
+            except StopIteration as done:
+                return None if done.value is NO_WORKSPACE else done.value
+            step()
+
+    def _encoding(self, step: Callable[[], None]) -> Any:
+        """:meth:`_encoded`, stopping after each column; it returns
+        :data:`NO_WORKSPACE` when there was none."""
         account, held = self._workspace, None
         if account is not None:
             held = account.reserve({"bytes_in_flight": self.seal_workspace()})
             if not held:
-                return None
+                return NO_WORKSPACE
         try:
-            n, blocks = self.n_rows, self.blocks
+            n, blocks, backend = self.n_rows, self.blocks, _backend.PYTHON
             columns = []
             for j in range(len(self.columns)):
-                columns.append(_encode_blocks(blocks, j, n))
-                step()
+                columns.append(backend.column(blocks, j, n, step))
+                yield
             if sum(c.nbytes for c in columns) > self._held:
                 return None
+            self.encoded_by = backend.name
             return tuple(_read_only(c) for c in columns)
         finally:
             if held:
@@ -1403,14 +1445,18 @@ class StagedRows:
     ``positions[j]`` is where the set's column ``j`` is in a reply row
     (``None``: not in the reply, all null), as for :meth:`Segment.from_rows`."""
 
-    __slots__ = ("width", "positions", "segments", "account", "bounded")
+    __slots__ = ("width", "positions", "segments", "account", "bounded", "unsealed")
 
-    def __init__(self, width: int, positions: Sequence, account: Any = None, *, bounded: bool = True) -> None:
+    def __init__(self, width: int, positions: Sequence, account: Any = None, *, bounded: bool = True,
+                 later: bool = False) -> None:
         self.width = width
         self.positions = list(positions)
         self.segments: Optional[list] = []
         self.account = account
         self.bounded = bounded
+        #: With ``later``, the full segments nobody has sealed yet, oldest
+        #: first: :meth:`write` leaves them to its caller.
+        self.unsealed: Optional[list] = [] if later else None
 
     @property
     def n_rows(self) -> int:
@@ -1456,7 +1502,9 @@ class StagedRows:
         freed = 0
         if batch.new_segment:
             current = self.segment
-            if current is not None:
+            if current is not None and self.unsealed is not None:
+                self.unsealed.append(current)
+            elif current is not None:
                 before = current.nbytes
                 current.seal()
                 freed = before - current.nbytes
@@ -1468,6 +1516,225 @@ class StagedRows:
     def discard(self) -> None:
         """Let the staged rows go (safe to repeat; nothing after a commit)."""
         self.segments = None
+        if self.unsealed is not None:
+            self.unsealed = []
+
+    def unsealed_ones(self) -> list:
+        """The full segments that are not sealed: one that is still being
+        written is not among them."""
+        return [s for s in (self.segments or [])[:-1] if not s.sealed]
+
+    def starts(self) -> list:
+        """The first row of each segment, and the number of rows."""
+        return [0, *itertools.accumulate(s.n_rows for s in self.segments or ())]
+
+    def batches(self, count: int = SEAL_ROWS, columns: Optional[Sequence] = None) -> Iterator[list]:
+        """The rows, in order, at most ``count`` at a time, as tuples; of
+        some ``columns`` when given."""
+        for segment in list(self.segments or ()):
+            yield from segment_rows(segment, count, columns)
+
+    def at(self, rows: Sequence) -> list:
+        """The rows numbered ``rows``, in that order, as tuples."""
+        starts = self.starts()
+        where: dict = {}
+        for n, r in enumerate(rows):
+            k = bisect.bisect_right(starts, r) - 1
+            where.setdefault(k, []).append((n, r - starts[k]))
+        out: list = [None] * len(rows)
+        for k, some in where.items():
+            segment = (self.segments or [])[k]
+            mine = [r for _, r in some]
+            for (n, _), row in zip(some, zip(*[c.at(mine) for c in segment.columns])):
+                out[n] = row
+        return out
+
+
+def segment_rows(segment: Segment, count: int = SEAL_ROWS, columns: Optional[Sequence] = None) -> Iterator[list]:
+    """The rows of one segment, in order, at most ``count`` at a time."""
+    which = segment.columns if columns is None else [segment.columns[j] for j in columns]
+    for a in range(0, segment.n_rows, count):
+        b = min(segment.n_rows, a + count)
+        yield list(zip(*[c.cells(a, b) for c in which]))
+
+
+class ProvisionalStore:
+    """One reply's checked rows while the reply arrives, and until they are
+    committed: written where nothing else can see them, a batch at a time,
+    published only by :meth:`SegmentBuilder.commit` of :attr:`staged`, and let go
+    whole by :meth:`discard`. In memory here; the interface leaves room for
+    one that keeps most of it in a private file, so **only rows that were
+    checked, and searched for every held key, may be given to it**.
+
+    **Who may call what.** One owner at a time: the reply's own thread until its
+    finding is posted, then whoever has the finding, then the run.
+
+    ==================  ===========================  ==============================
+    :meth:`add`         in a turn of the permit      reserves first, never waits
+    :meth:`seal_step`   in a turn                    one column of one segment
+    :meth:`flush`       **outside** a turn           where a file would be written:
+                                                     at most one segment; it may
+                                                     take its time, never syncs
+    :meth:`settled`     either                       nothing is pending any more:
+                                                     everything can be read
+    :meth:`batches`     where :meth:`flush` is       what was added, in order
+    :meth:`discard`     anywhere                     safe to repeat
+    ==================  ===========================  ==============================
+
+    **Its account.** Rows are reserved before they are written, in the plain
+    form, as ``rows`` (when ``counted``) and ``retained_bytes``. The rows of a
+    chunk of columns count instead as ``bytes_in_flight``, as its body would, for
+    as long as ``beside(n_rows, more)`` allows ``more`` bytes there with that
+    many rows in all; what does not go there is ``retained_bytes``; and what has
+    no room in the one goes to the other, if that has.
+
+    **What it is sure of** (:meth:`secure`): room for at least the largest batch it
+    accepts, with a segment of its own and its place in the index, set aside
+    before the first batch and used by it.
+
+    **Of a short reply**, all here, whose rows are one batch, :meth:`add` is all
+    that is called before the commit: nothing is set aside first, and nothing is
+    pending after it.
+
+    :meth:`add` that is refused changed nothing: the caller calls it again with
+    the same batch, whose rows are counted once."""
+
+    __slots__ = ("staged", "storage", "counted", "beside", "in_flight", "_spare", "_sealing", "_before", "widest", "owed")
+
+    def __init__(self, width: int, positions: Sequence, account: Any, *, workspace: Any = None, counted: bool = True,
+                 beside: Optional[Callable[[int, int], bool]] = None) -> None:
+        self.staged = StagedRows(width, positions, workspace if workspace is not None else account, later=True)
+        self.storage = account.reserve({})
+        self.counted, self.beside = counted, beside
+        self.in_flight = 0  # of its bytes, those that count as bytes in flight
+        self._spare = 0  # reserved as retained_bytes, and no row's yet
+        self._sealing: Any = None
+        self._before = 0
+        #: The most text one of its rows holds (measured for a chunk).
+        self.widest = 0
+        #: Full segments that found no workspace: they stay open.
+        self.owed = 0
+
+    @property
+    def n_rows(self) -> int:
+        return self.staged.n_rows
+
+    @property
+    def nbytes(self) -> int:
+        """What is reserved for the rows written."""
+        left = self.storage.left
+        return left.get("retained_bytes", 0) + left.get("bytes_in_flight", 0) - self._spare
+
+    def secure(self) -> bool:
+        """Set aside the room of the largest batch, or as much of it as there
+        is: whether it was all there."""
+        need = staged_bound(_backend.MAX_ROW_BYTES, self.staged.width) - self._spare
+        if need <= 0 or self.beside is not None or self.n_rows:
+            return True
+        left = self.storage._account.left("retained_bytes")
+        got = need if left is None else min(need, left)
+        if self.storage.add({"retained_bytes": got}) is not None:
+            return False  # somebody took of it meanwhile
+        self._spare += got
+        return got == need
+
+    def _release_spare(self) -> None:
+        if not self._spare:
+            return
+        spare, self._spare = self._spare, 0
+        self.storage.release({"retained_bytes": spare})
+
+    def add(self, rows: Sequence) -> Any:
+        """Write a batch: None, or the :class:`~cendat.engine.budget.Refused`
+        of the limit that has no room for it now."""
+        batch = self.staged.prepare(rows)
+        amounts: dict = {"rows": batch.n_rows} if self.counted else {}
+        where = ["retained_bytes"]
+        if self.beside is not None:
+            self.widest = max([self.widest, *map(sum, zip(*[map(len, p) for p in batch.parts]))])
+            first = self.beside(self.n_rows + batch.n_rows, self.in_flight + batch.nbytes)
+            where.insert(0 if first else 1, "bytes_in_flight")
+        refused = None
+        for quantity in where:
+            spare = min(self._spare, batch.nbytes) if quantity == "retained_bytes" else 0  # set aside already
+            lacks = self.storage.add({**amounts, quantity: batch.nbytes - spare})
+            if lacks is None:
+                self._spare -= spare
+                self.in_flight += batch.nbytes if quantity == "bytes_in_flight" else 0
+                self.staged.write(batch)
+                return None
+            if refused is None or quantity == "retained_bytes":
+                refused = lacks
+        return refused
+
+    @property
+    def pending(self) -> bool:
+        """Whether a full segment waits to be sealed, or is being."""
+        return self._sealing is not None or bool(self.staged.unsealed)
+
+    @property
+    def behind(self) -> bool:
+        """Whether a second segment is full before the first is sealed."""
+        return len(self.staged.unsealed or ()) > 1
+
+    def seal_step(self, step: Callable[[], None] = step) -> None:
+        """Seal one more column of the oldest full segment. When its last is
+        done, what sealing gave back is no longer held."""
+        if self._sealing is None:
+            if not self.staged.unsealed:
+                return
+            segment = self.staged.unsealed[0]
+            self._before = segment.nbytes
+            self._sealing = segment.sealing(step)
+        try:
+            next(self._sealing)
+            return
+        except StopIteration:
+            pass
+        except BaseException:
+            self._sealing = None  # it is open as it was
+            raise
+        self._sealing = None
+        segment = (self.staged.unsealed or [None]).pop(0)
+        if segment is None:
+            return
+        if not segment.sealed:
+            self.owed += 1
+            return
+        self._give_back(self._before - segment.nbytes)
+
+    def drop_first(self) -> None:
+        """Let the first segment go, whose rows were read for the last time."""
+        segment = (self.staged.segments or []).pop(0)
+        self._give_back(segment.nbytes + PIECE_BYTES)
+
+    def _give_back(self, freed: int) -> None:
+        if freed <= 0:
+            return
+        first = min(freed, self.storage.left.get("retained_bytes", 0) - self._spare)
+        self.storage.release({"retained_bytes": first, "bytes_in_flight": min(freed - first, self.in_flight)})
+        self.in_flight -= min(freed - first, self.in_flight)
+
+    def flush(self) -> None:
+        """Outside a turn: write what may leave memory. Nothing here."""
+
+    def settled(self) -> None:
+        """After the last batch and the last seal: what was set aside and not
+        used is free. Everything added can be read back from here."""
+        self._release_spare()
+
+    def batches(self, columns: Optional[Sequence] = None) -> Iterator[list]:
+        """The rows, a bounded number at a time (of some ``columns``)."""
+        return self.staged.batches(columns=columns)
+
+    def discard(self) -> None:
+        """Let everything go, a seal under way included."""
+        sealing, self._sealing = self._sealing, None
+        if sealing is not None:
+            sealing.close()
+        self.staged.discard()
+        self.storage.release()
+        self._spare = self.in_flight = 0
 
 
 class SegmentBuilder:

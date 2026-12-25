@@ -30,7 +30,14 @@ a test transport turn the same bytes into the same reply.
   Unicode text (a lone surrogate written as ``\\ud800``).
 
 A body that is ``other`` where a table or a document was expected is a
-``malformed_reply`` (:func:`~cendat.contracts.transport.classify`).
+``malformed_reply`` (:func:`~cendat.contracts.transport.classify`). In answer to
+a request for a table (data, or a listing of codes) a JSON object longer than
+:data:`SMALL_BODY` is ``other`` too, for it is not read: on HTTP 200 such an
+``error`` object is ``malformed_reply``, and the request is sent again.
+
+**One reader, whichever way a reply comes** (:class:`Receiver`): a table's reply
+is judged by the same code, on the same bytes to the same verdict, when it is
+here whole and when it is read as it arrives, wherever its pieces were cut.
 
 **The invalid-key answer** (:func:`is_invalid_key`): a redirect whose
 ``Location`` has a path that ends in the API's missing-key or invalid-key
@@ -68,7 +75,9 @@ repeated in them. This module is internal to engines.
 
 from __future__ import annotations
 
+import codecs
 import email.utils
+import functools
 import json
 import math
 import re
@@ -78,14 +87,26 @@ from typing import Any, Iterable, Iterator, Optional
 from urllib.parse import urlsplit
 
 from cendat.contracts import FailureInfo, Reply, ReplyTable
-from cendat.contracts.plan import REPLY_BATCH_ROWS
 from cendat.contracts.transport import MAX_RETRY_WAIT, SendFacts, classify
 
-from .credential import reply_echoes
+from .backend import (
+    BATCH_BYTES,
+    MAX_ROW_BYTES,
+    NOT_ROWS,
+    PYTHON,
+    ROW_RE,
+    SURROGATE,
+    WS,
+    Backend,
+    KeyForms,
+    NotRows,
+    parse,
+)
+from .credential import _KEY_FORM_BYTES, _KEY_FORM_RUN, _has_run, _overlap, _search, ECHO_WINDOW, reply_echoes
 from .jsonpieces import PIECEWISE_BYTES, decode_document, decode_utf8
 from .permit import step
 
-__all__ = ["KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "MAX_ROW_BYTES", "body_kind", "decode_reply", "header_value", "is_invalid_key",
+__all__ = ["HEADER", "KEY_ERROR_HEADER", "MAX_REPLY_DEPTH", "MAX_ROW_BYTES", "Receiver", "RowReader", "SMALL_BODY", "body_kind", "decode_reply", "header_value", "is_invalid_key",
            "is_key_refusal", "is_size_refusal", "reply_bytes", "retry_after", "table_batches"]
 
 #: The header the API sets, to ``1``, on its answer to a missing or invalid
@@ -167,7 +188,7 @@ def _text(body: bytes) -> Optional[str]:
 #: :class:`~cendat.contracts.Reply` document can hold
 #: (:func:`cendat.contracts._json.freeze_json`).
 MAX_REPLY_DEPTH = 200
-_SURROGATE = re.compile("[\ud800-\udfff]")
+_SURROGATE = SURROGATE
 
 
 def _finite(text: str) -> float:
@@ -211,30 +232,10 @@ def _holdable(value: Any) -> bool:
 # A table, a row at a time
 # --------------------------------------------------------------------------
 
-#: The most bytes one row of a table (its header included) may take in the
-#: body, from its ``[`` to its ``]``. A longer row is not parsed: the body
-#: is not a table (``malformed_reply``). The widest rows the service writes
-#: are a few kilobytes.
-MAX_ROW_BYTES = 1024 * 1024
-#: How many body bytes one batch of rows is cut from, at most (a row longer
-#: than this is a batch of its own, up to :data:`MAX_ROW_BYTES`).
-_BATCH_BYTES = 64 * 1024
-_WS = rb"[ \t\n\r]*+"
-#: A JSON string as bytes: what lies between its quotes is checked by the
-#: JSON parser (escapes, control characters) and as UTF-8.
-_STRING = rb'"[^"\\]*+(?:\\.[^"\\]*+)*+"'
-_CELL = rb"(?:" + _STRING + rb"|null)"
-#: One row: text and null cells only, so nothing nested, no number and no
-#: other value is ever handed to the parser.
-_ROW = rb"\[" + _WS + rb"(?:" + _CELL + _WS + rb"(?:," + _WS + _CELL + _WS + rb")*+)?\]"
-_ROW_RE = re.compile(_ROW)
-_ROWS_RE = re.compile(_ROW + rb"(?:" + _WS + rb"," + _WS + _ROW + rb"){0,%d}" % (REPLY_BATCH_ROWS - 1))
-_WS_RE = re.compile(_WS)
+_BATCH_BYTES = BATCH_BYTES
+_WS_RE = re.compile(WS)
 _OPEN, _CLOSE, _COMMA = ord("["), ord("]"), ord(",")
-
-
-class _NotTable(Exception):
-    """The body is not a table (raised and caught inside this module)."""
+_NotTable = NotRows
 
 
 def _skip(body: Any, pos: int) -> int:
@@ -248,71 +249,149 @@ def _starts_array(body: Any) -> bool:
 
 
 def _parse(body: Any, start: int, stop: int) -> list:
-    """The rows of ``body[start:stop]`` (one or more rows and the commas
-    between them, as the row patterns found them), parsed by the standard
-    library: lists of text or None. Strict UTF-8, strict JSON (no control
-    character in a string, every escape valid), and no text that is not
-    Unicode (a lone surrogate). Raises :class:`_NotTable`."""
-    try:
-        text = bytes(body[start:stop]).decode("utf-8")
-        rows = json.loads("[" + text + "]")
-    except ValueError:
-        raise _NotTable() from None
-    if "\\u" in text:
-        for row in rows:
-            for cell in row:
-                if cell is not None and _SURROGATE.search(cell) is not None:
-                    raise _NotTable()
-    return rows
+    """The rows of ``body[start:stop]`` (:func:`cendat.engine.backend.parse`)."""
+    return parse(body, start, stop)[0]
 
 
-def _header(body: Any) -> tuple:
-    """``(header, position after it)`` of a body that begins a table.
-    Raises :class:`_NotTable`."""
-    pos = _skip(body, 0)
-    if pos >= len(body) or body[pos] != _OPEN:
-        raise _NotTable()
-    pos = _skip(body, pos + 1)
-    found = _ROW_RE.match(body, pos, min(len(body), pos + MAX_ROW_BYTES))
-    if found is None:
-        raise _NotTable()
-    (header,) = _parse(body, pos, found.end())
-    if not header or not all(isinstance(h, str) for h in header):
-        raise _NotTable()
-    return tuple(header), found.end()
+#: What :meth:`RowReader.step` gives once the header is known.
+HEADER: Any = object()
 
 
-def _row_lists(body: Any, pos: int, width: int) -> Iterator[list]:
-    """The rows after the header, as lists of lists, a batch at a time (at
-    most :data:`~cendat.contracts.plan.REPLY_BATCH_ROWS` rows, cut from at
-    most :data:`_BATCH_BYTES` of body, or one row of up to
-    :data:`MAX_ROW_BYTES`), each row as long as the header; then the end of
-    the outer array and nothing but white space after it. Nothing of a
-    batch is built before its bytes are found to be rows within the bound.
-    Raises :class:`_NotTable`."""
-    n = len(body)
-    pos = _skip(body, pos)
+class RowReader:
+    """A table's bytes in, as they come (:meth:`push`), and its rows out, a
+    batch at a time (:meth:`step`): each step gives :data:`HEADER` (then
+    :attr:`header` is there), a :class:`~cendat.engine.backend.Batch`, or None
+    when nothing more can be read before more bytes come, or ever.
+
+    After the last step (``final``, until None) :attr:`ok` says whether the
+    bytes were one table, whole: a list whose first item is a non-empty list of
+    text and whose every other item is a list as long, of text or null, and
+    nothing after it but white space. ``refused``: they cannot be; then
+    :attr:`rest` holds the bytes no row was read from, and what comes
+    after is not kept.
+
+    **What it gives does not depend on how the bytes were cut on their way
+    here.** A batch is cut out of the 64 KiB after its first byte, so none is cut
+    before those, or the end, are there.
+
+    ``wanted``: when a step gave None, how many bytes must stand here before
+    another can do more (0: any). It never exceeds
+    :data:`~cendat.engine.backend.MAX_ROW_BYTES`: with that many a step always
+    decides. ``body``: a table that is whole already, from its first ``[``,
+    is read in place and not copied."""
+
+    __slots__ = ("backend", "keys", "buf", "pos", "header", "n_rows", "refused", "rest", "wanted", "last", "_state", "_whole")
+
+    def __init__(self, *, keys: Optional[KeyForms] = None, body: Any = None, backend: Optional[Backend] = None) -> None:
+        self.backend = backend if backend is not None else PYTHON
+        self.keys = keys
+        self.buf: Any = bytearray() if body is None else body
+        self._whole = body is not None
+        self.pos = 0
+        self.header: Optional[tuple] = None
+        self.n_rows = 0
+        self.refused = False
+        self.rest: Any = b""
+        self.wanted = 0
+        self.last: Any = None  # the parsed text of the header, for the search
+        self._state = "open"
+
+    @property
+    def held(self) -> int:
+        """The bytes kept."""
+        return 0 if self._whole else len(self.buf)
+
+    @property
+    def ok(self) -> bool:
+        return self._state == "after" and not self.refused
+
+    def push(self, piece: Any) -> None:
+        if not self.refused:
+            self.buf += piece
+
+    def _refuse(self) -> None:
+        self.refused = True
+        self.rest = self.buf[self.pos:]
+        self.buf, self.pos = b"", 0
+
+    def step(self, final: bool = False) -> Any:
+        """See the class docstring."""
+        if self.refused:
+            return None
+        found = self._step(final)
+        if found is None and final and not self.refused and self._state != "after":
+            self._refuse()  # it ends before the table does
+        if self.pos and not self._whole and not self.refused:
+            del self.buf[:self.pos]
+            self.pos = 0
+        return found
+
+    def _step(self, final: bool) -> Any:
+        body = self.buf
+        while True:
+            if self.wanted and not final and len(body) - self.pos < self.wanted:
+                return None
+            self.wanted = 0
+            self.pos = pos = _skip(body, self.pos)
+            stop = len(body)
+            if pos >= stop:
+                return None
+            state = self._state
+            if state == "rows":
+                batch = self.backend.batch(body, pos, stop, len(self.header or ()), self.keys, final)
+                if batch is None:
+                    self.wanted = min(MAX_ROW_BYTES, max(BATCH_BYTES, 2 * (stop - pos)))
+                    return None
+                if batch is NOT_ROWS:
+                    self._refuse()
+                    return None
+                if batch.suspects is None:
+                    raise RuntimeError(f"the backend {self.backend.name} did not say where a key could stand")
+                self.pos = pos + batch.used
+                self.n_rows += batch.n_rows
+                self._state = "mark"
+                return batch
+            if state == "header":
+                row = ROW_RE.match(body, pos, min(stop, pos + MAX_ROW_BYTES))
+                if row is None and not final and stop - pos < MAX_ROW_BYTES:
+                    self.wanted = min(MAX_ROW_BYTES, max(1024, 2 * (stop - pos)))
+                    return None
+                try:
+                    if row is None:
+                        raise NotRows()
+                    (header,) = _parse(body, pos, row.end())
+                    if not header or not all(isinstance(h, str) for h in header):
+                        raise NotRows()
+                except NotRows:
+                    self._refuse()
+                    return None
+                self.last = bytes(body[pos:row.end()])
+                self.header, self.pos, self._state = tuple(header), row.end(), "mark"
+                return HEADER
+            mark = body[pos]
+            if state == "open" and mark == _OPEN:
+                self._state = "header"
+            elif state == "mark" and mark == _COMMA:
+                self._state = "rows"
+            elif state == "mark" and mark == _CLOSE:
+                self._state = "after"
+            else:  # something else, or anything after the end
+                self._refuse()
+                return None
+            self.pos = pos + 1
+
+
+def _batches(reader: RowReader) -> Iterator[Any]:
+    """The batches of a body that is whole; what is wrong with it raises
+    :class:`~cendat.engine.backend.NotRows` where it is met."""
     while True:
-        if pos >= n:
-            raise _NotTable()
-        if body[pos] == _CLOSE:
-            if _skip(body, pos + 1) != n:
-                raise _NotTable()
-            return
-        if body[pos] != _COMMA:
-            raise _NotTable()
-        pos = _skip(body, pos + 1)
-        found = _ROWS_RE.match(body, pos, min(n, pos + _BATCH_BYTES))
+        found = reader.step(True)
         if found is None:
-            found = _ROW_RE.match(body, pos, min(n, pos + MAX_ROW_BYTES))
-            if found is None:
-                raise _NotTable()
-        rows = _parse(body, pos, found.end())
-        for row in rows:
-            if len(row) != width:
-                raise _NotTable()
-        yield rows
-        pos = _skip(body, found.end())
+            if not reader.ok:
+                raise NotRows()
+            return
+        if found is not HEADER:
+            yield found
 
 
 def table_batches(body: Any) -> Iterator[tuple]:
@@ -323,10 +402,9 @@ def table_batches(body: Any) -> Iterator[tuple]:
     :func:`decode_reply` found to be a table; a body that is not one raises
     ``ValueError``."""
     try:
-        header, pos = _header(body)
-        for rows in _row_lists(body, pos, len(header)):
-            yield tuple(map(tuple, rows))
-    except _NotTable:
+        for batch in _batches(RowReader(body=body)):
+            yield tuple(map(tuple, batch.rows()))
+    except NotRows:
         raise ValueError("the body is not the table it was found to be") from None
 
 
@@ -339,7 +417,7 @@ def _join_body(table: ReplyTable) -> Any:
 def _row_spans(body: Any) -> Iterator[tuple]:
     """Byte ranges of the rows of a checked table, skipping its header.
     Match whole rows so brackets in strings and escaped quotes are data."""
-    rows = _ROW_RE.finditer(body)
+    rows = ROW_RE.finditer(body)
     next(rows)
     for found in rows:
         yield found.span()
@@ -362,30 +440,32 @@ def _indexed_rows(body: Any, count: int) -> Iterator[tuple]:
 
 def _row_at(body: Any, offset: int) -> list:
     """Read exactly one row at an offset given by :func:`_indexed_rows`."""
-    stop = _ROW_RE.match(body, offset).end()
+    stop = ROW_RE.match(body, offset).end()
     return _parse(body, offset, stop)[0]
 
 
-def _read_table(body: Any, echo: Any = None) -> Optional[ReplyTable]:
+def _read_table(body: Any, echo: Any = None) -> tuple:
     """The table a body holds, checked whole a batch at a time and backed by
     the body (see :func:`body_kind`), or None when it is not a table.
     ``echo`` (when given) is called with the header and with each batch, as
     parsed, and returns whether it found a key; the first found is the
     answer: ``(table or None, found)``."""
     found = False
+    reader = RowReader(body=body)
     try:
-        header, pos = _header(body)
-        if echo is not None:
-            found = echo([list(header)])
-        n = 0
-        for rows in _row_lists(body, pos, len(header)):
-            n += len(rows)
+        while True:
+            made = reader.step(True)
+            if made is None:
+                break
             if echo is not None and not found:
-                found = echo(rows)
-            step()
-    except _NotTable:
+                found = echo([list(reader.header or ())] if made is HEADER else made.rows())
+            if made is not HEADER:
+                step()
+    except NotRows:  # pragma: no cover - a reader refuses, and raises nothing
         return None, found
-    return ReplyTable.from_body(header=header, n_rows=n, body=body, read=table_batches), found
+    if not reader.ok:
+        return None, found
+    return ReplyTable.from_body(header=reader.header, n_rows=reader.n_rows, body=body, read=table_batches), found
 
 
 def _held(body: Any) -> Any:
@@ -584,6 +664,269 @@ _SIZE_REFUSED = ("HTTP 200: The service refused the reply as too large (its \"Re
                  "divided, never sent again unchanged.")
 
 
+#: The most of a body that is no table, in answer to a request for one, that is
+#: collected to be read: the service's error messages are some hundred bytes.
+SMALL_BODY = 1024 * 1024
+#: What a key's form can go on with in the next piece: the characters of the
+#: forms, and NUL (a body in UTF-16 has one beside each of them).
+_FORM_BYTES = bytes(b for b in range(256) if _KEY_FORM_BYTES[b]) + b"\x00"
+
+
+def _key_runs(shortest: int, text: str) -> list:
+    if not _has_run(text, shortest):
+        return []  # the common case, decided at the speed of a byte scan
+    return [m.group() for m in _KEY_FORM_RUN.finditer(text) if m.end() - m.start() >= shortest]
+
+
+class _KeySearch:
+    """The search for the held keys in a table's reply, in its two halves: the
+    batches' suspects (:attr:`forms`, :meth:`judge`), and the bytes that
+    became no row, a piece at a time (:meth:`raw`). ``found``: a key was."""
+
+    def __init__(self, credentials: Iterable) -> None:
+        self.credentials = tuple(credentials)
+        reply_echoes(self.credentials)  # refuses what is no credential
+        self._secrets = [c._secret() for c in self.credentials if c is not None]
+        self.found = False
+        self._carry = b""
+        self._first = True
+        self._most = 0
+        self.forms: Optional[KeyForms] = None
+        if self._secrets:
+            lengths = [len(s.key) for s in self._secrets]
+            self._most = _overlap(max(lengths))
+            self.forms = KeyForms(min(lengths), functools.partial(_key_runs, min(lengths)))
+
+    def judge(self, suspects: Iterable) -> bool:
+        """Whether a key stands in one of these runs."""
+        self.found = self.found or any(_search(run, self._secrets) for run in suspects)
+        return self.found
+
+    def parsed(self, value: Any) -> bool:
+        if self._secrets and not self.found:
+            self.found = reply_echoes(self.credentials, parsed=value)
+        return self.found
+
+    def raw(self, piece: Any) -> bool:
+        """The next piece of the bytes. What a key's form could have begun with
+        at the end of the last one, the unbroken run of its characters there,
+        is looked at with it: no other character is part of any form."""
+        if not self._secrets or self.found:
+            return self.found
+        text = self._carry + bytes(piece)
+        if self._first and len(text) >= 3:
+            self._first = False
+            text = text[3:] if text[:3] == b"\xef\xbb\xbf" else text
+        self.found = reply_echoes(self.credentials, body=text)
+        tail = text[-self._most:]
+        self._carry = tail[len(tail.rstrip(_FORM_BYTES)):]
+        return self.found
+
+
+class Receiver:
+    """One reply to a request for a table, read as its bytes come: what it is,
+    the search for the held keys, and the verdict. The one implementation of
+    both, whether the reply is read as it arrives (:meth:`push`,
+    :meth:`step`, :meth:`finish`) or is here whole (``whole``, its body).
+
+    ``pairs``: its headers (:func:`_headers`); ``credentials``: the keys held
+    now. :meth:`step` gives what :meth:`RowReader.step` gives; a batch it gives
+    was searched for the keys, both ways, and holds none: from the moment
+    one is found it gives no batch any more. :attr:`keeps`: whether the rows
+    can be anybody's (an HTTP 200 without a key so far).
+
+    **What the bytes are** is decided from the first that is not white
+    space, however many come before it. A table is read by the rows. Of
+    anything else the first :data:`SMALL_BODY` bytes are collected, and read
+    when the reply is over, as :func:`body_kind` reads them; of a longer one
+    only an HTML page and the API's error text are recognised, by how they
+    begin, and **a JSON object longer than that is not read**: on HTTP 200 it is
+    ``malformed_reply``, whatever its members (the API's error objects are some
+    hundred bytes). A reply is read to its end even when its first rows are bad:
+    a key in what follows, or a connection that breaks, decides first."""
+
+    def __init__(self, *, status: Any, pairs: tuple, credentials: Iterable = (), url_bytes: int = 0, batched: bool = False,
+                 now: Optional[datetime] = None, divisible: bool = False, whole: Any = None, backend: Optional[Backend] = None) -> None:
+        self.status, self.pairs = status, pairs
+        self.url_bytes, self.batched, self.now, self.divisible = url_bytes, batched, now, divisible
+        # The API's refusal of a key repeats the key it refuses: it is the
+        # refused key, not an echo (:func:`decode_reply`).
+        self.refused = is_key_refusal(status, pairs)
+        self.keys = _KeySearch(() if self.refused else tuple(credentials or ()))
+        self.bytes = 0
+        self.rows = RowReader(keys=self.keys.forms, backend=backend)
+        self._whole = whole
+        self._over = False
+        self._array: Optional[bool] = None  # whether the bytes begin an array, once that is known
+        self._head = bytearray()  # the first bytes, for a page's title; all of a small body that is no table
+        self._text = codecs.getincrementaldecoder("utf-8")()
+        self._is_text = True
+        self._blank = True  # nothing but white space so far, as text
+        self._lead = ""  # the first characters after it
+        if whole is not None:
+            self.bytes = len(whole)
+            pos = _skip(whole, 0)
+            self._array = pos < len(whole) and whole[pos] == _OPEN
+            if self._array:
+                self.rows = RowReader(keys=self.keys.forms, body=whole, backend=backend)
+
+    @property
+    def keeps(self) -> bool:
+        return self.status == 200 and not self.keys.found
+
+    @property
+    def held(self) -> int:
+        """The bytes kept that were not made into rows yet."""
+        return self.rows.held
+
+    def push(self, piece: Any) -> None:
+        """The next bytes of the body. Reads no row."""
+        if not piece:
+            return
+        self.bytes += len(piece)
+        if self._array is None:
+            pos = _skip(piece, 0)  # all that came before was white space
+            if pos < len(piece):
+                self._array = piece[pos] == _OPEN
+                if self._array:
+                    self._keep(piece)
+                    self.rows.push(piece[pos:])
+                    return
+        elif self._array:
+            if len(self._head) < _TITLE_WINDOW:
+                self._keep(piece)
+            if self.rows.refused:
+                self.keys.raw(piece)
+            else:
+                self.rows.push(piece)
+            return
+        self.keys.raw(piece)
+        self._keep(piece)
+        self._read_text(piece, False)
+
+    def pass_over(self) -> None:
+        """Read no more rows: there is no room for the bytes. What comes is
+        counted and searched for the keys, and the reply, if nothing else is
+        wrong with it, is a table for all that is known."""
+        self.rows.refused = True
+        rest, self.rows.buf = bytes(self.rows.buf), b""
+        self.keys.raw(rest)
+        self._over = True
+
+    def _keep(self, piece: Any) -> None:
+        room = (_TITLE_WINDOW if self._array else SMALL_BODY) - len(self._head)
+        if room > 0:
+            self._head += piece[:room]
+
+    def _read_text(self, piece: Any, final: bool) -> None:
+        if not self._is_text:
+            return
+        try:
+            text = self._text.decode(piece, final)
+        except UnicodeDecodeError:
+            self._is_text = False
+            return
+        if self._blank:
+            text = text.lstrip()
+            self._blank = not text
+        if len(self._lead) < 5:
+            self._lead += text[:5]
+
+    def step(self, final: bool = False) -> Any:
+        """Read on: a bounded piece of work, for a turn of the permit."""
+        if not self._array:
+            return None
+        found = self.rows.step(final)
+        if found is None:
+            rest, self.rows.rest = self.rows.rest, b""
+            for at in range(0, len(rest), ECHO_WINDOW):  # no row was read from these
+                self.keys.raw(rest[at:at + ECHO_WINDOW])
+                step()
+        elif found is HEADER:
+            self.keys.parsed([self.rows.last.decode("utf-8"), list(self.rows.header or ())])
+        elif self.keys.judge(found.suspects):
+            return self.step(final)
+        return found
+
+    def _kind(self) -> tuple:
+        """What the body is found to be, and the value of a small document."""
+        if self._array:
+            return ("table" if self.rows.ok or self._over else "other"), None
+        whole = self._whole
+        if whole is None:
+            self._read_text(b"", True)
+            if self.bytes <= SMALL_BODY:
+                return _whole_kind(bytes(self._head)) if self.bytes else (None, None)
+            if not self._is_text:
+                return "other", None
+            lead = self._lead
+        else:
+            self.keys.raw(b"")
+            if not self.keys.found and self.keys.credentials:
+                self.keys.found = reply_echoes(self.keys.credentials, body=whole)
+            if self.bytes <= SMALL_BODY:
+                return _whole_kind(whole) if self.bytes else (None, None)
+            text = _text(whole)
+            if text is None:
+                return "other", None
+            lead = text.lstrip()[:5]
+        if not lead:
+            return None, None
+        return ("html" if lead.startswith("<") else "error_text" if lead[:5].lower() == "error" else "other"), None
+
+    def finish(self, *, seconds: float = 0.0, credentials: Iterable = ()) -> Reply:
+        """The reply, once every byte was given and every step made.
+        ``credentials``: keys held now that were not when it began: they are
+        looked for in the headers and in what was kept of a body that is no
+        table (in the rows, which are not here, by who has them). A table's
+        reply has its header, and its rows only when the body was whole here."""
+        kind, parsed = self._kind()
+        if self.status == 204:
+            kind = None
+        late = () if self.refused else tuple(credentials)
+        echoed = not self.refused and (self.keys.found or self.keys.parsed(parsed) or bool(
+            self.keys.credentials and reply_echoes(self.keys.credentials, headers=self.pairs)) or bool(
+            late and reply_echoes(late, body=bytes(self._head), parsed=parsed, headers=self.pairs)))
+        first = bytes((self._head if self._whole is None else self._whole)[:_TITLE_WINDOW])
+        facts = SendFacts(
+            status=self.status,
+            body=kind,
+            expects="table",
+            invalid_key=self.refused or is_invalid_key(self.status, self.pairs, first),
+            echoed_key=echoed,
+            url_bytes=self.url_bytes,
+            batched=self.batched,
+            retry_after=retry_after(self.pairs, self.now),
+            size_refused=self.divisible and kind == "html" and not self.refused and is_size_refusal(self.status, first),
+        )
+        table = None
+        if kind == "table":
+            if self._whole is None:
+                table = ReplyTable(header=self.rows.header or ("",), rows=())
+            else:
+                table = ReplyTable.from_body(header=self.rows.header, n_rows=self.rows.n_rows, body=_held(self._whole),
+                                             read=table_batches)
+        return _reply(facts, table=table, document=None, nbytes=self.bytes, seconds=seconds)
+
+
+def _reply(facts: SendFacts, *, table: Any, document: Any, nbytes: int, seconds: float) -> Reply:
+    """The reply these facts come to
+    (:func:`~cendat.contracts.transport.classify`)."""
+    status = facts.status
+    verdict = classify(facts)
+    common: dict = {"bytes": nbytes, "seconds": seconds}
+    if verdict.outcome == "table":
+        return Reply(outcome="table", status=status, table=table, **common)
+    if verdict.outcome == "document":
+        return Reply(outcome="document", status=status, document=document, **common)
+    if verdict.outcome == "empty":
+        return Reply(outcome="empty", status=204, **common)
+    reason = _SIZE_REFUSED if facts.size_refused else _reason(verdict.kind, status)
+    return Reply(outcome=verdict.outcome, status=status, failure=FailureInfo(kind=verdict.kind, reason=reason,
+                                                                              retryable=verdict.retryable),
+                 retry_after=verdict.retry_after if verdict.retryable else None, **common)
+
+
 def _reason(kind: str, status: Optional[int]) -> str:
     text = _REASONS.get(kind, "The send failed.")
     if status is None:
@@ -623,6 +966,11 @@ def decode_reply(
     divided when the service refuses its reply as too large
     (:func:`cendat.contracts.transport.divisible`): only then is the
     service's refusal page (:func:`is_size_refusal`) ``too_long``.
+
+    **A request for a table** (``expects="table"``: data, and a listing of codes) is
+    decided by a :class:`Receiver`, as a reply read as it arrives is: one
+    verdict whichever way a body was read. In answer to one, a JSON object
+    longer than :data:`SMALL_BODY` is not read (see there).
 
     ``body`` may be a ``bytearray``: it is never copied. A table reply
     keeps it, as a read-only view, for its rows are read from it again (a
@@ -680,6 +1028,13 @@ def decode_reply(
         verdict = classify(SendFacts(error=error, expects=expects, url_bytes=url_bytes, batched=batched))
         return Reply(outcome=verdict.outcome, failure=verdict.failure(_reason(verdict.kind, None)), bytes=len(body),
                      seconds=seconds, retry_after=verdict.retry_after)
+    if expects == "table":
+        receiver = Receiver(status=status, pairs=pairs, credentials=keys, url_bytes=url_bytes, batched=batched, now=now,
+                            divisible=bool(divisible), whole=body)
+        while (made := receiver.step(True)) is not None:
+            if made is not HEADER:
+                step()
+        return receiver.finish(seconds=seconds)
     # The API's refusal of a key repeats the key it refuses (in a cookie
     # holding the request's URL): it is the refused key, not an echo. See
     # "The refused key comes first" above.
@@ -703,18 +1058,7 @@ def decode_reply(
         retry_after=retry_after(pairs, now),
         size_refused=bool(divisible) and kind == "html" and not refused and is_size_refusal(status, body),
     )
-    verdict = classify(facts)
-    common = {"bytes": len(body), "seconds": seconds}
-    if verdict.outcome == "table":
-        return Reply(outcome="table", status=status, table=table, **common)
-    if verdict.outcome == "document":
-        return Reply(outcome="document", status=status, document=parsed, **common)
-    if verdict.outcome == "empty":
-        return Reply(outcome="empty", status=204, **common)
-    reason = _SIZE_REFUSED if facts.size_refused else _reason(verdict.kind, status)
-    return Reply(outcome=verdict.outcome, status=status, failure=FailureInfo(kind=verdict.kind, reason=reason,
-                                                                              retryable=verdict.retryable),
-                 retry_after=verdict.retry_after if verdict.retryable else None, **common)
+    return _reply(facts, table=table, document=parsed, nbytes=len(body), seconds=seconds)
 
 
 def reply_bytes(header: Any, rows: Any) -> int:

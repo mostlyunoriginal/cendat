@@ -40,6 +40,7 @@ from cendat.testing import (
 from cendat.testing.catalog_kit import status
 from cendat.testing.world import ACS5_2023, case_query
 
+from .arrivals import reads_whole
 from .catalog_support import Caller, catalog, path_of, until
 from .scheduling import delayed_threads  # noqa: F401 - the fixture, by name
 
@@ -558,6 +559,7 @@ def test_a_catalog_closed_in_a_wait_to_try_again_names_the_timer_still_ending(mo
 def test_a_reply_at_its_deadline_is_in_time_and_one_an_instant_later_is_not(make, late):
     case, clock = county_case(ONE), make.clock
     e = make(case)
+    reads_whole(e.transport)  # no arrival is told before send returns
     real, first = e.transport.send, []
 
     def send(request, context):
@@ -790,7 +792,7 @@ def test_what_a_reply_was_checked_into_is_given_back_if_its_steps_never_get_it(m
         if result is not None and result[0] == "ok" and not intakes:
             intake = result[1][1]
             intakes.append(intake)
-            assert intake.account.outstanding().get("bytes_in_flight", 0) > 0
+            assert any(intake.account.outstanding().values())  # its body, or the rows of one that was read as it arrived
             assert (intake.staged_bytes() > 0) == (leaf == "a plain leaf")
             raise error()
 
@@ -844,6 +846,7 @@ def test_a_cancel_just_after_a_reply_was_recorded_is_pinned_as_it_is(make, monke
     if answer == "no content":
         case.on("data", Empty(), where={"state": "10"})
     e, real = make(case), inflight._Attempt.complete
+    reads_whole(e.transport)  # one read as it arrived is checked by the time it is recorded, and stands
 
     def complete(self, outcome):
         told = real(self, outcome)

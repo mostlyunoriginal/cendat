@@ -25,15 +25,19 @@ The quantities (:data:`COUNTED`, the limits of
                 boundary (carried ones included); a quantity per set
 ==============  ==========================================================
 
-and the two byte limits tracked by the account. The transport enforces
-``reply_bytes`` while reading. The engine checks it on planned replies.
+and the two byte limits tracked by the account. A run may take less of the
+engine's memory for replies than its budgets say (:func:`allowance`). The
+transport enforces ``reply_bytes`` while reading a reply whole. The engine checks it on planned replies.
 
 ===================  =====================================================
-``bytes_in_flight``  for each send that is out, the most its reply may be;
+``bytes_in_flight``  for each send that is out, the most its reply may be,
+                     or the window of one read as it arrives
+                     (:data:`READ_WINDOW`);
                      the bodies of table replies held and not yet settled:
                      a data or confirmation reply's until its rows are
                      committed or discarded, and
-                     a chunk's until its join is settled; and the workspace
+                     a chunk's (or the rows it was read into, as far as there
+                     is room) until its join is settled; and the workspace
                      of sealing a segment of stored rows and of joining a
                      leaf's chunks, reserved before it is used
 ``retained_bytes``   what the run's result holds, as the store counts it
@@ -78,7 +82,7 @@ preview and fetch may take of the process at once
 from __future__ import annotations
 
 import threading
-from typing import Any, Hashable, Mapping, Optional, Sequence
+from typing import Any, Hashable, Mapping, NamedTuple, Optional, Sequence
 
 from cendat.contracts import Issue, PlanLimitError
 from cendat.contracts.errors import shown_text
@@ -108,6 +112,47 @@ _WHAT = {
     "bytes_in_flight": "bytes in flight",
     "reply_bytes": "bytes of one reply",
 }
+
+
+#: The most bytes of a reply read as it arrives that are not rows yet: what is
+#: read ahead, or one row of the longest kind and a piece more, and the
+#: decompressor's own. What such a reply counts for among the bytes in flight.
+READ_WINDOW = 3 * 1024 * 1024 // 2
+
+
+class Allowance(NamedTuple):
+    """What a run may take of the memory for replies, in effect: ``flight``,
+    all of them together, and ``ceiling``, what one of them is reserved for
+    (and the most of one that is read whole). The limits of its budgets, or
+    less where the engine has not that much; which of them the caller gave is
+    the budgets' to say (:meth:`~cendat.contracts.Budgets.given`)."""
+
+    flight: int
+    ceiling: int
+
+
+def allowance(budgets: Any, limit: Optional[int]) -> Allowance:
+    """What a run with ``budgets`` gets of an engine whose ``limit`` on the
+    bytes of every reply is this. All its replies and one more must fit
+    (:class:`cendat.engine.scheduler.Waiter`), so that no run waits for room
+    there will never be. A limit nobody gave is lowered until they do; when the
+    given ones leave no room, ``PlanLimitError``."""
+    flight, ceiling = int(budgets.bytes_in_flight), int(budgets.reply_bytes)
+    if limit is None or flight + ceiling <= limit:
+        return Allowance(flight, ceiling)
+    needed = flight + ceiling
+    if budgets.given("reply_bytes"):
+        flight = 0 if budgets.given("bytes_in_flight") else limit - ceiling
+        if flight >= min(ceiling, READ_WINDOW):
+            return Allowance(flight, ceiling)
+    elif budgets.given("bytes_in_flight"):
+        ceiling = limit - flight
+        if ceiling >= READ_WINDOW:
+            return Allowance(flight, ceiling)
+    else:
+        ceiling = min(ceiling, max(limit // 5, min(READ_WINDOW, limit // 2)))
+        return Allowance(min(flight, limit - ceiling), ceiling)
+    raise engine_refusal(needed, limit)
 
 
 #: On a send's thread: the grant whose reply's body is there to be held.
@@ -338,6 +383,26 @@ class Account:
                 for q in _SEND:
                     held._left[q] = sends
             return held
+
+    def reserve_behind(self, amounts: Mapping[Hashable, int], keep: int) -> Optional[Reservation]:
+        """Reserve ``amounts`` if ``keep`` more of each would still be left:
+        a repeat for a request that goes out behind another, once everything
+        that comes before it is provided for. None when not."""
+        with self._lock:
+            if self._refusal({q: n + keep for q, n in amounts.items()}) is not None:
+                return None
+            return self._reserve(amounts)
+
+    def promised_send(self, work_id: str) -> bool:
+        """Whether the first send of this item is counted already."""
+        with self._lock:
+            return work_id in self._first_sends
+
+    @property
+    def promised_sends(self) -> int:
+        """How many first sends are counted already."""
+        with self._lock:
+            return len(self._first_sends)
 
     def reserve_send(self, work_id: Optional[str], amounts: dict) -> Any:
         """Take a first send promised to this item, else reserve as usual."""

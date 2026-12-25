@@ -12,6 +12,7 @@ from collections import Counter
 
 import pytest
 
+from cendat.contracts import RunSettings
 from cendat.engine import archive as A
 from cendat.engine import ledger as L
 from cendat.engine import load_result
@@ -24,11 +25,11 @@ SMALL, LARGE = 40, 160
 ROWS = 20
 
 
-def _run(n, key):
+def _run(n, key, settings=RunSettings()):
     case = large_case(n * ROWS, n_measures=48, counties=n, name=f"scale{n}")
     e = ReferenceEngine(Scenario(case), key)
     try:
-        return e.start(case.query).result(timeout=60)
+        return e.start(case.query, settings=settings).result(timeout=60)
     finally:
         e.close()
 
@@ -101,7 +102,7 @@ def test_a_load_takes_memory_in_proportion_to_what_the_result_retains(measured):
     assert ratio <= 4.5, ratio
 
 
-def _calls(n, key, monkeypatch):
+def _calls(n, key, monkeypatch, settings):
     """How often a run of ``n`` requests calls what stores, totals and
     checks its rows."""
     counts = Counter()
@@ -131,15 +132,27 @@ def _calls(n, key, monkeypatch):
     counted(L, "_rows_in_extent")
     counted(L, "_piece_problems")
     counted(reference._WorkState, "finished")  # read to tell whether progress is an estimate
-    r = _run(n, key)
+    r = _run(n, key, settings)
     monkeypatch.undo()
     assert r.complete
     r.close()
     return counts
 
 
-def test_the_work_of_a_run_grows_linearly_with_its_requests(key, monkeypatch):
-    small, large = _calls(SMALL, key, monkeypatch), _calls(LARGE, key, monkeypatch)
+#: Counts that are only looks, a few a request: how many depends on when each
+#: reply comes and on how many requests go out beside another, which need not be
+#: the same part of the two runs'. So many a request are linear whatever the small
+#: run had. (Measured: two to five, and up to nine
+#: where threads run without the interpreter lock; a look at every work for each
+#: would be 160.)
+LOOKS = {"finished": 10, "nbytes": 10}
+
+
+@pytest.mark.parametrize("width", [1, None], ids=["one at a time", "as many as go"])
+def test_the_work_of_a_run_grows_linearly_with_its_requests(key, monkeypatch, width):
+    settings = RunSettings() if width is None else RunSettings(max_workers=width)
+    small, large = _calls(SMALL, key, monkeypatch, settings), _calls(LARGE, key, monkeypatch, settings)
     assert set(small) >= {"commit", "add", "cells", "_rows_in_extent", "finished"}
     for name in small | large:
-        assert large[name] <= 4.5 * max(small[name], 1), (name, small[name], large[name])
+        most = max(4.5 * max(small[name], 1), LOOKS.get(name, 0) * LARGE)
+        assert large[name] <= most, (name, small[name], large[name])

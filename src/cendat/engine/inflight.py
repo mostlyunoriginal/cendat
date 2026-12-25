@@ -73,6 +73,21 @@ connection given back, a wait for the interpreter, its decoding). It protects
 from the deadline only: a cancel withdraws the attempt until its completion is
 recorded, and the send, which was made, stays counted.
 
+**The time of a reply that is read as it comes.** Each read of its body is told to
+the attempt before anything else is done with it (:meth:`_Attempt.came`). It is
+held against the deadline there was until then; when nobody gave a deadline, it
+renews it. Then the deadline stands still while the send's thread works on what
+came, waits for the permit or for room, or flushes, and runs on with what was
+left as it reads again (:meth:`_Attempt.go_on`): the engine's own work is not the
+wire's. **Only the expiry stands still**: a cancel, a close and the owner's
+unwinding give the attempt up as at any other moment, and what its thread holds
+then goes when it returns. The owner's timer is left as it was armed: when it
+fires, the owner looks where the deadline is now, and arms it for that, or, while
+it stands still, is woken as it runs on (:meth:`_Attempt.due_again`).
+
+**What a send's thread asks of its owner** (:meth:`Mailbox.call_owner`) is handed
+over by the owner's next look, whatever else it waits for.
+
 **The verdict** is what the wire came to, and is recorded when it happened:
 
 * a completion whose moment is at or before the deadline, with the attempt not
@@ -173,6 +188,7 @@ at a gate. The engine reads neither.
 from __future__ import annotations
 
 import dataclasses
+import math
 import threading
 import time
 from collections import deque
@@ -378,14 +394,19 @@ class _Attempt:
     its body, when the transport told them.
     ``resolved``: there when the moment of the record could not be read; set
     once the owner's reading stands in for it. ``paused``: its thread, about to
-    dispatch it, saw that its host asks for a pause."""
+    dispatch it, saw that its host asks for a pause.
+    ``stretch``: the seconds that a piece of the reply's body renews the deadline
+    to (None: nothing does); ``held_left``: what was left when the deadline was
+    stood still; ``tell``: its owner is to be woken (``wake``) as it runs on."""
 
     __slots__ = ("lock", "phase", "taken", "given_up", "outcome", "completed_at", "cancelled_then", "deadline",
                  "token", "clock", "send_reservation", "generation", "examines", "filed", "posted", "provisional",
-                 "resolved", "arrived_at", "arrived_bytes", "paused")
+                 "resolved", "arrived_at", "arrived_bytes", "paused", "stretch", "held_left", "tell", "wake", "ours",
+                 "_since")
 
     def __init__(self, token: AttemptCancel, clock: Any, deadline: float, send_reservation: Any = None,
-                 generation: int = 0, *, examines: bool = False, filed: bool = False) -> None:
+                 generation: int = 0, *, examines: bool = False, filed: bool = False, stretch: Optional[float] = None,
+                 wake: Optional[threading.Event] = None) -> None:
         self.lock = threading.Lock()
         self.examines = examines
         self.filed = filed
@@ -404,6 +425,14 @@ class _Attempt:
         self.arrived_bytes: Optional[int] = None
         self.cancelled_then = False
         self.deadline = deadline
+        self.stretch = stretch
+        self.held_left: Optional[float] = None
+        #: The seconds its deadline stood still in all: the engine's own work on
+        #: what had come, which is no part of what the wire took.
+        self.ours = 0.0
+        self._since = 0.0
+        self.tell = False
+        self.wake = wake
         self.token = token
         self.clock = clock
 
@@ -470,6 +499,73 @@ class _Attempt:
                 self.arrived_bytes = received
             return not self.cancelled()
 
+    # -- the time of a reply that is read as it comes ------------------------------
+
+    def came(self, nbytes: int, *, hold: bool) -> Optional[str]:
+        """The send's thread: a read of the body returned, with ``nbytes`` of
+        it. Why to stop, or None: ``"cancelled"``, or ``"deadline"`` when it
+        came after the deadline there was until now, whatever it brought. Else, in
+        the same step, the deadline is renewed by what came (when nobody gave
+        one), and with ``hold`` it stands still: what follows is the engine's
+        own work, or a wait for its turn, until :meth:`go_on`. Only
+        the expiry stands still. A cancel, the owner's unwinding and a close
+        give the attempt up as at any time."""
+        with self.lock:
+            if self.given_up is not None or self.cancelled():
+                return "cancelled"
+            now = self._now()
+            if now is None:
+                return None  # as when a completion's moment cannot be read
+            if now > self.deadline:
+                return "deadline"
+            if nbytes > 0 and self.stretch is not None:
+                self.deadline = now + self.stretch
+            if hold:
+                self.held_left, self._since = self.deadline - now, now
+            return None
+
+    def go_on(self) -> None:
+        """The send's thread, about to read again: the time left when it was
+        held is what is left now."""
+        if self.held_left is None:
+            return  # only this thread stands it still
+        with self.lock:
+            left, self.held_left = self.held_left, None
+            if left is None:
+                return
+            now = self._now()
+            if now is not None:
+                self.deadline = now + left
+                self.ours += max(0.0, now - self._since)
+            tell, self.tell = self.tell, False
+        if tell and self.wake is not None:
+            self.wake.set()  # its owner armed nothing while the time stood still
+
+    def left(self) -> float:
+        """The send's thread: the seconds the send still has. No lock: only
+        this thread moves the deadline or stands it still."""
+        if self.held_left is not None:
+            return self.held_left
+        now = self._now()
+        return math.inf if now is None else self.deadline - now
+
+    def _now(self) -> Optional[float]:
+        try:
+            return float(self.clock.monotonic())
+        except Exception:  # noqa: BLE001 - a clock that cannot be read decides nothing
+            return None
+
+    def due_again(self, was: float) -> Optional[float]:
+        """The owner, whose timer for ``was`` fired without a verdict: when to
+        look again. None: never, or not before :meth:`go_on` wakes it."""
+        with self.lock:
+            if self.given_up is not None or self.outcome is not None or self.arrived_at is not None:
+                return None
+            if self.held_left is not None:
+                self.tell = True
+                return None
+            return self.deadline if self.deadline > was else None
+
     def complete(self, outcome: tuple) -> bool:
         """The send's thread, once ``Transport.send`` returned or raised
         (or the send could not be prepared): record, in one step, whether
@@ -524,7 +620,8 @@ class _Attempt:
                 return self.outcome
             if self.cancelled():
                 self.given_up = "cancelled"
-            elif now > self.deadline and (self.arrived_at is None or self.arrived_at > self.deadline):
+            elif now > self.deadline and self.held_left is None and (
+                    self.arrived_at is None or self.arrived_at > self.deadline):
                 self.given_up = "deadline"
             else:
                 return None
@@ -722,6 +819,7 @@ class Mailbox:
         self._out: dict = {}  # generation -> _Out, in the order issued
         self._posted: deque = deque()
         self._waits: list = []
+        self._asking: deque = deque()  # what sends' threads ask of the owner
         self._asked: list = []  # places asked for and not granted yet, in the order asked
         self._put_off: dict = {}  # id of an item -> its _PutOff
         #: Whether at most one place is asked for at a time (see the module
@@ -931,7 +1029,8 @@ class Mailbox:
             generation = self._generation
             attempt = _Attempt(token if token is not None else AttemptCancel(self.cancel), self.clock, deadline,
                                getattr(call, "send_reservation", None), generation,
-                               examines=bool(getattr(call, "examines", False)), filed=True)
+                               examines=bool(getattr(call, "examines", False)), filed=True,
+                               stretch=getattr(call, "stretch", None), wake=self.wake)
             count = self._me.issue()
             life = activity.life()
             thread = threading.Thread(target=life.wrap(self._carry), args=(attempt, call, activity, count, release, late, grant),
@@ -995,12 +1094,12 @@ class Mailbox:
                 lend = getattr(call, "lend", None)
                 if lend is not None:
                     lend(Decoding(self.permit, attempt.token,
-                                  attempt.arrive if grant is None else _arriving(attempt, grant)))
+                                  attempt.arrive if grant is None else _arriving(attempt, grant), attempt=attempt, grant=grant))
                 tell = _send(attempt, call, grant)
             except BaseException as exc:  # noqa: BLE001 - recorded for the owner (or discarded if it lingers)
                 tell = attempt.broke(exc)
             if grant is not None:
-                _quietly(lambda: grant.answered(_body_bytes(attempt.outcome)))
+                _quietly(lambda: grant.answered(0 if getattr(call, "streamed", False) else _body_bytes(attempt.outcome)))
             if attempt.provisional is not None:
                 try:
                     self._examine(attempt, call)
@@ -1073,7 +1172,8 @@ class Mailbox:
         item, verdict, value)`` for an attempt that is no longer out, or
         ``("due", item)`` for a wait that is over. Places granted meanwhile
         are used here (:meth:`ask`), and with :attr:`one_entry` handed over as
-        ``("sent", item)``. The verdicts:
+        ``("sent", item)``; and ``("room", what)`` for what a send's thread asked
+        of its owner (:meth:`call_owner`). The verdicts:
         ``("reply", value)``, ``("raised", exception)``, ``("cancelled",
         None)``, ``("deadline", None)``, ``("paused", None)``. Raises ``_Cancelled`` when the owner
         is cancelled and nothing is out any more (a reply recorded before the
@@ -1090,7 +1190,10 @@ class Mailbox:
                     if self.requester is not None:
                         self.requester.catch_up()  # what its reply said of its host is known before it is settled
                     return ("settled", out.item, *verdict)
+                self._arm_again(out)
             cancelled = self._cancelled()
+            if self._asking and not cancelled:
+                return "room", self._asking.popleft()
             if cancelled and not self._out:
                 raise _Cancelled()
             used = False
@@ -1127,6 +1230,22 @@ class Mailbox:
                     break  # one at a time: the rest stay posted
                 posted.popleft()
             return arrived
+
+    def _arm_again(self, out: _Out) -> None:
+        """Its deadline moved since its timer was armed, and that has fired:
+        arm it for the new one (:meth:`_Attempt.due_again`). One timer a
+        stretch, however many pieces renew it."""
+        entry = out.entry
+        if entry is not None and self.timers.is_due(entry):
+            due = out.attempt.due_again(entry.due)
+            if due is not None:
+                out.entry = self.timers.arm(due, self.wake, after=True, item=out, participant=self._me)
+
+    def call_owner(self, what: Any) -> None:
+        """A send's thread: hand ``what`` to the owner, whatever else it waits
+        for (:meth:`next` returns it as ``("room", what)``). Never waits."""
+        self._asking.append(what)
+        self.wake.set()
 
     def _decided(self, out: _Out, now: float) -> Optional[tuple]:
         """The verdict on ``out``, taken once, or None to go on waiting."""
@@ -1179,7 +1298,7 @@ class Mailbox:
         """Read under a virtual clock's lock, with the marks of the entries
         and of the places asked for: one marked since the owner looked has
         not set ``wake`` yet."""
-        return (self.wake.is_set() or self._cancelled() or any(e.state == "due" for e in self._waits)
+        return (self.wake.is_set() or bool(self._asking) or self._cancelled() or any(e.state == "due" for e in self._waits)
                 or any(a.pause.stirred(a.waiter) for a in self._asked) or self._may_tell())
 
     def _waiting_for(self) -> str:
@@ -1199,6 +1318,7 @@ class Mailbox:
         for entry in self._waits:
             _quietly(entry.drop)
         self._waits = []
+        self._asking.clear()
         asked, self._asked = self._asked, []
         put_off, self._put_off = list(self._put_off.values()), {}
         for one in asked:

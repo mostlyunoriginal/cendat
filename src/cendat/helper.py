@@ -1054,10 +1054,7 @@ class CenDatHelper:
 
     @staticmethod
     def _settings(max_workers: Any, retries: Any, timeout: Any) -> RunSettings:
-        if not isinstance(timeout, (int, float)) or isinstance(timeout, bool):
-            return RunSettings(max_workers=max_workers, retries=retries, timeout=timeout)  # refused there
-        return RunSettings(max_workers=max_workers, retries=retries, timeout=timeout,
-                           deadline=max(RunSettings().deadline, float(timeout)))
+        return RunSettings(max_workers=max_workers, retries=retries, timeout=timeout)
 
     def plan(self, within: Any = None, *, include_names: Optional[bool] = None, include_geoids: Optional[bool] = None,
              include_attributes: Optional[bool] = None, include_geometry: Optional[bool] = None, max_workers: int = 25,

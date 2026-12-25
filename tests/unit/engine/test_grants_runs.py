@@ -48,6 +48,7 @@ from cendat.testing import (
 from cendat.testing.fake_api import FakeCensusAPI
 from cendat.testing.world import World, case_query
 
+from .arrivals import reads_whole
 from .catalog_support import Caller, until
 from .scheduling import delayed_threads  # noqa: F401 - the fixture, by name
 
@@ -130,6 +131,7 @@ def test_runs_that_each_hold_a_chunk_never_wait_for_each_other(make, n, measures
     gate = Gate("the first chunk")
     cases[0].on("data", Stall(gate), chunk=1)
     e = make(*cases, bytes_in_flight=engine)
+    reads_whole(e.transport)  # chunks read as they arrive keep no bodies
     settings, sent = _budgets(512 * KIB, flight), []
     real = e.transport.send
 
@@ -214,8 +216,9 @@ def test_a_run_the_engine_could_never_hold_is_refused_by_name_before_anything_is
             call(case.query, settings=_budgets(512 * KIB, 512 * KIB + 1))
         assert info.value.issues[0].path == ("engine", "bytes_in_flight") and "1,048,576" in str(info.value)
     with pytest.raises(PlanLimitError):
-        e.retry(result)  # the defaults
+        e.retry(result, settings=_budgets(MIB, MIB))
     assert len(e.runs()) == 1
+    assert e.start(case.query).result(WAIT).complete  # limits nobody gave are lowered to what there is
 
 
 @pytest.mark.parametrize("engine", [MIB, 64 * MIB])
@@ -249,6 +252,7 @@ def test_a_promise_lasts_through_a_chunks_retries_and_ends_before_its_leaf_is_as
     outcomes = ([Stall(gate, ignore_cancel=True)] if lingers else []) + [TooLong() if then == "divided" else Retryable()]
     case.on("data", *outcomes, chunk=2)
     e = make(case, bytes_in_flight=4 * MIB)
+    reads_whole(e.transport)
     asks = _asks(e)
     run = e.start(case.query, settings=dataclasses.replace(_budgets(512 * KIB, 512 * KIB), timeout=1.0, deadline=1.0))
     try:

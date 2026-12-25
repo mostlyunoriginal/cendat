@@ -5,6 +5,22 @@ Values out of range raise :class:`~.errors.QueryError` with
 
 The :class:`Budgets` defaults are provisional, to be replaced by measured
 values.
+
+**Given, or left at its default.** A default of :class:`Budgets`, and of
+``RunSettings.deadline``, is an ordinary number that knows it is one:
+:meth:`Budgets.given` and :meth:`RunSettings.given` say whether the caller set a
+limit. A limit a caller gives always binds; a default may be read more loosely
+where its text says so. The rule:
+
+* a default taken from another settings value stays a default
+  (``Budgets(reply_bytes=Budgets().reply_bytes)``, ``dataclasses.replace``,
+  a copy, a pickle);
+* any other number is given, one equal to the default included
+  (``int(Budgets().reply_bytes)``, ``64 * 1024 * 1024``).
+
+Two settings that hold the same numbers and differ in which were given are
+not equal, and hash differently. Written as JSON a default is a plain number:
+whoever saves settings saves the given ones only.
 """
 
 from __future__ import annotations
@@ -47,6 +63,31 @@ def _seconds_in(problems: E.Problems, owner: Any, name: str, high: float) -> Non
         )
 
 
+class _DefaultInt(int):
+    """A default: a whole number like any other, but nobody gave it."""
+
+    __slots__ = ()
+
+
+class _DefaultFloat(float):
+    """A default: a number like any other, but nobody gave it."""
+
+    __slots__ = ()
+
+
+def _is_given(owner: Any, name: str, names: tuple) -> bool:
+    if name not in names:
+        raise ValueError(f"{type(owner).__name__} has no limit {name!r} that may be given")
+    return not isinstance(getattr(owner, name), (_DefaultInt, _DefaultFloat))
+
+
+def _identity(owner: Any, limits: tuple) -> tuple:
+    """What tells two settings values apart: every value, and which of the
+    ``limits`` were given."""
+    return (tuple(getattr(owner, name) for name in owner.__dataclass_fields__),
+            tuple(name for name in limits if _is_given(owner, name, limits)))
+
+
 _BUDGET_HIGH = 10**15
 #: The default of :attr:`EngineSettings.bytes_in_flight`.
 DEFAULT_BYTES_IN_FLIGHT = 1024 * 1024 * 1024
@@ -60,10 +101,13 @@ class EngineSettings:
     * ``connect_timeout``: the seconds a connection may take;
     * ``bytes_in_flight``: the memory for replies of every run, preview and
       metadata read together: for each request that is out, the most its
-      reply may be; then its body, until its rows are stored. A request waits
+      reply may be, or the window of a reply read as it arrives; then its
+      body, until its rows are stored. A request waits
       while there is no room. A run whose own limits
-      (``Budgets.bytes_in_flight`` and one ``Budgets.reply_bytes`` more)
-      could never fit is refused when it is started, naming this setting. The
+      (``Budgets.bytes_in_flight`` and one ``Budgets.reply_bytes`` more) do
+      not fit goes narrower: the ones it was not given are lowered to what
+      fits. When those the caller gave could never fit, it is refused as it is
+      started, naming this setting. The
       default (1 GiB) is provisional, to be replaced by a measured one."""
 
     max_in_flight: int = 32
@@ -115,12 +159,18 @@ class Budgets:
 
     * ``reply_bytes``: one HTTP reply as decompressed, a failed one
       included. The transport enforces it while reading and the engine
-      checks planned replies before processing or retrying them.
+      checks planned replies before processing or retrying them. **When it is
+      given** it binds every reply. **Its default** bounds a reply that is read
+      whole (metadata, a listing of codes) and never says whether a data
+      request may finish: a data reply longer than that is read as it arrives,
+      whatever its length.
     * ``bytes_in_flight``: for each send that is out, the most its reply may
-      be (or what is left, when nothing else of the run is out); the bodies
+      be (or what is left, when nothing else of the run is out), or, for a
+      reply read as it arrives, the bytes not turned into rows yet; the bodies
       of table replies that have arrived
       and are not yet settled (a reply's until its rows are committed or
-      let go, a chunk's until its join is settled), and the workspace of
+      let go, a chunk's until its join is settled), the rows of a chunk that was
+      read as it arrived, as its body would be; and the workspace of
       comparing evidence, sealing stored rows and joining chunks, each
       reserved before use. A large comparison may use a private temporary
       file containing only geography codes, removed when the comparison ends.
@@ -146,20 +196,36 @@ class Budgets:
     headroom for what no budget counts (the interpreter, threads, other
     libraries)."""
 
-    partitions: int = 100_000
-    work: int = 200_000
-    attempts: int = 500_000
-    rows: int = 50_000_000
-    reply_bytes: int = DEFAULT_REPLY_BYTES
-    bytes_in_flight: int = 256 * 1024 * 1024
-    retained_bytes: int = 1024 * 1024 * 1024
-    features: int = 1_000_000
+    partitions: int = _DefaultInt(100_000)
+    work: int = _DefaultInt(200_000)
+    attempts: int = _DefaultInt(500_000)
+    rows: int = _DefaultInt(50_000_000)
+    reply_bytes: int = _DefaultInt(DEFAULT_REPLY_BYTES)
+    bytes_in_flight: int = _DefaultInt(256 * 1024 * 1024)
+    retained_bytes: int = _DefaultInt(1024 * 1024 * 1024)
+    features: int = _DefaultInt(1_000_000)
 
     def __post_init__(self) -> None:
         problems = E.Problems("settings")
-        for name in ("partitions", "work", "attempts", "rows", "reply_bytes", "bytes_in_flight", "retained_bytes", "features"):
+        for name in _BUDGETS:
             _int_in(problems, self, name, 1, _BUDGET_HIGH)
         problems.raise_if_any()
+
+    def given(self, name: str) -> bool:
+        """Whether the caller set the limit ``name``, rather than leaving it
+        at its default (see the module docstring)."""
+        return _is_given(self, name, _BUDGETS)
+
+    def __eq__(self, other: Any) -> bool:
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return _identity(self, _BUDGETS) == _identity(other, _BUDGETS)
+
+    def __hash__(self) -> int:
+        return hash(_identity(self, _BUDGETS))
+
+
+_BUDGETS = ("partitions", "work", "attempts", "rows", "reply_bytes", "bytes_in_flight", "retained_bytes", "features")
 
 
 #: The planner policy a run uses when its settings name none.
@@ -176,12 +242,23 @@ class RunSettings:
     uses it, and a retry keeps the policy its parent was planned by unless
     ``plan`` was given explicitly (:attr:`plan_given`), even as a value equal
     to the default.
+
+    ``timeout`` is how long a send may go without receiving anything.
+    ``deadline`` limits one send. **When it is given** it covers the whole
+    transfer on the wire, to its last byte. **Its default** covers a data
+    request until its reply's body begins; from then on it is renewed by
+    every piece of the body that arrives, so a data reply that keeps coming is
+    never cut by it, and ``timeout`` alone bounds silence. Any other reply has
+    a limit on its size, and the default covers it whole. Time the
+    engine itself takes between two reads (to read rows, or waiting for its
+    turn to) never counts. A default deadline shorter than ``timeout`` is as
+    long as that; one that was given may not be shorter.
     """
 
     max_workers: int = 25
     retries: int = DEFAULT_RETRIES
     timeout: float = 30.0
-    deadline: float = 300.0
+    deadline: float = _DefaultFloat(300.0)
     budgets: Budgets = Budgets()
     plan: PlanPolicy = DEFAULT_PLAN_POLICY
 
@@ -191,13 +268,26 @@ class RunSettings:
         default."""
         return self.plan is not DEFAULT_PLAN_POLICY
 
+    def given(self, name: str) -> bool:
+        """Whether the caller set the limit ``name`` (``deadline``), rather
+        than leaving it at its default (see the module docstring)."""
+        return _is_given(self, name, _RUN_LIMITS)
+
+    def __eq__(self, other: Any) -> bool:
+        if other.__class__ is not self.__class__:
+            return NotImplemented
+        return _identity(self, _RUN_LIMITS) == _identity(other, _RUN_LIMITS)
+
+    def __hash__(self) -> int:
+        return hash(_identity(self, _RUN_LIMITS))
+
     def __post_init__(self) -> None:
         problems = E.Problems("settings")
         _int_in(problems, self, "max_workers", 1, 256)
         _int_in(problems, self, "retries", 0, 10)
         _seconds_in(problems, self, "timeout", 600.0)
         _seconds_in(problems, self, "deadline", 3600.0)
-        if not problems and self.deadline < self.timeout:
+        if not problems and self.given("deadline") and self.deadline < self.timeout:
             problems.add(
                 E.SETTINGS_OUT_OF_RANGE,
                 "deadline, the hard limit on one send, cannot be shorter than timeout.",
@@ -209,6 +299,9 @@ class RunSettings:
         if not isinstance(self.plan, PlanPolicy):
             problems.add(E.SETTINGS_OUT_OF_RANGE, "plan is a PlanPolicy value.", path=("plan",), value=self.plan)
         problems.raise_if_any()
+
+
+_RUN_LIMITS = ("deadline",)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

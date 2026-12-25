@@ -523,15 +523,27 @@ def permit_of(timers: Any) -> Permit:
 class Decoding:
     """What a transport is given as ``SendContext.decoding``:
     :meth:`arrived`, told once the reply has been read, and :meth:`turn`, the
-    block to decode it in. ``arrive`` notes the arrival and says whether the
+    block to decode it in; and :meth:`receive`, for a transport that can give a
+    data reply's body as it arrives. ``arrive`` notes the arrival and says whether the
     reply is still wanted; without it, it is wanted until ``cancel`` is set."""
 
-    __slots__ = ("permit", "cancel", "_arrive")
+    __slots__ = ("permit", "cancel", "_arrive", "attempt", "grant", "receiving")
 
-    def __init__(self, permit: Permit, cancel: Any, arrive: Optional[Callable[[Optional[int]], bool]] = None) -> None:
+    def __init__(self, permit: Permit, cancel: Any, arrive: Optional[Callable[[Optional[int]], bool]] = None, *,
+                 attempt: Any = None, grant: Any = None) -> None:
         self.permit = permit
         self.cancel = cancel
         self._arrive = arrive
+        #: The attempt it was made for, and what that was granted, for
+        #: whoever takes its reply in (``receiving``, a function of what
+        #: :meth:`receive` is given and of this).
+        self.attempt, self.grant = attempt, grant
+        self.receiving: Optional[Callable[..., Any]] = None
+
+    def receive(self, status: int, headers: Any, **facts: Any) -> Any:
+        """What takes the reply in as it arrives, or None: it is read whole
+        (:class:`~cendat.contracts.transport.SendContext`)."""
+        return None if self.receiving is None else self.receiving(self, status, headers, **facts)
 
     def arrived(self, received: Optional[int] = None) -> bool:
         """The reply has been read to its end, now: ``received`` bytes of

@@ -34,6 +34,7 @@ from cendat.testing import (
 from cendat.testing.http import http_transport
 from cendat.testing.world import case_query
 
+from .arrivals import reads_whole
 from .catalog_support import Caller, until
 from .test_arrival import BODY, DEADLINE, Bench, over_http
 
@@ -92,6 +93,7 @@ def test_the_engine_counts_every_body_alive_when_an_owner_comes_to_settle(monkey
         engine, query, asked = scripted(case), case.query, "data"
     else:
         engine, query, asked = world_engine(), case_query("tracts"), "lookup" if kind == "a listing" else "data"
+        reads_whole(engine.transport)  # a reply read as it arrives has no body to keep
     settle, seen, go, there = A.settle, [], threading.Event(), threading.Event()
 
     def held(ctx, sending, verdict, value):
@@ -190,6 +192,7 @@ def test_a_body_larger_than_its_arrival_said_never_passes_the_engines_limit(said
 
 def test_a_run_whose_reply_is_larger_than_its_arrival_said_ends_naming_the_limit(monkeypatch):
     engine = world_engine()
+    reads_whole(engine.transport)
     g, arrived, state = engine.supervisor.grants, P.Decoding.arrived, {}
 
     def short(self, received=None):

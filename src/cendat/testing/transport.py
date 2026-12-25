@@ -52,7 +52,7 @@ import threading
 from typing import Any, Optional
 
 from cendat.contracts import ALL, Reply
-from cendat.contracts.transport import UNTHROTTLED, HostThrottle, cancelled_reply, request_url
+from cendat.contracts.transport import UNTHROTTLED, HostThrottle, cancelled_in_flight_reply, cancelled_reply, request_url
 from cendat.engine.replies import decode_reply
 from cendat.engine.inflight import Wire, hold
 
@@ -153,13 +153,43 @@ def _json(value: Any, status: int = 200) -> HttpResponse:
                         json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
 
 
+def take_in(context: Any, *, status: int, headers: Any, body: bytes, piece: int = 64 * 1024, url_bytes: int = 0, batched: bool = False,
+            now: Any = None) -> Any:
+    """The reply of a data request whose ``body`` is given to whoever takes it
+    in as it arrives (``context.decoding.receive``), ``piece`` bytes at a time;
+    None when nobody does. What it comes to is what the HTTP transport makes of
+    the same."""
+    decoding = getattr(context, "decoding", None)
+    receive = getattr(decoding, "receive", None)
+    receiver = None if receive is None or decoding is None else receive(status, headers, url_bytes=url_bytes, batched=batched, now=now)
+    if receiver is None:
+        return None
+    for at in range(0, len(body), piece):
+        stop = receiver.take(body[at:at + piece])
+        if stop is not None:
+            receiver.abandon()
+            if stop == "too_large":  # counted to the ceiling, as a real transport stops reading there
+                return decode_reply(body=bytes(min(len(body), receiver.ceiling)), error=stop)
+            return decode_reply(body=bytes(receiver.received), error=stop) if stop == "deadline" else cancelled_in_flight_reply()
+        receiver.reading()
+    if not decoding.arrived(len(body)):
+        receiver.abandon()
+        return cancelled_in_flight_reply()
+    reply = receiver.finish(0.0)
+    return cancelled_in_flight_reply() if reply is None else reply
+
+
 class FakeTransport:
     """The transport over the fake services (see the module docstring).
 
     ``api`` answers each request; ``wire`` counts the sends on the wire
     (shared by the transports that count together);
     ``clock`` times the trace and a held send's deadline; ``echo_text`` is
-    the key text an ``echo_key`` fault repeats."""
+    the key text an ``echo_key`` fault repeats. A data reply is given to the
+    engine :attr:`piece` bytes at a time when it takes it so."""
+
+    #: The bytes of a data reply that arrive at once.
+    piece = 64 * 1024
 
     def __init__(self, api: FakeCensusAPI, *, wire: Optional[Wire] = None, clock: Any = None, echo_text: str = TEST_KEY) -> None:
         self.api = api
@@ -289,6 +319,17 @@ class FakeTransport:
         body, status, headers = b"", None, ()
         if response is not None:
             status, headers, body = response.status, response.headers, response.body
+            now = self.clock.now() if callable(getattr(self.clock, "now", None)) else None
+            if request.endpoint == "data" and error is None:
+                facts: dict = {"url_bytes": len(full.encode("utf-8")), "batched": batched, "now": now}
+                keys = context.credentials
+                reply = take_in(context, status=status, headers=headers, body=body, piece=self.piece, **facts)
+                if reply is not None:
+                    seen = reply
+                    if reply.table is not None:  # the trace shows the rows, which the engine alone has
+                        seen = decode_reply(status=status, headers=headers, body=body, expects=expects, credentials=keys, **facts)
+                    self.record_reply(index, seen)
+                    return reply
             ceiling = getattr(context, "max_reply_bytes", None)
             if ceiling is not None and len(body) > ceiling:
                 # A real transport stops reading at the ceiling.

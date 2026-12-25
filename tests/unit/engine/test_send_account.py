@@ -9,6 +9,8 @@ from cendat.engine import inflight
 from cendat.testing import Drop, Fatal, ReferenceEngine, Scenario, county_case, wide_case
 from cendat.testing.scenario_transport import ScenarioTransport
 
+from .arrivals import OnlyWhole
+
 WAIT = 15
 
 
@@ -200,6 +202,8 @@ def test_planned_ceiling_precedes_retry_and_decoding_even_with_a_custom_transpor
     injected = []
 
     def send(self, request, context):
+        if context.decoding is not None:  # a reply that is read whole: its size is what the transport says
+            context = replace(context, decoding=OnlyWhole(context.decoding))
         reply = original(self, request, context)
         wanted = {"confirm": "confirm", "geometry": "geometry_page"}.get(kind, "data")
         if context.trace.kind == wanted and not injected:

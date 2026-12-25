@@ -16,6 +16,7 @@ from cendat.engine import checks as C
 from cendat.engine import execute as X
 from cendat.engine import jsonpieces as J
 from cendat.engine import ledger as L
+from cendat.engine import backend as B
 from cendat.engine import permit as P
 from cendat.engine import replies as R
 from cendat.engine import store as S
@@ -164,13 +165,14 @@ def test_the_assembly_of_a_result_and_the_archive_have_steps(tmp_path, monkeypat
 
 def test_two_replies_decode_in_turn(monkeypatch):
     permit, order = P.Permit(), []
-    real = R._parse
+    real = B.parse
 
     def parse(*a):
         order.append(threading.current_thread())
         return real(*a)
 
-    monkeypatch.setattr(R, "_parse", parse)
+    monkeypatch.setattr(B, "parse", parse)  # what a batch is read by
+    monkeypatch.setattr(R, "parse", parse)  # what the header is
     data = body(256 * 6 + 1)
 
     def decode():

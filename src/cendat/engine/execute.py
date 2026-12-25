@@ -16,12 +16,16 @@ reply that settles a leaf, written to private storage
 (:class:`cendat.engine.store.StagedRows`) that no ledger, result, fragment
 or export can see; only when the last check has passed are the rows
 committed, in one step, as the leaf's pieces. A check that fails, a cancel,
-a limit or an exception discards them. Chunks of columns wait for their
-join as their replies' bodies (:class:`_Chunk`), and are joined a batch at
-a time (:func:`_join_tables`). What is held is reserved in the run's
+a limit or an exception discards them. The first work's reply goes through all
+of that while it arrives (:class:`_Arriving`), and has no body; one of a work
+behind it once its body is in. Chunks of columns wait for their
+join as their replies' bodies (:class:`_Chunk`) or, when they were read as they
+arrived, as their staged rows (:class:`_StagedChunk`), and are joined a batch at
+a time (:func:`_join_tables`), of either kind, in the order of the first. What is held is reserved in the run's
 account before it is held and given back when it goes: a reply's body
-(``bytes_in_flight``) until its rows are committed or discarded, a chunk's
-until its join is settled, the workspace of sealing and joining
+(``bytes_in_flight``) until its rows are committed or discarded, or the window
+of one read as it arrives; a chunk's, or the rows it was read into,
+until its join is settled; the workspace of sealing and joining
 (``bytes_in_flight``) while it is used, and the private storage
 (``retained_bytes`` and ``rows``) before each batch is written, in the
 form the rows keep, so committing and publishing them never needs more.
@@ -51,6 +55,7 @@ import json
 from array import array
 import logging
 import operator
+import threading
 from collections import deque
 from dataclasses import dataclass, replace
 from collections.abc import Mapping
@@ -101,6 +106,7 @@ from .store import (
     SEGMENT_BLOCKS,
     SEGMENT_BYTES,
     SEGMENT_ROWS,
+    ProvisionalStore,
     SegmentBuilder,
     StagedRows,
     StoredFragment,
@@ -112,11 +118,12 @@ from .store import (
     geography_problems,
     held_bytes,
     open_segment_problems,
+    segment_rows,
     staged_bound,
 )
-from .permit import aside, permit_of, stepped
+from .permit import NET, aside, crossing, permit_of, stepped
 from .resolve import _evidence
-from .work import _Cancelled, _Internal, _WorkState, _failure, _issue, _redacted
+from .work import _Cancelled, _Failure, _Internal, _WorkState, _failure, _issue, _redacted
 
 if TYPE_CHECKING:
     from .driver import _Driver
@@ -228,10 +235,90 @@ class _Workspace:
         return given
 
 
+#: What ends a work that the key's refusal kept from being asked for again.
+_KEY_REFUSED = _Failure("invalid_key", None, False, "The request failed: invalid_key.")
+
+
 def _seal_workspace(nbytes: int, n_rows: int) -> int:
     """What sealing a segment of that size asks
     (:meth:`~cendat.engine.store.Segment.seal_workspace`)."""
     return 3 * nbytes + 10 * n_rows + SEAL_SCRATCH
+
+
+#: What sealing two full segments' worth of blocks asks, the last batch of each
+#: past its bound: more than any segment of an ordinary set comes to.
+LARGEST_SEAL = _seal_workspace(2 * SEGMENT_BYTES + 65536, SEGMENT_ROWS + REPLY_BATCH_ROWS)
+
+
+class _Standing:
+    """Who of a run's works holds staged rows, and what happens when its first
+    work, whose reply is read as it arrives, finds no room for more.
+
+    That reply may be any length, so nobody could set aside what it needs. The
+    works behind it are bodies: their rows are staged only once they are all in,
+    and can be staged again from them. So they give theirs up, **each by the hand
+    that owns it**: the coordinator those that arrived, and a send's thread that
+    is staging one, at its next batch (:meth:`yields`). Then the first tries once
+    more. Its wait depends on no connection: a body still on its way holds no
+    rows, and takes none while this stands."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._holders: dict = {}  # id -> the intakes behind the first that hold rows
+        self._asker: Optional[threading.Event] = None
+        #: Set while the first work needs all the room there is.
+        self.tight = False
+        #: Hands a request to the coordinator, whatever it waits for
+        #: (:meth:`~cendat.engine.inflight.Mailbox.call_owner`).
+        self.call: Any = None
+
+    def ask(self, cancel: Any) -> None:
+        """The first work's send thread, in no turn: wait until nobody behind it
+        holds rows, or it is cancelled."""
+        crossing("a wait for room")
+        done = threading.Event()
+        with self._lock:
+            self.tight, self._asker = True, done
+        subscribe = getattr(cancel, "on_cancel", None)
+        leave = subscribe(done.set) if subscribe is not None else None
+        try:
+            self.call(self)
+            while not done.wait(NET) and not (cancel is not None and cancel.cancelled):
+                pass
+        finally:
+            if leave is not None:
+                leave()
+        with self._lock:
+            if self._asker is done:
+                self._asker = None
+
+    def yields(self, intake: Any) -> bool:
+        """Whether ``intake``, about to stage rows, must not; else it holds
+        some from here."""
+        with self._lock:
+            if self.tight:
+                return True
+            self._holders[id(intake)] = intake
+            return False
+
+    def left(self, intake: Any) -> None:
+        """``intake`` holds no rows any more. Safe to repeat."""
+        with self._lock:
+            self._holders.pop(id(intake), None)
+        self.look()
+
+    def look(self) -> None:
+        """Whoever asked goes on once nobody holds rows."""
+        with self._lock:
+            asker = self._asker if not self._holders else None
+        if asker is not None:
+            asker.set()
+
+    def over(self) -> None:
+        """The first work is done with, or begins anew."""
+        if self.tight:  # set by its own send's thread, which has ended
+            with self._lock:
+                self.tight = False
 
 
 class _Intake:
@@ -257,12 +344,16 @@ class _Intake:
     that takes an intake closes it, an exception's included."""
 
     __slots__ = ("account", "check", "staged", "storage", "committed", "body", "refused", "kept", "nbytes", "n_rows",
-                 "workspace", "given_up", "_wanted", "returned", "_expect", "_key", "hit", "_level")
+                 "workspace", "given_up", "_wanted", "returned", "_expect", "_key", "hit", "_level", "standing", "store")
 
     def __init__(self, account: Any, *, header: Sequence, p: Partition, level: str, check: Optional[C.TableCheck],
                  positions: Optional[Sequence], width: int, nbytes: Optional[int], codes: Any = ALL,
-                 expect: Sequence = ()) -> None:
+                 expect: Sequence = (), standing: Optional[_Standing] = None) -> None:
         self.account = account
+        #: Whom it tells that it holds rows, while its work is behind another
+        #: (:class:`_Standing`); None: nobody.
+        self.standing = standing
+        self.store: Any = None  # of a reply read as it arrives (:class:`_Arriving`)
         self.check = check
         self.nbytes = nbytes
         self.n_rows = 0
@@ -278,9 +369,14 @@ class _Intake:
         self.returned: set = set()
         self.hit: set = set()
         self._wanted = self._expect = self._key = self._level = None
+        if self.staged is not None:
+            self._notes(header, p, level, codes, expect)
+
+    def _notes(self, header: Sequence, p: Partition, level: str, codes: Any, expect: Sequence) -> None:
+        """What is noted of rows that settle a leaf as they pass."""
         names = tuple(p.names) + (level,)
-        if self.staged is None or not all(n in header for n in names):
-            return  # no rows settle (a chunk), or the checks will refuse the header
+        if not all(n in header for n in names):
+            return  # the checks will refuse the header
         header = list(header)
         key = operator.itemgetter(*[header.index(n) for n in names])
         single = len(names) == 1
@@ -321,16 +417,11 @@ class _Intake:
         """The settling half of :meth:`feed`: note what came back, and write
         the rows to the private storage, reserved first. Every row is kept:
         none is dropped because another leaf would own it."""
-        self.kept += len(rows)
-        if self._level is not None:
-            k = self._level
-            if self._wanted is not None:
-                wanted = self._wanted
-                self.returned.update(c for c in (r[k] for r in rows) if c in wanted)
-            elif self._expect is not None:
-                expect, key = self._expect, self._key
-                self.hit.update(a for a in (tuple(key(r)) for r in rows) if a in expect)
-        if self.refused is not None:
+        self.note(rows)
+        if self.refused is not None or self.given_up:
+            return
+        if self.standing is not None and self.standing.yields(self):
+            self.give_up_rows()  # the first work needs the room: the body stays
             return
         if self.storage is None:
             self.storage = self.account.reserve({})
@@ -347,6 +438,18 @@ class _Intake:
         self.refused = refused.limit
         self._let_go()
 
+    def note(self, rows: Sequence) -> None:
+        """Count the rows, and note the codes and places that came back."""
+        self.kept += len(rows)
+        if self._level is not None:
+            k = self._level
+            if self._wanted is not None:
+                wanted = self._wanted
+                self.returned.update(c for c in (r[k] for r in rows) if c in wanted)
+            elif self._expect is not None:
+                expect, key = self._expect, self._key
+                self.hit.update(a for a in (tuple(key(r)) for r in rows) if a in expect)
+
     def owed(self, room: int) -> int:
         """The largest workspace a seal of its rows was refused that a run
         doing one thing at a time, with ``room`` free, would have had."""
@@ -362,6 +465,7 @@ class _Intake:
         body: new storage, and nothing of what was refused before. They were
         checked already."""
         self._let_go()
+        self.standing = None  # it is the first now: its rows are nobody's to ask for
         self.workspace = _Workspace(self.account)
         self.staged = StagedRows(self.staged.width, self.staged.positions, self.workspace)
         self.storage = self.refused = None
@@ -394,6 +498,8 @@ class _Intake:
             self.staged.discard()
         if self.storage is not None:
             self.storage.release()
+        if self.standing is not None:
+            self.standing.left(self)
 
     def close(self) -> None:
         """Give back everything still reserved (the body, the storage) and
@@ -401,6 +507,91 @@ class _Intake:
         self._let_go()
         if self.body is not None:
             self.body.release()
+
+
+class _Arriving(_Intake):
+    """The intake of a reply read as it arrives, on its send's thread: its
+    batches are checked and written to a provisional store
+    (:class:`~cendat.engine.store.ProvisionalStore`) one by one, by whoever takes
+    the reply in (:class:`cendat.engine.attempts.Arrival`). There is no body.
+
+    :meth:`take` checks and counts a batch, once, and offers it to the
+    store; when that has no room (it returns what refused), :meth:`put` offers the
+    same batch again, and :meth:`refuse` makes the refusal final: the rows go,
+    and those that follow are only checked."""
+
+    __slots__ = ("settles", "_rows")
+
+    def __init__(self, account: Any, *, header: Sequence, p: Partition, level: str, expectation: Any, positions: Sequence,
+                 settles: bool, codes: Any, expect: Sequence, beside: Any, standing: Optional[_Standing]) -> None:
+        columns = list(positions)
+        #: The store, for the check to read the rows again from: of its own, for
+        #: an intake that its check held would be left to the cyclic collector.
+        self._rows = rows = [None]
+        check = C.TableCheck(header, expectation, reread=lambda: _rows_again(rows[0], len(header), columns))
+        super().__init__(account, header=header, p=p, level=level, check=check, positions=None, width=0, nbytes=None)
+        self.settles = settles
+        if settles:
+            self._notes(header, p, level, codes, expect)
+        self.standing = standing
+        if not check.decided:
+            self.store = self._rows[0] = ProvisionalStore(len(columns), positions, account, workspace=self.workspace, counted=settles,
+                                          beside=None if settles else beside)
+            self.staged, self.storage = self.store.staged, self.store.storage
+
+    def take(self, rows: Sequence) -> Any:
+        """A batch, the next in order: None, or what had no room for it."""
+        self.n_rows += len(rows)
+        self.check.feed(rows)
+        if self.check.decided:
+            self._let_go()
+            return None
+        if self.settles:
+            self.note(rows)
+        return self.put(rows)
+
+    def put(self, rows: Sequence) -> Any:
+        """Offer a batch that was taken to the store."""
+        return self.store.add(rows) if self.store is not None else None
+
+    def refuse(self, refused: Any) -> None:
+        if refused is not None:
+            self.refused = refused.limit
+            self._let_go()
+
+    def ask_for_room(self, cancel: Any) -> None:
+        if self.standing is not None:
+            self.standing.ask(cancel)
+
+    def hand_over(self) -> Any:
+        """Its store, which is the caller's from here (a chunk of columns)."""
+        store, self.store, self._rows[0] = self.store, None, None
+        self.staged = self.storage = None
+        return store
+
+    def _let_go(self) -> None:
+        store, self.store, self._rows[0] = self.store, None, None
+        if store is not None:
+            store.discard()
+
+
+def _rows_again(store: Any, width: int, columns: Sequence) -> Any:
+    """The rows of a store again, for the check of a place that seems to come
+    twice: as long as the reply's, with the columns there are."""
+    batches = store.batches() if store is not None else iter(())
+    while True:
+        with aside():  # a store may read a file
+            rows = next(batches, None)
+        if rows is None:
+            return
+        out = []
+        for r in rows:
+            whole: list = [None] * width
+            for k, cell in zip(columns, r):
+                if k is not None:
+                    whole[k] = cell
+            out.append(whole)
+        yield out
 
 
 class _Chunk:
@@ -433,6 +624,20 @@ class _Chunk:
     def n_rows(self) -> int:
         return self.table.n_rows if self.table is not None else 0
 
+    @property
+    def in_flight(self) -> int:
+        """What it counts for among the run's bytes in flight."""
+        return self.table.body_bytes if self.table is not None and self.table.body_backed else 0
+
+    @property
+    def bound(self) -> int:
+        """The most its rows take once they are staged."""
+        return staged_bound(self.in_flight, len(self.header))
+
+    def let_go_batches(self) -> Any:
+        """:meth:`batches`, for whoever reads it last."""
+        return self.batches()
+
     def batches(self) -> Any:
         """The chunk's rows, a batch at a time (none for HTTP 204)."""
         return self.table.batches() if self.table is not None else iter(())
@@ -446,6 +651,49 @@ class _Chunk:
         if self.held is not None:
             self.held.release()
             self.held = None
+
+
+class _StagedChunk(_Chunk):
+    """A chunk whose reply was read as it arrived: its rows are staged already,
+    every column of the reply's header, in a provisional store that is its own
+    until its join is settled."""
+
+    __slots__ = ("store",)
+
+    def __init__(self, header: Sequence, store: ProvisionalStore) -> None:
+        super().__init__(header)
+        self.store = store
+
+    @property
+    def n_rows(self) -> int:
+        return self.store.n_rows if self.store is not None else 0
+
+    @property
+    def in_flight(self) -> int:
+        return self.store.in_flight if self.store is not None else 0
+
+    @property
+    def bound(self) -> int:
+        return self.store.nbytes if self.store is not None else 0
+
+    def largest_row(self) -> int:
+        """The most one of its rows would take in a reply."""
+        return self.store.widest + 3 * len(self.header) + 2 if self.store is not None else 0
+
+    def batches(self) -> Any:
+        return map(tuple, self.store.batches()) if self.store is not None else iter(())
+
+    def let_go_batches(self) -> Any:
+        """A segment is let go as soon as it was read."""
+        while self.store is not None and self.store.staged.segments:
+            segment = self.store.staged.segments[0]
+            yield from map(tuple, segment_rows(segment))
+            self.store.drop_first()
+
+    def release(self) -> None:
+        store, self.store = self.store, None
+        if store is not None:
+            store.discard()
 
 
 class _Step:
@@ -522,22 +770,36 @@ def _drop_checked(made: Any) -> None:
         made[1].close()
 
 
-def _data_check(*, account: Any, columns: Sequence, level: str, expectation: Any, p: Partition, work: Work,
-                stores: bool, no_content: list) -> Any:
+class _DataCheck:
     """The check of a data reply, for the send's thread. It is given plain
     values, and never the run: what else it uses is private to the reply, or
-    the locked ``account``. ``stores``: the rows settle ``p`` (else they are
-    only checked, a chunk's). ``no_content``: the header an HTTP 204 is
-    written with, the request's, for the bookkeeping of chunks.
+    locked (the ``account``, the :class:`_Standing`). ``stores``: the rows settle
+    ``p`` (else they are only checked, or kept as a chunk's). ``no_content``: the
+    header an HTTP 204 is written with, the request's, for the bookkeeping of
+    chunks.
 
-    It returns ``(header, intake, reply)``, the intake its caller's to close
-    (None for an HTTP 204); an :class:`_Over`; or a
-    :class:`~cendat.engine.checks.ReplyProblem`. When it raises, or returns
-    either of the last two, nothing is held."""
+    Called with a reply that is here whole, it returns ``(header, intake,
+    reply)``, the intake its caller's to close (None for an HTTP 204); an
+    :class:`_Over`; or a :class:`~cendat.engine.checks.ReplyProblem`. When it
+    raises, or returns either of the last two, nothing is held. For a reply read
+    as it arrives, :meth:`open` gives what its batches go to, and :meth:`arrived`
+    returns the same of it at the end.
 
-    def check(reply: Any) -> Any:
+    ``beside``: of a chunk read as it arrives, how many of its bytes may count
+    as bytes in flight (:class:`~cendat.engine.store.ProvisionalStore`); set by
+    the coordinator before its request is granted."""
+
+    __slots__ = ("account", "columns", "level", "expectation", "p", "work", "stores", "no_content", "standing", "beside")
+
+    def __init__(self, *, account: Any, columns: Sequence, level: str, expectation: Any, p: Partition, work: Work,
+                 stores: bool, no_content: list, standing: Optional[_Standing] = None) -> None:
+        self.account, self.columns, self.level, self.expectation = account, columns, level, expectation
+        self.p, self.work, self.stores, self.no_content, self.standing = p, work, stores, no_content, standing
+        self.beside: Any = lambda n_rows, more: False
+
+    def __call__(self, reply: Any) -> Any:
         if reply.outcome == "empty":
-            return no_content, None, reply  # no content: no header to check
+            return self.no_content, None, reply  # no content: no header to check
         if reply.outcome != "table":
             return C.ReplyProblem("malformed_reply", "The reply is not a table.")
         # Every table is checked, a header with no rows included, before
@@ -547,9 +809,9 @@ def _data_check(*, account: Any, columns: Sequence, level: str, expectation: Any
         # check has passed (_settle_rows). The pacer steps before each batch,
         # and as the rows are read again to tell two places apart.
         header, table = reply.table.header, reply.table
-        intake = _new_intake(account, columns, level, p, header,
-                             C.TableCheck(header, expectation, reread=lambda: C.paced(table.batches())),
-                             store=stores, nbytes=reply.bytes, work=work)
+        intake = _new_intake(self.account, self.columns, self.level, self.p, header,
+                             C.TableCheck(header, self.expectation, reread=lambda: C.paced(table.batches())),
+                             store=self.stores, nbytes=reply.bytes, work=self.work, standing=self.standing)
         try:
             over = intake.hold(reply.bytes)
             if over is not None:
@@ -568,7 +830,38 @@ def _data_check(*, account: Any, columns: Sequence, level: str, expectation: Any
             return problem
         return list(header), intake, reply
 
-    return check
+    def open(self, header: Sequence[str], received: int = 0) -> _Arriving:
+        """The header of a reply that is arriving is known: what its rows go
+        to."""
+        positions = _positions(self.columns, header) if self.stores else range(len(header))
+        codes, expect = _asked_of(self.work, self.p)
+        return _Arriving(self.account, header=header, p=self.p, level=self.level, expectation=self.expectation,
+                         positions=positions, settles=self.stores, codes=codes, expect=expect, beside=self.beside,
+                         standing=self.standing)
+
+    def arrived(self, reply: Any, intake: Optional[_Arriving], over: Optional[str]) -> Any:
+        """The reply is in, whole and a table: what it came to. ``over``: the
+        limit that had no room for its bytes."""
+        try:
+            problem = intake.verdict() if intake is not None and over is None else None
+        except BaseException:
+            intake.close()
+            raise
+        if over is not None or intake is None:
+            if intake is not None:
+                intake.close()
+            return _Over(over or "bytes_in_flight", reply.bytes, reply.status)
+        if problem is not None:
+            intake.close()
+            return problem
+        return list(reply.table.header), intake, reply
+
+
+def _asked_of(work: Work, p: Partition) -> tuple:
+    """The codes a work asked for, and, for the primary request of a wildcard
+    leaf, the places the leaf expects."""
+    codes = work.expects.codes if work.expects.codes is not None else ALL
+    return codes, p.expect if p.codes is ALL and _asks_whole(work, p) else ()
 
 
 def _positions(columns: Sequence, header: Sequence[str]) -> list:
@@ -582,17 +875,18 @@ def _positions(columns: Sequence, header: Sequence[str]) -> list:
 
 
 def _new_intake(account: Any, columns: Sequence, level: str, p: Partition, header: Sequence[str],
-                check: Optional[C.TableCheck], *, store: bool, nbytes: Optional[int], work: Work) -> _Intake:
+                check: Optional[C.TableCheck], *, store: bool, nbytes: Optional[int], work: Work,
+                standing: Optional[_Standing] = None) -> _Intake:
     """An intake for a table's rows (:class:`_Intake`), of a set of
     ``columns`` at ``level``; ``store``: the rows settle ``p`` (else they are
     only checked: a chunk). ``work`` is the item whose rows they are: the
     codes it asked for are noted, and, for the primary request of a wildcard
     leaf, the places the leaf expects."""
     positions = _positions(columns, header) if store else None
-    codes = work.expects.codes if work.expects.codes is not None else ALL
-    expect = p.expect if p.codes is ALL and _asks_whole(work, p) else ()
+    codes, expect = _asked_of(work, p)
     return _Intake(account, header=header, p=p, level=level, check=check, positions=positions,
-                   width=len(columns) if store else 0, nbytes=nbytes, codes=codes, expect=expect)
+                   width=len(columns) if store else 0, nbytes=nbytes, codes=codes, expect=expect,
+                   standing=standing if store else None)
 
 
 class _InHand:
@@ -606,7 +900,8 @@ class _InHand:
 
     ``state``: ``asked`` (its place is asked for), ``put off`` (it wants one,
     and another work asks), ``out``, ``waiting`` (for the time of its next
-    attempt) or ``arrived`` (its steps can go on). ``shared``: whether another
+    attempt), ``held`` or ``cut`` (its next attempt waits until it is the
+    head's) or ``arrived`` (its steps can go on). ``shared``: whether another
     work was ever in hand with it. ``last``: its last failure that was to be
     tried again. ``facts``: what an answer that no attempt records yet was."""
 
@@ -676,6 +971,17 @@ class _Execution:
     retries, a deadline, a pause, a refused key and a cancel act at once. An
     exception that belongs to one work is raised in its turn.
 
+    **How a reply is read** is fixed as its request goes out
+    (:mod:`cendat.engine.attempts`). The head's is read as it arrives, however
+    long it is. One that goes out behind it is read whole, up to
+    :attr:`_Context.allowed`'s ceiling. When nobody gave that limit
+    (``budgets.reply_bytes``), a longer one is *cut*: recorded, dropped, and asked
+    for again once its work is the head. So such a request goes out behind the
+    head only when one more attempt can be reserved for it
+    (:meth:`_provided`), a resend of its own, after every first send not made yet
+    and all that the head may still want; without resends (``retries=0``) a run
+    whose replies nobody limited has one request out at a time.
+
     **What goes behind the head** (:meth:`_choose`): the next work of the line
     that needs a request, while fewer than :attr:`width` works want one and fewer
     than twice :meth:`_fitting` are behind the head. The chunks of a leaf go one
@@ -686,6 +992,18 @@ class _Execution:
     * ``retained_bytes``: beside the most that the rows of every leaf in hand can
       take (:func:`~cendat.engine.store.staged_bound`), its own bodies. As that
       limit comes near, the run goes one at a time.
+
+    **Leaves in parts, when nobody limited one reply**: their first part may be
+    any length, and what their join needs goes by its rows. So nothing goes
+    behind a first part until it is in, whether it is the head's, still behind,
+    cut or tried again (:meth:`_choose`); and then only what leaves room, by the
+    rows it has and the bytes its parts hold, for its next part, a seal and its
+    join (:meth:`_joins_fit`). A leaf beside which there is no such room goes
+    alone.
+
+    **When the head finds no room for more rows** while its reply arrives, the
+    works behind it give theirs up and keep their bodies (:class:`_Standing`);
+    what is refused then is final.
 
     At most one work asks for a place at once, and the head's is asked before
     any other's.
@@ -741,6 +1059,7 @@ class _Execution:
         self.line: deque = deque()
         self.steps: Any = self._do
         self.window = False  # the run's sends are one promised group
+        self.standing = _Standing()
         self.clearing = False  # nothing more goes out until the head is committed
         self.previous: Optional[_Step] = None
         self.interrupted = False
@@ -996,6 +1315,7 @@ class _Execution:
 
     def _run(self) -> None:
         try:
+            self.standing.call = self.ctx.mailbox.call_owner
             self._work(self.queue, self._do)
             if self.geometry_queue:
                 self.control.phase("reconciling")
@@ -1028,6 +1348,7 @@ class _Execution:
             hand = self.hand.get(head.work.id)
             if hand is not None:
                 self.ctx.mailbox.head = hand.sending
+                self._as_head(hand)
             if hand is None:
                 if head.work.kind != "join" or self._may_join(head):
                     self._open(head)
@@ -1036,7 +1357,7 @@ class _Execution:
                 if self._way_is_clear(hand):
                     self._commit(hand)
                     continue
-            elif hand.state == "put off" and self.ctx.mailbox.yields:
+            elif hand.state in ("put off", "held", "cut") and self.ctx.mailbox.yields:
                 self._go_on(hand)
                 continue
             if not self.clearing:
@@ -1070,16 +1391,23 @@ class _Execution:
         """Park for the next thing that happens and deal with it: the work
         whose steps can go on, or None."""
         what, sending, *told = self.ctx.mailbox.next()
+        if what == "room":
+            self._make_way()
+            return None
         hand = self.hand[sending.ws.work.id]
         self.current = hand.ws
         if what == "sent":
             hand.state = "out"
             return None
+        if what == "due" and not self._provided(hand.ws, hand):
+            hand.state = "held"
+            return None
         return hand if self._attempted(hand, A.begin if what == "due" else A.settle, *told) else None
 
-    def _open(self, ws: _WorkState, *, behind: bool = False) -> None:
+    def _open(self, ws: _WorkState, *, behind: bool = False, repeat: Any = None) -> None:
         """Take a work in hand and run its steps to the send they need, which
-        is begun. The head may end without one: it is committed then."""
+        is begun. The head may end without one: it is committed then.
+        ``repeat``: a further attempt reserved for it (:meth:`_provided`)."""
         hand = _InHand(ws, None)
         self.current = ws
         if not behind:
@@ -1094,6 +1422,10 @@ class _Execution:
             if not behind:
                 raise
             hand.failure, hand.state = exc, "arrived"
+        if hand.sending is not None:
+            hand.sending.repeat = repeat
+        elif repeat is not None:
+            repeat.close()
         if hand.steps is None:
             self.current = None
             return
@@ -1115,22 +1447,35 @@ class _Execution:
         box.one_entry = True
         if hand.ws is self.line[0]:
             box.head = hand.sending
+            self._as_head(hand)
         self.current = hand.ws
         self._attempted(hand, half if half is not None else A.begin)
         if isinstance(hand.failure, _Cancelled):
             self._resume(hand)
 
+    def _as_head(self, hand: _InHand) -> None:
+        """The head's next request, if it is still to go, brings a reply that is
+        read as it arrives: say where a chunk's rows may count."""
+        sending = hand.sending
+        if hand.state != "out" and not hand.arrived and sending is not None and sending.data and not sending.check.stores:
+            sending.check.beside = self._beside(hand.ws)
+
     def _go_on(self, hand: _InHand) -> None:
-        self._begin(hand, A.resume)
+        self._begin(hand, A.resume if hand.state == "put off" else None)
         self.current = None
 
     def _commit(self, hand: _InHand) -> None:
         """The head has what it waited for: its steps run to their end."""
         self.current = hand.ws
         self.line.popleft()
-        self.clearing = self.ctx.mailbox.frozen = False
+        self._go_wide()
         self._resume(hand)
         self.current = None
+
+    def _go_wide(self) -> None:
+        """Requests may go behind the head again."""
+        self.clearing = self.ctx.mailbox.frozen = False
+        self.standing.over()
 
     def _resume(self, hand: _InHand) -> None:
         """Run a work's steps on from where they wait. It stays in hand when
@@ -1158,7 +1503,13 @@ class _Execution:
                     if each.state in ("asked", "put off"):
                         each.state = self.ctx.mailbox.standing(each.sending)
                 return False
-            if outcome.status == "retry":
+            if outcome.status in ("retry", "cut"):
+                if hand.ws is self.line[0]:
+                    self._go_wide()  # it begins anew: nothing of it needs the room now
+                if outcome.status == "cut":
+                    hand.state = "cut"
+                    return False
+                sending.free_repeat()
                 self.ctx.mailbox.later(sending, outcome.wait)
                 hand.state, hand.last = "waiting", outcome.value
                 return False
@@ -1166,7 +1517,10 @@ class _Execution:
             hand.facts = facts if outcome.status == "ok" else None
         except BaseException as exc:  # noqa: BLE001 - raised where the steps wait
             hand.failure = exc
+        sending.free_repeat()
         hand.state = "arrived"
+        if self.standing.tight:
+            self._give_way(hand)
         if hand.failure is None and outcome.status == "failed" and outcome.value.kind == "invalid_key":
             self._stop_keyed()
         return True
@@ -1191,8 +1545,8 @@ class _Execution:
 
     def _fitting(self) -> int:
         """How many of the largest replies the run may have out at once."""
-        b = self.settings.budgets
-        return max(1, min(self.width, self.ctx.engine.sends_limit, b.bytes_in_flight // b.reply_bytes))
+        most = self.ctx.allowed
+        return max(1, min(self.width, self.ctx.engine.sends_limit, most.flight // most.ceiling))
 
     def _leaf(self, ws: _WorkState) -> tuple:
         """The leaf a work settles, as the work that does (its join, for a
@@ -1202,8 +1556,8 @@ class _Execution:
 
     def _worst(self, replies: int) -> int:
         """The most of ``bytes_in_flight`` a leaf of so many replies may need."""
-        b = self.settings.budgets
-        return b.reply_bytes if replies == 1 else min(replies * b.reply_bytes, b.bytes_in_flight)
+        flight, ceiling = self.ctx.allowed
+        return ceiling if replies == 1 else min(replies * ceiling, flight)
 
     def _claims(self) -> dict:
         """For each leaf in hand, or with a chunk held: what it counts for in
@@ -1211,7 +1565,7 @@ class _Execution:
         ``retained_bytes``. A reply counts for its largest size until the
         coordinator has taken it, so what it did not need is free while its
         rows are staged."""
-        ceiling = self.settings.budgets.reply_bytes
+        ceiling = self.ctx.allowed.ceiling
         out: dict = {}
         for ws in [hand.ws for hand in self.hand.values()] + [self.states[wid] for wid in self.chunks]:
             leaf, replies = self._leaf(ws)
@@ -1221,8 +1575,8 @@ class _Execution:
             hand = self.hand.get(ws.work.id)
             if replies == 1 and hand is not None and hand.arrived:
                 intake = hand.intake
-                nbytes = intake.nbytes if intake is not None else 0
-                out[leaf] = nbytes, staged_bound(nbytes, width)
+                nbytes = (intake.nbytes or 0) if intake is not None else 0
+                out[leaf] = nbytes, (intake.staged_bytes() if isinstance(intake, _Arriving) else staged_bound(nbytes, width))
             else:
                 out[leaf] = self._worst(replies), replies * staged_bound(ceiling, width)
         return out
@@ -1249,6 +1603,9 @@ class _Execution:
             hand = self.hand.get(work.id)
             if hand is not None and hand.state == "put off":
                 return ws  # it counts already
+            # Until a leaf's first part is in, nobody knows how many rows its join
+            # will have, and so what it needs: nothing goes behind that part.
+            last = replies > 1 and not self.given and not self._first_part_in(leaf)
             if hand is None and leaf not in busy:
                 if not room:
                     if not any(h.state == "put off" for h in self.hand.values()):
@@ -1256,14 +1613,161 @@ class _Execution:
                     continue
                 if claims is None:
                     claims = self._claims()
-                return ws if self._fits(leaf, replies, claims, ahead) else None
+                return ws if self._fits(leaf, replies, claims, ahead) and self._joins_fit(ws, claims) else None
             if hand is None or not hand.arrived or hand.answer[0] == "toolong":
                 busy.add(leaf)
             if claims is None and room:
                 claims = self._claims()
             if hand is None or not hand.arrived or replies > 1 or self._asks_more(hand):
                 ahead = max(ahead, self._worst(replies) - (claims or {}).get(leaf, (0, 0))[0])
+            if last:
+                return None
         return None
+
+    @property
+    def given(self) -> bool:
+        """Whether the caller limited one reply: then no reply is longer than
+        what is reserved for it."""
+        return self.settings.budgets.given("reply_bytes")
+
+    def _first_part_in(self, leaf: str) -> bool:
+        """Whether the first of the chunks that the join ``leaf`` waits for has
+        its answer, whatever that is: its rows are counted then."""
+        first = self.states[self.states[leaf].work.depends_on[0]]
+        hand = self.hand.get(first.work.id)
+        return first.finished or (hand is not None and hand.arrived and hand.answer[0] != "toolong")
+
+    def _part_rows(self, leaf: str) -> int:
+        """The rows of the first part of a leaf that has one with rows: what its
+        join indexes."""
+        most = 0
+        for wid in self.states[leaf].work.depends_on:
+            chunk, hand = self.chunks.get(wid), self.hand.get(wid)
+            intake = hand.intake if hand is not None and hand.arrived else None
+            most = max(most, chunk.n_rows if chunk is not None else 0, intake.n_rows if intake is not None else 0)
+        return most
+
+    def _part_bytes(self, leaf: str) -> tuple:
+        """Of a leaf in parts: what those that are in count for among the bytes
+        in flight, how many are on their way (or want to be), and how many are
+        not in yet."""
+        held = out = left = 0
+        for wid in self.states[leaf].work.depends_on:
+            chunk, hand = self.chunks.get(wid), self.hand.get(wid)
+            if chunk is not None:
+                held += chunk.in_flight
+            elif self.states[wid].finished:
+                continue
+            elif hand is not None and hand.arrived:
+                intake = hand.intake
+                store = intake.store if intake is not None else None
+                held += store.in_flight if store is not None else (intake.nbytes or 0) if intake is not None else 0
+            else:
+                left += 1
+                out += hand is not None
+        return held, out, left
+
+    def _join_needs(self, leaf: str, rows: int) -> int:
+        """What the join of a leaf with so many rows takes beside its parts, by
+        the most its rules allow it (:func:`_join_layout`), and a seal."""
+        parts = len(self.states[leaf].work.depends_on)
+        return (JOIN_ROW_BYTES + JOIN_CHUNK_ROW_BYTES * (parts - 1)) * rows + JOIN_WINDOW_BYTES + LARGEST_SEAL
+
+    def _joins_fit(self, ws: _WorkState, claims: dict) -> bool:
+        """Whether, with ``ws`` out as well, every leaf in parts before it still
+        has room for its next part and then its join, by the rows it really has
+        and the bytes its parts really hold. (With a limit on one reply that was
+        given, the rules for bodies are enough.)"""
+        if self.given:
+            return True
+        flight, ceiling = self.ctx.allowed
+        total, ahead, seen = ceiling, 0, set()
+        for other in self.line:
+            if other.finished or other.work.kind == "join":
+                continue
+            if other is ws:
+                break
+            leaf, replies = self._leaf(other)
+            if leaf in seen or (leaf not in claims):
+                continue
+            seen.add(leaf)
+            if replies == 1:
+                total += claims[leaf][0]
+                continue
+            held, out, left = self._part_bytes(leaf)
+            total += held + out * ceiling
+            ahead = max(ahead, (ceiling if left and not out else 0) + self._join_needs(leaf, self._part_rows(leaf)))
+        return not ahead or total + ahead <= flight
+
+    def _beside(self, ws: _WorkState) -> Any:
+        """Of a chunk of the head that is read as it arrives, how many bytes may
+        count as bytes in flight, as its body would: ``(rows so far, bytes) ->
+        bool``. No more than a body may have, and never so many that what this
+        one still holds of its bytes, the next part, a seal and the join would lack
+        room; the rest is retained."""
+        leaf, replies = self._leaf(ws)
+        flight, ceiling = self.ctx.allowed
+        held, _, left = self._part_bytes(leaf)
+        others = sum(c[0] for key, c in self._claims().items() if key != leaf)
+        room = flight - others - held - min(B.READ_WINDOW, ceiling) - (ceiling if left > 1 else 0)
+        fixed = self._join_needs(leaf, 0)
+        each = self._join_needs(leaf, 1) - fixed
+        # A join and a seal can do with less than they usually take: under a
+        # small limit a chunk's rows still count where its body did.
+        fixed = min(fixed, flight // 4)
+
+        def fits(n_rows: int, nbytes: int) -> bool:  # on the send's thread: numbers, not the run
+            return nbytes <= ceiling and nbytes + fixed + each * n_rows <= room
+
+        return fits
+
+    def _provided(self, ws: _WorkState, hand: Optional[_InHand] = None) -> Any:
+        """Whether ``ws`` may send its next request now. The head may. Behind it
+        a reply is read as a body, up to what is reserved for it; when nobody
+        gave that limit, a longer one must be asked for again. So a further
+        attempt is reserved first: one of the request's own, and only when the
+        run's counts still have every first send not made yet, and all that the
+        head may want. It gives the reservation, True when none is needed, or
+        None."""
+        if self.given or ws.work.request is None or not ws.work.request.keyed or (hand is not None and (
+                ws is self.line[0] or hand.sending.repeat is not None)):
+            return True
+        retries = self.settings.retries
+        if (hand.sending.n if hand is not None else 0) + 1 > retries:
+            return None
+        own = int(hand is not None or not self.account.promised_send(ws.work.id))
+        amounts = self.ctx.send_quantities()
+        # Counting takes a look at every work left, and this is asked for each of
+        # them: not when what they could want at most is there.
+        repeat = self.account.reserve_behind(amounts, self._most_owed() + own)
+        if repeat is None:
+            repeat = self.account.reserve_behind(amounts, self._sends_owed(ws) + own)
+        if repeat is not None and hand is not None:
+            hand.sending.repeat = repeat
+        return repeat
+
+    def _most_owed(self) -> int:
+        """No less than :meth:`_sends_owed`, without a look at each work: every
+        one left but those whose first send is counted already."""
+        left = len(self.line) + (len(self.geometry_queue) if self.line is not self.geometry_queue else 0)
+        head = self._leaf(self.line[0])[1] if self.line else 0
+        return max(0, left - self.account.promised_sends) + head * self.settings.retries
+
+    def _sends_owed(self, but: _WorkState) -> int:
+        """The first sends not made yet, those of boundaries included, and what
+        the head's leaf may still want beyond them."""
+        account, retries = self.account, self.settings.retries
+        head = self._leaf(self.line[0])[0] if self.line else None
+        owed = 0
+        for ws in itertools.chain(self.line, self.geometry_queue if self.line is not self.geometry_queue else ()):
+            if ws.finished or ws.work.request is None:
+                continue
+            hand = self.hand.get(ws.work.id)
+            if hand is None and ws is not but and not account.promised_send(ws.work.id):
+                owed += 1
+            if self._leaf(ws)[0] == head:
+                owed += retries - max(0, (hand.sending.n if hand is not None and hand.sending is not None else 0) - 1)
+        return owed
 
     def _asks_more(self, hand: _InHand) -> bool:
         """Whether committing what has arrived for a plain leaf will ask for
@@ -1284,12 +1788,12 @@ class _Execution:
         """Whether a leaf's next request may go behind what is in hand: the
         two rules of memory. ``ahead``: the most any leaf before it may need
         beyond its claim."""
-        b = self.settings.budgets
+        flight, ceiling = self.ctx.allowed
         new = 0 if leaf in claims else self._worst(replies)
-        if sum(c[0] for c in claims.values()) + new + ahead > b.bytes_in_flight:
+        if sum(c[0] for c in claims.values()) + new + ahead > flight:
             return False
         kept = sum(c[1] for key, c in claims.items() if key != leaf)
-        return self.account.used("retained_bytes") + kept + replies * b.reply_bytes <= b.retained_bytes
+        return self.account.used("retained_bytes") + kept + replies * ceiling <= self.settings.budgets.retained_bytes
 
     def _send_more(self) -> None:
         """Let as many go behind the head as may."""
@@ -1299,7 +1803,10 @@ class _Execution:
                 return
             hand = self.hand.get(ws.work.id)
             if hand is None:
-                self._open(ws, behind=True)
+                repeat = self._provided(ws)
+                if not repeat:
+                    return  # it waits until it is the head
+                self._open(ws, behind=True, repeat=None if repeat is True else repeat)
             else:
                 self._go_on(hand)
 
@@ -1311,8 +1818,8 @@ class _Execution:
         if len(self.hand) == 1 and not self.chunks:
             self.window = self.width > 1 and self.gate == "open" and self._another_fits(hand)
         if self.window:
-            b = self.settings.budgets
-            hand.sending.keep = "window", -(-b.bytes_in_flight // b.reply_bytes) + 1
+            flight, ceiling = self.ctx.allowed
+            hand.sending.keep = "window", -(-flight // ceiling) + 1
 
     def _another_fits(self, hand: _InHand) -> bool:
         """Whether a request of another leaf could go beside ``hand``, the
@@ -1350,7 +1857,9 @@ class _Execution:
                 continue
             self.ctx.mailbox.forget(hand.sending)
             hand.sending.let_go()
-            hand.sending.result = ("failed" if hand.ws.attempts else "unsent"), hand.last, hand.sending.started
+            hand.sending.free_repeat()
+            last = hand.last if hand.last is not None else _KEY_REFUSED
+            hand.sending.result = ("failed" if hand.ws.attempts else "unsent"), last, hand.sending.started
             hand.state = "arrived"
 
     # -- the last word on memory ---------------------------------------------
@@ -1366,6 +1875,36 @@ class _Execution:
                     hand.state = "put off"
         return not any(hand.state == "out" for hand in self.hand.values())
 
+    def _make_way(self) -> None:
+        """The head, whose reply is read as it arrives, has no room for more
+        rows (:class:`_Standing`): nothing more is sent until it is over, and
+        what arrived behind it gives its rows up."""
+        self._alone()
+        for hand in list(self.hand.values()):
+            self._give_way(hand)
+        self.standing.look()
+
+    def _give_way(self, hand: _InHand) -> None:
+        intake = hand.intake if hand.arrived and hand.ws is not self.line[0] else None
+        if intake is not None and not isinstance(intake, _Arriving) and intake.staged is not None and not intake.given_up:
+            intake.give_up_rows()
+
+    def _stream_is_clear(self, hand: _InHand, intake: "_Arriving") -> bool:
+        """:meth:`_way_is_clear` of a reply that was read as it arrived. What
+        refused its rows is final, for it had asked for all the room there is.
+        But a segment of it that found no workspace is still open, and is sealed
+        by the commit, once that finds as much as with nothing else in hand."""
+        store = intake.store
+        if intake.refused is not None or store is None:
+            return True
+        owed = max((s.seal_workspace() for s in store.staged.unsealed_ones()), default=0)
+        needed = max(owed, self._commit_workspace(hand.ws.target, intake))
+        if self.account.left("bytes_in_flight") < needed <= (self.account.limit("bytes_in_flight") or 0):
+            if not self._alone():
+                return False
+            self._make_room(needed, 0, 0, hand)
+        return True
+
     def _way_is_clear(self, hand: _InHand) -> bool:
         """Whether the head, which has its answer, may be committed now. Not
         while memory was refused to it, or its commit would find too little to
@@ -1375,6 +1914,8 @@ class _Execution:
         intake = hand.intake
         if intake is None or intake.staged is None or not hand.shared:
             return True
+        if isinstance(intake, _Arriving):
+            return self._stream_is_clear(hand, intake)
         table = hand.answer[1][2].table
         if intake.given_up:
             self._stage_again(intake, table)
@@ -1397,14 +1938,14 @@ class _Execution:
         chunks = [(d, self.chunks[d]) for d in ws.work.depends_on if d in self.chunks]
         if not self.hand or len(chunks) < len(ws.work.depends_on):
             return True
-        body = sum(c.table.body_bytes for _, c in chunks if c.table is not None and c.table.body_backed)
+        body = sum(c.in_flight for _, c in chunks)
         with self._turn():
             indexes, overhead, row = _join_layout(chunks)
-        block = 2 * REPLY_BATCH_ROWS * sum(c.largest_row() for _, c in chunks) if body else 0
+        block = 2 * REPLY_BATCH_ROWS * sum(c.largest_row() for _, c in chunks)
         least = indexes + overhead + row
         needed = max(least, indexes + JOIN_WINDOW_BYTES) + _seal_workspace(2 * SEGMENT_BYTES + block, SEGMENT_ROWS)
         needed = min(needed, (self.account.limit("bytes_in_flight") or 0) - body)
-        kept = staged_bound(body, len(self.columns[ws.target]))
+        kept = sum(c.bound for _, c in chunks)
         if self.account.left("bytes_in_flight") < needed or self.account.left("retained_bytes") < kept:
             if not self._alone():
                 return False
@@ -1592,9 +2133,9 @@ class _Execution:
         chunk = join.work.depends_on.index(w.id) + 1 if join is not None else None
         kind = "confirm" if w.kind == "confirm" else "data"
         # The check runs on the send's thread: it is given values, not the run.
-        check = _data_check(account=self.account, columns=self.columns[p.target],
-                            level=self.query.targets[p.target].level.name, expectation=self._expectation(w, p), p=p, work=w,
-                            stores=not siblings, no_content=self._request_header(w, p))
+        check = _DataCheck(account=self.account, columns=self.columns[p.target],
+                           level=self.query.targets[p.target].level.name, expectation=self._expectation(w, p), p=p, work=w,
+                           stores=not siblings, no_content=self._request_header(w, p), standing=self.standing)
         sending = self.ctx.send(ws, kind, p.target, p.path, w.expects.codes, chunk, request=w.request, check=check,
                                 url_budget=self.policy.url_budget, drop=_drop_checked)
         if join is not None:  # its body is kept until the join's other chunks have come
@@ -1650,6 +2191,16 @@ class _Execution:
                 self._settled_empty(ws, p)
                 return
             self.ctx.attempt(ws, "ok", status=reply.status, rows=n, nbytes=nbytes, started=started, ended=sending.ended)
+            if siblings and isinstance(intake, _Arriving):
+                refused = intake.refused
+                if refused is not None:
+                    self._limited(ws, refused)
+                    return
+                # Its rows are staged: they wait for the join in its own store.
+                self.chunks[w.id] = _StagedChunk(header, intake.hand_over())
+                kept = True
+                self._end(ws, "answered", rows=n)
+                return
             if siblings:
                 # The chunk waits for its join as its reply's body, still
                 # reserved.
@@ -1722,6 +2273,8 @@ class _Execution:
         # (:meth:`SegmentBuilder.growth`), and sealing a segment only ever
         # gives memory back.
         before = builder.nbytes
+        if intake.store is not None:
+            intake.store.settled()  # nothing set aside is left beside its rows
         reserved = intake.staged_bytes()
         total = self.rows_total + intake.kept
         ws = self.states[wid]
@@ -2234,7 +2787,7 @@ class _Execution:
         staged = StagedRows(len(cols), [positions[c.name] for c in cols], bounded=False)
         held = self.account.reserve({})
         try:
-            for batch in chunk.batches():
+            for batch in chunk.let_go_batches():
                 ready = staged.prepare(batch)
                 if held.add({"retained_bytes": ready.nbytes}) is not None:
                     staged.discard()
@@ -2787,7 +3340,9 @@ def _join_layout(chunks: Sequence) -> tuple:
             if table is not None and table.body_bytes >= 2**32:
                 indexes += 4 * first
         row += 512 + 192 * width
-        if table is not None and table.body_backed:
+        if isinstance(chunk, _StagedChunk):
+            row += 24 * (chunk.largest_row() + 4)
+        elif table is not None and table.body_backed:
             if R._join_body(table) is not None:
                 row += 24 * (chunk.largest_row() + 4)
             else:
@@ -2852,6 +3407,36 @@ class _JoinReader:
         return array("Q" if wide else "I", [0]) * n
 
 
+class _StagedReader:
+    """The same of a chunk whose rows are staged: a row's place is its number."""
+
+    def __init__(self, chunk: _StagedChunk, batch: int) -> None:
+        self.header, self.n_rows, self.batch = chunk.header, chunk.n_rows, batch
+        self._store = chunk.store
+        self._starts = chunk.store.staged.starts() if chunk.store is not None else [0]
+
+    def indexed(self) -> Any:
+        return enumerate(itertools.chain.from_iterable(self._rows()))
+
+    def _rows(self) -> Any:
+        for segment in self._store.staged.segments if self._store is not None else ():
+            yield from segment_rows(segment, max(1, min(self.batch, REPLY_BATCH_ROWS)))
+
+    def ordered(self, offsets: Any) -> Any:
+        if offsets is None:
+            yield from itertools.chain.from_iterable(self._rows())
+            return
+        for a in range(0, len(offsets), self.batch):
+            yield from self._store.staged.at(offsets[a:a + self.batch])
+
+    def offsets(self, n: int) -> array:
+        return array("I", [0]) * n
+
+
+def _reader_of(chunk: Any, batch: int) -> Any:
+    return _StagedReader(chunk, batch) if isinstance(chunk, _StagedChunk) else _JoinReader(chunk, batch)
+
+
 def _key(codes: list) -> Any:
     """A place's codes as one text (a tuple for codes not of the grammar)."""
     key: Any = _KEY_SEP.join(codes)
@@ -2880,7 +3465,7 @@ def _join_tables(chunks: Sequence, target: Any, feed: Any, *, window_bytes: Opti
     batch = min(REPLY_BATCH_ROWS, (grant - fixed) // row)
     if window_bytes is not None:
         batch = min(batch, max(1, window_bytes // row))
-    readers = [(wid, _JoinReader(chunk, batch)) for wid, chunk in chunks]
+    readers = [(wid, _reader_of(chunk, batch)) for wid, chunk in chunks]
     try:
         return _join_indexed(readers, target, feed, batch)
     except _Collision:

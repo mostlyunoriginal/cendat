@@ -98,6 +98,7 @@ from .scenario import (
     Stall,
     TooLong,
 )
+from .transport import take_in
 
 __all__ = ["ABANDONED", "InjectedInternalError", "OTHER_SHAPE", "ScenarioTransport"]
 
@@ -186,7 +187,12 @@ class ScenarioTransport:
     """A transport answering from a scenario's cases (see the module
     docstring). ``wire`` counts its sends while they are inside ``send``;
     ``clock`` is kept for callers (a scripted stall holds until it is
-    released: the engine, not this transport, enforces a run's deadline)."""
+    released: the engine, not this transport, enforces a run's deadline). A data
+    reply is given to the engine :attr:`piece` bytes at a time when it takes it
+    so."""
+
+    #: The bytes of a data reply that arrive at once.
+    piece = 64 * 1024
 
     def __init__(self, *, wire: Optional[Wire] = None, clock: Any = None) -> None:
         self.wire = wire if wire is not None else Wire()
@@ -255,6 +261,19 @@ class ScenarioTransport:
             return self._lookup(note, request, outcome, context)
         return self._data(note, request, outcome, context)
 
+    def _arriving(self, header: Any, rows: Any, context: Any) -> Optional[Reply]:
+        """A data reply given to the engine as it arrives, when it takes it
+        so: the JSON a service would send. None: it does not, or the rows
+        cannot be written so."""
+        try:
+            body = json.dumps([list(header)] + [list(r) for r in rows], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        except (TypeError, ValueError, RecursionError):
+            return None
+        reply = take_in(context, status=200, headers=(), body=body, piece=self.piece)
+        if reply is not None and reply.failure is not None and reply.failure.kind in ("credential_echo", "malformed_reply"):
+            return _ECHO if reply.failure.kind == "credential_echo" else _MALFORMED
+        return reply
+
     def _rows_reply(self, header: Any, rows: Any, context: Any, nbytes: Optional[int] = None) -> Reply:
         served = _served_bytes([list(header)] + [list(r) for r in rows])  # the table's compact JSON: reply_bytes() of it
         too_large = _over_ceiling(served, context)
@@ -311,9 +330,9 @@ class ScenarioTransport:
         if isinstance(outcome, Empty):
             return Reply(outcome="empty", status=204)
         if isinstance(outcome, EmptyTable):
-            return self._rows_reply(header, (), context)
+            return self._arriving(header, (), context) or self._rows_reply(header, (), context)
         if isinstance(outcome, Rows):
-            return self._rows_reply(outcome.header, outcome.rows, context)
+            return self._arriving(outcome.header, outcome.rows, context) or self._rows_reply(outcome.header, outcome.rows, context)
         universe = note.case.universes[note.target]
         positions = [universe.position(h) for h in header]
         rows = [tuple(None if q is None else row[q] for q in positions) for row in universe.select(list(request.in_) + [request.for_])]
@@ -322,7 +341,7 @@ class ScenarioTransport:
             rows = [r for r in rows if r[k] not in outcome.codes]
         if not rows:
             return Reply(outcome="empty", status=204)
-        return self._rows_reply(header, rows, context)
+        return self._arriving(header, rows, context) or self._rows_reply(header, rows, context)
 
     def _geometry(self, note: _Note, request: Any, outcome: Any, context: Any) -> Reply:
         if isinstance(outcome, Empty):

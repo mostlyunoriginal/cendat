@@ -192,7 +192,7 @@ def test_the_chunks_of_a_leaf_go_one_after_another_and_its_join_waits_for_the_pl
     for s in STATES[1:3]:
         b.hold(s, chunk=1)
         b.hold(s, chunk=2)
-    run = b.start(settings=wide(4))
+    run = b.start(settings=wide(4, budgets=Budgets(reply_bytes=64 * 2**20)))  # given: see test_streams for the default
     b.quiet(2)
     assert b.sent().count(STATES[1]) == b.sent().count(STATES[2]) == 1
     b.release(STATES[2], ("chunk", 1))
@@ -221,7 +221,7 @@ def test_a_chunk_that_was_too_long_lets_none_of_its_leaf_be_sent_after_it(bench,
     b = bench(county_case(codes, codes=codes, variables=[f"B{k:05d}_001E" for k in range(60)], names=False))
     b.hold(STATES[1], chunk=1)
     b.hold(STATES[2], TooLong(), chunk=1)
-    run = b.start(settings=wide(4))
+    run = b.start(settings=wide(4, budgets=Budgets(reply_bytes=64 * 2**20)))
     b.quiet(2)
     b.release(STATES[2], ("chunk", 1))
     b.quiet(1)
@@ -302,10 +302,10 @@ def test_the_bounds_hold_each_time_the_run_parks_and_the_choice_changes_nothing(
         assert seen() == before
         return chosen
 
-    def opening(self, ws, *, behind=False):
+    def opening(self, ws, *, behind=False, **kw):
         if not behind:  # a head that is not in hand finds a free slot
             assert sum(not h.arrived for h in self.hand.values()) < width
-        start(self, ws, behind=behind)
+        start(self, ws, behind=behind, **kw)
 
     give, whole = Grants._give, []
 

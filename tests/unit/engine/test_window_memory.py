@@ -32,6 +32,7 @@ from cendat.testing import (
     large_case,
 )
 
+from .arrivals import reads_whole
 from .scheduling import delayed_threads  # noqa: F401 - the fixture, by name
 from .test_grants import kit, no_net  # noqa: F401 - the fixtures, by name
 from .window_kit import Bench
@@ -100,6 +101,18 @@ def test_a_body_can_count_as_retained_and_stays_one_charge(kit):
 # --------------------------------------------------------------------------
 
 
+#: Whether the head's reply is read whole too, as those behind it are: the rules
+#: by which bodies make room for one another. (Set by the tests of those.)
+WHOLE = [False]
+
+
+@pytest.fixture
+def bodies():
+    WHOLE[0] = True
+    yield
+    WHOLE[0] = False
+
+
 def _run(case, width, plan=None, **budgets):
     """What a run of ``case`` comes to: complete, its retained bytes, and
     the limits it named. The replies come in reverse, so that as much as may be
@@ -107,6 +120,8 @@ def _run(case, width, plan=None, **budgets):
     settings = RunSettings(max_workers=width, retries=0, budgets=Budgets(**budgets), plan=plan or PlanPolicy())
     clock = VirtualClock()
     transport = ReversingScenarioTransport(clock=clock)
+    if WHOLE[0]:
+        reads_whole(transport)
     with ReferenceEngine(Scenario(case), Credential(TEST_KEY), clock=clock, transport=transport) as engine:
         with engine.start(case.query, settings=settings).result(timeout=60) as got:
             assert got._account.outstanding() == {}
@@ -151,10 +166,12 @@ CASES = {
 
 @pytest.mark.parametrize("near", [True, False], ids=["as it is", "with its limit never thought near"])
 @pytest.mark.parametrize("name", CASES)
-def test_a_run_that_completes_one_at_a_time_completes_at_any_width(monkeypatch, cleared, name, near):
+@pytest.mark.parametrize("read", ["whole", "as it arrives"])
+def test_a_run_that_completes_one_at_a_time_completes_at_any_width(monkeypatch, cleared, name, near, read):
     """``retained_bytes`` from the least that completes to twice that.
     Without the rule that narrows the window as the limit comes near, plain
     leaves still complete, by clearing the way; chunks need both."""
+    WHOLE[0] = read == "whole"
     make, budgets, plan = CASES[name]
     least = _least(make, "retained_bytes", 50 * K, 4 * M, 8 * K, plan=plan, **budgets)
     if not near:
@@ -168,10 +185,12 @@ def test_a_run_that_completes_one_at_a_time_completes_at_any_width(monkeypatch, 
     if near or name == "plain leaves":
         assert not [e for e in ended if e[2][0] and not e[3][0]], ended
         assert all(got[1] <= alone[1] for _, _, alone, got in ended)
-    if not near:
+    WHOLE[0] = False
+    if not near and read == "whole":
         assert cleared["room"] > 0
 
 
+@pytest.mark.usefixtures("bodies")
 def test_a_segment_sealed_beside_other_requests_takes_no_more_than_one_sealed_alone(monkeypatch, cleared):
     """Its workspace was taken by the requests beside it: it would stay in
     the plain form for good, and the next head no longer fit."""
@@ -225,6 +244,7 @@ def test_a_head_refused_its_workspace_waits_for_what_is_out_and_lets_nothing_fol
         b.close()
 
 
+@pytest.mark.usefixtures("bodies")
 def test_the_chunks_behind_a_join_leave_it_its_workspace(monkeypatch, cleared):
     budgets = dict(reply_bytes=300 * K, bytes_in_flight=1200 * K, retained_bytes=200 * M)
     make = lambda: large_case(16_384, n_measures=4, counties=4)  # noqa: E731
@@ -251,6 +271,7 @@ def _split_ahead():
     return case
 
 
+@pytest.mark.usefixtures("bodies")
 def test_the_one_case_that_completes_one_at_a_time_and_not_beside_others():
     """All of it together: a leaf ahead is split after the one behind it was
     sent; the bodies behind are larger than the rows they will keep; and there

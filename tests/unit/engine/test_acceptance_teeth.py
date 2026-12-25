@@ -60,19 +60,28 @@ def _changes_the_rows_that_settle(mp, change):
     the rows each intake stages are held back, and handed to its staging,
     changed, when the leaf settles."""
     held: dict = {}
-    stage = execute_module._Intake.stage
+    stage, put = execute_module._Intake.stage, execute_module._Arriving.put
     settle = execute_module._Execution._settle_rows
 
     def hold(self, rows):
         held.setdefault(id(self), []).extend(rows)
 
+    def hold_arriving(self, rows):
+        return hold(self, rows) if self.settles else put(self, rows)
+
     def wrong(self, ws, p, header, intake, replies=None):
         rows = change(self, p, header, held.pop(id(intake), []))
+        intake.kept = 0
         for i in range(0, len(rows), 256):
-            stage(intake, rows[i:i + 256])
+            if isinstance(intake, execute_module._Arriving):
+                intake.kept += len(rows[i:i + 256])
+                assert put(intake, rows[i:i + 256]) is None
+            else:
+                stage(intake, rows[i:i + 256])
         return settle(self, ws, p, header, intake, replies)
 
     mp.setattr(execute_module._Intake, "stage", hold)
+    mp.setattr(execute_module._Arriving, "put", hold_arriving)
     mp.setattr(execute_module._Execution, "_settle_rows", wrong)
 
 
@@ -302,13 +311,13 @@ def settles_an_expectation_from_an_empty_wildcard_reply(mp):
 def accepts_a_checks_row_for_a_place_its_reply_had(mp):
     """Every place a wildcard leaf expects is checked, whether its reply
     showed it or not, and the check's rows are kept beside the reply's."""
-    stage = execute_module._Intake.stage
+    note = execute_module._Intake.note
 
     def wrong(self, rows):
-        stage(self, rows)
+        note(self, rows)
         self.hit.clear()
 
-    mp.setattr(execute_module._Intake, "stage", wrong)
+    mp.setattr(execute_module._Intake, "note", wrong)
     _without_self_checks(mp)
 
 

@@ -53,7 +53,9 @@ from cendat.testing.harness import Fault
 from cendat.testing.world import ACS5_2023, COUNTY, SERIES, _target
 
 from . import acceptance as A
+from .arrivals import reads_whole
 from .big_tables import BodyTransport, header_of, shape
+from .catalog_support import until
 
 WAIT = 60
 MiB = 1024 * 1024
@@ -493,7 +495,9 @@ def test_a_fragment_is_written_from_its_chunks_batches_never_from_all_its_rows(m
 
     monkeypatch.setattr(X._Chunk, "batches", counted)
     case = _failed_join_case()
-    result = make(case).start(case.query).result(timeout=WAIT)
+    engine = make(case)
+    reads_whole(engine.transport)
+    result = engine.start(case.query).result(timeout=WAIT)
     try:
         (fragment,) = result[0].fragments
         assert fragment.segment.sealed and fragment.n_rows == 2
@@ -723,7 +727,11 @@ def world():
 
 
 def _check(result, account, accounts, limit, expected):
-    assert all(a.outstanding() == {} for a in accounts), [a.outstanding() for a in accounts]
+    # A cancelled run does not wait for the thread that was reading a reply, whose
+    # room for rows is given back as it ends.
+    given_back = lambda: all(a.outstanding() == {} for a in accounts)  # noqa: E731
+    cancelled = any(w.state == "cancelled" for w in result.coverage.work)
+    assert until(given_back, WAIT) if cancelled else given_back(), [a.outstanding() for a in accounts]
     assert result.retained_bytes == S.retained_of(result) == account.used("retained_bytes")
     if limit is not None:
         assert result.retained_bytes <= limit

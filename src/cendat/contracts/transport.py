@@ -356,6 +356,13 @@ class SendContext:
     * ``held``: those keys, as credential objects: a tuple, or a function
       of no arguments that returns one, read when the reply arrives (a key
       the engine is given while a send is on the wire is looked for too).
+      A reply read as it arrives (``decoding.receive``) is searched for the
+      keys held when the first of it is read into rows (all of it is
+      kept until then), in everything; a key the engine is given after
+      that is looked for, once the reply has arrived and before anything of it
+      is used, in what is still held of it then (its headers, what was kept of
+      a body that is no table, its rows): the bytes already read into rows and
+      let go cannot be searched again, and nothing of them is left.
       ``credential`` is looked for whether or not it is among them. The
       transport cannot know them otherwise.
     * ``trace``: a :class:`SendTrace`, or None: who the send belongs to,
@@ -363,7 +370,9 @@ class SendContext:
     * ``timeout``: seconds without receiving a byte before the send is
       abandoned (``connection_error``).
     * ``deadline``: the hard limit on one send, from the moment the
-      transport is given it to the last byte, in seconds. An engine gives
+      transport is given it to the last byte, in seconds. (Once
+      ``decoding.receive`` gave a receiver, what is left is what its ``left()``
+      says instead.) An engine gives
       what is left of its attempt's deadline, not the attempt's original
       duration, so it may be shorter than ``timeout``. Every socket-level wait (to
       connect, for the headers, for each read of the body) is bounded by
@@ -383,7 +392,7 @@ class SendContext:
       :func:`cancelled_in_flight_reply`.
     * ``decoding``: None, or what lets a transport say when the reply had
       arrived and share the interpreter while it decodes it. It has two
-      members. ``arrived(received)`` is called once, with the body bytes read
+      members, and may have a third (below). ``arrived(received)`` is called once, with the body bytes read
       (decompressed), as soon as the reply has been read to its end (its
       status and headers alone when its body is not read) and before anything
       else is done, the connection given back included: this is the moment ``deadline`` is held against, so what
@@ -393,6 +402,29 @@ class SendContext:
       body in; entering it may wait, so it is entered holding nothing
       another send needs. A transport that uses neither is judged by when
       :meth:`Transport.send` returned.
+
+      **A reply read as it arrives.** ``receive``, when ``decoding`` has it, may
+      be called once, for a data request, when the status and headers are in and
+      a body is to be read: ``receive(status, headers, url_bytes=..., batched=...,
+      now=...)``. None: the reply is read as without it. Otherwise a
+      *receiver*, which takes the place of the decoding and of the limits
+      above for this reply. The transport gives it the body, decompressed, in
+      order, in pieces of at most 64 KiB, by ``take(piece)``, which may take
+      its time (it is not counted against the send) and returns None to go on or
+      a word that says why to stop: ``"cancelled"``, ``"deadline"``,
+      ``"too_large"`` (past the ceiling: ``max_reply_bytes`` is not looked at),
+      or ``"failed"`` (on the engine's side: it is no trouble of the
+      connection's). ``left()`` is the seconds the send still has, for the wait
+      of the next read, and ``reading()`` is told that it begins. A reply that came to its end is told by ``arrived``,
+      then ``finish(seconds)`` gives the :class:`~.plan.Reply`, whose table has
+      its header and no rows (the engine has them), or None when nobody wants it
+      any more (the send is then one cancelled in flight). For one that did not,
+      ``abandon()``: nothing of it is kept. ``received`` is the body bytes
+      taken. Everything is called on the send's own thread, holding nothing. One
+      read brings little enough that the service is never kept waiting long:
+      of a compressed body no more than what can expand to a few MiB.
+      A transport need not use it: a reply it reads whole has
+      ``max_reply_bytes`` for its ceiling, as any other.
 
     **What a transport can and cannot interrupt.** Between the steps of a
     send, a cancel, the deadline and the transport's ``close`` are noticed
@@ -407,7 +439,8 @@ class SendContext:
     (its size line, up to 64 KiB, and the trailers after the last chunk)
     inside one read of the body, and each socket read there waits up to
     that same timeout, so a server that sends the framing a byte at a time,
-    each byte in time, holds that one read for as long as it keeps sending.
+    each byte in time, holds that one read for as long as it keeps sending
+    (the reads of a receiver's reply included).
     So a transport does not return control at once: the **engine** does.
     It stops waiting for a send when its run is cancelled or its deadline
     passes, and gives a reply that comes afterwards no authority over the

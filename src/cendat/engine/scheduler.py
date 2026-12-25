@@ -52,7 +52,9 @@ turns the requester to the back.
 **The engine's bytes** (:class:`~cendat.engine.budget.Promises`). A send
 reserves, until its reply is in, the most the transport may read for it, so
 the limit bounds what the process holds whatever each run's own limit is.
-Then only the body counts, until nobody holds it. A body kept until other
+Then only the body counts, until nobody holds it. (Of a reply read as it arrives,
+a window counts from its first byte, and nothing from its last:
+:meth:`Grant.window`.) A body kept until other
 sends have answered (a chunk of a join) belongs to a *group*. A group's first
 send is granted only when the group's whole worst case fits beside what is
 held and what is promised to the others: so a promised group can always go
@@ -421,6 +423,14 @@ class Grant:
                 self._run.release({"bytes_in_flight": self._reserved - nbytes})
                 self._part.set(nbytes)
                 self._reserved = nbytes
+
+    def window(self, nbytes: int) -> int:
+        """The reply is read as it arrives: only a window of ``nbytes`` counts
+        for it from here (or what was reserved, when that is less). How many
+        bytes it may hold."""
+        self.shrink(nbytes)
+        with self._lock:
+            return min(nbytes, self._reserved) if self._run is not None else nbytes
 
     def answered(self, nbytes: int) -> None:
         """The send's thread, once its reply is recorded: only the body

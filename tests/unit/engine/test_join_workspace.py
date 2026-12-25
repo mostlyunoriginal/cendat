@@ -15,6 +15,8 @@ from cendat.engine.replies import table_batches
 from cendat.testing import ReferenceEngine, Scenario, wide_case
 from cendat.testing.world import ACS5_2023, COUNTY, _target
 
+from .arrivals import reads_whole
+
 
 @pytest.mark.parametrize(
     "where",
@@ -248,6 +250,7 @@ def test_exact_join_from_the_first_fitting_grant(key, monkeypatch, missing, extr
     with monkeypatch.context() as patch:
         patch.setattr(X, "_join_workspace", observe)
         with ReferenceEngine(Scenario(case), key) as engine:
+            reads_whole(engine.transport)
             with engine.start(case.query).result(timeout=60):
                 pass
     case = wide_case(65, {"04": counties})
@@ -255,6 +258,7 @@ def test_exact_join_from_the_first_fitting_grant(key, monkeypatch, missing, extr
         case.on("data", Drop(("013",)), chunk=1)
     settings = RunSettings(budgets=Budgets(bytes_in_flight=minimum[0] + extra))
     with ReferenceEngine(Scenario(case), key) as engine:
+        reads_whole(engine.transport)
         with engine.start(case.query, settings=settings).result(timeout=60) as result:
             (join,) = [r for r in result.coverage.work if r.work.kind == "join"]
             if extra < 0:

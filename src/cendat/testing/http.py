@@ -76,6 +76,7 @@ import urllib3
 
 from cendat.contracts.transport import cancelled_reply
 from cendat.engine.http import HttpTransport
+from cendat.engine.replies import decode_reply
 
 from .fake_api import FakeCensusAPI, HttpRequest, HttpResponse
 from .harness import TEST_KEY
@@ -395,16 +396,21 @@ class HttpFakeTransport(FakeTransport):
         if context.cancelled:
             return cancelled_reply()  # cancelled before it entered: never sent, never counted on the wire
         local = self._local
-        local.context, local.index = context, None
+        local.context, local.index, local.response = context, None, None
         wire = self.wire
         wire.enter()
         try:
+            keys = context.credentials
             reply = self.http.send(request, context)
             if local.index is not None:
-                self.record_reply(local.index, reply)
+                seen = reply
+                if reply.table is not None and local.response is not None:  # the trace shows the rows, which the engine may have
+                    seen = decode_reply(status=local.response.status, headers=local.response.headers, body=local.response.body,
+                                        credentials=keys)
+                self.record_reply(local.index, seen)
             return reply
         finally:
-            local.context, local.index = None, None
+            local.context, local.index, local.response = None, None, None
             wire.exit()
 
     def answer(self, http: HttpRequest) -> HttpResponse:
@@ -417,6 +423,7 @@ class HttpFakeTransport(FakeTransport):
         self.adapter.traced(served.index)
         if served.response is None:
             raise requests.exceptions.ReadTimeout("held past the send's deadline")
+        self._local.response = served.response
         return served.response
 
 

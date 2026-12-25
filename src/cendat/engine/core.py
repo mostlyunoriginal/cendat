@@ -273,7 +273,7 @@ from cendat.contracts.transport import SendContext, SendTrace
 from . import credential as K
 from . import ledger as L
 from .base import Engine, KeyCheck, check_settings, check_what
-from .budget import engine_refusal
+from .budget import allowance
 from .clock import Clock, VirtualClock
 from .credential import CancelToken, Credential, Redactor
 from .dispatch import EventDispatcher
@@ -466,13 +466,12 @@ class CoreEngine(Engine):
                 self._supervisor.set_send_limit(limit)
 
     def _check_room(self, settings: RunSettings) -> None:
-        """Refuse a run whose replies the engine's limit on bytes in flight
-        could never hold: the bodies its own limit lets it keep, and one more
-        being read. So no run ever waits for room there will never be."""
-        limit = self._supervisor.grants.bytes.limit
-        needed = settings.budgets.bytes_in_flight + settings.budgets.reply_bytes
-        if limit is not None and needed > limit:
-            raise engine_refusal(needed, limit)
+        """Refuse a run that was given limits the engine's own on bytes in
+        flight could never hold (:func:`cendat.engine.budget.allowance`): all the
+        bodies they let it keep, and one more being read. Limits nobody gave are
+        lowered to what the engine has. So no run ever waits for room there will
+        never be."""
+        allowance(settings.budgets, self._supervisor.grants.bytes.limit)
 
     def _credential_now(self) -> Optional[Credential]:
         """The engine's key now (None when none is set, and after

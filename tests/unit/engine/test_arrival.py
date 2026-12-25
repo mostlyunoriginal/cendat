@@ -149,8 +149,8 @@ def test_the_deadline_is_held_against_the_arrival(bench, monkeypatch, at, verdic
     transport = over_http(clock)
     read, release = HttpTransport._read, HttpTransport._release
 
-    def slowly(self, response, context, started):
-        got = read(self, response, context, started)
+    def slowly(self, *a):
+        got = read(self, *a)
         clock.advance(at)
         return got
 
@@ -267,8 +267,8 @@ def test_a_reply_nobody_wants_is_not_decoded(bench, monkeypatch):
     read = HttpTransport._read
     go = threading.Event()
 
-    def slowly(self, response, context, started):
-        got = read(self, response, context, started)
+    def slowly(self, *a):
+        got = read(self, *a)
         clock.advance(DEADLINE + 1)
         assert go.wait(WAIT)
         return got

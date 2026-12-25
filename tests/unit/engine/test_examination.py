@@ -1,5 +1,7 @@
 """A reply is checked, and its rows staged, on its send's thread; the run's
-thread takes one finished value and writes the run.
+thread takes one finished value and writes the run. (Here a reply that is read
+whole and checked after its arrival; one that is read as it arrives has its tests
+in ``test_streams.py``.)
 
 What is held while that happens has one owner at every moment, whatever stops
 it: each way out is walked here with the thread that was held let go last.
@@ -26,6 +28,7 @@ from cendat.engine.resolve import _Context
 from cendat.engine.work import _Internal
 from cendat.testing import TEST_KEY, Empty, Fatal, ReferenceEngine, Scenario, county_case, tract_case, wide_case
 
+from .arrivals import reads_whole
 from .catalog_support import Caller, until
 from .scheduling import delayed_threads  # noqa: F401 - the fixture, by name
 
@@ -55,6 +58,7 @@ class Engine(ReferenceEngine):
     def __init__(self, case, **kw):
         super().__init__(Scenario(case), Credential(TEST_KEY), **kw)
         self.replies = []
+        reads_whole(self.transport)
         real = self.transport.send
 
         def send(request, context):
@@ -238,7 +242,8 @@ def test_no_check_is_given_the_run(make, monkeypatch):
     for case in (county_case({"10": ["001"]}, geometry=True), tract_case("44", {"001": 1})):
         e = make(case)
         _ended(e.start(case.query), e.clock)
-    held = {kind: [c.cell_contents for c in check.__closure__] for kind, check in checks if check is not None}
+    held = {kind: [getattr(check, name) for name in check.__slots__] if isinstance(check, X._DataCheck) else
+            [c.cell_contents for c in check.__closure__] for kind, check in checks if check is not None}
     assert set(held) == {"data", "geometry", "lookup"}
     for kind, cells in held.items():
         for value in cells:
@@ -845,6 +850,6 @@ def _data_check_of(table, made):
     plan = e.plan(case.query)
     e.close()
     made.append(Account())
-    return X._data_check(account=made[0], columns=(), level="county",
-                         expectation=C.ReplyExpectation(columns=("county",), level="county", one_per_place=True),
-                         p=plan.partitions[0], work=plan.work[0], stores=False, no_content=[])
+    return X._DataCheck(account=made[0], columns=(), level="county",
+                        expectation=C.ReplyExpectation(columns=("county",), level="county", one_per_place=True),
+                        p=plan.partitions[0], work=plan.work[0], stores=False, no_content=[])

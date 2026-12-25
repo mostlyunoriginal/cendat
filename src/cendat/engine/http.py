@@ -93,7 +93,18 @@
   in chunks ends at its zero-length chunk: the standard library accepts a
   zero chunk followed by the end of the connection without the last blank
   line, and so does the transport.)
-* **What is held.** The bytes read are held once, in one buffer that grows,
+* **A data reply may be read as it arrives** (``SendContext.decoding.receive``,
+  :class:`cendat.engine.attempts.Arrival`). Its body is then given to a receiver
+  piece by piece as it is decompressed, and nothing of it is kept here; the
+  ceiling, the time that is left and the decoding are the receiver's. The
+  receiver works between two reads, so a read brings no more than it can work
+  through in a short time: :data:`CHUNK` bytes of a plain body, and of a
+  compressed one :data:`PACKED_READ` bytes, whatever the reply was like so far
+  (deflate makes at most 1,032 bytes of one, so about 4 MiB; with two layers
+  :data:`PACKED_READ_TWICE`, for the same). What
+  it says went wrong on the engine's side is no trouble of the connection's:
+  the send ends as one that is not wanted, and is not counted against the host.
+* **What is held** of any other reply. The bytes read are held once, in one buffer that grows,
   and handed to :func:`~cendat.engine.replies.decode_reply` as they are; a
   failed read holds none of them past its return. The ceiling bounds the
   bytes read (at most the ceiling plus one step). A table is then decoded
@@ -106,7 +117,8 @@
   member, which must end and pass its check too, or the whole reply cannot
   be read; bytes that do not begin a member are ignored, as ``urllib3``
   ignores them. A layer of more than :data:`MAX_GZIP_MEMBERS` members is a
-  failed reply.
+  failed reply (and one more for each 4 KiB the layer made, so a long
+  reply whose every block is a member is read).
 * **A throttled reply keeps what its headers said.** Once the status line
   and headers of an HTTP 429 or 503 have arrived, the reply is that status
   with its ``Retry-After``: its body is not read, so a body that then
@@ -291,6 +303,9 @@ __all__ = ["CHUNK", "HEALTHY_TO_RAISE", "LIBRARY_LOGGERS", "MAX_ENCODINGS", "MAX
 #: The most bytes read from the connection at once, and the most bytes one
 #: step of decompression yields.
 CHUNK = 64 * 1024
+#: The most compressed bytes read at once for a receiver, with one layer of
+#: compression and with two (see "A data reply may be read as it arrives").
+PACKED_READ, PACKED_READ_TWICE = 4096, 4
 #: Healthy replies in a row after which a lowered limit is raised by one.
 HEALTHY_TO_RAISE = 20
 #: The logger ``urllib3`` writes each request line to.
@@ -375,6 +390,9 @@ _TROUBLE = {
     "in_flight": ("connection", IN_FLIGHT_REASON),
     "failed": ("connection", "No reply: the send failed."),
 }
+#: What a receiver's word to stop comes to. ``failed`` is trouble on the engine's
+#: side, which it tells its owner itself.
+_STOPS = {"cancelled": "in_flight", "deadline": "deadline", "too_large": "too_large", "failed": "in_flight"}
 #: Troubles of the caller's making, which say nothing of the host.
 _OURS = ("closed", "cancelled", "expired", "in_flight")
 
@@ -494,6 +512,7 @@ class _Inflate:
         self._after = b""  # gzip: bytes after a complete member, until it is known whether they begin another
         self._ignoring = False
         self._pending = False  # the last step was full: more output may wait
+        self._made = 0
 
     def _decide(self, data: bytes) -> bytes:
         """For ``deflate``: zlib data or raw deflate data, from its first two
@@ -524,7 +543,7 @@ class _Inflate:
                     self._ignoring = True
                     return
                 self._members += 1
-                if self._members > MAX_GZIP_MEMBERS:
+                if self._members > MAX_GZIP_MEMBERS + self._made // 4096:
                     raise _TooManyMembers()
                 obj = self._object = zlib.decompressobj(16 + zlib.MAX_WBITS)
                 self._fed = False
@@ -538,6 +557,7 @@ class _Inflate:
                 raise _Undecodable() from None
             # A full step may leave output inside the stream.
             self._pending = len(out) >= CHUNK
+            self._made += len(out)
             if out:
                 yield out
             if obj.eof:
@@ -583,6 +603,10 @@ class _Decoder:
         self._layers = [] if self._refused else [_Inflate(n, check) for n in reversed(names)]
         self._ceiling = ceiling
         self._made = [0] * len(self._layers)
+
+    @property
+    def layers(self) -> int:
+        return len(self._layers)
 
     def _counted(self, i: int, pieces: Any) -> Any:
         for piece in pieces:
@@ -725,15 +749,18 @@ class _Read:
     is complete), the status and headers, the body (only when complete),
     how many body bytes were held, and whether the HTTP message was read to
     its end (only then is its connection given back). ``sock``: the socket
-    whose timeout the reading changed, to be given its own again."""
+    whose timeout the reading changed, to be given its own again.
+    ``receiver``: what the body was given to as it arrived, in place of
+    ``body``."""
 
-    __slots__ = ("trouble", "status", "pairs", "body", "received", "whole", "sock")
+    __slots__ = ("trouble", "status", "pairs", "body", "received", "whole", "sock", "receiver")
 
     def __init__(self, trouble: Optional[str], status: Optional[int] = None, pairs: tuple = (), body: Any = None,
                  received: int = 0, whole: bool = False) -> None:
         self.trouble, self.status, self.pairs, self.body = trouble, status, pairs, body
         self.received, self.whole = received, whole
         self.sock: Optional[_Socket] = None
+        self.receiver: Any = None
 
 
 # --------------------------------------------------------------------------
@@ -1176,11 +1203,23 @@ class HttpTransport:
             return reply if trouble in _OURS else self._noted(host, reply)
         _forget_cookies(response)
         read = None
+        receiver = None
         decoding = context.decoding
+        codes = request.for_[1] if request.for_ is not None else ALL
+        batched = isinstance(codes, tuple) and len(set(codes)) > 1
+
+        def begin(status: int, pairs: tuple) -> Any:
+            """What takes a data reply in as it arrives, if anything does."""
+            nonlocal receiver
+            receive = getattr(decoding, "receive", None)
+            if receive is not None and request.endpoint == "data":
+                receiver = receive(status, pairs, url_bytes=len(full.encode("ascii")), batched=batched, now=self._now())
+            return receiver
+
         wanted = True
         seconds = 0.0
         try:
-            read = self._read(response, context, started)
+            read = self._read(response, context, started, begin)
             if read.trouble is None:
                 # The reply's moment: before its connection is seen to (its
                 # socket given its own timeout back, then the connection
@@ -1193,13 +1232,18 @@ class HttpTransport:
             if read is not None and read.sock is not None and not read.sock.restore():
                 whole = False  # a socket that did not take its own timeout back is closed, not reused
             self._release(response, whole)
+            if receiver is not None and (read is None or read.trouble is not None or not wanted):
+                receiver.abandon()
         if read.trouble is not None:
             reply = self._without_reply(read.trouble, started, received=read.received)
             return reply if read.trouble in _OURS else self._noted(host, reply, read)
-        codes = request.for_[1] if request.for_ is not None else ALL
-        batched = isinstance(codes, tuple) and len(set(codes)) > 1
-        if read.body and not wanted:
+        if (read.body or read.receiver is not None) and not wanted:
             return self._without_reply("in_flight", started, received=read.received)
+        if read.receiver is not None:
+            took = read.receiver.finish(seconds)
+            if took is None:
+                return self._without_reply("in_flight", started, received=read.received)
+            return self._noted(host, took, read)
         # The keys the reply is searched for: read now that it is in, and
         # outside the turn, for the engine's list of them is not ours to run
         # there.
@@ -1230,18 +1274,21 @@ class HttpTransport:
         self._throttle.note(host, reply, wait=wait, now=self._clock.monotonic())
         return reply
 
-    def _socket_wait(self, context: SendContext, started: float) -> float:
+    def _socket_wait(self, context: SendContext, started: float, receiver: Any = None) -> float:
         """The longest one blocking step may wait now: the lesser of the
-        no-bytes timeout and what is left of the deadline."""
-        left = context.deadline - (self._clock.monotonic() - started)
+        no-bytes timeout and what is left of the deadline (of a receiver's
+        reply, what it says is left)."""
+        left = receiver.left() if receiver is not None else context.deadline - (self._clock.monotonic() - started)
         return max(_SHORTEST_WAIT, min(context.timeout, left))
 
-    def _read(self, response: Any, context: SendContext, started: float) -> _Read:
+    def _read(self, response: Any, context: SendContext, started: float,
+              begin: Callable[[int, tuple], Any] = lambda status, pairs: None) -> _Read:
         """The response read: its body read as it arrives and decompressed
         in steps into one buffer (see the module docstring); a throttled
         reply's body is not read. The socket is left as the reading had it
         (:attr:`_Read.sock`): whoever asked sees to it once the arrival was
-        told."""
+        told. ``begin(status, pairs)`` gives what takes the body in piece by
+        piece instead (None: nothing does)."""
         try:
             status = int(response.status_code)
             pairs = tuple((str(n), str(v)) for n, v in response.headers.items())
@@ -1252,13 +1299,18 @@ class HttpTransport:
         expected = _content_length(status, pairs)
         if expected == _UNCHECKABLE:
             return _Read("length")
-        ceiling = context.max_reply_bytes
+        receiver = begin(status, pairs)
+        streams = receiver is not None and getattr(receiver, "streams", True)
+        ceiling = None if streams else context.max_reply_bytes
         body = bytearray()
 
         def check() -> None:
-            trouble = self._interrupted(context, started, True)
+            trouble = self._interrupted(context, started, True, receiver)
             if trouble is not None:
                 raise _Interrupted(trouble)
+
+        def held() -> int:
+            return len(body) if receiver is None else receiver.received
 
         decoder = _Decoder(header_value(pairs, "content-encoding"), ceiling=ceiling, check=check)
         read = _reader(response.raw)
@@ -1266,59 +1318,69 @@ class HttpTransport:
         touched = False  # whether the socket's timeout was changed
 
         def ended(got: _Read) -> _Read:
+            got.receiver = receiver
             if touched:
                 got.sock = sock  # the connection may serve another request: with its own timeout again
             return got
 
         wire = 0  # bytes off the wire, before decompression
+        most = CHUNK if not streams else (CHUNK, PACKED_READ, PACKED_READ_TWICE)[decoder.layers]
         try:
             while True:
                 check()
-                if sock is not None and sock.bound(self._socket_wait(context, started)):
+                if sock is not None and sock.bound(self._socket_wait(context, started, receiver)):
                     touched = True
                 else:
                     self._count_unbounded()
-                data = read(CHUNK)
+                if receiver is not None:
+                    receiver.reading()
+                data = read(most)
                 wire += len(data)
                 for piece in decoder.feed(data) if data else decoder.flush():
+                    if receiver is not None:
+                        stop = receiver.take(piece)
+                        if stop is not None:
+                            return ended(_Read(_STOPS[stop], received=receiver.received))
+                        continue
                     body += piece
-                    if len(body) > ceiling:
+                    if ceiling is not None and len(body) > ceiling:
                         return ended(_Read("too_large", received=len(body)))
                     check()
                 if not data:
                     break
         except _Interrupted as stop:
-            return ended(_Read(stop.trouble, received=len(body)))
+            return ended(_Read(stop.trouble, received=held()))
         except _Undecodable:
-            return ended(_Read("undecodable", received=len(body)))
+            return ended(_Read("undecodable", received=held()))
         except _TooManyMembers:
-            return ended(_Read("members", received=len(body)))
+            return ended(_Read("members", received=held()))
         except _Unaccepted:
-            return ended(_Read("encoding", received=len(body)))
+            return ended(_Read("encoding", received=held()))
         except _TooLarge:
-            return ended(_Read("too_large", received=len(body)))
+            return ended(_Read("too_large", received=held()))
         except Exception as exc:  # noqa: BLE001 - every problem of reading is a failed reply
-            return ended(_Read(self._interrupted(context, started, True) or _trouble_of_reading(exc), received=len(body)))
+            return ended(_Read(self._interrupted(context, started, True, receiver) or _trouble_of_reading(exc), received=held()))
         if expected is not None and str(wire) != expected:
-            return ended(_Read("cut_short", received=len(body)))
-        trouble = self._interrupted(context, started, True)
+            return ended(_Read("cut_short", received=held()))
+        trouble = self._interrupted(context, started, True, receiver)
         if trouble is not None:
-            return ended(_Read(trouble, received=len(body), whole=True))
-        return ended(_Read(None, status, pairs, body, len(body), whole=True))
+            return ended(_Read(trouble, received=held(), whole=True))
+        return ended(_Read(None, status, pairs, body, held(), whole=True))
 
     def _count_unbounded(self) -> None:
         with self._lock:
             self.unbounded_reads += 1
 
-    def _interrupted(self, context: SendContext, started: float, in_flight: bool = False) -> Optional[str]:
+    def _interrupted(self, context: SendContext, started: float, in_flight: bool = False,
+                     receiver: Any = None) -> Optional[str]:
         """Why the send stops now, if it does. ``in_flight``: the request
         was handed to the network, so a cancel no longer means that nothing
-        was sent."""
+        was sent. ``receiver``: who says what time is left."""
         if self._closed:
             return "closed"
         if context.cancelled:
             return "in_flight" if in_flight else "cancelled"
-        if self._clock.monotonic() - started > context.deadline:
+        if receiver.left() < 0 if receiver is not None else self._clock.monotonic() - started > context.deadline:
             return "deadline" if in_flight else "expired"
         return None
 

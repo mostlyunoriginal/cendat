@@ -500,6 +500,11 @@ def counts_only(sent) -> bool:
     return sent.counts_only
 
 
+#: The most of a reply behind another that is read whole when nobody limited one
+#: (``budgets.reply_bytes`` at its default).
+CUT_OFF = Budgets().reply_bytes
+
+
 def _reply_codes(sent, level: str) -> set:
     if sent.reply is None or level not in sent.reply[0]:
         return set()
@@ -530,7 +535,10 @@ def check_trace(result, trace) -> None:
     the request on record, and each attempt records the status and bytes
     of its send (a cancelled attempt is the last; it records no reply, or, one
     that came and was not used, its reply's status and bytes; and when it was
-    cancelled before it was given to the transport it has no send); a
+    cancelled before it was given to the transport it has no send. But one whose
+    reply passed what is read whole of a reply behind another is followed by
+    another attempt of the same request, and records no status and the bytes that
+    came, no fewer than that); a
     record that settled something settled it from the reply the trace
     shows for its last attempt."""
     runs = {r.run for r in result.coverage.work}
@@ -557,7 +565,11 @@ def check_trace(result, trace) -> None:
                    f"{who}: attempt {n} sent {sent.url[:160]}; on record {request_url(record.work.request)[:160]}")
             if attempt.outcome == "cancelled":
                 reply = attempt.status, attempt.bytes
-                expect(n == len(record.attempts) and reply in ((None, None), (sent.status, sent.nbytes or None)), "trace",
+                if n < len(record.attempts):
+                    expect(attempt.status is None and (attempt.bytes or 0) >= CUT_OFF and attempt.bytes == sent.nbytes, "trace",
+                           f"{who}: cancelled attempt {n} is not the last, and records {reply}")
+                    continue
+                expect(reply in ((None, None), (sent.status, sent.nbytes or None)), "trace",
                        f"{who}: cancelled attempt {n} is not the last, or records {reply}, the trace {sent.status}")
                 continue
             expect(attempt.status == sent.status, "trace",
