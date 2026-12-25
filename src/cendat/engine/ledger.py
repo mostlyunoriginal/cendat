@@ -464,6 +464,48 @@ def _temporary_index() -> Iterator[Any]:
         raise unavailable() from None
 
 
+# One pair of statements per connection, independent of the lengths of
+# partial blocks. In both, the first parameter is the target, followed by
+# the names in order. Reuse that target in every row of the insert.
+_CLAIM_ROWS = 256
+_CLAIM_CHARS = 16 * 1024
+_CLAIM_FOUND = "select 1 from places where t=? and a in (" + ",".join(["?"] * _CLAIM_ROWS) + ") limit 1"
+_CLAIM_INSERT = "insert into places values " + ",".join(["(?1,?,2)"] * _CLAIM_ROWS)
+
+
+def _claim_group(index: "_Places", target: int, names: list) -> bool:
+    """Insert a whole group known to be new, or leave it for ordered insertion."""
+    # Bound copies of the names in the bindings and the IN index within
+    # the existing temporary index workspace, even for very wide paths.
+    if len(names) != _CLAIM_ROWS or sum(map(len, names)) > _CLAIM_CHARS or len(set(names)) != len(names):
+        return False
+    db = index.db
+    params = [target, *names]
+    with aside():
+        crossing("a database")
+        if index._groups_fit is None:
+            import sqlite3
+
+            # The private connection keeps its limits for its lifetime.
+            # Allow four UTF-8 bytes per character and room for the record
+            # header, integer target and flags. If in doubt, bind in order
+            # so a later oversized value cannot mask an earlier duplicate.
+            index._groups_fit = (
+                db.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) >= len(params)
+                and db.getlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH) >= max(len(_CLAIM_FOUND), len(_CLAIM_INSERT))
+                and db.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) >= 4 * _CLAIM_CHARS + 64
+            )
+        if not index._groups_fit:
+            return False
+        # The lookup prevents expected duplicates. With journalling off,
+        # a failed insert may still leave rows behind. Let the error escape
+        # and discard the index without retrying on this connection.
+        if db.execute(_CLAIM_FOUND, params).fetchone() is not None:
+            return False
+        db.execute(_CLAIM_INSERT, params)
+    return True
+
+
 class _Places:
     """Exact membership in arbitrary row order, with a bounded cache.
 
@@ -479,6 +521,7 @@ class _Places:
     def __init__(self, db: Any) -> None:
         self.db = db
         self.small: dict = {}
+        self._groups_fit: Optional[bool] = None
 
     @classmethod
     @contextmanager
@@ -524,7 +567,7 @@ class _Places:
 
     def claim(self, target: int, addresses: Sequence) -> Optional[tuple]:
         """Add places that are to be new, in order: the first that is there
-        already, or None. For a database one call, made outside the permit."""
+        already, or None. Database work is grouped and outside the permit."""
         if not self.db:
             for address in addresses:
                 if self.has(target, address):
@@ -533,14 +576,23 @@ class _Places:
             return None
         import sqlite3  # there is a database, so there is SQLite
 
-        rows = [(target, "/".join(address)) for address in addresses]
-        before = self.db.total_changes
-        try:
+        # Build every name before the first write, even for a bad address
+        # at the end. Group the names without requiring sliceable input.
+        names = ["/".join(a) for a in addresses]
+        for group, part in enumerate(_blocks(names, _CLAIM_ROWS)):
+            if _claim_group(self, target, part):
+                continue
+            # A repeated name can follow an earlier hit in the index. Let
+            # the original ordered inserts decide which came first and
+            # keep exactly the successful prefix.
+            rows = [(target, name) for name in part]
             with aside():
                 crossing("a database")
-                self.db.executemany("insert into places values(?,?,2)", rows)
-        except sqlite3.IntegrityError:
-            return addresses[self.db.total_changes - before]
+                before = self.db.total_changes
+                try:
+                    self.db.executemany("insert into places values(?,?,2)", rows)
+                except sqlite3.IntegrityError:
+                    return addresses[group * _CLAIM_ROWS + (self.db.total_changes - before)]
         return None
 
     def missing(self) -> Iterator[tuple]:
