@@ -146,8 +146,8 @@ def test_a_segment_sealed_in_steps_is_the_segment_sealed_at_once(monkeypatch):
 @pytest.mark.parametrize("one", [True, False], ids=["one view", "a view each"])
 def test_a_column_sealed_in_steps_gives_its_buffers_as_any_sealed_column_does(monkeypatch, one):
     """Read-only; and where threads run without the interpreter lock, a view of
-    its own to each who asks. Rows read back while the reply is still private are
-    read through the same."""
+    its own to each who asks for the column. Rows read back while the reply is
+    still private are read through the same."""
     monkeypatch.setattr(S, "ONE_VIEW", one)
     monkeypatch.setattr(S, "SEGMENT_ROWS", 1000)
     rows = [(str(n % 7), f"{n:06d}", str(n * 7919)) for n in range(5000)]
@@ -156,13 +156,15 @@ def test_a_column_sealed_in_steps_gives_its_buffers_as_any_sealed_column_does(mo
         store.seal_step()
     sealed = [s for s in store.staged.segments if s.sealed]
     assert sealed and {c.kind for s in sealed for c in s.columns} == {"text", "dict", "int"}
-    for column in (c for s in sealed for c in s.columns):
-        for (name, first), (_, second) in zip(column.buffers(), column.buffers()):
+    for segment, j in ((s, j) for s in sealed for j in range(3)):
+        mine, other = segment.column(j), segment.column(j)
+        expected = other.cells(0, 3)
+        for (name, first), (_, second) in zip(mine.buffers(), other.buffers()):
             if isinstance(first, memoryview):
-                assert first.readonly and (first is second) is one, name
+                assert first.readonly and second.readonly and (first is second) is one, name
                 if not one:
                     first.release()  # nobody else's
-        column.cells(0, 3)
+        assert other.cells(0, 3) == segment.column(j).cells(0, 3) == expected
     assert [r for b in store.batches() for r in b] == rows and store.staged.at([4000, 3]) == [rows[4000], rows[3]]
 
 

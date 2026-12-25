@@ -26,7 +26,7 @@ are leaves) is for whoever walks them all."""
 from __future__ import annotations
 
 import hashlib
-from typing import Any, Callable, Iterator, NamedTuple, Sequence
+from typing import Any, Callable, Iterator, NamedTuple, Optional, Sequence
 
 from .blocks import MAX_BLOCK_BYTES, TAIL, BlockDamaged, MemorySource, SealedBlock, SectionSource, encode_block, read_layout
 from .store import DictColumn, IntColumn, encode_column, parses_int
@@ -220,11 +220,13 @@ def _page(source: SectionSource, entry: BlockEntry, vouched: bool) -> SealedBloc
     return SealedBlock.checked(held, 0, entry.length, n_rows=entry.n_rows)
 
 
-def walk(source: SectionSource, root: IndexRoot, kind: PageKind, *, vouched: bool = False, first: int = 0) -> Iterator[list]:
+def walk(source: SectionSource, root: IndexRoot, kind: PageKind, *, vouched: bool = False, first: int = 0,
+         visit: Optional[Callable[[BlockEntry], Any]] = None) -> Iterator[list]:
     """The entries of an index from number ``first`` on, a page at a time, for
     the memory of one page a level. ``vouched``: this process wrote it and
     nobody else can have changed it; else what each page holds is checked
-    too, and not only its digest."""
+    too, and not only its digest. ``visit`` is told where each page is, before
+    what it lists is read."""
     if not 1 <= root.height <= MAX_HEIGHT or not 0 <= root.n_entries <= PAGE_ROWS ** root.height:
         raise BlockDamaged("no index has these levels and entries")
 
@@ -232,6 +234,8 @@ def walk(source: SectionSource, root: IndexRoot, kind: PageKind, *, vouched: boo
         """The leaf pages under ``entry``, whose first leaf entry is number
         ``at``."""
         page = _page(source, entry, vouched)
+        if visit is not None:
+            visit(entry)
         if height == 1:
             entries = kind.entries(page)
             del page

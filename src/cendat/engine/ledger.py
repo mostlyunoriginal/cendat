@@ -90,7 +90,7 @@ from cendat.contracts.patterns import PatternIndex
 from . import budget as B
 from .permit import aside, crossing, stepped
 from .permit import step as permit_step
-from .store import PACE_ROWS, Piece, Segment, current_pacer, whole_number_type
+from .store import PACE_ROWS, Piece, Segment, SegmentRun, current_pacer, whole_number_type
 
 DATA_KINDS = ("data", "confirm", "join")
 GEOMETRY_KINDS = ("geometry_count", "geometry_page", "geometry_join")
@@ -380,7 +380,7 @@ def _rows_of(segments: Sequence, columns: Sequence) -> Iterator[tuple]:
     read of each column of each row; and paced or not, a step of the permit
     (:mod:`cendat.engine.permit`) after every :data:`ROW_STEP` rows."""
     pacer = current_pacer()
-    for seg in segments:
+    for seg in itertools.chain.from_iterable(s.parts if isinstance(s, SegmentRun) else (s,) for s in segments):
         if not isinstance(seg, (Piece, Segment)) or seg.n_rows <= PACE_ROWS:
             cells = [seg.cells(j) for j in columns]
             if pacer and cells:
@@ -389,11 +389,12 @@ def _rows_of(segments: Sequence, columns: Sequence) -> Iterator[tuple]:
             continue
         source = seg.segment if isinstance(seg, Piece) else seg
         first = seg.first if isinstance(seg, Piece) else 0
+        made = [source.column(j) for j in columns]  # for as long as this piece is read
         for a in range(first, first + seg.n_rows, PACE_ROWS):
             b = min(first + seg.n_rows, a + PACE_ROWS)
             if pacer:
                 pacer.rows((b - a) * len(columns))
-            yield from stepped(zip(*(source.columns[j].cells(a, b) for j in columns)), ROW_STEP)
+            yield from stepped(zip(*(column.cells(a, b) for column in made)), ROW_STEP)
 
 
 def _cells_of(segments: Sequence, j: int) -> Iterator[Any]:

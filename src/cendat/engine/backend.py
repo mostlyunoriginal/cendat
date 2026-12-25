@@ -8,7 +8,9 @@ A :class:`Backend` has two operations and holds nothing between two calls:
   :data:`~cendat.contracts.plan.REPLY_BATCH_ROWS` rows out of the
   :data:`BATCH_BYTES` after its first byte, or one row of up to
   :data:`MAX_ROW_BYTES`), never where they were cut on their way here;
-* :meth:`Backend.column`: one column of a segment's blocks, encoded.
+* :meth:`Backend.column`: one column of a segment's blocks, encoded: a section,
+  the bytes a sealed segment holds and a saved result is made of
+  (:mod:`cendat.engine.blocks`).
 
 **The key never crosses.** A batch says where a key could stand
 (:attr:`Batch.suspects`): every unbroken run of the characters a key's forms are
@@ -144,9 +146,10 @@ class Backend(Protocol):
         look for (None: nothing, and ``suspects`` is empty)."""
         ...  # pragma: no cover - a protocol
 
-    def column(self, blocks: Sequence, j: int, n_rows: int, step: Callable[[], None]) -> Any:
-        """Column ``j`` of ``blocks`` in the smallest of the store's three
-        layouts, by its rules (:func:`cendat.engine.store._encode_blocks`)."""
+    def column(self, blocks: Sequence, j: int, n_rows: int, step: Callable[[], None]) -> bytes:
+        """Column ``j`` of ``blocks`` as a section, in the smallest of the
+        store's three layouts, by its rules
+        (:func:`cendat.engine.store._encode_blocks`)."""
         ...  # pragma: no cover - a protocol
 
 
@@ -180,10 +183,12 @@ class PythonBackend:
                 suspects = suspects + keys.runs("\x00".join([cell for row in rows for cell in row if cell is not None]))
         return Batch(found.end() - start, rows, suspects)
 
-    def column(self, blocks: Sequence, j: int, n_rows: int, step: Callable[[], None] = permit_step) -> Any:
+    def column(self, blocks: Sequence, j: int, n_rows: int, step: Callable[[], None] = permit_step) -> bytes:
+        from .blocks import encode_section
         from .store import _encode_blocks  # the store encodes through its backend
 
-        return _encode_blocks(blocks, j, n_rows, step=step)
+        # Text is written from the blocks it is in: never made whole twice.
+        return encode_section(_encode_blocks(blocks, j, n_rows, step=step, as_blocks=True), n_rows)
 
 
 #: The implementation in use.

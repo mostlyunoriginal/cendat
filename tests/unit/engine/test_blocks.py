@@ -537,8 +537,8 @@ def test_neighbours_are_read_in_one_call_and_far_columns_apart(file, monkeypatch
 
 
 def test_a_cache_keeps_of_a_block_only_what_its_source_does_not(file):
-    """The parts a block is kept as are read again for nothing: of them only a
-    dictionary's values are kept. A slice of one run of bytes is a copy, as
+    """The parts a block is kept as are read again for nothing, and what is
+    made of them stays with the block. A slice of one run of bytes is a copy, as
     what a file gives is."""
     cells = [["aa", "bb"] * 500, [str(i) for i in range(1000)]]
     parts, layout = K.encode_block(map(S.encode_column, cells), 1000)
@@ -549,8 +549,8 @@ def test_a_cache_keeps_of_a_block_only_what_its_source_does_not(file):
         assert all_cells(block) == all_cells(block) == cells
         assert [source.keeps(layout.starts[j], len(parts[j])) for j in (0, 1)] == [not kept] * 2
         sections = sum(map(sys.getsizeof, parts[:2])) if kept else 0
-        assert len(cache) == (2 if kept else 1)
-        assert cache.held == len(cache) * K.SECTION_FIXED + values + sections
+        assert len(cache) == (2 if kept else 0)
+        assert cache.held == (2 * K.SECTION_FIXED + values + sections if kept else 0)
         block.forget()
         assert cache.held == 0
     K.SealedBlock.written(source, 0, layout).forget()  # nothing to forget without a cache

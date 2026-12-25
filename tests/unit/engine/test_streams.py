@@ -433,8 +433,8 @@ def test_the_second_replys_rows_may_come_in_another_order(monkeypatch, ceiling, 
             assert got.complete and got[0].page(2, 2 + len(second)).rows == second
             assert got._account.outstanding() == {} and max(flushed) >= len(first)
             got.save(tmp_path / "a")
-            for mapped in (False, True):
-                with load_result(tmp_path / "a", map_files=mapped) as again:
+            for from_disk in (False, True):
+                with load_result(tmp_path / "a", from_disk=from_disk) as again:
                     assert again[0].page(2, 2 + len(second)).rows == second
     finally:
         b.close()

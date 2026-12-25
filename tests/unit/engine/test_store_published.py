@@ -144,10 +144,10 @@ def views(request, monkeypatch):
         monkeypatch.setattr(S, "ONE_VIEW", False)
 
 
-@pytest.mark.parametrize("form", ["fresh", "loaded", "mapped"])
+@pytest.mark.parametrize("form", ["fresh", "loaded", "from disk"])
 def test_one_result_read_by_several_threads_stays_readable(make, tmp_path, views, form):
     """Eight readers of one open result, as a run left it or read back from a
-    folder (into memory, or as maps of its files): pages, columns and typed
+    folder (into memory, or read from its files): pages, columns and typed
     columns. Every read is right, none raises, and the result can still be
     read afterwards, and closed."""
     case = county_case({s: [f"{c:03d}" for c in range(1, 60, 2)] for s in ("01", "10", "44")})
@@ -157,7 +157,7 @@ def test_one_result_read_by_several_threads_stays_readable(make, tmp_path, views
         result.save(tmp_path / "saved")
     outcomes = []
     for _ in range(4):
-        opened = result if form == "fresh" else load_result(tmp_path / "saved", map_files=form == "mapped")
+        opened = result if form == "fresh" else load_result(tmp_path / "saved", from_disk=form == "from disk")
         rows = opened[0]
         assert {c.kind for p in rows.pieces for c in p.segment.columns} == {"text", "dict", "int"}
 
@@ -190,20 +190,20 @@ def test_one_result_read_by_several_threads_stays_readable(make, tmp_path, views
     assert len(outcomes) == 4 * THREADS * ROUNDS
 
 
-def test_a_mapped_result_closes_while_an_exception_keeps_a_readers_view(make, tmp_path, monkeypatch):
-    """The frames of an exception hold what a read had in hand, a view of the
-    file perhaps. The result closes all the same, and nothing of it can be
-    read any more."""
-    monkeypatch.setattr(S, "ONE_VIEW", False)  # each reader has a view of its own
+def test_a_result_read_from_disk_closes_while_an_exception_keeps_a_readers_column(make, tmp_path):
+    """The frames of an exception hold what a read had in hand, a column of
+    the file perhaps. The file closes all the same, the column in hand stays
+    what it was, and nothing more of the result can be read."""
     case = county_case(STATES)
     make(case).start(case.query).result(timeout=10).save(tmp_path / "saved")
-    opened = load_result(tmp_path / "saved", map_files=True)
-    column = opened[0].pieces[0].segment.columns[0]
-    _name, kept = column.buffers()[0]
-    held = kept.tolist()
+    opened = load_result(tmp_path / "saved", from_disk=True)
+    (files,) = opened.holders
+    assert files.open_files == 1
+    segment = opened[0].pieces[0].segment
+    column = segment.column(0)
+    held = column.cells(0, segment.n_rows)
     opened.close()
-    assert opened.closed and kept.tolist() == held  # the map is there while the view is
-    with pytest.raises(TypeError):
-        column.buffers()
+    assert opened.closed and files.closed and files.open_files == 0
+    assert column.cells(0, segment.n_rows) == held
     with pytest.raises(RunStateError):
         opened[0].page(0, 1)

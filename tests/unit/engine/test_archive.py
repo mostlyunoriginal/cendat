@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 
 import pytest
 
@@ -13,7 +14,7 @@ from cendat.engine import archive_info, ledger, load_result
 from cendat.engine import archive as A
 from cendat.testing import TEST_KEY, Fatal, MissingFeatures, ReferenceEngine, Retryable, Scenario, county_case, wide_case
 
-from .fixtures.archives.editing import Edit, read_ledger
+from .fixtures.archives.editing import Edit, file_sum, read_ledger, section_start
 
 STATES = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
 
@@ -101,15 +102,18 @@ def test_the_layout_on_disk(engine, tmp_path):
     assert len(ledger_records["failures"]) == len(result.failures) and len(ledger_records["notices"]) == len(result.notices)
     for entry in manifest["files"]:
         data = (tmp_path / "a" / entry["path"]).read_bytes()
-        assert len(data) == entry["bytes"] and hashlib.sha256(data).hexdigest() == entry["sha256"]
+        assert len(data) == entry["bytes"] and file_sum(entry["path"], data) == entry["sha256"]
     data = (tmp_path / "a" / "sets" / "0000.bin").read_bytes()
     assert data[:8] == A.SIGNATURE
-    offset, length = A.TRAILER.unpack(data[-16:])
-    layout = json.loads(data[offset:offset + length])
-    assert sorted(layout) == ["fragments", "partitions", "ranges", "segments", "works"]
+    # the index of the blocks and the index of the places, each one page here
+    # and the last of them ending where the trailer begins
+    blocks, places = A.ROOT.iter_unpack(data[-A.TRAILER_BYTES:])
+    assert blocks[4:] == (1, 1) and places[4:] == (1, len(result[0].pieces))
+    assert blocks[0] + blocks[1] == places[0] and places[0] + places[1] == len(data) - A.TRAILER_BYTES
+    layout = Edit(tmp_path / "a").layout(0)
     # one segment holds the rows of every reply; the index places them
     assert len(layout["segments"]) == manifest["sets"][0]["segments"] == 1
-    assert manifest["sets"][0]["ranges"] == len(result[0].pieces) == layout["ranges"]["count"] // 5
+    assert manifest["sets"][0]["ranges"] == len(result[0].pieces) == len(layout["ranges"]) // 5
 
 
 def test_the_key_never_reaches_an_archive(engine, tmp_path):
@@ -373,27 +377,37 @@ def test_a_manifest_that_cannot_be_trusted_is_refused(saved, change, code):
     assert code in codes_of(saved)
 
 
+FRAGMENT = {"set": 0, "id": "f000001", "work": "w000001", "partition": "p000001", "columns": [], "rows": 0, "blocks": 1}
+
+
 def _add_fragment(e, fragment):
-    e.layout(0)["fragments"].append(fragment)
+    e.ledger["fragments"].append(fragment)
     e.manifest["sets"][0]["fragments"] += 1
+
+
+def _set_byte(e, at, value):
+    e.blocks(0)[0][at] = value
 
 
 @pytest.mark.parametrize(
     "change,code",
     [
-        # the data file's layout and index, with its length and checksum made to agree
+        # the data file's blocks and index, with their sums and the inventory made to agree
         (lambda e: e.layout(0)["partitions"].__setitem__(0, "p999999"), "file.damaged"),
         (lambda e: e.layout(0)["segments"][0].update(columns=[]), "file.damaged"),
-        (lambda e: e.layout(0)["partitions"].__setitem__(0, None), "file.malformed"),
+        (lambda e: e.layout(0)["partitions"].__setitem__(0, None), "file.damaged"),
         (lambda e: e.layout(0)["works"].__setitem__(0, "job 1"), "file.malformed"),
-        (lambda e: e.layout(0)["segments"][0].update(n_rows=-3), "file.malformed"),
-        (lambda e: e.layout(0)["segments"][0]["columns"][0].update(kind="zip"), "file.malformed"),
-        (lambda e: e.layout(0)["segments"][0]["columns"].__setitem__(0, "x"), "file.malformed"),
-        (lambda e: e.layout(0)["segments"].__setitem__(0, "x"), "file.malformed"),
+        (lambda e: e.layout(0)["segments"][0].update(n_rows=e.layout(0)["segments"][0]["n_rows"] + 3), "file.damaged"),
+        (lambda e: _set_byte(e, 0, 9), "file.damaged"),  # a column of no known kind
+        (lambda e: e.layout(0)["ranges"].__setitem__(3, -1), "file.damaged"),
+        (lambda e: e.layout(0)["ranges"].__setitem__(4, "x"), "file.damaged"),
+        # the ledger's record of a fragment
         (lambda e: _add_fragment(e, "x"), "file.malformed"),
-        (lambda e: e.layout(0).update(extra=1), "file.unknown_field"),
-        (lambda e: e.layout(0).pop("ranges"), "file.missing_field"),
-        (lambda e: e.layout(0)["ranges"].update(type="Q"), "file.malformed"),
+        (lambda e: _add_fragment(e, {**FRAGMENT, "extra": 1}), "file.unknown_field"),
+        (lambda e: _add_fragment(e, {k: v for k, v in FRAGMENT.items() if k != "blocks"}), "file.missing_field"),
+        (lambda e: _add_fragment(e, {**FRAGMENT, "blocks": "1"}), "file.malformed"),
+        (lambda e: _add_fragment(e, {**FRAGMENT, "blocks": 0}), "file.damaged"),
+        (lambda e: _add_fragment(e, FRAGMENT), "file.damaged"),  # one whose block the file does not hold
         # the ledger, with the manifest's counts and the checksum made to agree
         (lambda e: e.ledger["partitions"][0]["partition"].update(id="bad id"), "file.malformed"),
         (lambda e: e.ledger["work"].reverse(), "file.damaged"),
@@ -406,12 +420,18 @@ def test_a_data_file_or_ledger_that_cannot_be_trusted_is_refused(saved, change, 
     assert code in codes_of(saved)
 
 
-def _first_column(layout, kind):
-    for seg in layout["segments"]:
-        for col in seg["columns"]:
-            if col["kind"] == kind:
-                return col
-    raise LookupError(kind)
+def _first_column(e, kind):
+    return next(c for seg in e.layout(0)["segments"] for c in seg["columns"] if c["kind"] == kind)
+
+
+def _head(e, kind, field, value):
+    """Change one field of the head of the first column of a kind, in the
+    block's bytes: its kind, item size, flags, rows, values or text."""
+    k, seg = next((k, seg) for k, seg in enumerate(e.layout(0)["segments"]) if any(c["kind"] == kind for c in seg["columns"]))
+    block = e.blocks(0)[k]
+    j = next(j for j, c in enumerate(seg["columns"]) if c["kind"] == kind)
+    at, form = {"item": (1, "<B"), "flags": (2, "<H"), "rows": (4, "<I"), "values": (8, "<I"), "text": (12, "<I")}[field]
+    struct.pack_into(form, block, section_start(block, j) + at, value)
 
 
 @pytest.fixture
@@ -432,22 +452,25 @@ def saved_with_a_dictionary(key, tmp_path):
 @pytest.mark.parametrize(
     "change",
     [
-        lambda L: _first_column(L, "dict")["codes"].update(offset=3),
-        lambda L: _first_column(L, "dict")["codes"].update(offset=10**9),
-        lambda L: _first_column(L, "dict")["codes"].update(offset=0),
-        lambda L: _first_column(L, "dict")["codes"].update(count=10**6),
-        lambda L: _first_column(L, "dict")["codes"].update(type="z"),
-        lambda L: _first_column(L, "dict").update(values=[]),
-        lambda L: _first_column(L, "dict").update(values=[None]),
-        lambda L: _first_column(L, "dict").update(codes="x"),
-        lambda L: L["ranges"].update(offset=3),
-        lambda L: L["ranges"].update(count=L["ranges"]["count"] + 5),
+        lambda e: _head(e, "dict", "rows", 41),
+        lambda e: _head(e, "dict", "rows", 10**9),
+        lambda e: _head(e, "dict", "values", 10**6),
+        lambda e: _head(e, "dict", "values", 0),
+        lambda e: _head(e, "dict", "text", 2**32 - 1),
+        lambda e: _head(e, "dict", "item", 3),
+        lambda e: _head(e, "dict", "flags", 0),  # its text is ASCII, and says it is not
+        lambda e: _first_column(e, "dict").update(codes=_first_column(e, "dict")["codes"][:-8]),
+        lambda e: _first_column(e, "dict")["codes"].__setitem__(0, 200),
+        lambda e: _first_column(e, "dict").update(values=[]),
+        lambda e: _first_column(e, "dict").update(values=[None]),
+        lambda e: e.layout(0)["ranges"].__setitem__(3, 3),
+        lambda e: e.layout(0)["ranges"].extend([0, 0, 0, 0, 5]),
     ],
 )
 def test_buffers_outside_their_file_or_out_of_range_are_damage(saved_with_a_dictionary, change):
     saved = saved_with_a_dictionary
     with Edit(saved) as e:
-        change(e.layout(0))
+        change(e)
     with pytest.raises(QueryFileError):
         load_result(saved)
 
@@ -488,21 +511,21 @@ def test_text_and_integer_buffers_are_checked(engine, tmp_path):
         assert loaded[0].page(0, 300).rows == synthetic[0].page(0, 300).rows
         assert loaded[0].column(0, typed=True)[:2] == (1000000, 1000007)
 
-    def bad_ends(L):
-        L["segments"][0]["columns"][1]["ends"]["type"] = "B"
-        L["segments"][0]["columns"][1]["ends"]["count"] = 300
+    def column(e, j):
+        return e.layout(0)["segments"][0]["columns"][j]
 
     for change in (
-        bad_ends,
-        lambda L: L["segments"][0]["columns"][1]["blob"].update(length=1),
-        lambda L: L["segments"][0]["columns"][1].update(wide=True),
-        lambda L: L["segments"][0]["columns"][0]["data"].update(type="B", count=300),
-        lambda L: L["segments"][0]["columns"][1]["blob"].update(length=-1),
-        lambda L: L["segments"][0]["columns"][1].update(blob=[]),
+        lambda e: column(e, 1).update(ends=column(e, 1)["ends"][:-2]),
+        lambda e: column(e, 1).update(blob=column(e, 1)["blob"][:2]),
+        lambda e: column(e, 1).update(blob=""),
+        lambda e: _head(e, "text", "flags", 0),
+        lambda e: _head(e, "text", "text", 2**32 - 1),
+        lambda e: _head(e, "int", "item", 8),
+        lambda e: column(e, 0).update(data=column(e, 0)["data"][:-2]),
     ):
         shutil.copytree(tmp_path / "s", tmp_path / "t")
         with Edit(tmp_path / "t") as e:
-            change(e.layout(0))
+            change(e)
         with pytest.raises(QueryFileError):
             load_result(tmp_path / "t")
         shutil.rmtree(tmp_path / "t")
@@ -520,8 +543,9 @@ def test_a_bad_signature_is_damage(saved):
     path = saved / "sets" / "0000.bin"
     data = b"XXXXXXXX" + path.read_bytes()[8:]
     path.write_bytes(data)
-    rewrite(saved, lambda m: [f.update(sha256=hashlib.sha256(data).hexdigest()) for f in m["files"] if f["path"].startswith("sets/")])
-    assert codes_of(saved) == ("file.damaged",)
+    rewrite(saved, lambda m: [f.update(sha256=file_sum(f["path"], data)) for f in m["files"] if f["path"].startswith("sets/")])
+    with pytest.raises(QueryFileError, match="does not begin with the archive signature"):
+        load_result(saved)
 
 
 def _can_symlink(tmp_path):
@@ -581,7 +605,7 @@ def test_a_directory_where_a_data_file_should_be_is_damage(saved):
 def test_archive_info_reads_the_manifest_only(saved):
     os.remove(saved / "sets" / "0000.bin")
     info = archive_info(saved)
-    assert info.schema == 5 and info.path == str(saved) and info.bytes_on_disk > 0
+    assert info.schema == 6 and info.path == str(saved) and info.bytes_on_disk > 0
     assert info.created_at.utcoffset().total_seconds() == 0
 
 

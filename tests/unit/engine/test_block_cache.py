@@ -196,7 +196,9 @@ def test_a_cache_holds_no_more_than_its_limit_whatever_a_block_is_read_from(wher
             assert cache.held <= limit
             # Beyond what it counts: its own tables, which grow in steps.
             within(live, cache.held + 4096, f"what stays at a limit of {limit:,}")
-            if limit == 10**8:
+            if where == "parts":
+                assert cache.held == 0  # the block keeps its own, and they went with it
+            elif limit == 10**8:
                 assert cache.held > 100_000
     finally:
         os.close(fd)

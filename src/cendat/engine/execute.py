@@ -108,6 +108,7 @@ from .store import (
     SEGMENT_ROWS,
     ProvisionalStore,
     SegmentBuilder,
+    SegmentRun,
     StagedRows,
     StoredFragment,
     StoredResult,
@@ -2780,7 +2781,7 @@ class _Execution:
         # The check allowed permutations and agreeing repeats. Project each
         # batch into the work's order before measuring or writing it.
         positions = {name: i for i, name in enumerate(chunk.header)}
-        staged = StagedRows(len(cols), [positions[c.name] for c in cols], bounded=False)
+        staged = StagedRows(len(cols), [positions[c.name] for c in cols], later=True)
         held = self.account.reserve({})
         try:
             for batch in chunk.let_go_batches():
@@ -2789,10 +2790,10 @@ class _Execution:
                     staged.discard()
                     return None
                 staged.write(ready)
-            segment = staged.segment
-            segment.seal_plain()
-            segment.partition, segment.work = p.id, wid
-            fragment = StoredFragment(wid, p.id, cols, segment)
+            segments = staged.segments or []
+            for segment in segments:
+                segment.seal_plain()
+            fragment = StoredFragment(wid, p.id, cols, SegmentRun.of(segments, p.id, wid))
             more = held_bytes(fragment) - staged.nbytes
             if more > 0 and held.add({"retained_bytes": more}) is not None:
                 return None

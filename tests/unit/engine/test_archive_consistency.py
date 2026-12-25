@@ -75,11 +75,8 @@ def test_two_rows_with_one_identifier_leave_a_declared_feature_unused(with_dicti
     The rows then use four of the five features the folder declares."""
     complete = with_dictionaries
     with Edit(complete) as e:
-        desc = e.layout(0)["segments"][0]["columns"][column_index(e, "GEO_ID")]
-        offset = desc["codes"]["offset"]
-        assert desc["codes"]["type"] == "B"
-        data = e.data(0)
-        data[offset + 1] = data[offset]
+        codes = e.layout(0)["segments"][0]["columns"][column_index(e, "GEO_ID")]["codes"]
+        codes[1] = codes[0]
     refused(complete, "declares 5 feature(s)", "use 4")
 
 
@@ -141,32 +138,12 @@ def test_a_fragments_columns_have_their_derived_occurrences(incomplete):
     refused(incomplete, "occurrence")
 
 
-def _copy_segment(e, segment):
-    """A copy of a segment's buffers, appended to set 0's data file; the
-    copy's description."""
-    data = e.data(0)
-    copy = json.loads(json.dumps(segment))
-
-    def move(desc):
-        nbytes = desc["length"] if "length" in desc else desc["count"] * {"B": 1, "H": 2, "I": 4, "Q": 8, "i": 4, "q": 8}[desc["type"]]
-        chunk = bytes(data[desc["offset"]:desc["offset"] + nbytes])
-        data.extend(b"\x00" * ((-len(data)) % 8))
-        desc["offset"] = len(data)
-        data.extend(chunk)
-
-    for column in copy["columns"]:
-        for key in ("codes", "data", "ends", "blob"):
-            if key in column:
-                move(column[key])
-    return copy
-
-
 def test_a_fragment_held_twice_is_damage(incomplete):
     """The retained fragment and its id duplicated, with
-    buffers of its own and every count made to agree."""
+    a block of its own and every count made to agree."""
     with Edit(incomplete) as e:
         fragment = e.layout(0)["fragments"][0]
-        twin = dict(fragment, segment=_copy_segment(e, fragment["segment"]))
+        twin = json.loads(json.dumps(fragment))
         e.layout(0)["fragments"].append(twin)
         e.manifest["sets"][0]["fragments"] += 1
         e.manifest["sets"][0]["fragment_rows"] += fragment["segment"]["n_rows"]

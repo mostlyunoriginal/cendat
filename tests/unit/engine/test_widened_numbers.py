@@ -140,7 +140,7 @@ def test_a_widened_result_saves_and_loads_and_passes_its_check(make, tmp_path):
     finally:
         loaded.close()
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["schema"] == ARCHIVE_SCHEMA == 5  # the set of types a column may have is the same
+    assert manifest["schema"] == ARCHIVE_SCHEMA == 6  # the set of types a column may have is the same
     (column,) = [c for c in manifest["sets"][0]["columns"] if c["name"] == "B01001_001E"]
     assert (column["declared_type"], column["effective_type"]) == ("int", "float")
 

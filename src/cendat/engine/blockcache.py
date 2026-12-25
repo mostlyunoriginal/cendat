@@ -27,6 +27,11 @@ class _Entry:
         self.forgotten = False
 
 
+#: A table that held this many entries and is empty is replaced: emptied, it
+#: would keep the memory of its largest size.
+_LARGE_TABLE = 1024
+
+
 class BlockCache:
     """Values by key, of at most ``limit`` bytes, the least recently used let
     go first. Every value is pinned when it is handed out, and unpinned once by
@@ -50,6 +55,7 @@ class BlockCache:
         self._idle: OrderedDict = OrderedDict()  # not pinned, the least recently used first
         self._pinned: dict = {}
         self._held = 0
+        self._most_idle = self._most_pinned = 0  # entries at once, since each table was made
 
     @property
     def held(self) -> int:
@@ -69,6 +75,7 @@ class BlockCache:
             if entry is None:
                 return None
             self._pinned[key] = entry
+            self._most_pinned = max(self._most_pinned, len(self._pinned))
             entry.pins += 1
             return entry.value
 
@@ -81,6 +88,7 @@ class BlockCache:
                 entry = _Entry(value, size)
                 self._held += size
             self._pinned[key] = entry
+            self._most_pinned = max(self._most_pinned, len(self._pinned))
             entry.pins += 1
             self._shrink()
             return entry.value
@@ -97,7 +105,9 @@ class BlockCache:
                 self._held -= entry.size
             else:
                 self._idle[key] = entry
+                self._most_idle = max(self._most_idle, len(self._idle))
                 self._shrink()
+            self._renew()
 
     def forget(self, keys: Iterable) -> None:
         """Let go of the values of ``keys``: now, or when their last use ends."""
@@ -108,6 +118,14 @@ class BlockCache:
                     self._held -= entry.size
                 elif key in self._pinned:
                     self._pinned[key].forgotten = True
+            self._renew()
+
+    def _renew(self) -> None:
+        """Called with the lock held: a large table that is empty is let go."""
+        if not self._pinned and self._most_pinned >= _LARGE_TABLE:
+            self._pinned, self._most_pinned = {}, 0
+        if not self._idle and self._most_idle >= _LARGE_TABLE:
+            self._idle, self._most_idle = OrderedDict(), 0
 
     def _shrink(self) -> None:
         """Called with the lock held."""

@@ -21,7 +21,7 @@ def _files(folder):
 
 
 def test_the_archive_format_version_is_stated():
-    assert A.ARCHIVE_SCHEMA == 5 and A.ARCHIVE_MIGRATIONS == {} and A.DEVELOPMENT_SCHEMAS == {1, 2, 3, 4}
+    assert A.ARCHIVE_SCHEMA == 6 and A.ARCHIVE_MIGRATIONS == {} and A.DEVELOPMENT_SCHEMAS == {1, 2, 3, 4, 5}
     for name in G.NAMES:
         assert (HERE / name / "manifest.json").is_file()
 
@@ -103,15 +103,15 @@ def test_a_newer_or_older_schema_is_handled_as_stated(tmp_path, monkeypatch):
     shutil.copytree(HERE / "complete_geometry", folder)
     manifest = folder / "manifest.json"
     document = json.loads(manifest.read_text(encoding="utf-8"))
-    document["schema"] = 6
+    document["schema"] = 7
     manifest.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(QueryFileError) as info:
         load_result(folder)
     assert info.value.codes == ("file.newer_schema",)
     # an older schema is migrated by its registered function, else refused
-    document["schema"] = 5
+    document["schema"] = 6
     manifest.write_text(json.dumps(document), encoding="utf-8")
-    monkeypatch.setattr(A, "ARCHIVE_SCHEMA", 6)
+    monkeypatch.setattr(A, "ARCHIVE_SCHEMA", 7)
     with pytest.raises(QueryFileError) as info:
         A.archive_info(folder)
     assert info.value.codes == ("file.malformed",) and "older" in str(info.value)
@@ -121,15 +121,16 @@ def test_a_newer_or_older_schema_is_handled_as_stated(tmp_path, monkeypatch):
         seen.append(doc["schema"])
         return dict(doc, schema=doc["schema"] + 1)
 
-    monkeypatch.setattr(A, "ARCHIVE_MIGRATIONS", {5: migrate})
-    assert A.archive_info(folder).query is not None and seen == [5]
+    monkeypatch.setattr(A, "ARCHIVE_MIGRATIONS", {6: migrate})
+    assert A.archive_info(folder).query is not None and seen == [6]
 
 
-@pytest.mark.parametrize("schema", [1, 2, 3, 4])
+@pytest.mark.parametrize("schema", [1, 2, 3, 4, 5])
 @pytest.mark.parametrize("how", ["load_result", "archive_info"])
 def test_a_folder_of_a_development_schema_is_refused_in_plain_words(tmp_path, how, schema):
-    """Schemas 1 through 4 were written only by development versions (schema 2
-    kept the carve-outs of the ledger and no listings), never released:
+    """Schemas 1 through 5 were written only by development versions (schema 2
+    kept the carve-outs of the ledger and no listings, schema 5 one layout for
+    a whole data file), never released:
     such a folder is refused, saying so, whatever it holds."""
     import json
     import shutil

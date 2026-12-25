@@ -47,7 +47,7 @@ def measured(tmp_path_factory):
         assert r.complete and s.n_rows == n * ROWS and len(s.columns) == 53 and len(s.pieces) == n
         one = Segment.from_rows(s.page(0, s.n_rows).rows, range(len(s.columns)))
         writer = A._Writer()
-        writer.segment(one)
+        writer.block(one)
         folder = tmp_path_factory.mktemp(f"scale{n}") / "a"
         estimate = r.estimate_archive_bytes()
         r.save(folder)

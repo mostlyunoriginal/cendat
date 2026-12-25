@@ -228,8 +228,9 @@ def test_fragment_must_fit_its_own_request(tmp_path):
         with engine.start(case.query, settings=WIDE).result(timeout=WAIT) as first:
             first.save(tmp_path / "f")
     with Edit(tmp_path / "f") as edit:
-        desc = edit.layout()["fragments"][1]["segment"]["columns"][3]
-        edit.data()[desc["blob"]["offset"]] = ord("1")
+        column = edit.layout()["fragments"][1]["segment"]["columns"][3]
+        assert column["blob"][:2] != "31"
+        column["blob"] = "31" + column["blob"][2:]  # its first character becomes "1"
     with pytest.raises(QueryFileError):
         load_result(tmp_path / "f")
 

@@ -131,12 +131,12 @@ def test_bad_pacing_arguments_are_refused_before_any_work(engine, tmp_path):  # 
     assert os.listdir(tmp_path) == ["a"]
 
 
-@pytest.mark.parametrize("map_files", [False, True])
-def test_a_load_reports_progress_and_loads_the_same_result(engine, tmp_path, every_step, map_files):  # noqa: F811
+@pytest.mark.parametrize("from_disk", [None, False, True])
+def test_a_load_reports_progress_and_loads_the_same_result(engine, tmp_path, every_step, from_disk):  # noqa: F811
     result = run(engine, engine.cases[0])
     result.save(tmp_path / "a")
     seen = Recorder()
-    loaded = load_result(tmp_path / "a", map_files=map_files, cancel=CancelToken(), progress=seen)
+    loaded = load_result(tmp_path / "a", from_disk=from_disk, cancel=CancelToken(), progress=seen)
     seen.check()
     plain = load_result(tmp_path / "a")
     same(plain, loaded)

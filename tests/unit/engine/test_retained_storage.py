@@ -807,9 +807,12 @@ def test_what_a_result_holds_is_a_function_of_its_data_alone():
                       bounds=(0.0, 0.0, 1.0, 1.0))
     assert S.feature_bytes(feature) == 384 + 14 + 60 == 458
     segment = S.Segment((column, S.IntColumn(array("i", [1, 2, 3, 4]), S.INT32_NULL)), 4)
-    # a segment: 256, and 384 a column, beside its buffers
-    assert segment.nbytes == 256 + 2 * 384 + 143 + 16 == 1183
-    assert S.held_bytes(S.Piece(segment, 0, 4, "p000001", "w000001")) == 1183 + 256
+    # In a segment they are a block's bytes: of the dictionary three ends of
+    # 4, "ab" and "é" (2 + 2), 4 codes and 4 to fill them up to 8; of the
+    # integers 4 of 4. Each value of the dictionary is read as a text object:
+    # 64 with the 4 of its end. Beside them 256, and 384 a column.
+    assert segment.nbytes == 256 + 2 * 384 + (12 + 4 + 4 + 4) + 3 * 60 + 16 == 1244
+    assert S.held_bytes(S.Piece(segment, 0, 4, "p000001", "w000001")) == 1244 + 256
 
 
 def test_chunks_not_kept_for_want_of_room_are_named_in_one_notice_a_leaf(make):

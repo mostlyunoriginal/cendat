@@ -759,10 +759,10 @@ def test_an_owner_recovers_only_once_a_check_has_given_back_what_it_held(monkeyp
 #: ``retained_bytes`` and ``held_bytes`` of results, measured with the checks
 #: and the staging on the run's own thread.
 HELD = {
-    "counties": (43862, 53154),
-    "tracts": (35448, 46801),
-    "chunks": (369704, 415085),
-    "boundaries": (4895, 16859),
+    "counties": (43888, 53180),
+    "tracts": (35460, 46813),
+    "chunks": (370156, 415537),
+    "boundaries": (4912, 16876),
 }
 
 

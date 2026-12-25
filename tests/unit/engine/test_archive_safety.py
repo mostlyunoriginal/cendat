@@ -9,8 +9,9 @@ import os
 import random
 import shutil
 import stat
+import struct
 import sys
-from array import array
+import tracemalloc
 
 import pytest
 
@@ -20,11 +21,10 @@ from cendat.contracts.result import MAX_GEOJSON_CHARS
 from cendat.engine import archive_info, ledger, load_result
 from cendat.engine.store import Segment, StoredResult, StoredSet
 from cendat.engine import archive as A
-from cendat.engine.store import DICT_MAX
 from cendat.testing import Fatal, MissingFeatures, ReferenceEngine, Scenario, county_case, wide_case
 from cendat.engine import planner as P
 
-from .fixtures.archives.editing import Edit
+from .fixtures.archives.editing import Edit, file_sum, section_start
 
 STATES = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
 
@@ -69,7 +69,7 @@ def rehash(folder, manifest=None):
     manifest = manifest or manifest_of(folder)
     for entry in manifest["files"]:
         data = (folder / entry["path"]).read_bytes()
-        entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        entry.update(bytes=len(data), sha256=file_sum(entry["path"], data))
     write_manifest(folder, manifest)
 
 
@@ -111,30 +111,19 @@ def synthetic(tmp_path, name="s", texts=None):
     return tmp_path / name, result
 
 
-def column_desc(folder, j):
-    return Edit(folder).layout(0)["segments"][0]["columns"][j]
-
-
-def relayout(folder, change):
-    """Change the data file's layout (its length and checksum made to agree
-    in the inventory)."""
+def change_column(folder, j, change):
+    """Change column ``j`` of the first block, written out (its block, the
+    indexes and the inventory made to agree)."""
     with Edit(folder) as e:
-        change(e.layout(0))
+        change(e.layout(0)["segments"][0]["columns"][j])
 
 
-def patch_buffer(folder, desc, values=None, raw=None, at=0):
-    """Overwrite a typed buffer's entries (``values``) or raw bytes at an
-    offset within a buffer, then make the inventory agree."""
-    path = folder / "sets" / "0000.bin"
-    data = bytearray(path.read_bytes())
-    if values is not None:
-        packed = array(desc["type"], values).tobytes()
-        start = desc["offset"] + at * array(desc["type"]).itemsize
-    else:
-        packed, start = raw, desc["offset"] + at
-    data[start:start + len(packed)] = packed
-    path.write_bytes(bytes(data))
-    rehash(folder)
+def change_head(folder, j, at, form, value):
+    """Change one field of the head of column ``j``'s section, in the bytes
+    of the first block, its sums made right."""
+    with Edit(folder) as e:
+        block = e.blocks(0)[0]
+        struct.pack_into(form, block, section_start(block, j) + at, value)
 
 
 # --------------------------------------------------------------------------
@@ -228,22 +217,16 @@ def test_an_unreadable_file_is_damage_not_an_os_error(saved):
 def test_the_limits_agree_with_what_the_writer_and_the_contracts_allow():
     assert A.MAX_FILES == 2 * MAX_TARGETS
     assert A.MAX_GEOMETRY_LINE >= 6 * MAX_GEOJSON_CHARS + 4096
-    assert A.MAX_DICT_VALUES == DICT_MAX
-    assert A.MAX_DATA_BYTES <= 2**63 and A.MAX_ROWS < 2**31 and A.MAX_FEATURES <= A.MAX_ROWS
 
 
 @pytest.mark.parametrize(
     "change",
     [
-        lambda m: [f.update(bytes=A.MAX_DATA_BYTES + 1) for f in m["files"] if f["path"].startswith("sets/")],
         lambda m: [f.update(bytes=A.MAX_GEOMETRY_BYTES + 1) for f in m["files"] if f["path"].startswith("geometry/")],
         lambda m: m.update(files=[{"path": f"sets/{i:04d}.bin", "bytes": 0, "sha256": "0" * 64} for i in range(A.MAX_FILES + 1)]),
-        lambda m: m["sets"][0].update(n_rows=A.MAX_ROWS + 1),
-        lambda m: m["sets"][0].update(fragments=1, fragment_rows=A.MAX_ROWS + 1),
-        lambda m: [f.update(bytes=A.MAX_LEDGER_BYTES + 1) for f in m["files"] if f["path"] == "ledger.jsonl"],
         lambda m: m["sets"][0]["geometry"].update(features=A.MAX_FEATURES + 1),
     ],
-    ids=["data bytes", "geometry bytes", "file count", "rows", "fragment rows", "ledger bytes", "features"],
+    ids=["geometry bytes", "file count", "features"],
 )
 def test_declared_sizes_past_a_limit_are_refused_before_any_data_file_is_opened(saved, monkeypatch, change):
     rewrite(saved, change)
@@ -257,6 +240,32 @@ def test_declared_sizes_past_a_limit_are_refused_before_any_data_file_is_opened(
     monkeypatch.setattr(A._Folder, "open", counting)
     assert codes_of(saved) == ("query.too_large",)
     assert opened == ["manifest.json"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda m: [f.update(bytes=2**60) for f in m["files"] if f["path"].startswith("sets/")],
+        lambda m: [f.update(bytes=2**60) for f in m["files"] if f["path"] == "ledger.jsonl"],
+        lambda m: (m["sets"][0].update(n_rows=2**60), m.update(n_rows=2**60)),
+        lambda m: m["sets"][0].update(fragments=1, fragment_rows=2**60),
+        lambda m: m["sets"][0].update(segments=2**60),
+        lambda m: m["sets"][0].update(ranges=2**60),
+        lambda m: m["ledger"].update(work=2**60),
+    ],
+    ids=["data bytes", "ledger bytes", "rows", "fragment rows", "blocks", "ranges", "work"],
+)
+@pytest.mark.parametrize("from_disk", [False, True])
+def test_what_a_folder_says_it_holds_costs_no_memory_before_it_is_found_there(saved, change, from_disk):
+    """Rows and bytes have no limit of their own: a number no file bears
+    out is damage, found without making room for it."""
+    rewrite(saved, change)
+    tracemalloc.start()
+    try:
+        assert codes_of(saved, from_disk=from_disk) == ("file.damaged",)
+        assert tracemalloc.get_traced_memory()[1] < 32 * 1024 * 1024
+    finally:
+        tracemalloc.stop()
 
 
 def test_an_oversized_manifest_is_refused_before_it_is_read(saved, monkeypatch):
@@ -281,7 +290,7 @@ def test_a_geometry_line_is_bounded_while_it_is_read(saved, monkeypatch):
 
 @pytest.mark.parametrize(
     "limit, value",
-    [("MAX_ROWS", 1), ("MAX_FEATURES", 0), ("MAX_GEOMETRY_LINE", 32), ("MAX_DATA_BYTES", 8), ("MAX_MANIFEST_BYTES", 2048),
+    [("MAX_FEATURES", 0), ("MAX_GEOMETRY_LINE", 32), ("MAX_MANIFEST_BYTES", 2048),
      ("MAX_GEOMETRY_BYTES", 64), ("MAX_FILES", 1)],
 )
 def test_the_writer_refuses_what_its_loader_would_refuse(engine, tmp_path, monkeypatch, limit, value):
@@ -300,8 +309,8 @@ def test_the_writer_refuses_what_its_loader_would_refuse(engine, tmp_path, monke
 
 def test_a_synthetic_archive_with_text_loads(tmp_path):
     folder, result = synthetic(tmp_path)
-    for mapped in (False, True):
-        with load_result(folder, map_files=mapped) as loaded:
+    for from_disk in (False, True):
+        with load_result(folder, from_disk=from_disk) as loaded:
             assert loaded[0].page(0, 300).rows == result[0].page(0, 300).rows
 
 
@@ -309,57 +318,50 @@ def test_a_synthetic_archive_with_text_loads(tmp_path):
     "damage",
     [
         # dictionary codes
-        lambda f: patch_buffer(f, column_desc(f, 2)["codes"], values=[200]),
-        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][2]["codes"].update(type="b")),
-        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][2].update(values=["10", "10"])),
+        lambda f: change_column(f, 2, lambda c: c["codes"].__setitem__(0, 200)),
+        lambda f: change_head(f, 2, 1, "<B", 3),
+        lambda f: change_column(f, 2, lambda c: c.update(values=["10", "10"])),
         # integers of the declared width
-        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][0]["data"].update(type="I")),
-        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][0]["data"].update(type="q")),
+        lambda f: change_head(f, 0, 1, "<B", 8),
+        lambda f: change_head(f, 0, 1, "<B", 0),
         # text offsets
-        lambda f: patch_buffer(f, column_desc(f, 1)["ends"], values=[5], at=10),
-        lambda f: patch_buffer(f, column_desc(f, 1)["ends"], values=[column_desc(f, 1)["blob"]["length"] + 8], at=299),
-        lambda f: patch_buffer(f, column_desc(f, 1)["blob"], raw=b"\xff", at=3),
-        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][1]["blob"].update(
-            length=L["segments"][0]["columns"][1]["blob"]["length"] - 1)),
-        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][1]["blob"].update(
-            length=L["segments"][0]["columns"][1]["blob"]["length"] + 1)),
-        lambda f: relayout(f, lambda L: L["segments"][0]["columns"][1].update(wide=1)),
+        lambda f: change_column(f, 1, lambda c: c["ends"].__setitem__(10, 5)),
+        lambda f: change_column(f, 1, lambda c: c["ends"].__setitem__(299, len(c["blob"]) // 2 + 8)),
+        lambda f: change_column(f, 1, lambda c: c.update(blob=c["blob"][:6] + "ff" + c["blob"][8:])),
+        lambda f: change_column(f, 1, lambda c: c.update(blob=c["blob"][:-2])),
+        lambda f: change_column(f, 1, lambda c: c.update(blob=c["blob"] + "20")),
+        lambda f: change_head(f, 1, 2, "<H", 1),
+        lambda f: change_head(f, 1, 2, "<H", 2),
         # null markers: a null cell that takes bytes
-        lambda f: patch_buffer(f, column_desc(f, 1)["ends"], values=[(1 << 31) | 1], at=0),
+        lambda f: change_column(f, 1, lambda c: c["ends"].__setitem__(0, (1 << 31) | 1)),
     ],
-    ids=["code past values", "signed codes", "repeated values", "unsigned ints", "wrong int width", "offsets backwards",
-         "offset past text", "invalid utf-8", "text cut short", "text after last cell", "wide not a bool",
+    ids=["code past values", "codes of three bytes", "repeated values", "wrong int width", "no int width", "offsets backwards",
+         "offset past text", "invalid utf-8", "text cut short", "text after last cell", "text said to be ASCII", "unknown flag",
          "null with bytes"],
 )
-def test_every_encoding_is_validated_completely(tmp_path, damage):
+@pytest.mark.parametrize("from_disk", [False, True])
+def test_every_encoding_is_validated_completely(tmp_path, damage, from_disk):
     folder, _ = synthetic(tmp_path)
     damage(folder)
-    codes = codes_of(folder)
-    assert len(codes) == 1 and codes[0] in ("file.damaged", "file.malformed")
+    assert codes_of(folder, from_disk=from_disk) == ("file.damaged",)
 
 
 def test_an_offset_inside_a_character_is_found(tmp_path):
     folder, _ = synthetic(tmp_path, texts=[f"é{i}" for i in range(300)])
     # The first cell starts with a two-byte character: an end at 1 splits it.
-    patch_buffer(folder, column_desc(folder, 1)["ends"], values=[1], at=0)
+    change_column(folder, 1, lambda c: c["ends"].__setitem__(0, 1))
     assert codes_of(folder) == ("file.damaged",)
 
 
-def test_buffers_must_lie_where_the_writer_put_them(tmp_path):
+def test_what_fills_a_section_up_is_nothing(tmp_path):
+    """The bytes between a column's parts and after its last are zero: a file
+    has one form for its rows, and nothing can be put where nobody looks."""
     folder, _ = synthetic(tmp_path)
-    data = column_desc(folder, 0)["data"]
-    ends = column_desc(folder, 1)["ends"]
-    for change in (
-        lambda L: L["segments"][0]["columns"][1]["ends"].update(offset=data["offset"]),  # overlaps
-        lambda L: L["segments"][0]["columns"][1]["ends"].update(offset=ends["offset"] + 8),  # a gap
-    ):
-        original = manifest_of(folder), (folder / "sets" / "0000.bin").read_bytes()
-        relayout(folder, change)
-        assert codes_of(folder) == ("file.damaged",)
-        write_manifest(folder, original[0])
-        (folder / "sets" / "0000.bin").write_bytes(original[1])
     with Edit(folder) as e:
-        e.data(0).extend(b"\x00" * 8)  # bytes after the last buffer, before the layout
+        block = e.blocks(0)[0]
+        after = section_start(block, 3)
+        assert block[after - 1] == 0 and e.layout(0)["segments"][0]["n_rows"] % 8  # the codes of the state, then filling
+        block[after - 1] = 1
     assert codes_of(folder) == ("file.damaged",)
 
 
@@ -444,20 +446,6 @@ def test_the_feature_count_must_match_the_manifest(saved):
     assert codes_of(saved) == ("file.damaged",)
     _set_geometry(saved, lines[:-1] + [lines[-1].rstrip(b"\n")], len(lines))
     assert codes_of(saved) == ("file.damaged",)
-
-
-# --------------------------------------------------------------------------
-# Mapping or reading
-# --------------------------------------------------------------------------
-
-
-def test_mapping_is_a_choice_and_reads_the_same(saved):
-    with load_result(saved) as held, load_result(saved, map_files=True) as mapped:
-        for x, y in zip(held.sets, mapped.sets):
-            if x.columns is not None:
-                assert x.page(0, x.n_rows).rows == y.page(0, y.n_rows).rows
-        assert mapped.holders[0] is not held.holders[0]
-    assert "map_files" in A.load_result.__doc__ and "truncat" in A.load_result.__doc__
 
 
 # --------------------------------------------------------------------------

@@ -1994,7 +1994,9 @@ def _edit_archive(folder, manifest=None, ledger=None) -> None:
         manifest(document)
     for entry in document["files"]:
         data = (folder / entry["path"]).read_bytes()
-        entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+        # the sum of a data file is that of its trailer, which vouches for the rest
+        summed = data[-128:] if entry["path"].startswith("sets/") else data
+        entry.update(bytes=len(data), sha256=hashlib.sha256(summed).hexdigest())
     path.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
 
 

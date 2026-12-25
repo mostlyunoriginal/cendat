@@ -619,8 +619,8 @@ def test_a_manifest_with_a_segment_removed_is_refused_on_load(make, tmp_path):
     def drop(e):
         # The second reply's rows taken out of the index (and the counts).
         m, s, ranges = e.manifest, e.manifest["sets"][0], e.layout(0)["ranges"]
-        gone = array("I", bytes(e.data(0)[ranges["offset"]:ranges["offset"] + 4 * ranges["count"]]))[5:10]
-        ranges["count"] -= 5
+        gone = ranges[5:10]
+        del ranges[5:10]
         s["ranges"] -= 1
         s["n_rows"] -= gone[4]
         m["n_rows"] -= gone[4]

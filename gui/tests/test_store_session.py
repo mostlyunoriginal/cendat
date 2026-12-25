@@ -441,3 +441,29 @@ def test_the_key_is_refused_in_a_working_archive_s_files(tmp_path, results):
             store.save_archive("t1", results(STATES_A), **kw)
         assert info.value.code == "key"
     assert not (tmp_path / "session" / "t1" / ARCHIVE).exists()
+
+
+def test_a_loaded_result_holds_none_of_its_archives_files_open(tmp_path, results, monkeypatch):
+    """However large the archive: left to itself the engine would read these
+    rows from the file (its limit is made nothing here), and the folder could
+    not be moved on Windows while the result is shown."""
+    from cendat.engine import archive as engine_archive
+    from cendat.engine import load_result
+
+    store = SessionStore(tmp_path, NO_KEYS)
+    good = results(STATES_A)
+    store.write([_tab("t1", query=good.query, archive=store.save_archive("t1", good))], active="t1")
+    monkeypatch.setattr(engine_archive, "LOAD_BYTES", 0)
+    (tab,) = store.restore().tabs
+    with load_result(tab.archive_path) as left_to_itself:
+        assert [h.open_files for h in left_to_itself.holders] == [1]
+    result, problem = store.open_result(tab)
+    try:
+        assert problem is None and all(h.open_files == 0 for h in result.holders)
+        moved = tab.archive_path.with_name("moved")
+        os.rename(tab.archive_path, moved)
+        for path in (p for p in moved.rglob("*") if p.is_file()):
+            path.write_bytes(b"")
+        assert result[0].page(0, result[0].n_rows).rows == good[0].page(0, good[0].n_rows).rows
+    finally:
+        result.close()

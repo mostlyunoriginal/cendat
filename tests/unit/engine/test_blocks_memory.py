@@ -86,7 +86,8 @@ def test_writing_a_wide_block_takes_no_more_than_the_module_says(width):
         cells = [[f"{i * j % 9973}." for i in range(a, min(n, a + 60))] for j in range(width)]
         segment.add(S.Block.of(len(cells[0]), cells, [[c.encode() for c in column] for column in cells]))
     segment.seal_plain()
-    parts, layout = K.encode_block(segment.columns, n)
+    columns = segment.columns  # made before: they are what is written, not what writing takes
+    parts, layout = K.encode_block(columns, n)
     whole = b"".join(parts)
     assert len(whole) > (2 * MiB if n > 1 else 900_000)
     out = bytearray(len(whole))
@@ -102,7 +103,7 @@ def test_writing_a_wide_block_takes_no_more_than_the_module_says(width):
     def write():
         nonlocal at
         at = 0
-        return K.write_block(segment.columns, n, sink)
+        return K.write_block(columns, n, sink)
 
     written, taken = measured(write)
     within(taken, K.write_scratch(width, len(whole)), "writing")

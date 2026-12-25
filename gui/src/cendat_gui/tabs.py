@@ -850,11 +850,13 @@ class Tabs:
         replaced or deleted, the new archive (if any) being complete on disk
         under another name.
 
-        The engine's loader, as the store calls it (``load_result`` without
-        ``map_files``), reads every data file into memory through a handle it
-        closes at once, and closes the folder before it returns: a result
-        loaded from an archive holds none of its files open, so on Windows
-        too the folder could be moved under it. The order is kept all the
+        The engine's loader would read the rows of a large archive from its
+        files, which then stay open; and the result of a retry, which shares
+        its parent's rows, would keep them open past the parent's close,
+        while its own archive takes the old one's place (on Windows a folder
+        with an open file cannot be moved). So the store asks for the rows in
+        memory (``load_result(from_disk=False)``): a result loaded from an
+        archive holds none of its files open. The order is kept all the
         same, so that it holds for any loader: the old result has been
         unpublished (a new result replaced it, or the tab closed), its
         readers have let go of it (the table moves to the new result first),

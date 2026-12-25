@@ -28,29 +28,33 @@ An archive is a folder::
                          naming its kind: ``intent``, ``partition`` (a
                          partition's coverage), ``work`` (a work record),
                          ``discovery``, ``witness`` (retired data addresses),
-                         ``failure``, ``notice``, in that order; and
+                         ``fragment`` (a chunk kept for inspection: its set, id,
+                         work, partition and columns, its rows and how many
+                         blocks hold them), ``failure``, ``notice``, in that
+                         order; and
                          ``columns``, a list of column names, numbered from
                          0 in the order they appear, written before the
                          first work record that uses it: a work record's
                          ``request.get`` and ``expects.columns`` are the
                          number of their list, so a list is written once
     sets/0000.bin        one file per result set that holds rows or
-                         fragments: an 8-byte signature; the column buffers
-                         of its segments, as the store holds them, then its
-                         index, then its fragments' buffers, each aligned to
-                         8 bytes, little-endian; then, at the next multiple
-                         of 8 bytes, the layout (a JSON object: each
-                         segment's row count and column encodings, the
-                         values of dictionary columns included; the
-                         partition and reply ids the index names; where the
-                         index buffer is; each fragment), padded to a
-                         multiple of 8 bytes; then 16 bytes: the layout's
-                         offset and length as unsigned 64-bit integers.
-                         The index holds five unsigned 32-bit integers per
-                         range of rows, in the set's row order: the
-                         partition, the reply, the segment, the first row
-                         and the number of rows (each a position in the
-                         layout's lists)
+                         fragments: an 8-byte signature, then blocks end to
+                         end (:mod:`cendat.engine.blocks`: a segment's rows,
+                         complete in themselves): those of the set's rows,
+                         then those of its fragments, in the ledger's order;
+                         among and after them the pages of two indexes, which
+                         are blocks too (:mod:`cendat.engine.blockindex`): of
+                         the blocks, in order (where each is, its rows and its
+                         SHA-256), and of the places, in the set's row order
+                         (the partition, the reply, the block's number, the
+                         first row and the number of rows of each range); then
+                         a trailer of 128 bytes, for each index the offset,
+                         length, rows and SHA-256 of its top page, its levels
+                         and its entries. **The file's sum in the inventory is
+                         its trailer's**: the trailer holds the sums of the
+                         top pages, those of the pages below or of the blocks,
+                         so every byte is covered, and each part is checked
+                         before anything in it is believed
     geometry/0000.jsonl  one file per set with boundaries: one feature per
                          line (identifier, bounds, GeoJSON text)
     app/NAME             a front end's own files (at most
@@ -64,16 +68,16 @@ Nothing else belongs in an archive folder.
 
 **Versions.** The manifest's ``schema`` is the version of this whole format
 (manifest fields, file layout, buffer encodings); this module writes
-:data:`ARCHIVE_SCHEMA` (5: data witnesses across retries and the ledger in its own file, with the listings of
-the walk of each target's geography as records of their own; each set's
-layout at the end of its data file; and the ``app`` folder). A reader given
+:data:`ARCHIVE_SCHEMA` (6: a set's rows in blocks that are each complete in
+themselves, the same bytes the store holds in memory, found by an index in
+pages). A reader given
 an archive whose schema is
 
 * **equal** to its own reads it as written;
 * **older** migrates the manifest one version at a time with the functions
   registered in :data:`ARCHIVE_MIGRATIONS` (``{version: function(manifest)
   -> manifest of version + 1}``), then reads it; an older schema with no
-  registered migration is refused with ``file.malformed``. Schemas 1 through 4
+  registered migration is refused with ``file.malformed``. Schemas 1 through 5
   were written only by development versions (:data:`DEVELOPMENT_SCHEMAS`),
   never released: they are refused with a message that says so, and no
   migration is registered;
@@ -112,20 +116,22 @@ without following a symbolic link (on systems that support it, each path
 part is opened relative to its folder's handle, so no part can be swapped
 for a link between a check and the open); its size, checksum, signature and
 every bound are checked through that handle, and the bytes checked are the
-bytes the result reads. Limits are enforced from the manifest before any
-other file is read. Every encoding is validated completely before a set is
-offered for reading, and so is the index: every range lies inside its
-segment and names a leaf of the ledger, and the ranges of a segment cover
+bytes the result reads: they are kept, or, for a result that reads from the
+file, compared with their sums each time (:func:`load_result`). No limit is
+put on rows or bytes: what is read at once is a block, and what a file says it
+holds is held against the file. Every encoding is validated completely before
+a set is offered for reading, and so is the index: every range lies inside its
+block and names a leaf of the ledger, and the ranges of a block cover
 each of its rows exactly once. Nothing is executed. Every failure is a
 :class:`~cendat.contracts.QueryFileError`, told apart by issue code:
 ``file.not_found`` (missing), ``file.damaged`` (a length, checksum,
-signature, trailer, buffer, index range or count that does not match, an
+signature, trailer, block, index range or count that does not match, an
 unreadable file, a link or something that is not a plain file; and a
 result whose ledger is not what its query owes or whose stored outcomes,
 rows, fragments, columns or counts are not the ones its evidence gives),
 ``file.newer_schema``, ``query.too_large`` (over the limits), and
 ``file.malformed``, ``file.unknown_field`` or ``file.missing_field`` for a
-manifest, a ledger record or a layout that cannot be read. An existing folder that :func:`save_result` will not replace is
+manifest or a ledger record that cannot be read. An existing folder that :func:`save_result` will not replace is
 ``file.exists``.
 
 **A saved result is evidence, not authority.** Loading computes what the
@@ -156,23 +162,21 @@ and internal consistency.
 
 from __future__ import annotations
 
-import codecs
 import contextlib
 import dataclasses
 import hashlib
+import itertools
 import json
-import mmap
 import os
 import re
 import secrets
 import stat
 import struct
-import sys
 import threading
 from array import array
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Optional
+from typing import Any, Iterator, Mapping, NamedTuple, Optional
 
 from cendat.contracts import (
     ArchiveInfo,
@@ -196,48 +200,44 @@ from cendat.contracts.coverage import read_witness
 from cendat.contracts.scope_walk import read_discovery
 
 from . import planner as P
-from . import store
+from .blockindex import BLOCKS, PLACES, BlockEntry, IndexRoot, IndexWriter, PlaceEntry, walk
+from .blocks import BlockDamaged, FileSource, MemorySource, SealedBlock, write_block
 from .checks import lookup_columns
 from .ledger import failure_status, result_problems
 from .permit import aside, crossing, outside, step, stepped
 from .store import (
-    DICT_MAX,
-    INT32_NULL,
-    INT64_NULL,
+    CACHE,
     PACE_ROWS,
-    BlockColumn,
-    DictColumn,
-    IntColumn,
     Pacer,
     Piece,
     Segment,
-    Shared,
+    SegmentRun,
     StoredFragment,
     StoredResult,
     StoredSet,
-    TextColumn,
     check_pacing,
     copy_rows,
     current_pacer,
     geography_problems,
-    text_bytes,
-    text_parts,
     unwrapped,
 )
 
-ARCHIVE_SCHEMA = 5
+ARCHIVE_SCHEMA = 6
 #: Migrations of older manifests: ``{version: function(manifest) ->
 #: manifest of version + 1}``.
 ARCHIVE_MIGRATIONS: dict = {}
 #: Schemas written only by development versions, never released: refused
 #: with a message that says so.
-DEVELOPMENT_SCHEMAS = frozenset({1, 2, 3, 4})
+DEVELOPMENT_SCHEMAS = frozenset({1, 2, 3, 4, 5})
 ARCHIVE_KIND = "cendat-result"
 MANIFEST = "manifest.json"
 LEDGER = "ledger.jsonl"
-SIGNATURE = b"CENDAT\x00\x01"
-#: The end of a data file: the layout's offset and length.
-TRAILER = struct.Struct("<QQ")
+SIGNATURE = b"CENDAT\x00\x02"
+#: One index in the trailer of a data file: the offset, length, rows and
+#: SHA-256 of its top page, its levels and its entries. Two of them, of the
+#: blocks and of the places, are the trailer.
+ROOT = struct.Struct("<QII32sQQ")
+TRAILER_BYTES = 2 * ROOT.size
 
 # --------------------------------------------------------------------------
 # Limits. The loader refuses an archive past any of them (``query.too_large``)
@@ -248,37 +248,22 @@ TRAILER = struct.Struct("<QQ")
 #: the number of requests (the resolution evidence grows with the listings
 #: made), so this bound is generous.
 MAX_MANIFEST_BYTES = 256 * 1024 * 1024
-#: The ledger file is read whole, then record by record.
-MAX_LEDGER_BYTES = 1024 * 1024 * 1024
 #: One record of the ledger, parsed at once.
 MAX_LEDGER_LINE = 16 * 1024 * 1024
-#: The layout of one data file, parsed at once: it holds the dictionaries
-#: of its dictionary columns.
-MAX_LAYOUT_BYTES = 256 * 1024 * 1024
 #: One data file and one geometry file per target, and a query has at most
 #: ``MAX_TARGETS`` targets (the ledger file is apart).
 MAX_FILES = 2 * MAX_TARGETS
-#: The data files together. A loaded result holds them in memory (or maps
-#: them). The files of a result are about the bytes it holds in memory
-#: (its buffers, without the objects around them), so this is sixteen times
-#: the default budget of retained bytes (1 GiB): it loads what a run with
-#: that limit raised sixteen-fold can save, and every archive saved under
-#: the earlier default of 4 GiB.
-MAX_DATA_BYTES = 16 * 1024**3
+#: Data files of no more than this, all of an archive together, are read into
+#: memory when the caller does not say (:func:`load_result`).
+LOAD_BYTES = 64 * 1024 * 1024
 #: The geometry files together: features are held in memory as text.
 MAX_GEOMETRY_BYTES = 4 * 1024**3
 #: One feature line, read and parsed at once: room for the longest GeoJSON
 #: a feature may hold even if every character took six bytes once escaped
 #: (so the writer can save any feature), and for its identifier and bounds.
 MAX_GEOMETRY_LINE = 6 * MAX_GEOJSON_CHARS + 64 * 1024
-#: Rows of every set and fragment together: ten times the default run
-#: budget. Rows are backed by their buffers (a segment with no column holds
-#: no row), and some reads keep a list with one entry per row.
-MAX_ROWS = 500_000_000
 #: Features of every set together: ten times the default run budget.
 MAX_FEATURES = 10_000_000
-#: The distinct values of a dictionary column, as the store makes them.
-MAX_DICT_VALUES = DICT_MAX
 
 #: The folder of a front end's own files, and the grammar of their names:
 #: letters, digits, ``.``, ``_`` and ``-``, no leading dot, at most 64
@@ -295,7 +280,6 @@ _FILE_RE = re.compile(r"(sets/[0-9]{4,6}\.bin|geometry/[0-9]{4,6}\.jsonl|ledger\
 _ENTRY_RE = {"sets": re.compile(r"[0-9]{4,6}\.bin"), "geometry": re.compile(r"[0-9]{4,6}\.jsonl"), APP: _APP_NAME_RE}
 _SHA_RE = re.compile(r"[0-9a-f]{64}")
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
-_ITEMSIZE = {"B": 1, "H": 2, "I": 4, "Q": 8, "i": 4, "q": 8}
 _TOP = (
     "schema", "kind", "created_at", "query", "run_id", "parent_run_id", "started_at", "finished_at",
     "plan_digest", "catalog_generation", "policy_version", "capability_version", "resolution", "ledger",
@@ -306,15 +290,15 @@ _TOP = (
 _TOP_OPTIONAL = ("policy",)
 #: The kinds of ledger record, in the order they are written (a list of
 #: columns, ``columns``, may come anywhere before the record that uses it).
-_LEDGER_KINDS = ("intent", "partition", "work", "discovery", "witness", "failure", "notice")
+_LEDGER_KINDS = ("intent", "partition", "work", "discovery", "witness", "fragment", "failure", "notice")
 #: What the manifest counts of the ledger.
-_LEDGER_COUNTS = ("column_lists", "intents", "partitions", "work", "discoveries", "witnesses", "failures", "notices")
+_LEDGER_COUNTS = ("column_lists", "intents", "partitions", "work", "discoveries", "witnesses", "fragments", "failures", "notices")
 _COUNT_OF = {"columns": "column_lists", "intent": "intents", "partition": "partitions", "work": "work", "discovery": "discoveries",
-             "witness": "witnesses", "failure": "failures", "notice": "notices"}
+             "witness": "witnesses", "fragment": "fragments", "failure": "failures", "notice": "notices"}
 #: Where a work record names a list of columns.
 _LISTS = (("request", "get"), ("expects", "columns"))
 _SET_FIELDS = ("target", "columns", "state", "n_rows", "file", "segments", "ranges", "fragments", "fragment_rows", "geometry")
-_LAYOUT_FIELDS = ("segments", "partitions", "works", "ranges", "fragments")
+_FRAGMENT_FIELDS = ("set", "id", "work", "partition", "columns", "rows", "blocks")
 _CHUNK = 1 << 20
 
 # The file operations a save makes, looked up here when they are made, so a
@@ -404,93 +388,59 @@ def _json(value: Any) -> bytes:
 
 
 class _Writer:
-    """Lays out column buffers in one data file and records where each is,
-    then the layout and the trailer (:meth:`finish`). With ``handle=None``
-    it only counts, for the size estimate."""
+    """Lays out one data file: blocks, the pages of its indexes and the
+    trailer (:meth:`finish`). With ``handle=None`` it only counts, for the size
+    estimate: a block that would be copied is then not even read."""
 
     def __init__(self, handle: Any = None) -> None:
         self.handle = handle
         self.pos = 0
-        self._write(SIGNATURE)
+        self._blocks = 0
+        self._digest: Any = None
+        self.write(SIGNATURE)
 
-    def _write(self, data: Any) -> None:
-        mv = memoryview(data).cast("B")
+    def write(self, data: Any) -> None:
+        view = memoryview(data).cast("B")
         if self.handle is not None:
-            self.handle.write(mv)
-        self.pos += mv.nbytes
+            self.handle.write(view)
+        if self._digest is not None:
+            self._digest.update(view)
+        self.pos += view.nbytes
 
-    def _align(self) -> None:
-        pad = (-self.pos) % 8
-        if pad:
-            self._write(b"\x00" * pad)
+    def block(self, segment: Segment) -> BlockEntry:
+        """One sealed segment as a block: copied as it is when it is one,
+        else written from its blocks of rows, a column at a time."""
+        start = self.pos
+        self._blocks += 1
+        if self.handle is None:
+            digest = self._blocks.to_bytes(32, "big")  # as long as a real one, and unlike any other
+            if segment.sealed_block is not None:
+                self.pos += segment.sealed_block.layout.length
+                return BlockEntry(start, self.pos - start, segment.n_rows, digest)
+        self._digest = hashlib.sha256()
+        try:
+            if segment.sealed_block is not None:
+                segment.sealed_block.copy(self.write)
+            else:
+                write_block((segment.column(j) for j in range(segment.width)), segment.n_rows, self.write)
+            if self.handle is not None:
+                digest = self._digest.digest()
+        finally:
+            self._digest = None
+        return BlockEntry(start, self.pos - start, segment.n_rows, digest)
 
-    def buffer(self, data: Any, typecode: Optional[str] = None) -> dict:
-        self._align()
-        offset = self.pos
-        if typecode is not None and sys.byteorder != "little":  # pragma: no cover - little-endian targets
-            data = array(typecode, data)
-            data.byteswap()
-        self._write(data)
-        if typecode is None:
-            return {"offset": offset, "length": memoryview(data).nbytes}
-        return {"offset": offset, "type": typecode, "count": len(data)}
+    def page(self, data: bytes) -> int:
+        """One page of an index; where it is."""
+        start = self.pos
+        self.write(data)
+        return start
 
-    def column(self, column: Any) -> dict:
-        step()
-        if isinstance(column, BlockColumn):
-            return self._blocked_text(column)
-        if isinstance(column, DictColumn):
-            return {"kind": "dict", "values": list(column.values), "codes": self.buffer(column.codes, _typecode(column.codes))}
-        if isinstance(column, IntColumn):
-            return {"kind": "int", "data": self.buffer(column.data, _typecode(column.data))}
-        if isinstance(column, TextColumn):
-            return {
-                "kind": "text",
-                "wide": column.null_bit != (1 << 31),
-                "ends": self.buffer(column.ends, _typecode(column.ends)),
-                "blob": self.buffer(column.blob),
-            }
-        raise TypeError(f"cannot write a column of type {type(column).__name__}")
-
-    def _blocked_text(self, column: BlockColumn) -> dict:
-        """A column held as blocks, written as the one text column it reads
-        as: its offsets, then its text, a block at a time (the same bytes as
-        the :class:`TextColumn` they would make)."""
-        blocks, j = column.blocks, column.j
-        wide = text_bytes(blocks, j) >= (1 << 31) - 1
-        code = "Q" if wide else "I"
-        self._align()
-        ends = {"offset": self.pos, "type": code, "count": len(column)}
-        for offsets, _text in text_parts(blocks, j, wide):
-            if sys.byteorder != "little":  # pragma: no cover - little-endian targets
-                offsets.byteswap()
-            self._write(offsets)
-        self._align()
-        blob = {"offset": self.pos, "length": 0}
-        for _offsets, text in text_parts(blocks, j, wide):
-            self._write(text)
-            blob["length"] += text.nbytes
-        return {"kind": "text", "wide": wide, "ends": ends, "blob": blob}
-
-    def segment(self, segment: Segment) -> dict:
-        return {"n_rows": segment.n_rows, "columns": [self.column(c) for c in segment.columns]}
-
-    def finish(self, layout: dict) -> None:
-        """Write the layout and the trailer that says where it is."""
-        text = _json(layout)
-        if len(text) > MAX_LAYOUT_BYTES:
-            raise _too_large(f"A data file's layout would pass {MAX_LAYOUT_BYTES:,} bytes.", len(text))
-        self._align()
-        offset = self.pos
-        self._write(text)
-        self._align()
-        self._write(TRAILER.pack(offset, len(text)))
-
-
-def _typecode(buffer: Any) -> str:
-    if isinstance(buffer, array):
-        return buffer.typecode
-    return memoryview(buffer).format
+    def finish(self, blocks: IndexRoot, places: IndexRoot) -> str:
+        """Write the trailer; its SHA-256, which is the file's."""
+        trailer = b"".join(ROOT.pack(root.page.offset, root.page.length, root.page.n_rows, root.page.digest, root.height, root.n_entries)
+                           for root in (blocks, places))
+        self.write(trailer)
+        return hashlib.sha256(trailer).hexdigest()
 
 
 def _tiles(n_rows: int, pieces: list) -> bool:
@@ -512,54 +462,39 @@ def _compacted(segment: Segment, pieces: list) -> Segment:
     return copy_rows(segment, [(p.first, p.first + p.n_rows) for p in pieces])
 
 
-def _set_layout(rows_set: StoredSet, writer: _Writer) -> tuple:
-    """Write one set's segments, index and fragments; ``(counts for the
-    manifest, layout)``. Each segment the set's pieces use is written once,
-    whole when they hold all its rows exactly once, else only the rows they
-    hold."""
+def _write_set(rows_set: StoredSet, writer: _Writer) -> tuple:
+    """Write one set's data file; ``(counts for the manifest, the file's
+    sum)``. Each segment the set's pieces use is written once, in the order they
+    first use it: as it is when they hold all its rows exactly once, else only
+    the rows they hold, as a block made for it and let go before the next."""
     pieces = [p for p in rows_set.pieces if p.n_rows]
     groups: dict = {}
     for k, p in enumerate(pieces):
         groups.setdefault(id(p.segment), (p.segment, []))[1].append(k)
-    placed = [None] * len(pieces)  # per piece: (segment number, first row)
-    written = []
+    numbers = array("I", [0]) * len(pieces)  # per piece: its block, and its first row there
+    firsts = array("I", [0]) * len(pieces)
+    blocks = IndexWriter(BLOCKS, writer.page)
     for number, (segment, ks) in enumerate(groups.values()):
         ks.sort(key=lambda k: pieces[k].first)
         own = [pieces[k] for k in ks]
-        if segment.sealed and _tiles(segment.n_rows, own):
-            written.append(segment)
-            for k in ks:
-                placed[k] = (number, pieces[k].first)
-        else:
-            written.append(_compacted(segment, own))
-            pos = 0
-            for k in ks:
-                placed[k] = (number, pos)
-                pos += pieces[k].n_rows
-    segments = [writer.segment(s) for s in written]
-    partitions: dict = {}
-    works: dict = {}
-    flat = array("I")
-    for p, (number, first) in zip(pieces, placed):
-        flat.extend((partitions.setdefault(p.partition, len(partitions)), works.setdefault(p.work, len(works)), number, first,
-                     p.n_rows))
-    ranges = writer.buffer(flat, "I")
-    fragments = [
-        {
-            "id": f.id,
-            "work": f.work_id,
-            "partition": f.partition,
-            "columns": [c.to_json() for c in f.columns],
-            "segment": writer.segment(f.segment),
-        }
-        for f in rows_set.fragments
-    ]
-    layout = {"segments": segments, "partitions": list(partitions), "works": list(works), "ranges": ranges,
-              "fragments": fragments}
-    writer.finish(layout)
-    counts = {"segments": len(written), "ranges": len(pieces), "fragments": len(fragments),
+        whole = segment.sealed and _tiles(segment.n_rows, own)
+        first = 0
+        for k, p in zip(ks, own):
+            numbers[k], firsts[k] = number, p.first if whole else first
+            first += p.n_rows
+        blocks.add(writer.block(segment if whole else _compacted(segment, own)))
+        step()
+    for f in rows_set.fragments:
+        for segment in f.segment.parts:
+            blocks.add(writer.block(segment))
+            step()
+    places = IndexWriter(PLACES, writer.page)
+    for k, p in enumerate(pieces):
+        places.add(PlaceEntry(p.partition, p.work, numbers[k], firsts[k], p.n_rows))
+    digest = writer.finish(blocks.finish(), places.finish())
+    counts = {"segments": len(groups), "ranges": len(pieces), "fragments": len(rows_set.fragments),
               "fragment_rows": sum(f.n_rows for f in rows_set.fragments)}
-    return counts, layout
+    return counts, digest
 
 
 def _feature_line(f: Any) -> bytes:
@@ -609,6 +544,10 @@ def _ledger_records(result: StoredResult, emit: Any) -> dict:
         line("discovery", discovery.to_json())
     for witness in coverage.witnesses:
         line("witness", witness.to_json())
+    for i, s in enumerate(result.sets):
+        for f in s.fragments:
+            line("fragment", {"set": i, "id": f.id, "work": f.work_id, "partition": f.partition,
+                              "columns": [c.to_json() for c in f.columns], "rows": f.n_rows, "blocks": len(f.segment.parts)})
     for failure in result.failures:
         line("failure", failure.to_json())
     for notice in result.notices:
@@ -618,7 +557,7 @@ def _ledger_records(result: StoredResult, emit: Any) -> dict:
 
 class _LedgerFile:
     """Where the ledger's lines go: counted, and written and hashed when
-    there is a file, within the loader's limits."""
+    there is a file, none longer than the loader reads."""
 
     def __init__(self, handle: Any = None) -> None:
         self.handle = handle
@@ -632,8 +571,6 @@ class _LedgerFile:
             return
         if len(line) > MAX_LEDGER_LINE:
             raise _too_large(f"A record of this result's ledger is longer than an archive holds ({MAX_LEDGER_LINE:,} bytes).", len(line))
-        if self.size > MAX_LEDGER_BYTES:
-            raise _too_large(f"This result's ledger would pass {MAX_LEDGER_BYTES:,} bytes.", self.size)
         self.handle.write(line)
         self.digest.update(line)
 
@@ -715,7 +652,7 @@ def _estimate(result: StoredResult) -> int:
         data_file = geometry_file = None
         if _has_data(s):
             writer = _Writer()
-            counts, _layout = _set_layout(s, writer)
+            counts, _digest = _write_set(s, writer)
             total += writer.pos
             data_file = f"sets/{i:04d}.bin"
             files.append({"path": data_file, "bytes": writer.pos, "sha256": "0" * 64})
@@ -798,16 +735,6 @@ class _PacedFile:
             if len(self._gathered) >= _PACE_BYTES:
                 self.flush()
             self.pacer.step(part.nbytes)
-
-
-class _HashingFile:
-    def __init__(self, handle: Any) -> None:
-        self.handle = handle
-        self.digest = hashlib.sha256()
-
-    def write(self, data: Any) -> None:
-        self.handle.write(data)
-        self.digest.update(data)
 
 
 def save_result(result: StoredResult, folder: Any, *, overwrite: bool = False, created_at: Optional[datetime] = None,
@@ -920,9 +847,6 @@ def _app_files_arg(app_files: Any) -> dict:
 
 
 def _check_publishable(result: StoredResult) -> None:
-    rows = sum(s.n_rows + sum(f.n_rows for f in s.fragments) for s in result.sets)
-    if rows > MAX_ROWS:
-        raise _too_large(f"This result has more rows than an archive holds ({MAX_ROWS:,}).", rows)
     features = sum(s.geometry.n_features for s in result.sets if s.geometry is not None)
     if features > MAX_FEATURES:
         raise _too_large(f"This result has more features than an archive holds ({MAX_FEATURES:,}).", features)
@@ -1074,7 +998,7 @@ def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetim
         _to_disk(handle)
     files = [{"path": LEDGER, "bytes": sink.size, "sha256": sink.digest.hexdigest()}]
     sets = []
-    data_bytes = geometry_bytes = 0
+    geometry_bytes = 0
     for i, s in enumerate(result.sets):
         counts = None
         data_file = geometry_file = None
@@ -1082,15 +1006,11 @@ def _write_archive(result: StoredResult, tmp: Path, created_at: Optional[datetim
             data_file = f"sets/{i:04d}.bin"
             with _written(tmp / data_file) as handle:
                 paced = _PacedFile(handle, pacer)
-                hashing = _HashingFile(paced)
-                writer = _Writer(hashing)
-                counts, _layout = _set_layout(s, writer)
+                writer = _Writer(paced)
+                counts, digest = _write_set(s, writer)
                 paced.flush()
                 _to_disk(handle)
-            data_bytes += writer.pos
-            if data_bytes > MAX_DATA_BYTES:
-                raise _too_large(f"This result's data files would pass {MAX_DATA_BYTES:,} bytes.", data_bytes)
-            files.append({"path": data_file, "bytes": writer.pos, "sha256": hashing.digest.hexdigest()})
+            files.append({"path": data_file, "bytes": writer.pos, "sha256": digest})
         if s.geometry is not None:
             geometry_file = f"geometry/{i:04d}.jsonl"
             size, digest = _write_file(tmp / geometry_file, _feature_lines(result, i))
@@ -1444,7 +1364,7 @@ def _inventory(document: dict) -> dict:
         raise _too_large(f"An archive has at most {MAX_FILES:,} data files, its ledger and {MAX_APP_FILES} of a front end's files.",
                          len(inventory))
     known: dict = {}
-    data_bytes = geometry_bytes = app_bytes = 0
+    geometry_bytes = app_bytes = 0
     n_files = 0
     folded: set = set()
     for k, entry in enumerate(inventory):
@@ -1461,10 +1381,7 @@ def _inventory(document: dict) -> dict:
             raise _malformed("A file's sha256 is 64 hexadecimal digits.", ("files", k, "sha256"), digest)
         if name in known:
             raise _malformed("A data file is listed twice.", ("files", k, "path"), name)
-        if name == LEDGER:
-            if size > MAX_LEDGER_BYTES:
-                raise _too_large(f"An archive's ledger holds at most {MAX_LEDGER_BYTES:,} bytes.", size)
-        elif name.startswith(APP + "/"):
+        if name.startswith(APP + "/"):
             if name.lower() in folded:
                 raise _malformed("Two of a front end's files differ only in case.", ("files", k, "path"), name)
             folded.add(name.lower())
@@ -1472,17 +1389,13 @@ def _inventory(document: dict) -> dict:
             if len(folded) > MAX_APP_FILES or app_bytes > MAX_APP_BYTES:
                 raise _too_large(f"An archive holds at most {MAX_APP_FILES} of a front end's files, "
                                  f"{MAX_APP_BYTES:,} bytes in all.", name)
-        else:
+        elif name != LEDGER:
             n_files += 1
-            if name.startswith("sets/"):
-                data_bytes += size
-            else:
+            if name.startswith("geometry/"):
                 geometry_bytes += size
         known[name] = (size, digest)
     if n_files > MAX_FILES:
         raise _too_large(f"An archive has at most {MAX_FILES:,} data files.", n_files)
-    if data_bytes > MAX_DATA_BYTES:
-        raise _too_large(f"An archive's data files hold at most {MAX_DATA_BYTES:,} bytes.", data_bytes)
     if geometry_bytes > MAX_GEOMETRY_BYTES:
         raise _too_large(f"An archive's boundaries hold at most {MAX_GEOMETRY_BYTES:,} bytes.", geometry_bytes)
     if LEDGER not in known:
@@ -1516,7 +1429,7 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
         raise _damaged("The archive has one set per target of its query.", len(sets_doc))
     plans = []
     referenced: set = {LEDGER}
-    rows = features = 0
+    features = 0
     for i, entry in enumerate(sets_doc):
         entry = _fields(entry, ("sets", i), _SET_FIELDS)
         if entry["target"] != i or isinstance(entry["target"], bool):
@@ -1550,7 +1463,6 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
             raise _damaged("A set's fragment rows do not match its fragments.", p.fragment_rows)
         if p.columns is None and (p.n_rows or p.n_segments):
             raise _damaged("A set whose columns were never learned has rows.")
-        rows += p.n_rows + p.fragment_rows
         geo = entry["geometry"]
         p.geometry = None
         p.features = 0
@@ -1568,8 +1480,6 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
                     raise _damaged("Two sets share a file.", name)
                 referenced.add(name)
         plans.append(p)
-    if rows > MAX_ROWS:
-        raise _too_large(f"An archive holds at most {MAX_ROWS:,} rows.", rows)
     if features > MAX_FEATURES:
         raise _too_large(f"An archive holds at most {MAX_FEATURES:,} features.", features)
     unused = [n for n in known if n not in referenced and not n.startswith(APP + "/")]
@@ -1583,78 +1493,23 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
 
 
 class ArchiveFiles:
-    """The verified contents of one loaded archive's data files, shared by
-    every result that reads from them and released when the last one
-    closes. Each is held in memory, or, for a result loaded with
-    ``map_files=True``, as a read-only map of the file."""
+    """The data files a loaded result reads from, open for as long as some
+    result does (a retry's result reads its parent's rows): counted, and closed
+    when the last one lets go. A result read into memory holds none open."""
 
     def __init__(self) -> None:
-        self._buffers: dict = {}
-        self._views: list = []
-        self._parts: list = []
+        self._sources: list = []
         self._count = 0
         self._lock = threading.Lock()
         self.closed = False
 
-    def add(self, name: str, folder: _Folder, size: int, digest: str, mapped: bool) -> Any:
-        """Open ``name`` once, check its length and checksum through that
-        handle, and keep the bytes that were checked. Returns the buffer
-        (a ``bytearray`` or an ``mmap``) and a read-only view of it."""
-        fd, info = folder.open(name)
-        try:
-            if info.st_size != size:
-                raise _damaged("A data file's length does not match the manifest.", name)
-            if mapped and size:
-                with aside():
-                    buffer: Any = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
-            else:
-                buffer = _read_fd(fd, size, name)
-        finally:
-            _close_fd(fd)
-        self._buffers[name] = buffer
-        view = memoryview(buffer)
-        self._views.append(view)
-        if not mapped:
-            view = view.toreadonly()
-            self._views.append(view)
-        h = hashlib.sha256()
-        pacer = current_pacer()
-        for k in range(0, size, _CHUNK):
-            with aside() if mapped else contextlib.nullcontext():  # a mapped file is read here
-                h.update(view[k:k + _CHUNK])
-            if pacer is not None:
-                # A mapped file is read as it is hashed: its bytes count here.
-                pacer.step(min(_CHUNK, size - k) if mapped else 0)
-        if h.hexdigest() != digest:
-            raise _damaged("A data file's checksum does not match the manifest.", name)
-        return buffer, view
+    def hold(self, source: FileSource) -> None:
+        self._sources.append(source)
 
-    def view(self, base: memoryview, offset: int, nbytes: int, typecode: Optional[str]) -> Any:
-        """A part of a file, for the thread that loads it."""
-        part = base[offset:offset + nbytes]
-        self._views.append(part)
-        if typecode is None:
-            return part
-        if sys.byteorder != "little":  # pragma: no cover - little-endian targets
-            copy = array(typecode, part.tobytes())
-            copy.byteswap()
-            return copy
-        cast = part.cast(typecode)
-        self._views.append(cast)
-        return cast
-
-    def shared(self, view: Any, offset: int) -> Any:
-        """The part of a file that ``view`` (:meth:`view`) shows, for a column
-        that any number of threads will read: ``view`` itself where one will do
-        (:data:`cendat.engine.store.ONE_VIEW`), else what makes one for each
-        reader until the files close."""
-        if store.ONE_VIEW:
-            return view
-        if not isinstance(view, memoryview):  # pragma: no cover - a copy, on a big-endian machine
-            return Shared(view)
-        part = _Part(view, offset)
-        self._parts.append(part)
-        return part
+    @property
+    def open_files(self) -> int:
+        """How many files it holds open."""
+        return len(self._sources)
 
     def acquire(self) -> None:
         with self._lock:
@@ -1674,244 +1529,99 @@ class ArchiveFiles:
             if self.closed:
                 return
             self.closed = True
-        for part in self._parts:
-            part.close()
-        self._parts.clear()
-        for v in reversed(self._views):
-            v.release()
-        self._views.clear()
-        for b in self._buffers.values():
-            if isinstance(b, mmap.mmap):
-                try:
-                    b.close()
-                except BufferError:
-                    # A reader's own view is still alive (in the frames of an
-                    # exception somebody keeps): the map goes with it.
-                    pass
-        self._buffers.clear()
+            sources, self._sources = self._sources, []
+        for source in sources:
+            source.close()
 
 
-class _Part(Shared):
-    """A part of one of an archive's files (:meth:`ArchiveFiles.shared`). Once
-    the files are closed it holds nothing, and no view of it can be had."""
+class _DataFile:
+    """One set's data file while it is loaded. Its trailer is compared with the
+    manifest first, and everything else with what was checked before it: a page
+    with its entry above, a block with its entry in the index. Blocks and pages
+    follow each other from the signature to the trailer with nothing between
+    (:meth:`_after`, :meth:`end`), so no byte is unaccounted for and none is
+    used twice."""
 
-    __slots__ = ("_where", "_format")
+    def __init__(self, source: FileSource, name: str, size: int, digest: str) -> None:
+        self.source, self.name = source, name
+        self._pages: dict = {}  # of the indexes, by offset, not passed yet
+        self._pos = len(SIGNATURE)
+        self._end = size - TRAILER_BYTES
+        if self._end < len(SIGNATURE):
+            raise _damaged("A data file is too short to hold its trailer.", name)
+        trailer = source.read(self._end, TRAILER_BYTES)
+        if hashlib.sha256(trailer).hexdigest() != digest:
+            raise _damaged("A data file's checksum does not match the manifest.", name)
+        if source.read(0, len(SIGNATURE)) != SIGNATURE:
+            raise _damaged("A data file does not begin with the archive signature.", name)
+        self.blocks, self.places = (IndexRoot(BlockEntry(*fields[:4]), *fields[4:]) for fields in ROOT.iter_unpack(trailer))
 
-    def __init__(self, view: memoryview, offset: int) -> None:
-        super().__init__(view.obj)
-        self._where = slice(offset, offset + view.nbytes)
-        self._format = view.format
+    def _seen(self, page: BlockEntry) -> None:
+        if page.offset in self._pages:
+            raise _damaged("A data file uses a page of an index twice.", self.name)
+        self._pages[page.offset] = page.length
+        pacer = current_pacer()
+        if pacer is not None:
+            pacer.step(page.length)
 
-    def view(self) -> memoryview:
-        return memoryview(self._held)[self._where].toreadonly().cast(self._format)
+    def _after(self) -> int:
+        """Where the next block starts: after the last, and after any pages
+        that follow it."""
+        while self._pos in self._pages:
+            self._pos += self._pages.pop(self._pos)
+        return self._pos
 
-    def close(self) -> None:
-        self._held = None
+    def segments(self, widths: Iterator[int], files: ArchiveFiles, from_disk: bool) -> Iterator[Segment]:
+        """The blocks, in order, each checked in full (``widths``: how many
+        columns each must have) and then read from the file, or kept."""
+        for page in walk(self.source, self.blocks, BLOCKS, visit=self._seen):
+            for entry, width in zip(page, widths):
+                if entry.offset != self._after():
+                    raise _damaged("A block of a data file is not where the one before it ends.", self.name)
+                self._pos += entry.length
+                known = {"n_rows": entry.n_rows, "width": width, "digest": entry.digest}
+                if from_disk:
+                    block = SealedBlock.checked(self.source, entry.offset, entry.length, cache=CACHE, **known)
+                else:
+                    data = self.source.read(entry.offset, entry.length)
+                    layout = SealedBlock.checked(MemorySource(data), 0, entry.length, **known).layout
+                    starts = layout.starts
+                    parts = [data[a:b] for a, b in zip(starts, starts[1:])]
+                    parts.append(data[starts[-1]:])
+                    block = SealedBlock.written(MemorySource(parts), 0, layout, cache=CACHE)
+                    del data
+                yield Segment.of_block(block, files)
 
+    def ranges(self) -> Iterator[PlaceEntry]:
+        """The index of the set's rows, in order."""
+        for page in walk(self.source, self.places, PLACES, visit=self._seen):
+            yield from page
 
-#: The name earlier versions gave the holder of a loaded archive's files.
-MappedFiles = ArchiveFiles
-
-
-class _Layout:
-    """Where the next buffer of a data file must start. The writer lays the
-    buffers out one after another in a fixed order (each segment's columns
-    in order, then the index, then each fragment's columns), each aligned to
-    8 bytes, and the layout follows the last one: so a buffer that overlaps
-    another, leaves a gap or is declared with another width or count than
-    was written is found."""
-
-    __slots__ = ("pos",)
-
-    def __init__(self) -> None:
-        self.pos = len(SIGNATURE)
-
-    def take(self, offset: int, nbytes: int, where: str) -> None:
-        expected = self.pos + (-self.pos) % 8
-        if offset != expected:
-            raise _damaged(f"{where} is not where the buffer before it ends.", offset)
-        self.pos = offset + nbytes
-
-    def end(self, offset: int, name: str) -> None:
-        """The buffers end where the layout begins (at the next multiple
-        of 8 bytes)."""
-        if self.pos + (-self.pos) % 8 != offset:
-            raise _damaged("A data file holds bytes no buffer accounts for.", name)
-
-
-def _section(files: ArchiveFiles, base: memoryview, desc: Any, typecodes: Optional[tuple], n: Optional[int], where: str,
-             layout: _Layout) -> Any:
-    """One buffer of a column: typed (``typecodes`` lists the types it may
-    have, and it holds exactly ``n`` entries) or raw bytes."""
-    if typecodes is not None:
-        desc = _fields(desc, (where,), ("offset", "type", "count"))
-        typecode = desc["type"]
-        if typecode not in typecodes:
-            raise _malformed(f"{where} has a buffer type other than {', '.join(typecodes)}.", (where,), typecode)
-        count = _count(desc["count"], where + ".count")
-        if count != n:
-            raise _damaged(f"{where} has {count:d} entries, not {n:d}.", count)
-        nbytes = count * _ITEMSIZE[typecode]
-    else:
-        desc = _fields(desc, (where,), ("offset", "length"))
-        typecode = None
-        nbytes = _count(desc["length"], where + ".length")
-    offset = _count(desc["offset"], where + ".offset")
-    if offset % 8:
-        raise _damaged(f"{where} is not aligned.", offset)
-    if offset < len(SIGNATURE) or offset + nbytes > base.nbytes:
-        raise _damaged(f"{where} lies outside its data file.", offset)
-    layout.take(offset, nbytes, where)
-    return files.view(base, offset, nbytes, typecode)
+    def end(self) -> None:
+        if self._after() != self._end or self._pages:
+            raise _damaged("A data file holds bytes no block accounts for.", self.name)
 
 
-def _text_problem(ends: Any, blob: memoryview, null_bit: int) -> Optional[str]:
-    """Why a text column's offsets and text are inconsistent, or None: each
-    offset at or after the one before, within the text and at a character
-    boundary; a null cell takes no bytes; the last offset is the text's end;
-    the text is valid UTF-8."""
-    mask = null_bit - 1
-    size = blob.nbytes
-    prev = 0
-    pacer = current_pacer()
-    for k, e in enumerate(ends):
-        if not k % 8192:
-            if pacer is not None and not k % 65_536:
-                pacer.step()
-            else:
-                step()
-        if e & null_bit:
-            if e & mask != prev:
-                return "a null cell takes bytes"
-        else:
-            if e < prev or e > size:
-                return "the offsets go backwards or run past the text"
-            if e < size and 0x80 <= blob[e] < 0xC0:
-                return "an offset falls inside a character"
-            prev = e
-    if prev != size:
-        return "text follows the last cell"
-    decoder = codecs.getincrementaldecoder("utf-8")()
-    try:
-        for k in range(0, size, _CHUNK):
-            decoder.decode(blob[k:k + _CHUNK])
-        decoder.decode(b"", final=True)
-    except UnicodeDecodeError:
-        return "the text is not valid UTF-8"
-    return None
-
-
-def _load_column(files: ArchiveFiles, base: memoryview, desc: Any, n: int, where: str, layout: _Layout) -> Any:
-    if not isinstance(desc, dict):
-        raise _malformed(f"{where} is an object.", (where,))
-    kind = desc.get("kind")
-    if kind == "dict":
-        desc = _fields(desc, (where,), ("kind", "values", "codes"))
-        values = desc["values"]
-        if (
-            not isinstance(values, list)
-            or not values
-            or len(values) > MAX_DICT_VALUES
-            or not all(v is None or isinstance(v, str) for v in values)
-        ):
-            raise _malformed(f"{where}: a dictionary column's values are 1 to {MAX_DICT_VALUES:,} texts or nulls.", (where,))
-        if len(set(values)) != len(values):
-            raise _damaged(f"{where}: a dictionary column lists a value twice.")
-        codes = _section(files, base, desc["codes"], ("B", "H"), n, where + ".codes", layout)
-        if n and max(codes) >= len(values):
-            raise _damaged(f"{where}: a code points past the column's values.")
-        return DictColumn(tuple(values), files.shared(codes, desc["codes"]["offset"]))
-    if kind == "int":
-        desc = _fields(desc, (where,), ("kind", "data"))
-        data = _section(files, base, desc["data"], ("i", "q"), n, where + ".data", layout)
-        return IntColumn(files.shared(data, desc["data"]["offset"]), INT32_NULL if data.itemsize == 4 else INT64_NULL)
-    if kind == "text":
-        desc = _fields(desc, (where,), ("kind", "wide", "ends", "blob"))
-        wide = desc["wide"]
-        if not isinstance(wide, bool):
-            raise _malformed(f"{where}.wide is true or false.", (where, "wide"), wide)
-        ends = _section(files, base, desc["ends"], ("Q",) if wide else ("I",), n, where + ".ends", layout)
-        blob = _section(files, base, desc["blob"], None, None, where + ".blob", layout)
-        null_bit = (1 << 63) if wide else (1 << 31)
-        problem = _text_problem(ends, blob, null_bit)
-        if problem:
-            raise _damaged(f"{where}: {problem}.")
-        return TextColumn(files.shared(ends, desc["ends"]["offset"]), files.shared(blob, desc["blob"]["offset"]), null_bit)
-    raise _malformed(f"{where} names an unknown column layout.", (where,), kind)
-
-
-def _load_segment(files: ArchiveFiles, base: memoryview, desc: Any, width: int, where: str, layout: _Layout, *,
-                  rows: bool = True) -> Segment:
-    """One segment: of a set's rows (``rows``: it holds at least one), or
-    of a fragment."""
-    desc = _fields(desc, (where,), ("n_rows", "columns"))
-    n = _count(desc["n_rows"], where + ".n_rows")
-    cols = desc["columns"]
-    if not isinstance(cols, list) or len(cols) != width:
-        raise _damaged(f"{where} has {len(cols) if isinstance(cols, list) else 'no'} columns, not {width:d}.")
-    if width == 0 and n:
-        raise _damaged(f"{where} declares {n:d} rows and no column to hold them.", n)
-    if rows and not n:
-        raise _damaged(f"{where} holds no rows.")
-    columns = tuple(_load_column(files, base, c, n, f"{where}.columns[{j}]", layout) for j, c in enumerate(cols))
-    pacer = current_pacer()
-    if pacer is not None:
-        pacer.step(sum(c.nbytes for c in columns))
-    return Segment(columns, n, holder=files)
-
-
-def _trailer(base: memoryview, name: str) -> tuple:
-    """``(offset, length)`` of a data file's layout, from its trailer,
-    checked against the file: the layout lies after the signature and the
-    file ends with it, its padding and the trailer."""
-    size = base.nbytes
-    end = size - TRAILER.size
-    if end < len(SIGNATURE):
-        raise _damaged("A data file is too short to hold its layout.", name)
-    offset, length = TRAILER.unpack(bytes(base[end:]))
-    if offset % 8 or offset < len(SIGNATURE) or offset > end or length > end - offset or (offset + length + 7) // 8 * 8 != end:
-        raise _damaged("A data file's layout is not where its trailer says.", name)
-    if length > MAX_LAYOUT_BYTES:
-        raise _too_large(f"A data file's layout is larger than {MAX_LAYOUT_BYTES:,} bytes.", name)
-    return offset, length
-
-
-def _id_table(value: Any, pattern: Any, where: tuple, what: str) -> list:
-    ids = _list(value, where)
-    for k, x in enumerate(ids):
-        if not isinstance(x, str) or pattern.fullmatch(x) is None:
-            raise _malformed(f"The index names {what} by id.", where + (k,), x)
-    if len(set(ids)) != len(ids):
-        raise _damaged(f"The index lists {what} twice.")
-    return ids
-
-
-def _load_index(files: ArchiveFiles, base: memoryview, layout_doc: dict, segments: list, p: Any, where: str, layout: _Layout,
-                leaves: dict, works: dict) -> list:
+def _load_pieces(data: _DataFile, segments: list, p: Any, leaves: dict, works: dict) -> list:
     """The set's pieces, from its index: each range names a leaf of the
-    ledger, a reply and a segment, lies inside the segment, and the ranges
-    of each segment cover every one of its rows exactly once."""
-    partitions = _id_table(layout_doc["partitions"], PARTITION_ID_RE, (where, "partitions"), "a partition")
-    replies = _id_table(layout_doc["works"], WORK_ID_RE, (where, "works"), "a reply")
-    flat = _section(files, base, layout_doc["ranges"], ("I",), 5 * p.n_ranges, where + ": ranges", layout).tolist()
-    used_partitions, used_works = set(), set()
+    ledger, a reply and a block of rows, lies inside the block, and the ranges
+    of each block cover every one of its rows exactly once."""
+    where = data.name
+    if data.places.n_entries != p.n_ranges:
+        raise _damaged("A set's index holds another number of ranges than the manifest says.", where)
     spans: list = [[] for _ in segments]
     pieces = []
     total = 0
-    for k in range(0, len(flat), 5):
-        pi, wi, si, first, n = flat[k:k + 5]
-        if pi >= len(partitions) or wi >= len(replies) or si >= len(segments):
-            raise _damaged("A range of the index names a partition, reply or segment the data file does not have.", k // 5)
-        segment = segments[si]
-        if n == 0 or first + n > segment.n_rows:
-            raise _damaged("A range of the index lies outside its segment.", k // 5)
-        pid = leaves.get(partitions[pi])
+    for k, (partition, work, number, first, n) in enumerate(data.ranges()):
+        if number >= len(segments) or first + n > segments[number].n_rows:
+            raise _damaged("A range of the index lies outside its block.", k)
+        pid = leaves.get(partition)
         if pid is None:
-            raise _damaged("A segment belongs to a partition that is not a leaf of the ledger.", partitions[pi])
-        used_partitions.add(pi)
-        used_works.add(wi)
-        spans[si].append((first, n))
-        pieces.append(Piece(segment, first, n, pid, works.get(replies[wi], replies[wi])))
+            raise _damaged("Rows belong to a partition that is not a leaf of the ledger.", partition)
+        if work not in works and WORK_ID_RE.fullmatch(work) is None:
+            raise _malformed("The index names a reply by id.", (where, "places", k), work)
+        spans[number].append((first, n))
+        pieces.append(Piece(segments[number], first, n, pid, works.get(work, work)))
         total += n
     for segment, held in zip(segments, spans):
         held.sort()
@@ -1922,59 +1632,108 @@ def _load_index(files: ArchiveFiles, base: memoryview, layout_doc: dict, segment
                 break
             pos += n
         if pos != segment.n_rows:
-            raise _damaged("The ranges of a segment overlap or leave rows out: every row belongs to exactly one leaf.", where)
-    if len(used_partitions) != len(partitions) or len(used_works) != len(replies):
-        raise _damaged("The index lists a partition or reply that no range uses.", where)
+            raise _damaged("The ranges of a block overlap or leave rows out: every row belongs to exactly one leaf.", where)
     if total != p.n_rows:
         raise _damaged("A set's row count does not match its index.", p.n_rows)
     return pieces
 
 
-def _load_data(files: ArchiveFiles, folder: "_Folder", i: int, p: Any, known: dict, mapped: bool, leaves: dict,
+def _load_data(files: ArchiveFiles, folder: "_Folder", i: int, p: Any, known: dict, from_disk: bool, held: list, leaves: dict,
                works: dict) -> tuple:
     """``(pieces, fragments)`` of one set's data file, every part of it
-    checked."""
-    _buffer, base = files.add(p.file, folder, *known[p.file], mapped)
-    if bytes(base[: len(SIGNATURE)]) != SIGNATURE:
-        raise _damaged("A data file does not begin with the archive signature.", p.file)
-    offset, length = _trailer(base, p.file)
-    document = load_document(bytes(base[offset:offset + length]), limit_bytes=MAX_LAYOUT_BYTES, what="data file layout")
-    where = p.file
-    document = _fields(document, (where,), _LAYOUT_FIELDS)
-    seg_docs = _list(document["segments"], (where, "segments"))
-    frag_docs = _list(document["fragments"], (where, "fragments"))
-    if len(seg_docs) != p.n_segments or len(frag_docs) != p.n_fragments:
-        raise _damaged("A data file holds another number of segments or fragments than the manifest says.", where)
-    width = len(p.columns or ())
-    layout = _Layout()
-    segments = [_load_segment(files, base, sd, width, f"{where}: segments[{k}]", layout) for k, sd in enumerate(seg_docs)]
-    pieces = _load_index(files, base, document, segments, p, where, layout, leaves, works)
-    fragments = []
-    fragment_rows = 0
-    for k, fd in enumerate(frag_docs):
-        fd = _fields(fd, (where, "fragments", k), ("id", "work", "partition", "columns", "segment"))
-        fcols = tuple(
-            read_part(read_column, c, ("sets", i, "fragments", k, "columns", j))
-            for j, c in enumerate(_list(fd["columns"], ("sets", i, "fragments", k, "columns")))
-        )
-        if [c.index for c in fcols] != list(range(len(fcols))):
-            raise _damaged("A fragment's columns are numbered in order.")
-        if _occurrence_problem(fcols):
-            raise _damaged(f"A fragment of set {i}: {clipped(_occurrence_problem(fcols))}.")
-        fid, work, partition = fd["id"], fd["work"], fd["partition"]
-        if (
-            not isinstance(fid, str) or FRAGMENT_ID_RE.fullmatch(fid) is None
-            or not isinstance(work, str) or WORK_ID_RE.fullmatch(work) is None
-            or not isinstance(partition, str) or PARTITION_ID_RE.fullmatch(partition) is None
-        ):  # fmt: skip
-            raise _malformed("A fragment names its id, its work and its partition.", ("sets", i, "fragments", k), fid)
-        seg = _load_segment(files, base, fd["segment"], len(fcols), f"{where}: fragments[{k}]", layout, rows=False)
-        fragment_rows += seg.n_rows
-        fragments.append(StoredFragment(work, partition, fcols, seg, id=fid))
-    if fragment_rows != p.fragment_rows:
-        raise _damaged("A set's fragments hold another number of rows than the manifest says.", p.fragment_rows)
-    layout.end(offset, p.file)
+    checked. ``held``: the ledger's records of the set's fragments."""
+    size, digest = known[p.file]
+    fd, info = folder.open(p.file)
+    source = FileSource(fd)
+    try:
+        if info.st_size != size:
+            raise _damaged("A data file's length does not match the manifest.", p.file)
+        if len(held) != p.n_fragments or sum(f.rows for f in held) != p.fragment_rows:
+            raise _damaged("A set's fragments are not as many, or as long, as the manifest says.", p.file)
+        data = _DataFile(source, p.file, size, digest)
+        n_blocks = p.n_segments + sum(f.blocks for f in held)
+        if data.blocks.n_entries != n_blocks:
+            raise _damaged("A data file holds another number of blocks than the manifest and the ledger say.", p.file)
+        widths = itertools.chain(itertools.repeat(len(p.columns or ()), p.n_segments),
+                                 *(itertools.repeat(len(f.columns), f.blocks) for f in held))
+        segments = list(data.segments(widths, files, from_disk))
+        if any(not s.n_rows for s in segments[:p.n_segments]):
+            raise _damaged("A block of a set's rows holds none.", p.file)
+        pieces = _load_pieces(data, segments[:p.n_segments], p, leaves, works)
+        data.end()
+        _check_end(source, size, p.file)
+        fragments = []
+        at = p.n_segments
+        for f in held:
+            parts, at = segments[at:at + f.blocks], at + f.blocks
+            if sum(s.n_rows for s in parts) != f.rows:
+                raise _damaged("A fragment's blocks hold another number of rows than the ledger says.", f.id)
+            fragments.append(StoredFragment(f.work, f.partition, f.columns, SegmentRun.of(parts, f.partition, f.work), id=f.id))
+    except BlockDamaged as exc:
+        source.close()
+        raise _damaged(f"{p.file}: {clipped(exc)}.") from None
+    except BaseException:
+        source.close()
+        raise
+    if from_disk:
+        files.hold(source)
+    else:
+        source.close()
     return pieces, fragments
+
+
+class _FragmentRecord(NamedTuple):
+    """What the ledger says of one fragment."""
+
+    set: int
+    id: str
+    work: str
+    partition: str
+    columns: tuple
+    rows: int
+    blocks: int
+
+
+def _read_fragment(_r: Any, value: Any, path: tuple) -> _FragmentRecord:
+    value = _fields(value, path, _FRAGMENT_FIELDS)
+    columns = tuple(read_part(read_column, c, path + ("columns", j)) for j, c in enumerate(_list(value["columns"], path + ("columns",))))
+    if [c.index for c in columns] != list(range(len(columns))):
+        raise _damaged("A fragment's columns are numbered in order.")
+    if _occurrence_problem(columns):
+        raise _damaged(f"A fragment: {clipped(_occurrence_problem(columns))}.")
+    fid, work, partition = value["id"], value["work"], value["partition"]
+    if (
+        not isinstance(fid, str) or FRAGMENT_ID_RE.fullmatch(fid) is None
+        or not isinstance(work, str) or WORK_ID_RE.fullmatch(work) is None
+        or not isinstance(partition, str) or PARTITION_ID_RE.fullmatch(partition) is None
+    ):  # fmt: skip
+        raise _malformed("A fragment names its id, its work and its partition.", path, fid)
+    record = _FragmentRecord(_count(value["set"], "fragment.set"), fid, work, partition, columns, _count(value["rows"], "fragment.rows"),
+                             _count(value["blocks"], "fragment.blocks"))
+    if not record.blocks or record.blocks > max(1, record.rows):
+        raise _damaged("A fragment is held in at least one block, and in no more than it has rows.", record.blocks)
+    return record
+
+
+def _read_checked(folder: "_Folder", name: str, size: int, digest: str, what: str) -> bytearray:
+    """A file of the inventory read whole through one handle, its length and
+    checksum compared."""
+    fd, info = folder.open(name)
+    try:
+        if info.st_size != size:
+            raise _damaged(f"{what}'s length does not match the manifest.", name)
+        data = _read_fd(fd, size, name)
+    finally:
+        _close_fd(fd)
+    h = hashlib.sha256()
+    view = memoryview(data)
+    for k in range(0, size, _CHUNK):
+        h.update(view[k:k + _CHUNK])
+        step()
+    view.release()
+    if h.hexdigest() != digest:
+        raise _damaged(f"{what}'s checksum does not match the manifest.", name)
+    return data
 
 
 def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
@@ -2020,47 +1779,52 @@ def _load_features(buffer: Any, size: int, declared: int, name: str) -> dict:
     return features
 
 
-def load_result(folder: Any, *, map_files: bool = False, cancel: Any = None, progress: Any = None) -> StoredResult:
+def load_result(folder: Any, *, from_disk: Optional[bool] = None, cancel: Any = None, progress: Any = None) -> StoredResult:
     """Read a saved result back, treating the folder as untrusted (see the
     module docstring).
 
     **Cancel and progress.** ``cancel`` (anything with ``cancelled``) is
-    checked between steps of the work: every 8 MiB read, every 1 MiB
-    hashed, every segment decoded and every :data:`~.store.PACE_ROWS` rows
+    checked between steps of the work: every 8 MiB read, every column of a
+    block checked and every :data:`~.store.PACE_ROWS` rows
     checked; a cancel raises ``OperationCancelled``, and nothing is
-    returned or held (every buffer and map is let go).
+    returned or held (every file is closed).
     ``progress(done, total)`` is called on the calling thread at most about
     20 times a second, and once at the end with ``done == total``; the unit
     is bytes: the archive's files (as its manifest lists them) once as they
-    are read and checked, and its data files twice more, once as they are
-    decoded and once as their rows are checked against the ledger (an
+    are read and checked, and its data files once more as their rows are
+    checked against the ledger (an
     estimate of the work; ``done`` never goes back or passes ``total``).
     It is first called once the manifest has been read. An exception from
     ``progress`` ends the load as a cancel does and is raised as it was.
 
-    **What is held, and what a map cannot promise.** By default every data
-    file is read into memory through the handle it was checked on, and the
-    result reads only those private bytes: later changes to the files, or
-    deleting them, cannot affect it. With ``map_files=True`` the data files
-    are instead mapped read-only after the same checks (made on the mapped
-    bytes), which costs no memory up front and suits archives larger than
-    memory, but a map is backed by a file other programs can still change:
-    a change after loading is not detected, and on Linux and macOS
-    truncating a mapped file makes the next read of the lost part end the
-    process (Windows refuses to truncate a mapped file). Choose it only for
-    archives in a folder nothing else writes to. Without an extra package
-    there is no way to lock a file against other writers on every system,
-    so the safe choice is the default.
+    **Where the rows are read from.** With ``from_disk=False`` every data
+    file is read into memory as it is checked and closed at once: later
+    changes to the files, or deleting them, cannot affect the result. With
+    ``from_disk=True`` the data files are checked in full all the same, but
+    stay open, and rows are read from them when they are asked for: a result
+    larger than memory can be opened, paged and exported. No file is mapped.
+    What is read is compared with the sums that were checked, so a file
+    changed or cut short meanwhile by another program is an error
+    (``QueryFileError``, ``file.damaged``) and never other rows; on Windows
+    the folder of such a result cannot be moved or deleted before
+    :meth:`~.store.StoredResult.close`. By default (``None``) it is chosen by the
+    data files of the whole archive: into memory when they take at most
+    :data:`LOAD_BYTES` (64 MiB) together, else from disk. ``retained_bytes``
+    and ``held_bytes`` of the result count its rows alike, whether they are in
+    memory or on disk.
 
-    The result holds its buffers (or maps) until ``close()``.
+    Checking takes time by the size of the archive either way. The result
+    holds its rows, or its files, until ``close()``.
     """
     path = _check_folder(folder)
     check_pacing(cancel, progress)
+    if from_disk is not None and not isinstance(from_disk, bool):
+        raise QueryError(Issue(code="query.bad_value", message="from_disk is True, False or None.", value=describe_value(from_disk)))
     pacer = Pacer(cancel, progress, 0, "load")
     with unwrapped():
         try:
             with pacer.installed(), _Folder(path) as handle:
-                result = _load(handle, bool(map_files))
+                result = _load(handle, from_disk)
         except QueryFileError as exc:
             raise _as_archive_error(exc) from None
         except QueryError as exc:  # pragma: no cover - a guard: contract values read here raise QueryFileError
@@ -2114,7 +1878,8 @@ class _Manifest:
 
     __slots__ = ("query", "coverage", "resolution", "run_id", "parent_run_id", "plan_digest", "started_at", "finished_at",
                  "catalog_generation", "policy_version", "capability_version", "policy", "failures", "notices", "known",
-                 "plans", "ledger", "complete")
+                 "plans", "ledger", "complete", "fragments")
+    fragments: tuple  # the ledger's records of them (:class:`_FragmentRecord`)
 
 
 def _parse_manifest(document: dict) -> _Manifest:
@@ -2206,6 +1971,7 @@ _LEDGER_READERS = {
     "work": (read_work_record, ("coverage", "work")),
     "discovery": (read_discovery, ("coverage", "discoveries")),
     "witness": (read_witness, ("coverage", "witnesses")),
+    "fragment": (_read_fragment, ("fragments",)),
     "failure": (read_failure, ("failures",)),
     "notice": (read_issue, ("notices",)),
 }
@@ -2215,33 +1981,52 @@ _LEDGER_READERS = {
 LEDGER_STEP = 1024
 
 
-def _ledger_parts(data: Any, size: int) -> tuple:
-    """The records of a verified ledger file, read one at a time (each line
-    found within :data:`MAX_LEDGER_LINE` bytes of its start), by kind, and
-    the number of column lists. A load's pacer (:func:`current_pacer`) is
-    stepped every :data:`LEDGER_STEP` records, so a cancel stops the
-    reading of a long ledger."""
+def _ledger_lines(source: FileSource, size: int, digest: str) -> Iterator[bytes]:
+    """The lines of a ledger file, read :data:`_CHUNK` bytes at a time, each
+    found within :data:`MAX_LEDGER_LINE` bytes of its start. The file was
+    compared with its checksum before (:func:`_check_ledger`); what is read here
+    is again, at its end, so what was read is what was checked."""
+    h = hashlib.sha256()
+    held = bytearray()
+    pos = at = 0  # of the file, and of what is held
+    while pos < size or len(held) > at:
+        end = held.find(b"\n", at)
+        while end < 0 and pos < size and len(held) - at <= MAX_LEDGER_LINE:
+            del held[:at]
+            at = 0
+            looked = len(held)
+            chunk = source.read(pos, min(_CHUNK, size - pos))
+            h.update(chunk)
+            pos += len(chunk)
+            held += chunk
+            end = held.find(b"\n", looked)
+        if end < 0 or end - at > MAX_LEDGER_LINE:
+            if len(held) - at > MAX_LEDGER_LINE:
+                raise _too_large("A ledger record is larger than the archive allows.", LEDGER)
+            raise _damaged("The last record of the ledger has no line end.", LEDGER)
+        yield bytes(held[at:end])
+        at = end + 1
+    if h.hexdigest() != digest:
+        raise _damaged("The ledger changed while it was read.", LEDGER)
+
+
+def _ledger_parts(lines: Iterator[bytes]) -> tuple:
+    """The records of a ledger, read one at a time, by kind, and the number of
+    column lists. A load's pacer (:func:`current_pacer`) is stepped every
+    :data:`LEDGER_STEP` records, so a cancel stops the reading of a long
+    ledger."""
     pacer = current_pacer()
     lists: list = []
     tuples: dict = {}
     parts: dict = {kind: [] for kind in _LEDGER_KINDS}
     rank = 0
-    pos = 0
-    k = 0
-    while pos < size:
-        if pacer is not None and k % LEDGER_STEP == 0:
+    for k, line in enumerate(lines, 1):
+        if pacer is not None and (k - 1) % LEDGER_STEP == 0:
             pacer.step()
         elif not k % 16:
             step()
-        end = data.find(b"\n", pos, min(size, pos + MAX_LEDGER_LINE + 1))
-        if end < 0:
-            if size - pos > MAX_LEDGER_LINE:
-                raise _too_large("A ledger record is larger than the archive allows.", LEDGER)
-            raise _damaged("The last record of the ledger has no line end.", LEDGER)
-        k += 1
         where = (LEDGER, k)
-        record = load_document(bytes(data[pos:end]), limit_bytes=MAX_LEDGER_LINE, what="ledger record")
-        pos = end + 1
+        record = load_document(line, limit_bytes=MAX_LEDGER_LINE, what="ledger record")
         if len(record) != 1:
             raise _malformed(f"Record {k} of the ledger is an object with one field, its kind.", where)
         ((kind, value),) = record.items()
@@ -2254,8 +2039,8 @@ def _ledger_parts(data: Any, size: int) -> tuple:
             raise _malformed(f"Record {k} of the ledger is of an unknown kind.", where, kind)
         order = _LEDGER_KINDS.index(kind)
         if order < rank:
-            raise _malformed(f"Record {k} of the ledger is out of order: intents, partitions, work, discoveries, witnesses, failures, then "
-                             "notices.", where, kind)
+            raise _malformed(f"Record {k} of the ledger is out of order: intents, partitions, work, discoveries, witnesses, fragments, "
+                             "failures, then notices.", where, kind)
         rank = order
         read, path = _LEDGER_READERS[kind]
         if kind == "work":
@@ -2265,27 +2050,55 @@ def _ledger_parts(data: Any, size: int) -> tuple:
     return parts, len(lists)
 
 
+def _check_end(source: FileSource, size: int, name: str) -> None:
+    """A file ends where it did when it was measured."""
+    try:
+        source.read(size, 1)
+    except BlockDamaged:
+        return
+    raise _damaged(f"{name} is longer than the manifest says.", name)
+
+
+def _check_ledger(source: FileSource, size: int, digest: str) -> None:
+    """Compare the ledger file with its length and checksum, a piece at a
+    time, before anything in it is read."""
+    h = hashlib.sha256()
+    pacer = current_pacer()
+    for pos in range(0, size, _CHUNK):
+        n = min(_CHUNK, size - pos)
+        h.update(source.read(pos, n))
+        if pacer is not None:
+            pacer.step(n)
+        else:
+            step()
+    _check_end(source, size, LEDGER)
+    if h.hexdigest() != digest:
+        raise _damaged("The ledger's checksum does not match the manifest.", LEDGER)
+
+
 def _read_ledger(folder: "_Folder", m: _Manifest) -> None:
     """Read the ledger file, checked through the handle it was opened on,
-    into the manifest's coverage, failures and notices: one record at a
-    time, then the coverage built (and checked) from them."""
+    into the manifest's coverage, fragments, failures and notices: one record
+    at a time, then the coverage built (and checked) from them. The file is
+    never held whole."""
     size, digest = m.known[LEDGER]
     fd, info = folder.open(LEDGER)
+    source = FileSource(fd)
     try:
         if info.st_size != size:
             raise _damaged("The ledger's length does not match the manifest.", LEDGER)
-        data = _read_fd(fd, size, LEDGER)
+        _check_ledger(source, size, digest)
+        parts, n_lists = _ledger_parts(_ledger_lines(source, size, digest))
+    except BlockDamaged:
+        raise _damaged("ledger.jsonl is shorter than the manifest says.", LEDGER) from None
     finally:
-        _close_fd(fd)
-    if hashlib.sha256(data).hexdigest() != digest:
-        raise _damaged("The ledger's checksum does not match the manifest.", LEDGER)
-    parts, n_lists = _ledger_parts(data, size)
-    del data
+        source.close()
     step()
     found = {"column_lists": n_lists, **{_COUNT_OF[kind]: len(values) for kind, values in parts.items()}}
     if found != m.ledger:
         differ = next(k for k in _LEDGER_COUNTS if found[k] != m.ledger[k])
         raise _damaged(f"The ledger holds {found[differ]:d} record(s) of {differ}, not the {m.ledger[differ]:d} the manifest says.", differ)
+    m.fragments = tuple(parts["fragment"])
     try:
         m.coverage = Coverage(intents=tuple(parts["intent"]), partitions=tuple(parts["partition"]), work=tuple(parts["work"]),
                               discoveries=tuple(parts["discovery"]), witnesses=tuple(parts["witness"]))
@@ -2438,7 +2251,7 @@ def _load_pacer(m: "_Manifest", manifest_size: int) -> Optional[Pacer]:
     if pacer is None:
         return None
     data = sum(size for name, (size, _digest) in m.known.items() if name.startswith("sets/"))
-    pacer.total = manifest_size + sum(size for size, _digest in m.known.values()) + 2 * data
+    pacer.total = manifest_size + sum(size for size, _digest in m.known.values()) + data
     # The rows check reads each geography column of each row about twice,
     # and the identifiers once.
     reads = 0
@@ -2450,7 +2263,7 @@ def _load_pacer(m: "_Manifest", manifest_size: int) -> Optional[Pacer]:
     return pacer
 
 
-def _load(folder: _Folder, mapped: bool) -> StoredResult:
+def _load(folder: _Folder, from_disk: Optional[bool]) -> StoredResult:
     document, size = _read_manifest(folder)
     m = _parse_manifest(document)
     pacer = _load_pacer(m, size)
@@ -2468,17 +2281,26 @@ def _load(folder: _Folder, mapped: bool) -> StoredResult:
     # The ids the index names, as the ledger holds them (one string each).
     leaves = {pc.id: pc.id for pc in coverage.partitions if pc.is_leaf}
     works = {w.work.id: w.work.id for w in coverage.work}
+    held: list = [[] for _ in plans]
+    for f in m.fragments:
+        if f.set >= len(plans) or plans[f.set].file is None:
+            raise _damaged("A fragment belongs to a set that holds none.", f.id)
+        held[f.set].append(f)
+    if from_disk is None:
+        from_disk = sum(known[p.file][0] for p in plans if p.file is not None) > LOAD_BYTES
     files = ArchiveFiles()
     try:
         sets = []
         for i, p in enumerate(plans):
             pieces, fragments = [], []
             if p.file is not None:
-                pieces, fragments = _load_data(files, folder, i, p, known, mapped, leaves, works)
+                pieces, fragments = _load_data(files, folder, i, p, known, from_disk, held[i], leaves, works)
             features = None
             if p.geometry is not None:
-                buffer, view = files.add(p.geometry, folder, *known[p.geometry], mapped)
-                features = _load_features(buffer, view.nbytes, p.features, p.geometry)
+                size, digest = known[p.geometry]
+                buffer = _read_checked(folder, p.geometry, size, digest, "A geometry file")
+                features = _load_features(buffer, len(buffer), p.features, p.geometry)
+                del buffer
             sets.append(
                 StoredSet(
                     target=query.targets[i],
@@ -2532,15 +2354,7 @@ def _read_app(folder: _Folder, known: dict) -> dict:
     for name, (size, digest) in known.items():
         if not name.startswith(APP + "/"):
             continue
-        fd, info = folder.open(name)
-        try:
-            if info.st_size != size:
-                raise _damaged("A front end's file has another length than the manifest says.", name)
-            data = bytes(_read_fd(fd, size, name))
-        finally:
-            _close_fd(fd)
-        if hashlib.sha256(data).hexdigest() != digest:
-            raise _damaged("A front end's file's checksum does not match the manifest.", name)
+        data = bytes(_read_checked(folder, name, size, digest, "A front end's file"))
         out[name[len(APP) + 1:]] = data
     return out
 

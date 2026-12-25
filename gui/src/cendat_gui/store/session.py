@@ -324,11 +324,14 @@ class SessionStore:
 
     def open_result(self, tab: RestoredTab) -> tuple[Any, str | None]:
         """Load a restored tab's working archive in full (the engine checks
-        every file): ``(result, None)``, or ``(None, reason)``."""
+        every file), into memory whatever its size: the result holds none of
+        the archive's files open, so the folder can be replaced or deleted
+        while it, or a retry that shares its rows, is still shown.
+        ``(result, None)``, or ``(None, reason)``."""
         if tab.archive_path is None:
             return None, tab.problem
         try:
-            result = load_result(tab.archive_path)
+            result = load_result(tab.archive_path, from_disk=False)
         except QueryFileError as exc:
             return None, _archive_problem(exc)
         except OSError as exc:

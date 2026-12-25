@@ -110,6 +110,7 @@ import zlib
 from array import array
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional, Protocol, Sequence
 
+from . import store as _store
 from .permit import aside, crossing, step
 from .store import (
     DICT_MAX,
@@ -165,6 +166,8 @@ WIDE_BYTE = 7
 #: A dictionary whose values take no more than this as text is kept so while
 #: its block is read in pieces.
 SMALL_TABLE = 64 * 1024
+#: How much of a block is copied at once: whole pieces of its sums.
+COPY_BYTES = 16 * SUM_BYTES
 #: Ends or values worked on at once while a section is written.
 _STEP = 2048
 
@@ -211,7 +214,7 @@ class SectionSource(Protocol):
 
     def read(self, offset: int, length: int) -> bytes:
         """Exactly ``length`` bytes from ``offset``: :class:`BlockDamaged`
-        when there are not as many, ``OSError`` when they cannot be read.
+        when there are not as many, or they cannot be read.
         From any thread, several at once."""
         ...
 
@@ -252,8 +255,15 @@ class MemorySource:
         return out[0] if len(out) == 1 else b"".join(out)
 
     def keeps(self, offset: int, length: int) -> bool:
+        return self.part(offset, length) is not None
+
+    def part(self, offset: int, length: int) -> Optional[bytes]:
+        """The part that is those very bytes, or None: read in one step, for
+        a column made for every call that asks (:meth:`SealedBlock.column`)."""
         k = bisect.bisect_right(self._starts, offset) - 1
-        return 0 <= k < len(self._parts) and offset == self._starts[k] and length == len(self._parts[k])
+        if 0 <= k < len(self._parts) and offset == self._starts[k] and length == len(self._parts[k]):
+            return self._parts[k]
+        return None
 
 
 #: Reading at an offset without moving the file's position. Windows has none.
@@ -280,7 +290,10 @@ class FileSource:
             crossing("a file")
             while length:
                 # A read may give less than was asked for before the end.
-                data = self._some(offset, length)
+                try:
+                    data = self._some(offset, length)
+                except OSError as exc:
+                    raise BlockDamaged(f"the file could not be read ({type(exc).__name__})") from None
                 if not data:
                     break
                 parts.append(data)
@@ -292,6 +305,16 @@ class FileSource:
 
     def keeps(self, offset: int, length: int) -> bool:
         return False
+
+    def close(self) -> None:
+        """Close the file, whose owner this source then is. A later read is
+        refused: the number of a closed file may be another file's soon, so it
+        is not kept. Safe to repeat."""
+        with self.lock:
+            fd, self._fd = self._fd, -1
+        if fd >= 0:
+            with aside():
+                os.close(fd)
 
     def _some(self, offset: int, length: int) -> bytes:
         if _pread is not None:
@@ -485,11 +508,25 @@ class BlockLayout:
     def directory(self) -> bytes:
         return b"".join(self.directory_pieces())
 
+    def ending(self) -> Iterator[bytes]:
+        """What follows the sections: the directory in pieces, and the tail."""
+        crc = 0
+        for piece in self.directory_pieces():
+            crc = zlib.crc32(piece, crc)
+            yield piece
+        yield TAIL.pack(MAGIC, self.n_rows, self.width, self.starts[-1], crc, 0)
+
     @property
     def length(self) -> int:
         """The bytes of the whole block, its directory and tail included."""
         size = 5 * self.width + 4 * len(self.sums)
         return self.starts[-1] + size + _padding(size) + TAIL.size
+
+    @property
+    def data_bytes(self) -> int:
+        """The bytes of the columns themselves: the block without its heads,
+        directory and tail."""
+        return self.starts[-1] - HEAD.size * self.width
 
     @property
     def nbytes(self) -> int:
@@ -516,12 +553,24 @@ class BlockEncoder:
     def add(self, column: Any, sink: Optional[Sink] = None) -> Optional[bytes]:
         if self.layout is not None:
             raise ValueError("the block is finished")
-        kept: list = []
-        write = kept.append if sink is None else sink
+        if sink is None:
+            return self.add_section(encode_section(column, self._n_rows))
+        self._add(section_pieces(column, self._n_rows), sink)
+        return None
+
+    def add_section(self, section: bytes) -> bytes:
+        """The next column, a section already (:func:`encode_section`, or what
+        another implementation made of the same bytes): it is given back."""
+        if self.layout is not None:
+            raise ValueError("the block is finished")
+        self._add((section,), _nowhere)
+        return section
+
+    def _add(self, pieces: Iterable, write: Sink) -> None:
         sums = array("I")
         crc = length = 0
         kind = None
-        for piece in section_pieces(column, self._n_rows):
+        for piece in pieces:
             view = memoryview(piece).cast("B")
             if not view.nbytes:
                 continue
@@ -545,7 +594,6 @@ class BlockEncoder:
         self._kinds.append(kind or 0)
         self._sums.extend(sums)
         step()
-        return b"".join(kept) if sink is None else None
 
     def finish(self, sink: Optional[Sink] = None) -> Optional[bytes]:
         """The directory and the tail."""
@@ -564,13 +612,14 @@ class BlockEncoder:
             raise ValueError("the columns together are larger than a block may be")
         kept: list = []
         write = kept.append if sink is None else sink
-        crc = 0
-        for piece in layout.directory_pieces():
-            crc = zlib.crc32(piece, crc)
+        for piece in layout.ending():
             write(piece)
-        write(TAIL.pack(MAGIC, self._n_rows, layout.width, layout.starts[-1], crc, 0))
         self.layout = layout
         return b"".join(kept) if sink is None else None
+
+
+def _nowhere(piece: Any) -> None:
+    """The sink of what is kept as it is."""
 
 
 def write_scratch(width: int, nbytes: int) -> int:
@@ -604,10 +653,13 @@ def encode_block(columns: Iterable, n_rows: int) -> tuple:
 # --------------------------------------------------------------------------
 
 
+_SIZES = {code: struct.calcsize("=" + code) for code in "BHIiq"}
+
+
 def _view(data: bytes, start: int, count: int, code: Any) -> Any:
     """``count`` numbers of ``data`` from byte ``start``: a new view."""
-    part = memoryview(data)[start:start + count * struct.calcsize("=" + code)].cast(code)
-    return _little(part)
+    part = memoryview(data)[start:start + count * _SIZES[code]].cast(code)
+    return part if sys.byteorder == "little" else _little(part)
 
 
 def _texts(ends: Iterable, base: int, raw: Any, flags: int) -> list:
@@ -662,17 +714,21 @@ class Section:
 
     def column(self) -> Any:
         """The column, made for the caller."""
-        data = self.data
-        kind, item, _flags, n_rows, n_values, size = HEAD.unpack_from(data)
-        at = HEAD.size
-        if kind == DICT:
-            at += 4 * n_values + size
-            return DictColumn(self.values or (), _view(data, at + _padding(at), n_rows, _CODES[kind, item]))
-        numbers = _view(data, at, n_rows, _CODES[kind, item])
-        if kind == INT:
-            return IntColumn(numbers, INT32_NULL if item == 4 else INT64_NULL)
-        at += 4 * n_rows
-        return TextColumn(numbers, memoryview(data)[at:at + size], NULL32)
+        return _column(self.data, self.values)
+
+
+def _column(data: bytes, values: Optional[tuple]) -> Any:
+    """The column of a section; ``values``: a dictionary's, decoded."""
+    kind, item, _flags, n_rows, n_values, size = HEAD.unpack_from(data)
+    at = HEAD.size
+    if kind == DICT:
+        at += 4 * n_values + size
+        return DictColumn(values or (), _view(data, at + _padding(at), n_rows, _CODES[kind, item]))
+    numbers = _view(data, at, n_rows, _CODES[kind, item])
+    if kind == INT:
+        return IntColumn(numbers, INT32_NULL if item == 4 else INT64_NULL)
+    at += 4 * n_rows
+    return TextColumn(numbers, memoryview(data)[at:at + size], NULL32)
 
 
 # --------------------------------------------------------------------------
@@ -912,15 +968,22 @@ class SealedBlock:
     :meth:`written` or :meth:`checked`, never directly. ``cache`` (a
     :class:`~cendat.engine.blockcache.BlockCache`, shared by many blocks)
     keeps between calls what the source does not hold itself: a section that
-    is a copy, with its dictionary's values; of a section the source keeps
-    (:meth:`SectionSource.keeps`), those values alone. So whatever a cache
-    keeps alive is counted in it. Without one every call reads.
+    is a copy, with its dictionary's values. So whatever a cache keeps alive is
+    counted in it. Without one every call reads.
+
+    Of a block in memory as its sections nothing goes to the cache: its columns
+    are kept by the block as they are first made, a dictionary's values with
+    them, for every page and every check asks for them again. (Whoever counts
+    what the block takes counts the values from the start:
+    :meth:`count_values`.) Where threads run without the interpreter lock they
+    may not share a view (``ONE_VIEW`` in :mod:`cendat.engine.store`): there the
+    values alone are kept, and each call makes its column.
 
     :attr:`token` is a number no other block of the process has: what a
     cache of anything about this block is keyed by. (``id()`` of a column
     would not do: columns are made for a call, and an ``id`` is used again.)"""
 
-    __slots__ = ("source", "offset", "layout", "token", "_cache", "__weakref__")
+    __slots__ = ("source", "offset", "layout", "token", "_cache", "_made", "_n_values", "__weakref__")
 
     def __init__(self, source: SectionSource, offset: int, layout: BlockLayout, cache: Any, token: Optional[int]) -> None:
         self.source = source
@@ -928,6 +991,10 @@ class SealedBlock:
         self.layout = layout
         self.token = new_token() if token is None else token
         self._cache = cache
+        #: By number, the columns made of a block in memory (or the values of
+        #: its dictionaries alone).
+        self._made: Any = None
+        self._n_values: Optional[int] = None
 
     @classmethod
     def written(cls, source: SectionSource, offset: int, layout: BlockLayout, *, cache: Any = None,
@@ -956,6 +1023,7 @@ class SealedBlock:
         if width is not None and layout.width != width:
             raise BlockDamaged("it has another number of columns than was said of it")
         block = cls(source, offset, layout, cache, None)
+        block._n_values = 0
         pacer = current_pacer()
         for j, (a, b) in enumerate(zip(layout.starts, layout.starts[1:])):
             section = data[a:b]
@@ -965,6 +1033,7 @@ class SealedBlock:
                 problem = "its directory gives it another kind"
             if problem is not None:
                 raise BlockDamaged(f"column {j}: {problem}")
+            block._n_values += HEAD.unpack_from(section)[4]
             if pacer is not None:
                 pacer.step(b - a)
             else:
@@ -986,20 +1055,69 @@ class SealedBlock:
     # -- whole columns -------------------------------------------------------
 
     def column(self, j: int) -> Any:
-        """Column ``j``, made for this call (one of the store's column
-        classes). It stays readable for as long as the caller holds it."""
+        """Column ``j``, one of the store's column classes. It stays readable
+        for as long as the caller holds it."""
+        column = self._direct(j)
+        if column is not None:
+            return column
         with self.reading((j,)) as (column,):
             return column
+
+    def direct(self, columns: Sequence) -> Optional[list]:
+        """``columns`` as :meth:`reading` gives them, when nothing has to be read
+        or decoded for any of them; else None."""
+        if not self.source.in_memory:
+            return None
+        out = []
+        for j in columns:
+            column = self._direct(j)
+            if column is None:
+                return None
+            out.append(column)
+        return out
+
+    def _direct(self, j: int) -> Any:
+        """Column ``j`` of a block in memory, or None where its source is not
+        memory or would copy."""
+        source = self.source
+        if type(source) is not MemorySource:
+            return None
+        made = None if self._made is None else self._made[j]
+        if made is not None and type(made) is not tuple:
+            return made
+        starts = self.layout.starts
+        j = range(len(starts) - 1)[j]
+        data = source.part(self.offset + starts[j], starts[j + 1] - starts[j])
+        if data is None:
+            return None
+        column = _column(data, Section(data).values if made is None and data[0] == DICT else made)
+        keep = column if _store.ONE_VIEW else column.values if data[0] == DICT else None
+        if keep is not None:
+            if self._made is None:
+                self._made = [None] * (len(starts) - 1)
+            self._made[j] = keep
+        return column
+
+    def count_values(self) -> int:
+        """How many values its dictionaries have, all together."""
+        if self._n_values is None:
+            starts, source = self.layout.starts, self.source
+            self._n_values = sum(HEAD.unpack(source.read(self.offset + starts[j], HEAD.size))[4]
+                                 for j, kind in enumerate(self.layout.kinds) if kind == DICT)
+        return self._n_values
 
     @contextlib.contextmanager
     def reading(self, columns: Sequence) -> Iterator[tuple]:
         """``columns`` (numbers) of the block, in that order, their sections
         pinned in the cache meanwhile. What is not there is read from the
         source, neighbours in one call."""
+        direct = self.direct(columns)
+        if direct is not None:
+            yield tuple(direct)
+            return
         cache = self._cache
         chosen = self._chosen(columns)
         held: dict = {}
-        values: dict = {}  # of the sections the source keeps
         pinned: list = []
         try:
             if cache is not None:
@@ -1007,27 +1125,17 @@ class SealedBlock:
                     kept = cache.pin((self.token, j))
                     if kept is not None:
                         pinned.append(j)
-                        (values if isinstance(kept, tuple) else held)[j] = kept
+                        held[j] = kept
             for j, data in self._sections(sorted(set(chosen).difference(held))):
-                section = Section(data, values.get(j))
-                if cache is not None and j not in values:
-                    size = SECTION_FIXED + section.values_bytes
-                    if not self._shared(j):
-                        section = cache.add((self.token, j), section, size + sys.getsizeof(data))
-                        pinned.append(j)
-                    elif section.values is not None:
-                        section = Section(data, cache.add((self.token, j), section.values, size))
-                        pinned.append(j)
+                section = Section(data)
+                if cache is not None:
+                    section = cache.add((self.token, j), section, SECTION_FIXED + section.values_bytes + sys.getsizeof(data))
+                    pinned.append(j)
                 held[j] = section
             yield tuple([held[j].column() for j in chosen])
         finally:
             for j in pinned:
                 cache.unpin((self.token, j))
-
-    def _shared(self, j: int) -> bool:
-        """Whether section ``j`` as it is read is the source's own object."""
-        start = self.layout.starts[j]
-        return self.source.keeps(self.offset + start, self.layout.starts[j + 1] - start)
 
     def _chosen(self, columns: Sequence) -> list:
         every = range(self.width)
@@ -1158,6 +1266,24 @@ class SealedBlock:
             else:
                 over = middle
         return n
+
+    # -- copying ---------------------------------------------------------------
+
+    def copy(self, sink: Sink) -> None:
+        """The block's bytes as they are, in pieces of at most 1 MiB, to
+        ``sink``. What is read from a file is compared with its sums on the
+        way: a copy is never made of bytes that changed since."""
+        starts = self.layout.starts
+        for j in range(self.width):
+            length = starts[j + 1] - starts[j]
+            if self.source.keeps(self.offset + starts[j], length):
+                sink(self.source.read(self.offset + starts[j], length))
+                step()
+                continue
+            for a in range(0, length, COPY_BYTES):
+                sink(self._part(j, a, min(length, a + COPY_BYTES))[1])
+                step()
+        sink(b"".join(self.layout.ending()))
 
     # -- the cache -----------------------------------------------------------
 

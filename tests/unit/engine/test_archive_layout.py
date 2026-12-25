@@ -1,13 +1,12 @@
 """The saved layout: the index that places every row in one leaf, each data
-file's layout and trailer, the ledger read record by record, and a writer
+file's blocks, index pages and trailer, the ledger read record by record, and a writer
 that saves only the rows its result holds."""
 
-import hashlib
+import io
 import json
 import random
 import shutil
 import types
-from array import array
 from pathlib import Path
 
 import pytest
@@ -20,7 +19,8 @@ from cendat.engine.store import SegmentBuilder, StoredSet
 from cendat.testing import ReferenceEngine, Rows, Scenario, county_case
 
 from .fixtures.archives import make_golden_archives as G
-from .fixtures.archives.editing import Edit, read_ledger
+from .fixtures.archives import editing
+from .fixtures.archives.editing import Edit, read_ledger, rehash, split_data
 from .helpers import ACS5, COUNTY
 
 GOLDEN = Path(G.__file__).resolve().parent
@@ -44,21 +44,10 @@ def codes_of(folder, **kw):
     return info.value.codes
 
 
-def ranges_of(e):
-    r = e.layout(0)["ranges"]
-    return array("I", bytes(e.data(0)[r["offset"]:r["offset"] + 4 * r["count"]]))
-
-
-def set_ranges(e, flat):
-    r = e.layout(0)["ranges"]
-    assert len(flat) == r["count"]
-    e.data(0)[r["offset"]:r["offset"] + 4 * r["count"]] = flat.tobytes()
-
-
 def test_the_golden_archive_holds_one_segment_and_two_ranges(golden):
     with Edit(golden()) as e:
         assert len(e.layout(0)["segments"]) == 1 and e.layout(0)["partitions"] == ["p000001", "p000002"]
-        assert list(ranges_of(e)) == [0, 0, 0, 0, 3, 1, 1, 0, 3, 2]
+        assert e.layout(0)["ranges"] == [0, 0, 0, 0, 3, 1, 1, 0, 3, 2]
     with load_result(GOLDEN / "complete_geometry") as r:
         assert [(p.partition, p.work, p.first, p.n_rows) for p in r[0].pieces] == [
             ("p000001", "w000001", 0, 3), ("p000002", "w000002", 3, 2)]
@@ -80,41 +69,38 @@ def _range(k, field, value):
         _range(1, 0, 9),  # a partition the index does not list
         _range(1, 1, 9),  # a reply the index does not list
         _range(1, 2, 1),  # a segment the file does not have
-        _range(1, 0, 0),  # both ranges name one leaf: the other is listed and unused
+        _range(1, 0, 0),  # both ranges name one leaf: the other has none of its rows
     ],
-    ids=["overlap", "outside", "empty", "partition", "reply", "segment", "unused entry"],
+    ids=["overlap", "outside", "empty", "partition", "reply", "segment", "one leaf twice"],
 )
 def test_every_row_belongs_to_exactly_one_leaf(golden, change):
     folder = golden()
     with Edit(folder) as e:
-        flat = ranges_of(e)
-        change(flat)
-        set_ranges(e, flat)
+        change(e.layout(0)["ranges"])
     assert codes_of(folder) == ("file.damaged",)
 
 
 def test_a_range_cut_short_leaves_rows_of_its_segment_out(golden):
     folder = golden()
     with Edit(folder) as e:
-        flat = ranges_of(e)
-        flat[4] = 2  # rows 0 to 2 of state 10, row 2 held by no leaf
-        set_ranges(e, flat)
+        e.layout(0)["ranges"][4] = 2  # rows 0 to 2 of state 10, row 2 held by no leaf
         e.manifest["sets"][0]["n_rows"] -= 1
         e.manifest["n_rows"] -= 1
-    assert codes_of(folder) == ("file.damaged",)
+    with pytest.raises(QueryFileError, match="overlap or leave rows out") as info:
+        load_result(folder)
+    assert info.value.codes == ("file.damaged",)
 
 
 @pytest.mark.parametrize(
     "change",
     [
-        lambda L: L["partitions"].append("p000099"),
         lambda L: L["partitions"].__setitem__(1, "p000001"),
         lambda L: L["works"].__setitem__(1, "w000001"),
         lambda L: L["partitions"].__setitem__(0, "p000003"),  # a partition the ledger does not have
     ],
-    ids=["unused", "partition twice", "reply twice", "not a leaf"],
+    ids=["partition twice", "reply twice", "not a leaf"],
 )
-def test_the_index_lists_each_leaf_and_reply_once(golden, change):
+def test_the_index_names_the_leaf_and_the_reply_of_the_rows(golden, change):
     folder = golden()
     with Edit(folder) as e:
         change(e.layout(0))
@@ -144,53 +130,96 @@ def _raw(folder, change):
     path = folder / "sets" / "0000.bin"
     path.write_bytes(change(bytearray(path.read_bytes())))
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    for entry in manifest["files"]:
-        data = (folder / entry["path"]).read_bytes()
-        entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    rehash(folder, manifest)
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
-def _trailer(change):
+def _trailer(index, field, change):
+    """One field of an index's root changed: its top page's offset, length,
+    rows and digest, its levels, its entries."""
     def edit(data):
-        offset, length = A.TRAILER.unpack(bytes(data[-16:]))
-        offset, length = change(offset, length)
-        return data[:-16] + A.TRAILER.pack(offset, length)
+        roots = [list(r) for r in A.ROOT.iter_unpack(bytes(data[-A.TRAILER_BYTES:]))]
+        roots[index][field] = change(roots[index][field])
+        return data[:-A.TRAILER_BYTES] + b"".join(A.ROOT.pack(*r) for r in roots)
     return edit
+
+
+@pytest.mark.parametrize("index", [0, 1], ids=["blocks", "places"])
+@pytest.mark.parametrize(
+    "field,change",
+    [
+        (0, lambda o: o + 1), (0, lambda o: o + 8), (0, lambda o: 0), (0, lambda o: 2**63), (1, lambda n: n + 64), (1, lambda n: 0),
+        (1, lambda n: 2**32 - 1), (2, lambda n: n + 1), (3, lambda d: bytes(32)), (4, lambda h: 0), (4, lambda h: 2), (4, lambda h: 2**64 - 1),
+        (5, lambda n: n + 1), (5, lambda n: 0),
+    ],
+    ids=["unaligned", "gap", "over the signature", "past the end", "longer", "no length", "huge", "rows", "digest", "no levels",
+         "another level", "huge levels", "entries", "no entries"],
+)
+def test_the_trailer_is_checked(golden, index, field, change):
+    folder = golden()
+    _raw(folder, _trailer(index, field, change))
+    assert codes_of(folder) == ("file.damaged",)
 
 
 @pytest.mark.parametrize(
     "change",
     [
         lambda d: d + b"\x00" * 8,  # bytes after the trailer
-        lambda d: d[:20],  # too short for a layout
-        _trailer(lambda o, n: (o + 1, n)),  # not aligned
-        _trailer(lambda o, n: (o + 8, n)),  # the layout does not end where the trailer begins
-        _trailer(lambda o, n: (o, n + 64)),  # longer than the file
-        _trailer(lambda o, n: (0, n)),  # over the signature
-        _trailer(lambda o, n: (o, 2**63)),
-        lambda d: d[:A.TRAILER.unpack(bytes(d[-16:]))[0]] + b"[]" + b"\x00" * ((-(A.TRAILER.unpack(bytes(d[-16:]))[0] + 2)) % 8)
-        + A.TRAILER.pack(A.TRAILER.unpack(bytes(d[-16:]))[0], 2),  # a layout that is not an object
+        lambda d: d[:20],  # too short for a trailer
+        lambda d: d[:-A.TRAILER_BYTES] + b"\x00" * 8 + d[-A.TRAILER_BYTES:],  # bytes no block accounts for
+        lambda d: d[-A.TRAILER_BYTES:],  # a trailer and nothing else
+        lambda d: d[:-A.TRAILER_BYTES] + d[-A.ROOT.size:] + d[-A.TRAILER_BYTES:-A.ROOT.size],  # one index in the place of the other
     ],
-    ids=["after", "short", "unaligned", "gap", "past the end", "over the signature", "huge", "not an object"],
+    ids=["after", "short", "before the trailer", "only a trailer", "indexes exchanged"],
 )
-def test_the_trailer_and_the_layout_are_checked(golden, change):
+def test_a_file_that_is_not_what_its_trailer_says_is_damage(golden, change):
     folder = golden()
     _raw(folder, change)
-    codes = codes_of(folder)
-    assert len(codes) == 1 and codes[0] in ("file.damaged", "file.malformed")
+    assert codes_of(folder) == ("file.damaged",)
 
 
-def test_a_layout_past_its_limit_is_refused(golden, monkeypatch):
+def test_a_block_is_used_once_and_follows_the_one_before(golden, monkeypatch):
+    """Every block begins where the last ended: none is skipped, none is
+    read twice, and no bytes lie between them. The indexes and the trailer
+    are made to agree with what is there."""
     folder = golden()
-    monkeypatch.setattr(A, "MAX_LAYOUT_BYTES", 64)
-    assert codes_of(folder) == ("query.too_large",)
+    path = folder / "sets" / "0000.bin"
+    original = path.read_bytes()
+    blocks, layout = split_data(original)
+    _raw(folder, lambda d: editing.join_data(blocks, layout))
+    load_result(folder).close()
+    with monkeypatch.context() as patch:  # eight bytes between the signature and the first block
+        patch.setattr(editing, "SIGNATURE", editing.SIGNATURE + bytes(8))
+        gap = editing.join_data(blocks, layout)
+    _raw(folder, lambda d: gap)
+    assert codes_of(folder) == ("file.damaged",)
+    with monkeypatch.context() as patch:  # the block listed twice, held once
+        real = editing.join_block
+
+        def twice(segment):
+            columns = segment["columns"]
+            if len(columns) == 4:
+                columns = [editing._texts(editing._cells(c) * 2) for c in columns]
+                segment = {"n_rows": 2 * segment["n_rows"], "columns": columns}
+            return real(segment)
+
+        patch.setattr(editing, "join_block", twice)
+        both = bytearray(editing.join_data(blocks, layout))
+    offset, length, n, digest, height, entries = editing.ROOT.unpack_from(both, len(both) - editing.TRAILER)
+    editing.ROOT.pack_into(both, len(both) - editing.TRAILER, offset, length, 2 * n, digest, height, 2 * entries)
+    _raw(folder, lambda d: both)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["sets"][0]["segments"] = 2
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(QueryFileError, match="is not where the one before it ends"):
+        load_result(folder)
 
 
 def test_an_edit_of_the_layout_without_its_checksum_is_damage(golden):
-    """The dictionaries moved from the manifest into the data files, whose
-    checksums the manifest holds: changing one is damage unless the
-    inventory is changed too. (The archive as written when its small
-    columns were dictionaries: the same format.)"""
+    """The data files hold the dictionaries, and the manifest the data files'
+    sums: changing one is damage unless the inventory is changed too. (The
+    archive as written when its small columns were dictionaries: the same
+    format.)"""
     folder = golden("earlier_forms/complete_geometry")
     e = Edit(folder)
     values = next(c["values"] for c in e.layout(0)["segments"][0]["columns"] if c["kind"] == "dict"
@@ -214,9 +243,7 @@ def _lines(folder, change):
     lines = path.read_bytes().splitlines(keepends=True)
     path.write_bytes(b"".join(change(lines)))
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-    for entry in manifest["files"]:
-        data = (folder / entry["path"]).read_bytes()
-        entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+    rehash(folder, manifest)
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
@@ -356,23 +383,32 @@ WEIRD = [None, "x", -1, 10**30, 1.5, True, [], {}, [None], {"kind": "dict"}, "\u
 
 
 @pytest.mark.parametrize("name", G.NAMES)
-def test_no_malformed_layout_or_ledger_value_escapes_as_a_plain_exception(golden, name):
+def test_no_malformed_block_index_or_ledger_value_escapes_as_a_plain_exception(golden, name):
     folder = golden(name)
     original = {p: (folder / p).read_bytes() for p in ("manifest.json", "ledger.jsonl", "sets/0000.bin")}
     first = Edit(folder)
-    targets = [("layout", p) for p in _paths(first.layout(0))] + [
-        ("ledger", (kind,) + p) for kind in ("intents", "partitions", "work", "failures") for p in _paths(first.ledger[kind])]
+    ranges = first.layout(0)["ranges"]
+    targets = [("index", ("partitions", 0)), ("index", ("works", 0))] + [("index", ("ranges", k)) for k in range(len(ranges)) if k % 5 > 1] + [
+        ("ledger", (kind,) + p) for kind in ("intents", "partitions", "work", "fragments", "failures") for p in _paths(first.ledger[kind])]
     rng = random.Random(20261220)
-    for where, path in rng.sample(targets, min(120, len(targets))):
+    changes = [(where, path, rng.choice(WEIRD)) for where, path in rng.sample(targets, min(120, len(targets)))]
+    # a byte anywhere in a block's columns, its sums made right
+    sizes = [editing.TAIL.unpack(b[-editing.TAIL.size:])[3] for b in first.blocks(0)]
+    for _ in range(120):
+        k = rng.randrange(len(sizes))
+        changes.append(("block", (k, rng.randrange(sizes[k])), rng.choice([0, 1, 0x7F, 0x80, 0xFF])))
+    for where, path, value in changes:
         for p, data in original.items():
             (folder / p).write_bytes(data)
         e = Edit(folder)
-        _put(e.layout(0) if where == "layout" else e.ledger, path, rng.choice(WEIRD))
+        if where == "block":
+            e.blocks(0)
+        _put({"index": e.layout, "ledger": lambda _i: e.ledger, "block": e.blocks}[where](0), path, value)
         e.save()
         try:
             load_result(folder).close()
         except QueryFileError as exc:
-            assert exc.codes and set(exc.codes) <= A.ARCHIVE_CODES, (where, path, exc.codes)
+            assert exc.codes and set(exc.codes) <= A.ARCHIVE_CODES, (where, path, value, exc.codes)
 
 
 # --------------------------------------------------------------------------
@@ -387,7 +423,16 @@ def _set_of(pieces):
                      segments=pieces)
 
 
-def test_the_writer_saves_only_the_rows_a_set_holds(tmp_path):
+def _written(rows_set):
+    """``(the manifest's counts, the file's layout, its bytes)`` of a set."""
+    out = io.BytesIO()
+    counts, _digest = A._write_set(rows_set, A._Writer(out))
+    counted = A._Writer()
+    assert A._write_set(rows_set, counted)[0] == counts and counted.pos == len(out.getvalue())  # the estimate is exact
+    return counts, split_data(out.getvalue())[1], out.getvalue()
+
+
+def test_the_writer_saves_only_the_rows_a_set_holds():
     """A segment holding rows no piece of the set holds (rows the check
     before publication set aside) is written with the set's rows only, so
     the loader can require every row of a segment to belong to a leaf."""
@@ -396,20 +441,17 @@ def test_the_writer_saves_only_the_rows_a_set_holds(tmp_path):
                        work=f"w{k + 1:06d}") for k in range(3)]
     b.seal()
     held = _set_of([pieces[0], pieces[2]])
-    writer = A._Writer()
-    counts, layout = A._set_layout(held, writer)
+    counts, layout, data = _written(held)
     assert counts == {"segments": 1, "ranges": 2, "fragments": 0, "fragment_rows": 0}
     assert layout["segments"][0]["n_rows"] == 6 and layout["partitions"] == ["p000001", "p000003"]
-    whole = A._Writer()
-    counts, layout = A._set_layout(_set_of(pieces), whole)
-    assert layout["segments"][0]["n_rows"] == 9 and whole.pos > writer.pos
+    counts, layout, whole = _written(_set_of(pieces))
+    assert layout["segments"][0]["n_rows"] == 9 and len(whole) > len(data)
 
 
-def test_an_open_segment_is_written_encoded(tmp_path):
+def test_an_open_segment_is_written_encoded():
     b = SegmentBuilder(3)
     piece = b.append([("1", "10", "001"), ("2", "10", "003")], range(3), partition="p000001", work="w000001")
-    writer = A._Writer()
-    _counts, layout = A._set_layout(_set_of([piece]), writer)
+    _counts, layout, _data = _written(_set_of([piece]))
     # written in each column's smallest form; the open segment itself is left as it is
     assert [c["kind"] for c in layout["segments"][0]["columns"]] == ["int", "int", "text"] and not piece.segment.sealed
 

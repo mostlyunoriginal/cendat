@@ -471,49 +471,35 @@ class Holder:
             self.closed = True
 
 
-class BlockingColumn:
-    """A column whose reads wait at a gate, to hold a read in progress."""
-
-    kind = "text"
-
-    def __init__(self, inner):
-        import threading
-
-        self.inner = inner
-        self.entered = threading.Event()
-        self.release = threading.Event()
-
-    def __len__(self):
-        return len(self.inner)
-
-    def cells(self, a, b):
-        self.entered.set()
-        assert self.release.wait(10)
-        return self.inner.cells(a, b)
-
-    def type_errors(self, kind):
-        return 0
-
-
-def test_a_close_during_a_read_waits_for_the_read_before_releasing_storage():
+def test_a_close_during_a_read_waits_for_the_read_before_releasing_storage(monkeypatch):
+    import contextlib
     import threading
 
-    base = Segment.from_rows(rows("10", 3), range(7), partition="p000001", work="w000001")
-    blocking = BlockingColumn(base.columns[0])
-    seg = Segment((blocking,) + base.columns[1:], 3, "p000001", "w000001")
-    holder = Holder()
-    r = result_of([make_set(segs=[seg])], holders=(holder,))
+    r = result_of([make_set()], holders=(Holder(),))
+    (holder,) = r.holders
+    expected = r[0].page(0, 3)
+    entered, release = threading.Event(), threading.Event()
+    real = Segment.reading
+
+    @contextlib.contextmanager
+    def reading(self, columns):
+        with real(self, columns) as made:  # the read has its columns, and waits
+            entered.set()
+            assert release.wait(10)
+            yield made
+
+    monkeypatch.setattr(Segment, "reading", reading)
     got = []
     reader = threading.Thread(target=lambda: got.append(r[0].page(0, 3)))
     reader.start()
-    assert blocking.entered.wait(5)
+    assert entered.wait(5)
     r.close()  # returns at once, for its caller
     assert r.closed and not holder.closed
     with pytest.raises(RunStateError):
         r[0].column(1)
-    blocking.release.set()
+    release.set()
     reader.join(5)
-    assert len(got) == 1 and len(got[0]) == 3
+    assert got == [expected] and len(expected) == 3
     assert holder.closed and r.holders == ()
 
 

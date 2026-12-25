@@ -2,7 +2,6 @@
 
 import dataclasses
 import json
-import struct
 
 import pytest
 
@@ -171,10 +170,14 @@ def change_state(edit):
 
     changed = json.loads(replace(json.dumps(edit.ledger)))
     edit.ledger.update(changed)
-    desc = edit.layout()["segments"][0]["columns"][4]["data"]
-    fmt = "<" + desc["type"]
-    struct.pack_into(fmt, edit.data(), desc["offset"] + 2 * struct.calcsize(fmt), 99)
-    edit.data()[:] = edit.data().replace(b"US44001", b"US99001").replace(b"State 44", b"State 99")
+    columns = edit.layout()["segments"][0]["columns"]
+    columns[4]["data"][2] = 99
+    for old, new in ((b"US44001", b"US99001"), (b"State 44", b"State 99")):
+        for column in columns:
+            if column["kind"] == "text":
+                column["blob"] = bytes.fromhex(column["blob"]).replace(old, new).hex()
+            elif column["kind"] == "dict":
+                column["values"] = [v and v.replace(old.decode(), new.decode()) for v in column["values"]]
 
 
 @pytest.mark.parametrize("which", [GEOMETRY, RetrySelector()])
