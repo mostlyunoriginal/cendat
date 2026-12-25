@@ -2,17 +2,20 @@
 may take, the work done between two reads, what ends it from either side, and
 what is flushed before anything of it is used."""
 
+import dataclasses
 import gzip
 import json
 import random
 import string
+import sys
 import threading
 import time
 import zlib
+from types import SimpleNamespace
 
 import pytest
 
-from cendat.contracts import AttemptFinished, Budgets, Reply, RunSettings, RunState
+from cendat.contracts import AttemptFinished, Budgets, EngineSettings, PlanLimitError, Reply, RetryScheduled, RunSettings, RunState
 from cendat.contracts.transport import UNTHROTTLED
 from cendat.engine import Credential, HttpTransport
 from cendat.engine import attempts as A
@@ -20,6 +23,7 @@ from cendat.engine import clock as clock_module
 from cendat.engine import http as http_module
 from cendat.engine import inflight, permit
 from cendat.engine import store as S
+from cendat.engine.budget import Account
 from cendat.engine.clock import VirtualClock
 from cendat.testing import TEST_KEY, ReferenceEngine, Scenario, county_case
 
@@ -575,3 +579,530 @@ def test_a_wide_segment_is_sealed_beside_the_reads_and_not_in_one_go(rig, monkey
     r.start(max_workers=1, budgets=Budgets())
     assert r.ended()[0].n_rows == 40_000
     assert steps and max(steps.count(k) for k in set(steps[:-10])) <= 4  # but at the end of the reply
+
+
+# --------------------------------------------------------------------------
+# Limits that were given
+# --------------------------------------------------------------------------
+
+
+CUTS = [(64 * K, False), (48 * K, False), (32 * K, False), (8 * K, False), (1000, False), (64 * K, True), (700, True)]
+
+
+def verdicts(rig, body, **budgets):
+    """What the first work comes to, for the same body in pieces of many sizes."""
+    out = {}
+    for piece, packed in CUTS:
+        def answer(request, piece=piece, packed=packed):
+            data = body(request)
+            return (GZIP, Wire(gzip.compress(data), piece=piece)) if packed else ([], Wire(data, piece=piece))
+
+        r = rig(answer)
+        r.start(retries=0, budgets=Budgets(**budgets))
+        got = r.ended()
+        work = r.first(got)
+        out[piece, packed] = (work.state, work.failure and (work.failure.kind, work.failure.limit), got[0].n_rows,
+                              work.attempts[0].bytes)
+        assert got._account.outstanding() == {}
+    return out
+
+
+def long_row(request, size, before=5, after=5):
+    """A table with one row of exactly ``size`` bytes among others."""
+    rows = json.loads(table(request, before + 1 + after))
+    at = [k for k, h in enumerate(rows[0]) if h not in ("state", "county", "GEO_ID")][0]
+    rows[before + 1][at] = ""
+    rows[before + 1][at] = "a" * (size - len(json.dumps(rows[before + 1], separators=(",", ":"))))
+    return json.dumps(rows, separators=(",", ":")).encode()
+
+
+@pytest.mark.parametrize("spaces", [70_000, 95_000, 150_000, 400_000])
+@pytest.mark.parametrize("where", ["after the table", "between two rows", "before the header"])
+def test_bytes_that_came_together_are_not_held_against_a_given_limit(rig, spaces, where):
+    """White space is no row: however much came at once, nothing of it is kept."""
+
+    def body(request):
+        rows = table(request, 2)
+        at = {"after the table": len(rows), "between two rows": rows.rindex(b",["), "before the header": 1}[where]
+        return rows[:at] + b" " * spaces + rows[at:]
+
+    seen = verdicts(rig, body, bytes_in_flight=100_000)
+    assert {v[:3] for v in seen.values()} == {("answered", None, 2)}, seen
+
+
+@pytest.mark.parametrize("limit, rows", [(5_000, 40), (100_000, 700), (300_000, 2_000)])
+def test_ordinary_rows_are_read_under_a_given_limit_however_they_came(rig, limit, rows):
+    """Together they are longer than the limit; none is."""
+
+    def body(request):
+        lines = json.loads(table(request, rows))
+        at = [k for k, h in enumerate(lines[0]) if h not in ("state", "county", "GEO_ID")][0]
+        for line in lines[1:]:
+            line[at] = "a" * 300
+        data = json.dumps(lines, separators=(",", ":")).encode()
+        assert len(data) > 2 * limit
+        return data
+
+    seen = verdicts(rig, body, bytes_in_flight=limit)
+    assert {v[:3] for v in seen.values()} == {("answered", None, rows)}, seen
+
+
+@pytest.mark.parametrize("limit", [2_000, 30_000, 100_000, 300_000])
+@pytest.mark.parametrize("over", [0, 1])
+def test_a_row_longer_than_a_given_limit_is_refused_however_it_came(rig, limit, over):
+    """What must be held whole is one row; the longest that may be is the limit."""
+    seen = verdicts(rig, lambda request: long_row(request, limit + over), bytes_in_flight=limit)
+    want = ("limit_exceeded", ("limit_exceeded", "bytes_in_flight"), 0) if over else ("answered", None, 11)
+    assert {v[:3] for v in seen.values()} == {want}, seen
+
+
+@pytest.mark.parametrize("limit", [2_000, 30_000, 100_000])
+@pytest.mark.parametrize("what", ["ordinary rows", "a row at the limit", "white space", "an error page"])
+def test_what_may_be_held_beside_a_small_given_limit_is_bounded(rig, monkeypatch, limit, what):
+    """Of the bytes that are no rows yet: the piece just read, and what a batch is
+    cut from, at most 128 KiB more than the limit. Of a body that is no table,
+    its first MiB, by which it is told what it is."""
+    most, seen = [0], []
+    take, start, work = A.Arrival.take, A.Arrival._start, A.Arrival._work
+
+    def look(self):
+        rows = self.receiver.rows.held if self.receiver is not None else 0
+        most[0] = max(most[0], rows + len(self.body))
+        seen.append(len(self.receiver._head) if self.receiver is not None else 0)
+
+    def taking(self, piece):
+        assert len(piece) <= A.PIECE
+        try:
+            return take(self, piece)
+        finally:
+            look(self)
+
+    monkeypatch.setattr(A.Arrival, "take", taking)
+    monkeypatch.setattr(A.Arrival, "_start", lambda self, n: look(self) or start(self, n))
+    monkeypatch.setattr(A.Arrival, "_work", lambda self, final: look(self) or work(self, final))  # a piece more is here
+
+    def body(request):
+        return {"ordinary rows": lambda: table(request, 12_000), "a row at the limit": lambda: long_row(request, limit, 700, 700),
+                "white space": lambda: table(request, 2) + b" " * 500_000,
+                "an error page": lambda: b"<html>" + b"x" * (3 * M)}[what]()
+
+    for piece, packed in CUTS:
+        most[0] = 0
+
+        def answer(request, piece=piece, packed=packed):
+            data = body(request)
+            return (GZIP, Wire(gzip.compress(data), piece=piece)) if packed else ([], Wire(data, piece=piece))
+
+        r = rig(answer)
+        r.start(retries=0, budgets=Budgets(bytes_in_flight=limit))
+        assert r.run.wait(WAIT)
+        assert most[0] <= limit + 128 * K, (piece, packed, most[0])
+        assert max(seen) <= (M if what == "an error page" else 4 * K)
+
+
+@pytest.mark.parametrize("bad", ["before it", "in it", "in its batch"])
+@pytest.mark.parametrize("limit", [20_000, 100_000])
+def test_what_is_wrong_with_a_table_and_what_is_too_long_in_it_come_in_the_replys_order(rig, bad, limit):
+    def body(request):
+        data = long_row(request, limit + 1, before=400 if bad == "before it" else 3)
+        if bad == "before it":
+            return data.replace(b"],[", b"],[1,", 1)
+        at = data.index(b"aaaa") if bad == "in it" else data.rindex(b",[") + 3
+        return data[:at] + b"\\q" + data[at + 2:]  # no escape: the row is not JSON
+
+    seen = verdicts(rig, body, bytes_in_flight=limit)
+    assert len({v[:3] for v in seen.values()}) == 1, seen
+
+
+@pytest.mark.parametrize("behind", [False, True], ids=["first", "behind"])
+@pytest.mark.parametrize("limit, read", [(70, False), (72, True), (200, True)])
+def test_a_given_limit_on_one_reply_counts_it_unpacked_from_every_layer(rig, monkeypatch, behind, limit, read):
+    """Packed twice it is longer after one layer than at the end: that is nobody's reply."""
+    sizes = {}
+
+    def body(request):
+        data = table(request, 1)
+        inner = gzip.compress(data, 0)
+        sizes.update(whole=len(data), inner=len(inner))
+        return [("Content-Encoding", "gzip, gzip")], Wire(gzip.compress(inner))
+
+    r = rig(body)
+    if behind:
+        r.transport.http.send = as_a_body(r.transport.http.send)
+    r.start(retries=0, budgets=Budgets(reply_bytes=limit))
+    work = r.first(r.ended())
+    assert sizes["whole"] == 72 < sizes["inner"]
+    assert work.state == ("answered" if read else "limit_exceeded")
+    assert read or work.failure.limit == "reply_bytes"
+
+
+def as_a_body(send):
+    """The transport, given nobody who takes a reply in as it arrives."""
+    from .arrivals import OnlyWhole
+
+    return lambda request, context: send(request, dataclasses.replace(context, decoding=OnlyWhole(context.decoding)))
+
+
+@pytest.mark.parametrize("behind", [False, True], ids=["first", "behind"])
+def test_what_an_inner_layer_makes_is_bounded_under_a_given_limit(rig, behind):
+    """A small table, and after its member a long run that is no other one: it
+    is passed over a step at a time, and not for ever."""
+    r = rig(lambda request: ([("Content-Encoding", "gzip, deflate")],
+                             Wire(zlib.compress(gzip.compress(table(request, 3)) + b"\0" * (4 * M), 9))))
+    if behind:
+        r.transport.http.send = as_a_body(r.transport.http.send)
+    r.start(retries=0, budgets=Budgets(reply_bytes=64 * K))
+    work = r.first(r.ended())
+    assert work.state == "limit_exceeded" and work.failure.limit == "reply_bytes"
+
+
+# --------------------------------------------------------------------------
+# A key in a long reply, and one that is given late
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("behind", [False, True], ids=["as it arrives", "whole"])
+def test_a_long_reply_that_repeats_the_key_fails_its_work_and_no_other(rig, behind):
+    """With more batches after the key than there are frames."""
+    n = 256 * (sys.getrecursionlimit() + 200)
+
+    def body(request):
+        if request.in_[0][1][0] != STATES[1]:
+            return [], Wire(table(request, 2))
+        rows = json.loads(table(request, 1))
+        rows[1] = [TEST_KEY] * len(rows[0])
+        short = json.dumps(["1"] * len(rows[0]), separators=(",", ":"))
+        return [], Wire(json.dumps(rows, separators=(",", ":"))[:-1].encode() + ("," + short).encode() * n + b"]")
+
+    r = rig(body, states=3)
+    if behind:
+        r.transport.http.send = as_a_body(r.transport.http.send)
+    r.start(max_workers=1, retries=0)
+    got = r.ended()
+    states = [(w.state, w.failure and w.failure.kind) for w in got.coverage.work if w.work.kind == "data"]
+    assert states == [("answered", None), ("failed", "credential_echo"), ("answered", None)]
+    assert got[0].n_rows == 4 and got._account.outstanding() == {} and TEST_KEY not in repr(got.failures) + repr(r.events)
+
+
+@pytest.mark.parametrize("when", ["after its batch", "after a flush", "after a seal"])
+def test_a_key_given_late_is_looked_for_in_rows_that_were_staged_long_ago(rig, monkeypatch, when):
+    """Its text stands far beyond the first bytes, which are kept for another
+    reason: only the rows themselves can show it."""
+    other, at = "f00d" * 10, 2500
+    monkeypatch.setattr(S, "SEGMENT_ROWS", 2048)
+
+    def body(request):
+        data = table(request, 9000).replace(b'"%d"' % at, b'"' + other.encode() + b'"', 1)
+        assert data.index(other.encode()) > 16 * K
+        return [], Wire(data, piece=8 * K)
+
+    r = rig(body)
+    owner, name = {"after its batch": (S.ProvisionalStore, "add"), "after a flush": (S.ProvisionalStore, "flush"),
+                   "after a seal": (S.ProvisionalStore, "seal_step")}[when]
+    real, done = getattr(owner, name), []
+
+    def then(self, *a):
+        out = real(self, *a)
+        sealed = [s for s in self.staged.segments or () if s.sealed]
+        if not done and self.n_rows > at + 300 and (when != "after a seal" or len(sealed) > 1):
+            done.append(self.n_rows)
+            r.engine.set_credential(Credential(other))
+        return out
+
+    monkeypatch.setattr(owner, name, then)
+    r.start(max_workers=1, retries=0)
+    got = r.ended()
+    assert done and r.first(got).failure.kind == "credential_echo" and got[0].n_rows == 0 and got._account.outstanding() == {}
+
+
+@pytest.mark.parametrize("what", ["many columns to seal", "a flush that takes its time"])
+def test_the_bytes_that_wait_to_be_rows_stay_within_the_backlog(rig, monkeypatch, what):
+    """While segments of many columns are sealed beside the reads, some do wait."""
+    most, turns = [0], []
+    reading, flush = A.Arrival.reading, S.ProvisionalStore.flush
+
+    def again(self):
+        if self.receiver is not None:
+            most[0] = max(most[0], self.receiver.held)
+        return reading(self)
+
+    monkeypatch.setattr(A.Arrival, "reading", again)
+    monkeypatch.setattr(S, "SEGMENT_ROWS", 512)
+    if what == "a flush that takes its time":  # others get their turn, and this thread does nothing else
+        monkeypatch.setattr(S.ProvisionalStore, "flush", lambda self: turns.append(1) or time.sleep(0) or flush(self))
+    wide = 160
+    header = ["state", "county", *(f"B{k:05d}_001E" for k in range(wide))]
+    rows = [header] + [["01", f"{n:06d}", *(str(n * k % 9973) for k in range(wide))] for n in range(6000)]
+    data = json.dumps(rows, separators=(",", ":")).encode()
+    sink = Staging(wide + 2)
+    lent = SimpleNamespace(permit=permit.Permit(), cancel=None, attempt=Still(), grant=None)
+    call = SimpleNamespace(check=sink, streams=True, limit=None, page=64 * M, decoding=lent, room=2 * M,
+                           context=SimpleNamespace(credentials=(), max_reply_bytes=64 * M))
+    a = A.Arrival(call, lent, 200, (), {})
+    for at in range(0, len(data), A.PIECE):
+        a.reading()
+        assert a.take(data[at:at + A.PIECE]) is None
+    a.reading()
+    reply = a.finish(0.0)
+    assert a.error is None and reply.outcome == "table" and sink.n_rows == 6000 and len(data) > 4 * M
+    assert A.PIECE < most[0] <= A.BACKLOG, most[0]
+    a.abandon()
+
+
+class Still:
+    """An attempt whose time does not pass."""
+
+    stretch = None
+
+    def came(self, nbytes, *, hold):
+        return None
+
+    def go_on(self):
+        pass
+
+
+class Staging:
+    """What an arrival's batches go to: a store of its own."""
+
+    def __init__(self, width):
+        self.width, self.n_rows, self.account = width, 0, Account({})
+
+    def open(self, header, received=0):
+        self.store = S.ProvisionalStore(self.width, range(self.width), self.account)
+        return self
+
+    def take(self, rows):
+        self.n_rows += len(rows)
+        return self.put(rows)
+
+    def put(self, rows):
+        return self.store.add(rows) if self.store is not None else None
+
+    def refuse(self, refused):
+        self.close()
+
+    def ask_for_room(self, cancel):
+        pass
+
+    def arrived(self, reply, intake, over):
+        return list(reply.table.header), self, reply
+
+    def close(self):
+        store, self.store = self.store, None
+        if store is not None:
+            store.discard()
+
+
+# --------------------------------------------------------------------------
+# A reply that is no table and does not end
+# --------------------------------------------------------------------------
+
+
+class Endless:
+    """A body that comes a piece at a time, for ever; and an end to a test that
+    would wait for ever. ``then(n)`` is called before the ``n``-th piece."""
+
+    def __init__(self, first, piece, most, then=lambda n: None):
+        self.first, self.piece, self.most, self.then, self.n = first, piece, most, then, 0
+
+    def read1(self, n=-1):
+        self.n += 1
+        if self.n > self.most:
+            raise AssertionError(f"still read after {self.most} pieces")
+        self.then(self.n)
+        return self.first if self.n == 1 else self.piece[:n]
+
+    read = read1
+
+    def close(self):
+        pass
+
+
+NO_TABLES = {
+    "a page": (200, b"<html><body>", b"x"), "a page on HTTP 500": (500, b"<html><body>", b"x"), "an object": (200, b'{"a": "', b"y"),
+    "a bad first row": (200, b'[["a"],[1],', b'["1"],'), "a table on HTTP 500": (500, b'[["a"],', b'["1"],'),
+    "white space after a table": (200, b'[["state","county"],["01","001"]]', b" "), "white space": (200, b"  ", b" "), "a header and white space": (200, b'[["state","county"],', b" ")}
+
+
+def endless(rig, monkeypatch, what, most, then=lambda n, clock: None, behind=False, **settings):
+    status, first, unit = NO_TABLES[what]
+    piece = unit * (64 * K // len(unit))
+    wires = []
+
+    def body(request):
+        wires.append(Endless(first + unit * 3000, piece, most, lambda n: then(n, r.clock)))
+        return [], wires[-1]
+
+    r = rig(body)
+    r.transport.adapter_send = lambda request, **kw: Serving(status, r.transport._local.answer[0], lambda: r.transport._local.answer[1]).send(
+        request, **kw)
+    if behind:
+        r.transport.http.send = as_a_body(r.transport.http.send)
+    r.start(retries=0, **settings)
+    got = r.ended()
+    assert got._account.outstanding() == {}
+    return r.first(got), wires[0].n, r
+
+
+@pytest.mark.parametrize("what", list(NO_TABLES))
+def test_a_body_that_is_no_table_does_not_renew_the_default_deadline(rig, monkeypatch, what):
+    """It comes, a piece every five seconds, and never ends: the deadline there
+    was when it was known to be none is its last."""
+    work, pieces, r = endless(rig, monkeypatch, what, 400, lambda n, clock: clock.advance(5.0) if n > 1 else None)
+    assert work.state == "failed" and work.failure.kind == "connection_error" and [a.outcome for a in work.attempts] == ["retryable"]
+    known = 1 if "page" in what or what in ("an object", "a table on HTTP 500") else M // (64 * K)  # until then it may yet be a table
+    assert 60 <= pieces <= 60 + known + 4, pieces
+
+
+def test_what_began_as_a_table_and_never_ends_is_told_as_no_table(rig, monkeypatch):
+    """As much is read of it; but more than its length is known."""
+    work, pieces, r = endless(rig, monkeypatch, "a bad first row", 2000)
+    assert work.state == "failed" and [a.kind for a in work.attempts] == ["malformed_reply"]
+    assert 64 * M < work.attempts[0].bytes < 65 * M
+
+
+@pytest.mark.parametrize("what", [w for w in NO_TABLES if "white space" not in w and w != "a bad first row"])
+def test_a_body_that_is_no_table_is_read_no_further_than_one_read_whole(rig, monkeypatch, what):
+    """However fast it comes: the same end, and the same count, as for the same
+    body read whole."""
+    seen = []
+    for behind in (False, True):
+        work, pieces, r = endless(rig, monkeypatch, what, 2000, behind=behind)
+        (attempt,) = work.attempts
+        seen.append((work.state, work.failure.kind, work.failure.limit, attempt.outcome, attempt.kind, attempt.bytes))
+        assert pieces <= 64 * M // (64 * K) + 3
+    first, whole = seen
+    assert first == whole and first[:5] == ("limit_exceeded", "limit_exceeded", "reply_bytes", "fatal", "reply_too_large")
+    assert 64 * M < first[5] <= 64 * M + 64 * K
+
+
+def test_a_table_that_keeps_coming_renews_it_and_has_no_such_end(rig, monkeypatch):
+    """As long, and as slow."""
+    monkeypatch.setattr(A.R, "SMALL_BODY", 128 * K)  # the white space that may come first
+
+    def body(request):
+        data = table(request, 12_000)
+        wire = Wire(data, piece=4 * K)
+        read = wire.read1
+        wire.read1 = lambda n=-1: r.clock.advance(20.0) or read(n)
+        return [], wire
+
+    r = rig(body)
+    r.start(retries=0, budgets=Budgets())
+    got = r.ended()
+    assert got.complete and got[0].n_rows == 12_000 and r.clock.monotonic() > 1000
+
+
+PAGE = 300 * K
+
+
+@pytest.fixture
+def page(monkeypatch):
+    """How much is read of a reply once nothing can come of it, small enough for
+    a test to pass."""
+    real = A._Call.__init__
+    monkeypatch.setattr(A._Call, "__init__", lambda self, *a, **kw: real(self, *a, **{**kw, "page": PAGE} if "page" in kw else kw))
+
+
+def spoilt(request, what, rows=110_000):
+    """A long table with one row that is none, or one that repeats the key, at
+    its middle; and where that stands."""
+    data = table(request, rows)
+    at = data.index(b"[", len(data) // 2)
+    if what == "a bad row":
+        return data[:at] + b"[1]," + data[at:], at
+    header = json.loads(data[:data.index(b"]") + 1][1:])
+    return data[:at] + json.dumps([TEST_KEY] * len(header)).encode() + b"," + data[at:], at
+
+
+@pytest.mark.parametrize("ends", [True, False], ids=["and it ends", "and it does not"])
+@pytest.mark.parametrize("what", ["a bad row", "the key"])
+def test_a_table_spoilt_far_into_it_is_read_a_while_longer_and_told_as_what_it_is(rig, page, what, ends):
+    """More had come before that row than is read of one that is none from its
+    beginning. It is never called too long: nobody limited it, and more than
+    that is known. A key that is there is no reason to ask again."""
+    at = []
+
+    def body(request):
+        data, where = spoilt(request, what)
+        at.append(where)
+        assert where > PAGE and len(data) - where > M + 300 * K
+        return [], Wire(data[:where + PAGE // 2] + b"]" if ends else data)
+
+    r = rig(body, states=2)
+    r.start(retries=2, max_workers=1)
+    if what == "a bad row":
+        for wait in (1.0, 2.0):
+            assert until(lambda: any(isinstance(e, RetryScheduled) and e.attempt == len(at) for e in list(r.events)), WAIT)
+            r.clock.advance(wait)
+    got = r.ended()
+    work = r.first(got)
+    kind, attempts = ("malformed_reply", 3) if what == "a bad row" else ("credential_echo", 1)
+    assert work.state == "failed" and work.failure.kind == kind and [a.kind for a in work.attempts] == [kind] * attempts
+    for a in work.attempts:
+        # (A row that is none is told from one that is not whole yet by the MiB after it.)
+        assert a.bytes - at[0] <= max(PAGE, M if what == "a bad row" else 0) + 256 * K and (ends or a.bytes - at[0] > PAGE - 128 * K)
+    assert got[0].n_rows == 0 and got._account.outstanding() == {} and TEST_KEY not in repr(got.failures) + repr(r.events)
+
+
+@pytest.mark.parametrize("how", ["the connection breaks", "the deadline passes"])
+def test_what_ends_the_wire_first_is_told_first(rig, page, how):
+    """The key was there, and the reply never came to its end."""
+
+    def body(request):
+        data, at = spoilt(request, "the key")
+        wire = Wire(data, piece=16 * K)
+        read, seen = wire.read1, [0]
+
+        def read1(n=-1):
+            out = read(n)
+            seen[0] += len(out)
+            if seen[0] > at + 100 * K:
+                if how == "the connection breaks":
+                    raise ConnectionResetError("reset")
+                r.clock.advance(400.0)
+            return out
+
+        wire.read1 = read1
+        return [], wire
+
+    r = rig(body)
+    r.start(retries=0)
+    work = r.first(r.ended())
+    assert work.state == "failed" and work.failure.kind == "connection_error" and TEST_KEY not in repr(r.events)
+
+
+def test_an_endless_table_with_the_key_ends(rig, monkeypatch):
+    """At its true size: as much more as is read of a reply whole."""
+    wires = []
+
+    def body(request):
+        header = json.dumps(header_of(request), separators=(",", ":")).encode()
+        n = len(header_of(request))
+        cells = lambda c: json.dumps([c] * n, separators=(",", ":")).encode()  # noqa: E731
+        some = (cells("1") + b",") * (64 * K // (len(cells("1")) + 1))
+        wires.append(Endless(b"[" + header + b"," + cells(TEST_KEY) + b",", some, 1100))
+        return [], wires[-1]
+
+    r = rig(body)
+    r.start(retries=3)
+    got = r.ended()
+    work = r.first(got)
+    (attempt,) = work.attempts
+    assert work.failure.kind == attempt.kind == "credential_echo" and len(wires) == 1 and got[0].n_rows == 0
+    assert 64 * M < attempt.bytes < 65 * M
+
+
+def test_a_listing_longer_than_the_engine_leaves_room_for_names_the_engine(rig):
+    from cendat.testing import tract_case
+
+    r = rig(lambda request: ([], Wire(b'{"error": "' + b"x" * (3 * M) + b'"}')))
+    r.case = tract_case()
+    r.engine.close()
+    r.engine = ReferenceEngine(Scenario(r.case), Credential(TEST_KEY), clock=r.clock, transport=r.transport,
+                               settings=EngineSettings(bytes_in_flight=2 * M))
+    r.start(retries=0)
+    with pytest.raises(PlanLimitError) as info:
+        r.ended()
+    (issue,) = info.value.issues
+    assert issue.path == ("engine", "bytes_in_flight") and "EngineSettings.bytes_in_flight" in issue.message and "budgets." not in issue.message

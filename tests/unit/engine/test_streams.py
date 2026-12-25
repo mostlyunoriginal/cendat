@@ -22,6 +22,7 @@ from cendat.contracts import (
     ProductRecord,
     ProductRef,
     Query,
+    QueryError,
     RunSettings,
     RunState,
     WorkFinished,
@@ -892,3 +893,44 @@ def test_a_given_ceiling_below_the_window_is_all_that_is_held(bench, monkeypatch
     b = bench(counties(2))
     assert b.ended(b.start(settings=RunSettings(budgets=Budgets(reply_bytes=100 * K)))).complete
     assert seen and max(seen) == (100 * K if path == "as it arrives" else 0)  # a short reply needs no window
+
+
+@pytest.mark.parametrize("engine_bytes, ends", [(256 * K, "not made"), (M, "refused"), (2 * M, "complete")])
+def test_a_run_with_no_limits_of_its_own_is_never_refused_in_their_name(engine_bytes, ends):
+    """What somebody gave is the engine's."""
+    if ends == "not made":
+        with pytest.raises(QueryError, match="bytes_in_flight"):
+            EngineSettings(bytes_in_flight=engine_bytes)
+        return
+    with ReferenceEngine(Scenario(large_case(14_000, n_measures=2, counties=1)), Credential(TEST_KEY), clock=VirtualClock(),
+                         settings=EngineSettings(bytes_in_flight=engine_bytes)) as engine:
+        run = engine.start(large_case(14_000, n_measures=2, counties=1).query)
+        if ends == "complete":
+            with run.result(timeout=60) as got:
+                assert got.complete and got[0].n_rows == 14_000
+            return
+        with pytest.raises(PlanLimitError) as info:
+            run.result(timeout=60)
+    (issue,) = info.value.issues
+    assert issue.path == ("engine", "bytes_in_flight") and issue.value == "bytes_in_flight"
+    assert "EngineSettings.bytes_in_flight" in issue.message and "budgets." not in issue.message
+
+
+def test_a_work_that_the_engines_limit_stops_says_so(monkeypatch):
+    """A row longer than what the engine left the run; and, given by the run,
+    the same limit in the run's name."""
+    row = 600 * K
+    for engine_bytes, budgets, path in ((M, Budgets(), ("engine", "bytes_in_flight")),
+                                        (64 * M, Budgets(bytes_in_flight=512 * K), ("budgets", "bytes_in_flight"))):
+        case = county_case({ONE: ["001"]}, geoids=False, names=False)
+        header = tuple(c.name for c in case.columns[0])
+        case.on("data", Rows(header, [tuple("1" * row if h not in ("state", "county") else ONE if h == "state" else "001" for h in header)]))
+        with ReferenceEngine(Scenario(case), Credential(TEST_KEY), clock=VirtualClock(),
+                             settings=EngineSettings(bytes_in_flight=engine_bytes)) as engine:
+            with engine.start(case.query, settings=RunSettings(retries=0, budgets=budgets)).result(timeout=60) as got:
+                (work,) = [w for w in got.coverage.work if w.work.kind == "data"]
+                notice = next(n for n in got.notices if n.code == "plan.too_large")
+        assert work.state == "limit_exceeded" and notice.path == path
+        for text in (work.failure.reason, notice.message):
+            assert ("EngineSettings.bytes_in_flight" in text) is (path[0] == "engine"), text
+            assert ("budgets.bytes_in_flight" in text) is (path[0] == "budgets"), text

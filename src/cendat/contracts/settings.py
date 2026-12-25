@@ -12,9 +12,11 @@ values.
 limit. A limit a caller gives always binds; a default may be read more loosely
 where its text says so. The rule:
 
-* a default taken from another settings value stays a default
+* a default taken from another settings value stays a default in its own field
   (``Budgets(reply_bytes=Budgets().reply_bytes)``, ``dataclasses.replace``,
-  a copy, a pickle);
+  a copy, a pickle; ``min(Budgets().reply_bytes, 10**9)`` too, which is that very
+  number passed on). In another field, where it is not the default, it is
+  given;
 * any other number is given, one equal to the default included
   (``int(Budgets().reply_bytes)``, ``64 * 1024 * 1024``).
 
@@ -78,7 +80,8 @@ class _DefaultFloat(float):
 def _is_given(owner: Any, name: str, names: tuple) -> bool:
     if name not in names:
         raise ValueError(f"{type(owner).__name__} has no limit {name!r} that may be given")
-    return not isinstance(getattr(owner, name), (_DefaultInt, _DefaultFloat))
+    value = getattr(owner, name)
+    return not isinstance(value, (_DefaultInt, _DefaultFloat)) or value != owner.__dataclass_fields__[name].default
 
 
 def _identity(owner: Any, limits: tuple) -> tuple:
@@ -163,10 +166,17 @@ class Budgets:
       given** it binds every reply. **Its default** bounds a reply that is read
       whole (metadata, a listing of codes) and never says whether a data
       request may finish: a data reply longer than that is read as it arrives,
-      whatever its length.
+      whatever its length. (One of which nothing can come any more, for it
+      is no table, an error page say, or repeats the key, is read at most this
+      much further.)
     * ``bytes_in_flight``: for each send that is out, the most its reply may
       be (or what is left, when nothing else of the run is out), or, for a
-      reply read as it arrives, the bytes not turned into rows yet; the bodies
+      reply read as it arrives, the bytes not turned into rows yet (such a
+      reply is refused by this limit only when one of its rows is longer than
+      it, never for how its bytes came. Beside a small limit there may be up
+      to 128 KiB more than it says: the piece just read and what rows are
+      read from at once, 64 KiB each; and of a body that is no table, an
+      error page say, its first MiB); the bodies
       of table replies that have arrived
       and are not yet settled (a reply's until its rows are committed or
       let go, a chunk's until its join is settled), the rows of a chunk that was
@@ -243,12 +253,18 @@ class RunSettings:
     ``plan`` was given explicitly (:attr:`plan_given`), even as a value equal
     to the default.
 
+    ``retries`` is how often one request may be sent again. With ``retries=0``,
+    and no ``budgets.reply_bytes`` given, a run sends one request at a time,
+    whatever ``max_workers`` says: one that goes out beside another has to be sent
+    again when its reply is longer than is read of such a one.
     ``timeout`` is how long a send may go without receiving anything.
     ``deadline`` limits one send. **When it is given** it covers the whole
     transfer on the wire, to its last byte. **Its default** covers a data
     request until its reply's body begins; from then on it is renewed by
     every piece of the body that arrives, so a data reply that keeps coming is
-    never cut by it, and ``timeout`` alone bounds silence. Any other reply has
+    never cut by it, and ``timeout`` alone bounds silence. A body that turns out
+    to be no table renews it no more, nor does one that goes on for more than a
+    MiB without a row. Any other reply has
     a limit on its size, and the default covers it whole. Time the
     engine itself takes between two reads (to read rows, or waiting for its
     turn to) never counts. A default deadline shorter than ``timeout`` is as

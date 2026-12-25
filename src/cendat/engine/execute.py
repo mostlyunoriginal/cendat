@@ -783,7 +783,8 @@ class _DataCheck:
     :class:`_Over`; or a :class:`~cendat.engine.checks.ReplyProblem`. When it
     raises, or returns either of the last two, nothing is held. For a reply read
     as it arrives, :meth:`open` gives what its batches go to, and :meth:`arrived`
-    returns the same of it at the end.
+    returns the same of it at the end; there the intake stays with whoever brought
+    it, unless it is returned.
 
     ``beside``: of a chunk read as it arrives, how many of its bytes may count
     as bytes in flight (:class:`~cendat.engine.store.ProvisionalStore`); set by
@@ -842,19 +843,10 @@ class _DataCheck:
     def arrived(self, reply: Any, intake: Optional[_Arriving], over: Optional[str]) -> Any:
         """The reply is in, whole and a table: what it came to. ``over``: the
         limit that had no room for its bytes."""
-        try:
-            problem = intake.verdict() if intake is not None and over is None else None
-        except BaseException:
-            intake.close()
-            raise
         if over is not None or intake is None:
-            if intake is not None:
-                intake.close()
             return _Over(over or "bytes_in_flight", reply.bytes, reply.status)
-        if problem is not None:
-            intake.close()
-            return problem
-        return list(reply.table.header), intake, reply
+        problem = intake.verdict()
+        return problem if problem is not None else (list(reply.table.header), intake, reply)
 
 
 def _asked_of(work: Work, p: Partition) -> tuple:
@@ -1206,7 +1198,11 @@ class _Execution:
         its ``value`` the name), so an app can say which setting to raise."""
         limit = refused if isinstance(refused, str) else refused.limit
         ws.limit = limit
-        if B.is_setting(limit):
+        # Nobody's budget, when the engine had less than the run's defaults.
+        engines = self.account.engines(limit) if isinstance(refused, str) else refused.engines or self.account.engines(limit)
+        if engines:
+            reason = B.engines_reason()
+        elif B.is_setting(limit):
             reason = f"The run's limit on {B.describe(limit)} (budgets.{limit}) was reached."
         elif limit == B.EXPANSION:
             reason = "The allowance of work added at run time for this planned item was reached."
@@ -1216,7 +1212,7 @@ class _Execution:
         if limit not in self.limits_reached:
             self.limits_reached.add(limit)
             value = getattr(self.settings.budgets, limit, None) if B.is_setting(limit) else None
-            self._notice(B.limit_issue(limit, value))
+            self._notice(B.limit_issue(limit, value, engines=engines))
 
     def _root(self, ws: _WorkState) -> str:
         """The planned item whose allowance of expansion ``ws`` draws on:

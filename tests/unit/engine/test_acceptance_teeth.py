@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import os
 import re
 import sys
 from pathlib import Path
@@ -797,3 +798,59 @@ def test_the_exercise_imports_only_the_contracts_the_engine_interface_and_the_ha
             assert item in interface, where
         else:
             assert top in sys.stdlib_module_names or top == "pytest", where
+
+
+@pytest.mark.parametrize("wrong", [False, True], ids=["the engine", "one that forgets its bytes"])
+def test_the_bytes_of_a_reply_cut_off_and_never_asked_for_again_are_counted(monkeypatch, wrong):
+    """The run is cancelled before the request could go out once more: its last
+    attempt is cancelled, and its bytes had come."""
+    if os.environ.get("CENDAT_TEST_WIDTH") == "1":
+        pytest.skip("nothing goes out behind another then")
+    from types import SimpleNamespace
+
+    from cendat.engine import attempts, budget
+
+    from .test_streams import longer
+    from .window_kit import STATES, Bench
+
+    allowance, settled, cut = budget.allowance, attempts._settled, 140 * 1024
+    monkeypatch.setattr(budget, "allowance", lambda budgets, limit: allowance(budgets, limit)._replace(ceiling=cut))
+
+    def forgets(ctx, sending, *a):
+        before = ctx.received_bytes
+        outcome = settled(ctx, sending, *a)
+        if outcome.status == "cut":
+            ctx.received_bytes = before
+        return outcome
+
+    if wrong:
+        monkeypatch.setattr(attempts, "_settled", forgets)
+    b = Bench(longer(STATES[2]))
+    try:
+        returned, send = [], b.engine.transport.send
+
+        def sends(request, context):
+            reply = send(request, context)
+            returned.append(SimpleNamespace(work=context.trace.work, attempt=context.trace.attempt, nbytes=reply.bytes))
+            return reply
+
+        b.engine.transport.send = sends
+        b.hold(STATES[1])
+        b.hold(STATES[2])
+        run = b.start(settings=RunSettings(max_workers=2))
+        b.quiet(2)
+        b.release(STATES[2])
+        b.quiet(1)
+        run.cancel()
+        result = b.ended(run)
+        last = next(w for w in result.coverage.work if w.work.id == "w000003").attempts[-1]
+        assert (last.outcome, last.status, last.bytes) == ("cancelled", None, cut)
+        tracked = A.Tracked(run, SimpleNamespace(snapshot=lambda: tuple(b.events)), 0)
+        tracked.sends = tuple(returned)
+        if wrong:
+            with pytest.raises(A.AcceptanceFailure, match="the last Progress has"):
+                A.check_events(tracked, result)
+        else:
+            A.check_events(tracked, result)
+    finally:
+        b.close()

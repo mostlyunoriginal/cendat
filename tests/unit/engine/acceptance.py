@@ -374,9 +374,12 @@ def check_events(tracked: Tracked, result) -> None:
         expect(last.rows == rows, "events", f"{who}: the last Progress has {last.rows} rows, the result {rows}")
         # Every reply body the run received, of every kind and outcome, by
         # the transport's own record of what it returned to this run; not one
-        # that came after its attempt was cancelled, which the run never saw.
+        # that came after its attempt was cancelled, which the run never saw:
+        # such an attempt records no bytes (one whose body was cut off does,
+        # and was seen, whether or not it was asked for again).
         unseen = {(r.work.id, len(r.attempts)) for r in result.coverage.work
-                  if r.run == tracked.id and r.attempts and r.attempts[-1].outcome == "cancelled" and r.attempts[-1].status is None}
+                  if r.run == tracked.id and r.attempts and r.attempts[-1].outcome == "cancelled" and r.attempts[-1].status is None
+                  and r.attempts[-1].bytes is None}
         received = sum(x.nbytes or 0 for x in tracked.sends if (x.work, x.attempt) not in unseen)
         expect(last.bytes == received, "events",
                f"{who}: the last Progress has {last.bytes} bytes, the transport returned {received}")

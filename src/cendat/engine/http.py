@@ -76,9 +76,12 @@
   with a body encoded any other way, or in more layers, is a failed reply,
   whatever its bytes; a reply without a body has nothing to decode and is
   not refused for its ``Content-Encoding``. Decompression goes in steps of
-  at most :data:`CHUNK` bytes, and what each layer makes is bounded by the
-  ceiling (``SendContext.max_reply_bytes``) as the final body is: past it
-  the read stops (``reply_too_large``).
+  at most :data:`CHUNK` bytes. The ceiling (``SendContext.max_reply_bytes``)
+  counts the final body: past it the read stops (``reply_too_large``). What a
+  layer makes for the next one is never held, only passed on a step at a time;
+  so that it cannot go on for ever and make nothing, it may be longer than the
+  ceiling by :func:`_packing`, more than any packing adds to what it packs,
+  and past that the read stops the same way.
 * **The declared length is honoured or the reply refused.** When the reply
   has a body that a ``Content-Length`` measures (not a 1xx, 204 or 304, nor
   a body sent in chunks), the bytes read off the wire, counted before
@@ -586,13 +589,20 @@ class _Inflate:
             raise _Undecodable()  # the stream stopped before its end
 
 
+def _packing(nbytes: int) -> int:
+    """No less than packing ``nbytes`` once can add to them: five bytes for each
+    block of 16 KiB that is stored as it is, and some twenty for each member."""
+    return 1024 * 1024 + nbytes // 64
+
+
 class _Decoder:
     """The body through every ``Content-Encoding`` layer the response names,
     last applied first. A response that names an encoding the request did
     not accept, or more than :data:`MAX_ENCODINGS` layers (``identity`` is
     no layer), raises :class:`_Unaccepted` at its first body byte (an empty
     body has nothing to decode). With a ``ceiling``, what any layer but the
-    last makes for the next is bounded by it (:class:`_TooLarge`); the last
+    last makes for the next is bounded by it and :func:`_packing`
+    (:class:`_TooLarge`); the last
     layer's output, the body, is bounded by the reader. ``check`` is called
     before every step of every layer (see :class:`_Inflate`)."""
 
@@ -601,7 +611,7 @@ class _Decoder:
         names = [n for n in names if n != "identity"]
         self._refused = len(names) > MAX_ENCODINGS or any(n not in _ACCEPTED for n in names)
         self._layers = [] if self._refused else [_Inflate(n, check) for n in reversed(names)]
-        self._ceiling = ceiling
+        self._ceiling = None if ceiling is None else ceiling + _packing(ceiling)
         self._made = [0] * len(self._layers)
 
     @property
@@ -1303,6 +1313,8 @@ class HttpTransport:
         streams = receiver is not None and getattr(receiver, "streams", True)
         ceiling = None if streams else context.max_reply_bytes
         body = bytearray()
+        # A receiver that has a ceiling of its own counts the body by it.
+        packed = getattr(receiver, "ceiling", None) if streams else ceiling
 
         def check() -> None:
             trouble = self._interrupted(context, started, True, receiver)
@@ -1312,7 +1324,7 @@ class HttpTransport:
         def held() -> int:
             return len(body) if receiver is None else receiver.received
 
-        decoder = _Decoder(header_value(pairs, "content-encoding"), ceiling=ceiling, check=check)
+        decoder = _Decoder(header_value(pairs, "content-encoding"), ceiling=packed, check=check)
         read = _reader(response.raw)
         sock = _Socket.find(response.raw)
         touched = False  # whether the socket's timeout was changed

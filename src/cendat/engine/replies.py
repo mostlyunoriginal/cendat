@@ -95,6 +95,7 @@ from .backend import (
     NOT_ROWS,
     PYTHON,
     ROW_RE,
+    ROWS_RE,
     SURROGATE,
     WS,
     Backend,
@@ -278,11 +279,20 @@ class RowReader:
     another can do more (0: any). It never exceeds
     :data:`~cendat.engine.backend.MAX_ROW_BYTES`: with that many a step always
     decides. ``body``: a table that is whole already, from its first ``[``,
-    is read in place and not copied."""
+    is read in place and not copied.
 
-    __slots__ = ("backend", "keys", "buf", "pos", "header", "n_rows", "refused", "rest", "wanted", "last", "_state", "_whole")
+    ``most``: the longest row, or header, that may be held whole; ``over``: one was
+    longer. Nothing is read after that. It is found in the table's own order, where
+    the bytes up to it were read, and so for any cut: neither white space, nor
+    rows that only came together, count."""
 
-    def __init__(self, *, keys: Optional[KeyForms] = None, body: Any = None, backend: Optional[Backend] = None) -> None:
+    __slots__ = ("backend", "keys", "buf", "pos", "header", "n_rows", "refused", "rest", "wanted", "last", "most", "over",
+                 "_state", "_whole")
+
+    def __init__(self, *, keys: Optional[KeyForms] = None, body: Any = None, backend: Optional[Backend] = None,
+                 most: int = MAX_ROW_BYTES) -> None:
+        self.most = most
+        self.over = False
         self.backend = backend if backend is not None else PYTHON
         self.keys = keys
         self.buf: Any = bytearray() if body is None else body
@@ -311,25 +321,40 @@ class RowReader:
 
     def _refuse(self) -> None:
         self.refused = True
-        self.rest = self.buf[self.pos:]
+        # Of a body that is here whole, however long, a view: it is never copied.
+        self.rest = memoryview(self.buf)[self.pos:] if self._whole else self.buf[self.pos:]
         self.buf, self.pos = b"", 0
 
     def step(self, final: bool = False) -> Any:
         """See the class docstring."""
-        if self.refused:
+        if self.refused or self.over:
             return None
         found = self._step(final)
-        if found is None and final and not self.refused and self._state != "after":
+        if found is None and final and not self.refused and not self.over and self._state != "after":
             self._refuse()  # it ends before the table does
         if self.pos and not self._whole and not self.refused:
             del self.buf[:self.pos]
             self.pos = 0
         return found
 
+    def _too_long(self, body: Any, pos: int, stop: int, final: bool) -> bool:
+        """Whether the header or batch that begins at ``pos`` holds a row longer
+        than :attr:`most`. What is no row counts with all that follows it: it
+        would be kept until the reply's end tells what it is."""
+        if stop - pos <= self.most:
+            return False
+        first = ROW_RE.match(body, pos, min(stop, pos + MAX_ROW_BYTES))
+        if (first.end() if first is not None else stop) - pos > self.most:
+            return True
+        if first is None or self._state == "header" or self.most >= BATCH_BYTES or not (final or stop - pos >= BATCH_BYTES):
+            return False  # (a row longer than a batch is one of its own, and the rest of this is not all here)
+        batch = ROWS_RE.match(body, pos, min(stop, pos + BATCH_BYTES))
+        return any(row.end() - row.start() > self.most for row in ROW_RE.finditer(body, pos, batch.end()))
+
     def _step(self, final: bool) -> Any:
-        body = self.buf
+        body, small = self.buf, self.most < MAX_ROW_BYTES
         while True:
-            if self.wanted and not final and len(body) - self.pos < self.wanted:
+            if self.wanted and not final and len(body) - self.pos < self.wanted and not (small and len(body) - self.pos > self.most):
                 return None
             self.wanted = 0
             self.pos = pos = _skip(body, self.pos)
@@ -337,6 +362,9 @@ class RowReader:
             if pos >= stop:
                 return None
             state = self._state
+            if small and state in ("rows", "header") and self._too_long(body, pos, stop, final):
+                self.over = True
+                return None
             if state == "rows":
                 batch = self.backend.batch(body, pos, stop, len(self.header or ()), self.keys, final)
                 if batch is None:
@@ -746,7 +774,8 @@ class Receiver:
     a key in what follows, or a connection that breaks, decides first."""
 
     def __init__(self, *, status: Any, pairs: tuple, credentials: Iterable = (), url_bytes: int = 0, batched: bool = False,
-                 now: Optional[datetime] = None, divisible: bool = False, whole: Any = None, backend: Optional[Backend] = None) -> None:
+                 now: Optional[datetime] = None, divisible: bool = False, whole: Any = None, backend: Optional[Backend] = None,
+                 most: int = MAX_ROW_BYTES) -> None:
         self.status, self.pairs = status, pairs
         self.url_bytes, self.batched, self.now, self.divisible = url_bytes, batched, now, divisible
         # The API's refusal of a key repeats the key it refuses: it is the
@@ -754,7 +783,7 @@ class Receiver:
         self.refused = is_key_refusal(status, pairs)
         self.keys = _KeySearch(() if self.refused else tuple(credentials or ()))
         self.bytes = 0
-        self.rows = RowReader(keys=self.keys.forms, backend=backend)
+        self.rows = RowReader(keys=self.keys.forms, backend=backend, most=min(most, MAX_ROW_BYTES))
         self._whole = whole
         self._over = False
         self._array: Optional[bool] = None  # whether the bytes begin an array, once that is known
@@ -804,8 +833,13 @@ class Receiver:
         self._keep(piece)
         self._read_text(piece, False)
 
-    def pass_over(self) -> None:
-        """Read no more rows: there is no room for the bytes. What comes is
+    @property
+    def over(self) -> bool:
+        """Whether a row was longer than may be held (``most``)."""
+        return self._over
+
+    def _pass_over(self) -> None:
+        """Read no more rows: one is too long to be held. What comes is
         counted and searched for the keys, and the reply, if nothing else is
         wrong with it, is a table for all that is known."""
         self.rows.refused = True
@@ -833,20 +867,42 @@ class Receiver:
             self._lead += text[:5]
 
     def step(self, final: bool = False) -> Any:
-        """Read on: a bounded piece of work, for a turn of the permit."""
+        """Read on: a bounded piece of work, for a turn of the permit. (Once a
+        key was found nobody gets a batch any more, and what is here is read on
+        only to learn whether it is a table: a batch after another, with a step
+        after each.)"""
         if not self._array:
             return None
-        found = self.rows.step(final)
-        if found is None:
-            rest, self.rows.rest = self.rows.rest, b""
-            for at in range(0, len(rest), ECHO_WINDOW):  # no row was read from these
-                self.keys.raw(rest[at:at + ECHO_WINDOW])
+        while True:
+            found = self.rows.step(final)
+            if self.rows.over:
+                if not self._over:
+                    self._pass_over()
+                return None
+            if found is None:
+                rest, self.rows.rest = self.rows.rest, b""
+                for at in range(0, len(rest), ECHO_WINDOW):  # no row was read from these
+                    self.keys.raw(rest[at:at + ECHO_WINDOW])
+                    step()
+            elif found is HEADER:
+                self.keys.parsed([self.rows.last.decode("utf-8"), list(self.rows.header or ())])
+            elif self.keys.judge(found.suspects):
                 step()
-        elif found is HEADER:
-            self.keys.parsed([self.rows.last.decode("utf-8"), list(self.rows.header or ())])
-        elif self.keys.judge(found.suspects):
-            return self.step(final)
-        return found
+                continue
+            return found
+
+    @property
+    def lost(self) -> bool:
+        """Whether nothing can come of it any more, whatever follows: it is not
+        an HTTP 200, no array, or an array with an item that is no row or is too
+        long to be held; or a key was found in it."""
+        return self.never or self.rows.refused or self._over or self.keys.found
+
+    @property
+    def never(self) -> bool:
+        """Whether nothing could from its beginning: it is not an HTTP 200, or
+        no array."""
+        return self.status != 200 or self._array is False
 
     def _kind(self) -> tuple:
         """What the body is found to be, and the value of a small document."""
@@ -866,10 +922,13 @@ class Receiver:
                 self.keys.found = reply_echoes(self.keys.credentials, body=whole)
             if self.bytes <= SMALL_BODY:
                 return _whole_kind(whole) if self.bytes else (None, None)
-            text = _text(whole)
-            if text is None:
+            for at in range(0, len(whole), ECHO_WINDOW):  # a window at a time: never copied whole
+                self._read_text(memoryview(whole)[at:at + ECHO_WINDOW], False)
+                step()
+            self._read_text(b"", True)
+            if not self._is_text:
                 return "other", None
-            lead = text.lstrip()[:5]
+            lead = self._lead
         if not lead:
             return None, None
         return ("html" if lead.startswith("<") else "error_text" if lead[:5].lower() == "error" else "other"), None

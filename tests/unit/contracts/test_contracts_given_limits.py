@@ -71,3 +71,28 @@ def test_the_helper_gives_no_deadline():
 
     made = CenDatHelper._settings(25, 3, 600.0)
     assert made.timeout == 600.0 and not made.given("deadline")
+
+
+def test_a_default_carried_into_another_field_is_given_there():
+    """It is a number somebody chose for that field."""
+    d = Budgets()
+    moved = Budgets(reply_bytes=d.bytes_in_flight, rows=d.partitions)
+    assert moved.given("reply_bytes") and moved.given("rows") and not moved.given("bytes_in_flight")
+    assert moved == Budgets(reply_bytes=int(d.bytes_in_flight), rows=int(d.partitions)) and hash(moved) == hash(dataclasses.replace(moved))
+    back = dataclasses.replace(moved, reply_bytes=Budgets().reply_bytes)
+    assert not back.given("reply_bytes")
+    assert RunSettings(timeout=20.0, deadline=type(RunSettings().deadline)(25.0)).given("deadline")
+
+
+def test_the_default_passed_through_is_still_the_default():
+    d = Budgets()
+    assert not Budgets(reply_bytes=min(d.reply_bytes, 10**9)).given("reply_bytes")  # the very number there was
+    assert Budgets(reply_bytes=min(d.reply_bytes, 10**6)).given("reply_bytes")
+
+
+def test_a_default_deadline_raised_to_the_timeout_is_nobodys():
+    """The engine allows the longer time and stores no number of its own."""
+    from cendat.engine.attempts import time_allowed
+
+    slow = RunSettings(timeout=600.0)
+    assert slow.deadline == RunSettings().deadline and not slow.given("deadline") and time_allowed(slow) == 600.0

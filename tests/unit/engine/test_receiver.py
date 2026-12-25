@@ -6,6 +6,7 @@ a decoder that parses the body in one piece says
 
 import json
 import random
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +21,8 @@ from cendat.engine.credential import reply_echoes
 from cendat.engine.permit import Permit
 from cendat.testing import TEST_KEY
 from cendat.testing.reply_oracle import decode_whole
+
+from .traced_memory import measured
 
 KEY = Credential(TEST_KEY)
 JSON = (("Content-Type", "application/json"),)
@@ -85,6 +88,8 @@ class Sink:
 class Still:
     """An attempt whose time does not pass."""
 
+    stretch = None
+
     def came(self, nbytes, *, hold):
         return None
 
@@ -98,7 +103,7 @@ def taken(body, cuts, status=200, headers=JSON, *, keys=(KEY,), **kw):
     sink = Sink()
     sink.closed = None
     lent = SimpleNamespace(permit=PERMIT, cancel=None, attempt=Still(), grant=None)
-    call = SimpleNamespace(check=sink, streams=True, limit=None, decoding=lent,
+    call = SimpleNamespace(check=sink, streams=True, limit=None, decoding=lent, room=2 * MiB, page=64 * MiB,
                            context=SimpleNamespace(credentials=keys, max_reply_bytes=64 * MiB))
     a = A.Arrival(call, lent, status, headers, kw)
     at = 0
@@ -216,6 +221,41 @@ def test_white_space_of_any_length_changes_nothing_wherever_the_pieces_are_cut(g
                  ws + "\u00a0".encode() + b'[["A"],["1"]]'):
         for size in (2901, 65536):
             agree(body, range(size, len(body), size), 200 if gap % 2 else 400)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_whether_a_row_is_too_long_never_depends_on_the_cuts(seed):
+    """Tables of short and long rows, damaged or not, with every size of limit: the
+    same end, after the same batches, wherever the bytes were cut."""
+    rng, seen = random.Random(seed), set()
+    for _ in range(60):
+        most = rng.choice([60, 300, 5_000, 65_535, 65_536, 90_000])
+        rows = [["A", "B"]] + [["x" * rng.choice([0, 3, 40, most // 2]), None] for _ in range(rng.choice([1, 5, 300]))]
+        if rng.random() < 0.6:
+            rows[rng.randrange(len(rows))][0] = "y" * (most + rng.choice([-20, -9, -8, -7, -6, 0, 1, 3000]))
+        body = bytearray(json.dumps(rows).encode())
+        if rng.random() < 0.4:
+            at = rng.randrange(len(body))
+            body[at:at + 1] = rng.choice([b"", b"[", b"]", b'"', b"\\", b"1", b" " * 2 * most])
+        body, ends = bytes(body), set()
+        for step in (65_536, 48_000, 7_001, max(1, len(body) // rng.randrange(20, 90)), 10**9):
+            r = R.Receiver(status=200, pairs=(), most=most)
+            batches = []
+            for at in range(0, len(body), step):
+                r.push(body[at:at + step])
+                while (made := r.step()) is not None:
+                    batches.append(made is R.HEADER or [tuple(row) for row in made.rows()])
+            while (made := r.step(True)) is not None:
+                batches.append(made is R.HEADER or [tuple(row) for row in made.rows()])
+            ends.add((r.over, r.finish().outcome, repr(batches)))
+        assert len(ends) == 1, (seed, most, len(body), [e[:2] for e in ends])
+        (over, outcome, _), = ends
+        if over:
+            assert outcome == "table"  # nothing else was found wrong with it
+        elif outcome == "table":
+            assert all(len(json.dumps(row)) <= most for row in rows) or len(body) != len(json.dumps(rows))
+        seen.add((over, outcome))
+    assert seen >= {(True, "table"), (False, "table")}
 
 
 def _sized(size, kind):
@@ -434,3 +474,40 @@ def test_a_key_held_since_the_reply_began_is_looked_for_in_what_is_left_of_it():
 def test_a_refused_key_comes_before_an_echo_of_it():
     headers = (("X-DataWebAPI-KeyError", "1"), ("Set-Cookie", TEST_KEY))
     assert agree(TEST_KEY.encode(), (5,), 302, headers=headers)[0][0] == "key_refused"
+
+
+# --------------------------------------------------------------------------
+# A body that is here whole, and long
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("where", ["in the first row", "in the header"])
+def test_a_key_is_refused_however_many_batches_come_after_it(where):
+    """More of them than the interpreter has frames for."""
+    n = 256 * (sys.getrecursionlimit() + 200)
+    rows = b',["1"]' * n
+    body = b'[["a"],["' + TEST_KEY.encode() + b'"]' + rows + b"]" if where == "in the first row" else (
+        b'[["' + TEST_KEY.encode() + b'"]' + rows + b"]")
+    assert len(body) < 2 * MiB
+    reply = R.decode_reply(status=200, headers=JSON, body=body, credentials=(KEY,))
+    assert reply.failure.kind == "credential_echo" and reply.table is None and TEST_KEY not in repr(reply)
+    assert facts(reply) == facts(decode_whole(status=200, headers=JSON, body=body, credentials=(KEY,)))
+    eager, late = arriving(body, range(A.PIECE, len(body), A.PIECE)), arriving(body, (), eager=False)
+    assert eager == late == (facts(reply), None)
+    assert taken(body, range(A.PIECE, len(body), A.PIECE))[:2] == (facts(reply), None)
+
+
+@pytest.mark.parametrize("kind", [bytes, bytearray])
+@pytest.mark.parametrize("what", ["a bad row first", "a bad row in the middle", "a bad row last", "more after the table", "a table", "a page",
+                                  "an error text", "no text"])
+def test_a_whole_body_is_never_copied(what, kind):
+    """Whatever it is found to be: what reading it takes does not grow with it."""
+    row, n = b',["0123456789","abc"]', 8 * MiB // 21
+    body = {"a bad row first": lambda: b'[["a","b"],[1,2]' + row * n + b"]", "a bad row in the middle": lambda: b'[["a","b"]' + row * (n // 2) + (
+        b",[1,2]") + row * (n // 2) + b"]", "a bad row last": lambda: b'[["a","b"]' + row * n + b",[1,2]]", "more after the table": lambda: (
+        b'[["a","b"]' + row * n + b"] x"), "a table": lambda: b'[["a","b"]' + row * n + b"]", "a page": lambda: b"<html>" + b"x" * (8 * MiB),
+        "an error text": lambda: b"error: " + b"y" * (8 * MiB), "no text": lambda: b"<" + b"\xff" * (8 * MiB)}[what]()
+    body = kind(body)
+    reply, peak = measured(lambda: R.decode_reply(status=200, headers=JSON, body=body, credentials=(KEY,)))
+    assert (reply.outcome == "table") is (what == "a table")
+    assert peak < 5 * MiB, peak  # the search looks at a window of 1 MiB at a time

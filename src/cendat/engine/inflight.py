@@ -743,6 +743,10 @@ def _quietly(fn: Callable[[], Any]) -> None:
         pass
 
 
+def _nothing() -> None:
+    pass
+
+
 def _discard(value: Any) -> None:
     """Give back what a posted value holds, if it can hold anything."""
     discard = getattr(value, "discard", None)
@@ -1106,8 +1110,11 @@ class Mailbox:
                 except BaseException as exc:  # noqa: BLE001 - as above
                     attempt.found(("raised", exc))
         finally:
-            # One end, whatever happened: posted to the owner, or, refused,
+            # One end, whatever happened. What the send still holds of its reply,
+            # which nobody took over, goes first: whoever is told of the end
+            # finds nothing left of it. Then it is posted to the owner, or, refused,
             # given back here. Only then may an owner that stopped go on.
+            _quietly(getattr(call, "end", _nothing))
             try:
                 self.post(attempt.generation)
             except BaseException:  # noqa: BLE001 - the owner is told all the same

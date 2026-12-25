@@ -180,7 +180,7 @@ class _Context:
         #: limits, or less where the engine has not that much.
         self.allowed = B.allowance(settings.budgets, engine._supervisor.grants.bytes.limit)
         if account is None and self.allowed.flight != settings.budgets.bytes_in_flight:
-            self.account.set_limit("bytes_in_flight", self.allowed.flight)
+            self.account.set_limit("bytes_in_flight", self.allowed.flight, engines=True)
         #: Set when the run executes its plan: from then on each send also
         #: counts against the plan's ceiling (``planned_sends``).
         self.executing = False

@@ -187,11 +187,14 @@ def is_setting(limit: str) -> bool:
 class Refused:
     """A reservation that did not fit: ``limit`` names the limit (its
     family, :func:`family`), ``quantity`` the quantity, ``asked`` how much was
-    asked for and ``left`` how much was left. False in a test."""
+    asked for and ``left`` how much was left. ``engines``: the limit is not one
+    of the run's budgets, but what the engine's own (``EngineSettings.bytes_in_flight``)
+    left it (:func:`allowance`). False in a test."""
 
-    __slots__ = ("limit", "quantity", "asked", "left")
+    __slots__ = ("limit", "quantity", "asked", "left", "engines")
 
-    def __init__(self, quantity: Hashable, asked: int, left: int) -> None:
+    def __init__(self, quantity: Hashable, asked: int, left: int, *, engines: bool = False) -> None:
+        self.engines = engines
         self.quantity = quantity
         self.limit = family(quantity)
         self.asked = asked
@@ -291,6 +294,7 @@ class Account:
         # Each id owns one unit of both send counts in _reserved. The
         # first attempt takes those units and a resend must reserve anew.
         self._first_sends: set[str] = set()
+        self._engines: set = set()  # the limits that are the engine's
 
     @classmethod
     def for_budgets(cls, budgets: Any) -> "Account":
@@ -324,10 +328,16 @@ class Account:
 
     # -- deciding ------------------------------------------------------------
 
-    def set_limit(self, quantity: Hashable, limit: Optional[int]) -> None:
-        """Give ``quantity`` (or a family) its own limit."""
+    def set_limit(self, quantity: Hashable, limit: Optional[int], *, engines: bool = False) -> None:
+        """Give ``quantity`` (or a family) its own limit. ``engines``: it is what
+        the engine's own limit leaves, and is named so when it refuses."""
         with self._lock:
             self._limits[quantity] = limit
+            (self._engines.add if engines else self._engines.discard)(quantity)
+
+    def engines(self, limit: str) -> bool:
+        """Whether ``limit`` is the engine's and not one of the run's budgets."""
+        return limit in self._engines
 
     def reduce(self, amounts: Mapping[Hashable, int]) -> None:
         """Count ``amounts`` as no longer used: what was used and has been
@@ -465,7 +475,7 @@ class Account:
         for q, n in asked.items():
             left = self._left(q)
             if left is not None and n > left:
-                return Refused(q, n, left)
+                return Refused(q, n, left, engines=family(q) in self._engines)
         return None
 
     def _add(self, reservation: Reservation, amounts: Mapping[Hashable, int]) -> Optional[Refused]:
@@ -636,11 +646,23 @@ class Promises:
 # --------------------------------------------------------------------------
 
 
-def limit_issue(limit: str, value: Optional[int] = None) -> Issue:
+#: Where a limit that is the engine's is set, and its words.
+_ENGINES = dict(field="settings", path=("engine", "bytes_in_flight"), value="bytes_in_flight")
+
+
+def engines_reason() -> str:
+    """Why a work ended that what the engine left its run stopped."""
+    return "What the engine's limit on memory for replies (EngineSettings.bytes_in_flight) leaves a run was reached."
+
+
+def limit_issue(limit: str, value: Optional[int] = None, *, engines: bool = False) -> Issue:
     """The issue that names a limit that stopped something: code
     ``plan.too_large``, and ``value`` the limit's name; a limit that is a
     setting has ``field="settings"`` and ``path=("budgets", name)``, so an
-    app can say which setting to raise."""
+    app can say which setting to raise. ``engines``: it is the engine's that
+    is named (:class:`Refused`)."""
+    if engines:
+        return Issue(code="plan.too_large", message=f"{engines_reason()} The work it stopped ended limit_exceeded.", **_ENGINES)
     what = shown_text(describe(limit))
     shown = f" of {value:,}" if isinstance(value, int) else ""
     if is_setting(limit):
@@ -657,7 +679,11 @@ def plan_refusal(refused: Refused, *, what: str = "The plan") -> PlanLimitError:
     needed = refused.asked
     subject = shown_text(what)
     counted = shown_text(describe(limit))
-    if is_setting(limit):
+    if refused.engines:
+        issue = Issue(code="plan.too_large", **_ENGINES,
+                      message=f"{subject} needs {needed:,} {counted}; the engine's limit (EngineSettings.bytes_in_flight) leaves a run "
+                              f"room for {refused.left:,}.")
+    elif is_setting(limit):
         issue = Issue(code="plan.too_large", field="settings", path=("budgets", limit), value=limit,
                       message=f"{subject} needs {needed:,} {counted}; budgets.{shown_text(limit)} leaves room for "
                               f"{refused.left:,}.")

@@ -67,6 +67,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Optional
 
 from cendat.contracts import FailureInfo, OperationCancelled, Reply, RetryScheduled
+from cendat.contracts.settings import DEFAULT_REPLY_BYTES
 from cendat.contracts.transport import CANCELLED_REASON, EXPIRED_REASON, SendContext, SendTrace, encoded_length
 
 from . import budget as B
@@ -380,7 +381,27 @@ class Arrival:
 
     **Nothing waits outside the accounts.** The bytes kept are at most
     :attr:`most`, reserved with the grant; a row that needs more than the usual
-    backlog, up to the bound of one, has it there. There is no other queue.
+    backlog, up to the bound of one, has it there. There is no other queue. A
+    run that was given little for its replies is refused by **its longest row,
+    never by how much came at once**: a row (or the header) must be here whole
+    before it can be read, and one longer than the run may hold ends it
+    (``bytes_in_flight``). Bytes that are read as soon as they are here are held
+    against nobody: beyond a smaller limit there may be the piece just
+    read and the 64 KiB a batch is cut from.
+
+    **A reply of which nothing can come** (:attr:`~cendat.engine.replies.Receiver.lost`:
+    it is no table, or a key was found in it) is not the one whose length is
+    open. From when that is known it renews no default deadline any more, and it is
+    read at most :attr:`page` bytes further than its last row. That is as much as
+    is read of a reply read whole: a page of an error ends there as too long. Of
+    what began as a table more is known by then, and that is told
+    (:attr:`told`): that it is none, or that it holds a key, which is final.
+    While nobody can tell, because no row came yet, or none for long, only the
+    first MiB without one renews the deadline.
+
+    **What it staged is its own until it is handed over**
+    (:meth:`handed_over`). The end of the send gives back the rest
+    (:meth:`_Call.end`), once, however that end came.
 
     **Room for the rows** is asked for batch by batch. When a limit has none,
     a seal under way is finished first, for it gives bytes back; then the
@@ -390,7 +411,7 @@ class Arrival:
 
     __slots__ = ("call", "attempt", "permit", "cancel", "receiver", "streams", "ceiling", "status", "headers", "facts",
                  "body", "received", "intake", "error", "over", "most", "held", "units", "_since", "at_once", "judged",
-                 "made", "raised")
+                 "made", "raised", "closed", "stretch", "page", "told", "_row_at", "_lost_at")
 
     def __init__(self, call: "_Call", decoding: Any, status: int, headers: Any, facts: dict) -> None:
         self.call, self.permit, self.cancel = call, decoding.permit, decoding.cancel
@@ -417,13 +438,23 @@ class Arrival:
         self.judged: Any = None
         self.made: Any = None
         self.raised: Optional[BaseException] = None
+        #: Whether its send has ended.
+        self.closed = False
+        #: What a piece renews the deadline to, while it may.
+        self.stretch = self.attempt.stretch
+        #: The most that is read of a reply once nothing can come of it.
+        self.page = call.page
+        #: What it is, when it was read no further though it went on.
+        self.told: Optional[Reply] = None
+        self._row_at = 0  # the bytes there were as the last row was read
+        self._lost_at: Optional[int] = None  # the same, once nothing can come of it
 
-    def _start(self) -> None:
+    def _start(self, most: int) -> None:
         """From here its bytes are read, and need not be kept: they are
-        searched for the keys held now."""
+        searched for the keys held now. ``most``: the longest row there may be."""
         crossing("a reading of the keys held")
         self.held = self.call.context.credentials
-        self.receiver = R.Receiver(status=self.status, pairs=R._headers(self.headers), credentials=self.held, **self.facts)
+        self.receiver = R.Receiver(status=self.status, pairs=R._headers(self.headers), credentials=self.held, most=most, **self.facts)
 
     def __repr__(self) -> str:
         return f"Arrival({self.received} bytes, {'as it arrives' if self.streams else 'a body'})"
@@ -437,6 +468,9 @@ class Arrival:
     def take(self, piece: Any) -> Optional[str]:
         """The next piece of the body, just read: None to go on, or why to
         stop."""
+        if self.closed:
+            return "cancelled"
+        self.attempt.stretch = self.stretch if self._may_renew() else None
         long = self.streams and (self.receiver is not None or self.received + len(piece) > min(SHORT, self.call.context.max_reply_bytes))
         stop = self.attempt.came(len(piece), hold=long)
         if stop is not None:
@@ -448,13 +482,16 @@ class Arrival:
             if long:
                 if self.receiver is None:
                     self.at_once = False
-                    self._start()
                     grant = self.call.decoding.grant
-                    self.most = B.READ_WINDOW if grant is None else grant.window(B.READ_WINDOW)
-                    self.receiver.push(self.body)  # it was within what was granted
+                    self.most = min(self.call.room, B.READ_WINDOW if grant is None else grant.window(B.READ_WINDOW))
+                    self._start(self.most)
+                    self.receiver.push(self.body)
                     self.body = bytearray()
-                self._keep(piece)
+                self.receiver.push(piece)
                 self._work(False)
+                if self._endless():
+                    self._tell()
+                    return "too_large"
             else:
                 self.body += piece
             return None
@@ -466,18 +503,49 @@ class Arrival:
         finally:
             self.attempt.go_on()
 
+    def _may_renew(self) -> bool:
+        """Whether what comes now may renew the deadline (see the class
+        docstring)."""
+        if self.stretch is None or self.status != 200:
+            return False
+        if not self.streams:  # a body: its first character tells
+            first = R._skip(self.body, 0)
+            return R._starts_array(self.body) if first < len(self.body) else self.received <= R.SMALL_BODY
+        if self.receiver is None:
+            return True
+        return not self.receiver.lost and self.received - self._row_at <= R.SMALL_BODY
+
+    def _endless(self) -> bool:
+        """Whether more came of a reply than is read once nothing can come of it."""
+        if self.ceiling is not None or not self.receiver.lost:
+            return False
+        if self._lost_at is None:
+            self._lost_at = 0 if self.receiver.never else self._row_at
+        return self.received - self._lost_at > self.page
+
+    def _tell(self) -> None:
+        """It is read no further. What is known of it, unless it was nothing but
+        too long."""
+        if self.receiver.never and not self.receiver.keys.found:
+            return
+        late = self._late_keys()
+        with self._unit():
+            self.told = self.receiver.finish(credentials=late)
+
     def reading(self) -> None:
         """The transport is about to read from the wire again."""
         self.units, self._since = max(self.units, self._since), 0
 
     def finish(self, seconds: float) -> Optional[Reply]:
         """The reply, which has arrived whole; None: it is not wanted."""
+        if self.closed:
+            return None
         try:
             if not self.streams:
                 return self._whole(seconds)
             reply = None
             if self.receiver is None:
-                self._start()
+                self._start(self.call.room)
                 self.receiver.push(self.body)
                 self.body = bytearray()
                 reply = self._at_once(seconds)
@@ -532,13 +600,17 @@ class Arrival:
         return reply
 
     def handed_over(self, reply: Reply) -> Any:
-        """What the check made of the reply, which is the caller's from here.
-        ``reply``: the same, as the transport gave it back."""
-        self.intake, self.judged = None, None
+        """What the check made of the reply. When that is an intake, it is the
+        caller's from here; else what was staged stays, for the end of the send
+        to give back. ``reply``: the same, as the transport gave it back."""
+        self.judged = None
         made, self.made, raised, self.raised = self.made, None, self.raised, None
         if raised is not None:
             raise raised
-        return (made[0], made[1], reply) if isinstance(made, tuple) else made
+        if not isinstance(made, tuple):
+            return made
+        self.intake = None
+        return made[0], made[1], reply
 
     def abandon(self) -> None:
         """No complete reply came, or none that is of use: nothing of it is
@@ -592,16 +664,6 @@ class Arrival:
     def _store(self) -> Any:
         return self.intake.store if self.intake is not None else None
 
-    def _keep(self, piece: Any) -> None:
-        if self.over is None and self.receiver.held + len(piece) > self.most:
-            # The run may not hold a row and a piece more: somebody gave that limit.
-            self.over = "bytes_in_flight"
-            self.receiver.pass_over()
-            intake, self.intake = self.intake, None
-            if intake is not None:
-                intake.close()
-        self.receiver.push(piece)
-
     def _has_room(self) -> bool:
         """Whether a piece more has room: a row that is not whole yet may take
         all that one row may be."""
@@ -654,11 +716,15 @@ class Arrival:
         return True
 
     def _step(self, final: bool) -> Any:
-        """One step of the receiver, and what the header, or a key it found,
-        means for the intake."""
+        """One step of the receiver, and what the header, a key it found or a
+        row the run may not hold means for the intake."""
         made = self.receiver.step(final)
-        if self.intake is not None and not self.receiver.keeps:
-            intake, self.intake = self.intake, None  # a key was found: nothing of it is anybody's
+        if made is not None:
+            self._row_at = self.received
+        if self.receiver.over:
+            self.over = "bytes_in_flight"
+        if self.intake is not None and (self.over is not None or not self.receiver.keeps):
+            intake, self.intake = self.intake, None  # a key was found, or it is too long: its rows are nobody's
             intake.close()
         elif made is R.HEADER and self.receiver.keeps:
             self.intake = self.call.check.open(self.receiver.rows.header, self.received)
@@ -714,19 +780,22 @@ class _Call:
     :attr:`arrival`); ``limit``: the most bytes that may have then, or a body
     otherwise (None: any number); ``cuts``: a body past it is cut, for nobody
     gave that limit; ``stretch``: what a piece of the body renews the deadline
-    to (None: nothing does)."""
+    to (None: nothing does); ``room``: the longest row that a run with its
+    limits may hold; ``page``: the most that is read of a reply, when ``limit`` is
+    None, once nothing can come of it."""
 
     __slots__ = ("transport", "request", "context", "observer", "what", "send_reservation", "name", "check", "drop",
-                 "decoding", "streams", "limit", "cuts", "stretch", "arrival")
+                 "decoding", "streams", "limit", "cuts", "stretch", "room", "page", "arrival")
 
     def __init__(self, transport: Any, request: Any, context: Any, observe: Any, what: tuple, reservation: Any,
                  name: str = "a send", check: Any = None, drop: Any = None, *, streams: bool = False, limit: Optional[int] = None,
-                 cuts: bool = False, stretch: Optional[float] = None) -> None:
+                 cuts: bool = False, stretch: Optional[float] = None, room: int = B.READ_WINDOW,
+                 page: int = DEFAULT_REPLY_BYTES) -> None:
         self.transport, self.request, self.context, self.observer, self.what = transport, request, context, observe, what
         self.send_reservation = reservation
         self.name, self.check, self.drop = name, check, drop
         self.decoding: Any = None
-        self.streams, self.limit, self.cuts, self.stretch = streams, limit, cuts, stretch
+        self.streams, self.limit, self.cuts, self.stretch, self.room, self.page = streams, limit, cuts, stretch, room, page
         self.arrival: Optional[Arrival] = None
 
     def lend(self, decoding: Any) -> None:
@@ -767,6 +836,10 @@ class _Call:
             finally:
                 if self.decoding is not None:
                     self.decoding.receiving = None  # they would hold each other
+            told = self.arrival.told if self.arrival is not None else None
+            if told is not None and reply.failure is not None and reply.failure.kind == "reply_too_large":
+                # It stopped because it was told to: what was known by then is the reply.
+                reply = dataclasses.replace(told, bytes=reply.bytes, seconds=reply.seconds)
             # The transport's own last look can refuse a claimed attempt:
             # nothing went out. (One cancelled in flight says something else,
             # and stays counted.) Refund here even if the run has already
@@ -793,15 +866,23 @@ class _Call:
         in the finding's handle holds nothing: a check that fails gives back
         what it held. The check runs in a turn of the permit; a cancel ends
         the wait for it, and the check then stops where it always does."""
-        arrival, self.arrival = self.arrival, None
+        arrival = self.arrival
         if arrival is not None and at is not None:
             at -= arrival.attempt.ours  # the records say how long the wire took
-        try:
-            found = self._examined(reply, cancel, at, stopped, arrival)
-            return dataclasses.replace(found, streamed=True) if arrival is not None and arrival.streams else found
-        finally:
-            if arrival is not None:
-                arrival.abandon()  # whatever was not handed over
+        found = self._examined(reply, cancel, at, stopped, arrival)
+        return dataclasses.replace(found, streamed=True) if arrival is not None and arrival.streams else found
+
+    def end(self) -> None:
+        """The send's thread, last of all it does with the reply, however the
+        send went: raised, cancelled, late, given up, examined or not. What was
+        taken in of the reply and handed to nobody is given back, and nothing more is
+        taken in. An error in the giving back is told to nobody, for the send has its
+        outcome already: a store whose ``discard`` can fail must remember that
+        itself."""
+        arrival, self.arrival = self.arrival, None
+        if arrival is not None:
+            arrival.closed = True
+            arrival.abandon()
 
     def _examined(self, reply: Any, cancel: Any, at: Optional[float], stopped: bool, arrival: Optional[Arrival]) -> Examined:
         if arrival is not None and arrival.error is not None:
@@ -1005,7 +1086,8 @@ def _go(ctx: Any, sending: Sending, name: str, attempt_no: int, counted: Any, to
                          name, sending.check, sending.drop, streams=sending.streams,
                          limit=ceiling if given or not sending.streams else None,
                          cuts=sending.data and not given and not sending.streams,
-                         stretch=allowed if sending.data and not ctx.settings.given("deadline") else None)
+                         stretch=allowed if sending.data and not ctx.settings.given("deadline") else None,
+                         room=min(B.READ_WINDOW, ctx.allowed.flight, ceiling), page=int(ctx.settings.budgets.reply_bytes))
         except BaseException:
             activity.end()  # never sent
             raise
@@ -1098,7 +1180,8 @@ def _settled(ctx: Any, sending: Sending, verdict: str, value: Any) -> Outcome:
         # for every kind of send: a metadata document or a listing over it
         # stops resolving with the limit named, as data stops its work.
         ctx.attempt(ws, "fatal", status=reply.status, kind="reply_too_large", nbytes=nbytes, started=started, ended=ended)
-        return Outcome("limit", B.Refused("reply_bytes", max(reply.bytes, ceiling + 1), ceiling), started)
+        return Outcome("limit", B.Refused("reply_bytes", max(reply.bytes, ceiling + 1), ceiling,
+                                          engines=ceiling < ctx.settings.budgets.reply_bytes and not sending.streams), started)
     if reply.outcome == "retryable":
         failure = _Failure.of(reply)
         if last:
