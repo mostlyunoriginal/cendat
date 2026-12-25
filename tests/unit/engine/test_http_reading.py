@@ -792,12 +792,12 @@ def declared(form, n):
         "padded-to-19-digits": [("Content-Length", str(n).rjust(19, "0"))],
         "repeated-in-one-header": [("Content-Length", f"{n}, {n}")],
         "two-equal-headers": [("Content-Length", str(n)), ("Content-Length", str(n))],
-        "5000-leading-zeros": [("Content-Length", "0" * 5000 + str(n))],
+        "4000-leading-zeros": [("Content-Length", "0" * 4000 + str(n))],
         "surrounding-space": [("Content-Length", f"  {n} ")],
     }[form]
 
 
-FORMS = ["plain", "padded-to-19-digits", "repeated-in-one-header", "two-equal-headers", "5000-leading-zeros", "surrounding-space"]
+FORMS = ["plain", "padded-to-19-digits", "repeated-in-one-header", "two-equal-headers", "4000-leading-zeros", "surrounding-space"]
 
 
 def _send_through(adapter, **kw):
@@ -820,6 +820,31 @@ def test_a_body_short_of_its_declared_length_is_cut_short_whatever_form_the_leng
 @pytest.mark.parametrize("form", FORMS)
 def test_a_body_that_matches_its_declared_length_is_read_whole_whatever_form_the_length_takes(form):
     assert _send_through(RealServing(declared(form, 40), FORTY)).outcome == "table"
+
+
+def _beyond_int(n):
+    """``n`` after 5,000 zeros: more digits than ``int`` reads as a number."""
+    return [("Content-Length", "0" * 5000 + str(n))]
+
+
+def test_the_transport_reads_a_declared_length_of_any_number_of_digits_itself():
+    assert http_module._content_length(200, tuple(_beyond_int(40))) == "40"
+    assert _send_through(Headed(dict(_beyond_int(40)), FORTY)).outcome == "table"
+    short = _send_through(Headed(dict(_beyond_int(42)), FORTY))
+    assert short.table is None and short.failure.kind == "connection_error" and "ended before" in short.failure.reason
+
+
+@pytest.mark.parametrize("n", [40, 42])
+def test_a_length_the_standard_library_cannot_read_never_gives_a_wrong_table(n):
+    """``http.client`` reads the length first. Some versions go on without
+    it, and the transport checks it; others raise, and there is no reply.
+    Either way: the whole table, or one failure that may be retried."""
+    reply = _send_through(RealServing(_beyond_int(n), FORTY))
+    if reply.outcome == "table":
+        assert n == len(FORTY) and tuple(reply.table.rows) == (("Rhode Islan", "44"),)
+    else:
+        assert reply.outcome == "retryable" and reply.table is None
+        assert reply.failure.kind == "connection_error" and reply.failure.retryable
 
 
 @pytest.mark.parametrize("value", ["abc", "-40", "+40", "", "40,", "4 0", "40.0", "0x28", "40, , 40"])

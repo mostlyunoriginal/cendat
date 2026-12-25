@@ -68,7 +68,7 @@ import io
 import socket
 import threading
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Optional
 
 import requests
@@ -130,7 +130,10 @@ class NetworkFault:
 
 @dataclass(frozen=True)
 class Seen:
-    """A request as it reached the adapter: the evidence of what was sent."""
+    """A request as it reached the adapter: the evidence of what was sent.
+    ``index``: its send's place in the services' trace
+    (:meth:`~cendat.testing.transport.FakeTransport.sends`); None where no
+    such trace was made of it."""
 
     url: str
     method: str
@@ -140,6 +143,7 @@ class Seen:
     proxies: Any
     timeout: Any
     stream: bool
+    index: Optional[int] = None
 
 
 class _Body(io.RawIOBase):
@@ -252,6 +256,7 @@ class FakeCensusAdapter(requests.adapters.BaseAdapter):
         self._lock = threading.Lock()
         self._faults: list = []
         self._seen: list = []
+        self._local = threading.local()  # .at: the place in _seen of the request this thread carries
 
     # -- faults and evidence ---------------------------------------------------
 
@@ -268,6 +273,12 @@ class FakeCensusAdapter(requests.adapters.BaseAdapter):
         """Every request that reached the adapter, in order, as :class:`Seen`."""
         with self._lock:
             return tuple(self._seen)
+
+    def traced(self, index: int) -> None:
+        """The service, on the thread of the request it answers: the trace
+        holds it at ``index``."""
+        with self._lock:
+            self._seen[self._local.at] = replace(self._seen[self._local.at], index=index)
 
     def _take(self, url: str) -> Optional[NetworkFault]:
         with self._lock:
@@ -290,6 +301,7 @@ class FakeCensusAdapter(requests.adapters.BaseAdapter):
         url = request.url
         headers = tuple((str(n), str(v)) for n, v in request.headers.items())
         with self._lock:
+            self._local.at = len(self._seen)
             self._seen.append(Seen(url, request.method, headers, verify, cert, proxies, timeout, stream))
         if self.closed.is_set():
             raise requests.exceptions.ConnectionError("the connection pool is closed")
@@ -402,6 +414,7 @@ class HttpFakeTransport(FakeTransport):
         held past its deadline ends as a read timeout."""
         served = self.serve(http, getattr(self._local, "context", None))
         self._local.index = served.index
+        self.adapter.traced(served.index)
         if served.response is None:
             raise requests.exceptions.ReadTimeout("held past the send's deadline")
         return served.response

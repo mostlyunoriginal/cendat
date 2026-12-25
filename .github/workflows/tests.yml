@@ -102,6 +102,44 @@ jobs:
         timeout-minutes: 27
         run: '"$RUNNER_TEMP/lowest/bin/python" -m pytest -q --durations=15'
 
+  free-threaded:
+    name: engine on a free-threaded Python 3.14 (allowed to fail)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # The package does not claim to support these builds. The job shows what the
+    # engine does when its threads really run at the same time.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+
+      # The optional data-frame libraries stay out: not all of them publish
+      # wheels for these builds. The lock file gives the versions of the rest.
+      - name: Install the required dependencies and pytest at the locked versions
+        run: |
+          set -euo pipefail
+          uv export --locked --no-default-groups --group test --no-emit-project --no-hashes \
+            --format requirements-txt -o "$RUNNER_TEMP/locked.txt"
+          uv venv --python 3.14t "$RUNNER_TEMP/free-threaded"
+          VIRTUAL_ENV="$RUNNER_TEMP/free-threaded" uv pip install \
+            --constraint "$RUNNER_TEMP/locked.txt" -e . pytest
+          VIRTUAL_ENV="$RUNNER_TEMP/free-threaded" uv pip list
+
+      - name: Engine tests without the interpreter lock
+        timeout-minutes: 40
+        env:
+          PYTHON_GIL: "0"
+        run: |
+          set -euo pipefail
+          py="$RUNNER_TEMP/free-threaded/bin/python"
+          "$py" -c 'import sys, cendat.engine, cendat.testing; print(sys.version); sys.exit("the interpreter lock is on" if sys._is_gil_enabled() else 0)'
+          "$py" -m pytest -q --durations=15 tests/unit/engine
+
   no-extras:
     name: no optional dependencies
     runs-on: ubuntu-latest

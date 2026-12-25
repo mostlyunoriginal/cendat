@@ -1365,22 +1365,26 @@ class CoreEngine(Engine):
         left = self._supervisor.wait_empty(remaining, me)
         # Each thread ended its activity as its last act (or its starter
         # took it back); it is returning. Joined within the time left; one
-        # still alive is reported.
+        # still alive is reported. Never joined: the calling thread; one whose
+        # activity is still registered (at the deadline, or not waited for on
+        # purpose), reported already; and one that is itself closing the
+        # engine, which may be joining this one: each names the other's.
         alive = []
+        closing = self._supervisor._closers
         # Every thread the engine started, from the call of its start()
         # until it has marked itself returned (one whose start was taken
         # back included).
         for life in self._supervisor.lives():
             if life.thread is me:
                 continue
-            if not left:
+            if life.name not in left and life.thread not in closing:
                 life.join(remaining())
             if life.alive() and life.name not in left and life.name not in alive:
                 alive.append(life.name)
         for thread in self._supervisor.ended_threads():
             if thread is me:
                 continue
-            if not left:
+            if thread.name not in left and thread not in closing:
                 thread.join(remaining())
             if thread.is_alive() and thread.name not in left and thread.name not in alive:
                 alive.append(thread.name)

@@ -30,6 +30,8 @@ UNIT_STEP_LIMIT = 45
 # The same for the two other jobs that run the suite.
 LOWEST_JOB_LIMIT, LOWEST_STEP_LIMIT = 30, 27
 SDIST_JOB_LIMIT, SDIST_STEP_LIMIT = 20, 17
+FREE_JOB_LIMIT, FREE_STEP_LIMIT = 45, 40
+FREE_STEP = "Engine tests without the interpreter lock"
 SDIST_STEP = "Run the unpacked tree's unit tests against its own source"
 FLOOR = "97"
 COVERED = {("ubuntu-latest", "3.11"), ("ubuntu-latest", "3.14")}
@@ -87,6 +89,7 @@ JOBS = _block(LINES, "jobs", 0)[1]
 UNIT = _block(JOBS, "unit", 2)[1]
 LOWEST = _block(JOBS, "lowest", 2)[1]
 SDIST = _block(JOBS, "sdist-tests", 2)[1]
+FREE = _block(JOBS, "free-threaded", 2)[1]
 TESTED = _step(UNIT, "Unit tests with coverage")
 UNTESTED = _step(UNIT, "Unit tests")
 ONLY_IF = "if: env.MEASURE_COVERAGE == 'true'"
@@ -124,6 +127,7 @@ def test_the_other_suite_jobs_time_out_on_their_test_step():
     for job, job_limit, step_name, step_limit in (
         (LOWEST, LOWEST_JOB_LIMIT, "Unit tests", LOWEST_STEP_LIMIT),
         (SDIST, SDIST_JOB_LIMIT, re.escape(SDIST_STEP), SDIST_STEP_LIMIT),
+        (FREE, FREE_JOB_LIMIT, FREE_STEP, FREE_STEP_LIMIT),
     ):
         assert _value(job, "timeout-minutes", 4) == str(job_limit)
         step = _step(job, step_name)
@@ -132,12 +136,24 @@ def test_the_other_suite_jobs_time_out_on_their_test_step():
 
 
 def test_every_step_that_runs_the_suite_prints_its_slowest_tests():
-    steps = [TESTED, UNTESTED, _step(LOWEST, "Unit tests"), _step(SDIST, re.escape(SDIST_STEP))]
+    steps = [TESTED, UNTESTED, _step(LOWEST, "Unit tests"), _step(SDIST, re.escape(SDIST_STEP)), _step(FREE, FREE_STEP)]
     for step in steps:
         assert "-m pytest -q" in step
         assert "--durations=15" in step
-    suite_steps = [s for job in (UNIT, LOWEST, SDIST) for s in _steps(job) if "-m pytest" in s]
+    suite_steps = [s for job in (UNIT, LOWEST, SDIST, FREE) for s in _steps(job) if "-m pytest" in s]
     assert suite_steps == steps
+
+
+def test_the_free_threaded_job_runs_the_engines_tests_without_the_lock_and_may_fail():
+    assert _value(FREE, "continue-on-error", 4) == "true"
+    # No other job may: a failure anywhere else stops a change.
+    assert re.findall(r"^    continue-on-error:.*$", "\n".join(LINES), re.M) == ["    continue-on-error: true"]
+    step = _step(FREE, FREE_STEP)
+    assert 'PYTHON_GIL: "0"' in step and "sys._is_gil_enabled()" in step
+    assert "-m pytest -q --durations=15 tests/unit/engine" in step and "--cov" not in step
+    install = _step(FREE, "Install the required dependencies and pytest at the locked versions")
+    assert "uv export --locked" in install and "uv venv --python 3.14t" in install
+    assert '--constraint "$RUNNER_TEMP/locked.txt" -e . pytest' in install  # nothing optional is asked for
 
 
 def test_structure_with_yaml_parser_when_available():
@@ -156,11 +172,13 @@ def test_structure_with_yaml_parser_when_available():
     for name, job_limit, step_limit in (
         ("lowest", LOWEST_JOB_LIMIT, LOWEST_STEP_LIMIT),
         ("sdist-tests", SDIST_JOB_LIMIT, SDIST_STEP_LIMIT),
+        ("free-threaded", FREE_JOB_LIMIT, FREE_STEP_LIMIT),
     ):
         assert jobs_[name]["timeout-minutes"] == job_limit
         [step] = [s for s in jobs_[name]["steps"] if "-m pytest" in s.get("run", "")]
         assert step["timeout-minutes"] == step_limit
         assert "--durations=15" in step["run"]
+    assert jobs_["free-threaded"]["continue-on-error"] is True
     assert yaml.safe_load(TEXT)["env"]["COVERAGE_FLOOR"] == FLOOR
     assert sorted(s["if"] for s in tests) == sorted(
         [ONLY_IF.removeprefix("if: "), UNLESS.removeprefix("if: ")]

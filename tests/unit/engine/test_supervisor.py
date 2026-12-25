@@ -265,7 +265,7 @@ def test_close_names_a_held_send_every_time_until_it_returns(make):
     gate = Gate()
     case.on("data", Stall(gate, ignore_cancel=True), where={"state": "10"})
     e = make(case)
-    run = e.start(case.query)
+    run = e.start(case.query, settings=RunSettings(max_workers=1))  # the held request is the only one out
     try:
         assert gate.wait_entered(WAIT)
         assert _sends_are(e, 1) and e.in_flight() == 1
@@ -357,7 +357,8 @@ def test_a_send_that_never_returns_is_reported_by_every_close_until_it_is_releas
     e = make(case, clock=clock)
     events = Events()
     try:
-        run = e.start(case.query, settings=RunSettings(timeout=1.0, deadline=1.0), on_event=events)
+        # One request at a time: the held one is the only send there is.
+        run = e.start(case.query, settings=RunSettings(timeout=1.0, deadline=1.0, max_workers=1), on_event=events)
         assert gate.wait_entered(WAIT)
         assert e.supervisor.wait_until(lambda state, acts: any(a.kind == "send" and "-w" in a.name for a in acts), WAIT)
         assert _sends_are(e, 1)

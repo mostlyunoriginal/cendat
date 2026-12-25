@@ -196,6 +196,7 @@ from cendat.contracts.coverage import read_witness
 from cendat.contracts.scope_walk import read_discovery
 
 from . import planner as P
+from . import store
 from .checks import lookup_columns
 from .ledger import failure_status, result_problems
 from .permit import aside, crossing, outside, step, stepped
@@ -210,6 +211,7 @@ from .store import (
     Pacer,
     Piece,
     Segment,
+    Shared,
     StoredFragment,
     StoredResult,
     StoredSet,
@@ -1589,6 +1591,7 @@ class ArchiveFiles:
     def __init__(self) -> None:
         self._buffers: dict = {}
         self._views: list = []
+        self._parts: list = []
         self._count = 0
         self._lock = threading.Lock()
         self.closed = False
@@ -1627,6 +1630,7 @@ class ArchiveFiles:
         return buffer, view
 
     def view(self, base: memoryview, offset: int, nbytes: int, typecode: Optional[str]) -> Any:
+        """A part of a file, for the thread that loads it."""
         part = base[offset:offset + nbytes]
         self._views.append(part)
         if typecode is None:
@@ -1638,6 +1642,19 @@ class ArchiveFiles:
         cast = part.cast(typecode)
         self._views.append(cast)
         return cast
+
+    def shared(self, view: Any, offset: int) -> Any:
+        """The part of a file that ``view`` (:meth:`view`) shows, for a column
+        that any number of threads will read: ``view`` itself where one will do
+        (:data:`cendat.engine.store.ONE_VIEW`), else what makes one for each
+        reader until the files close."""
+        if store.ONE_VIEW:
+            return view
+        if not isinstance(view, memoryview):  # pragma: no cover - a copy, on a big-endian machine
+            return Shared(view)
+        part = _Part(view, offset)
+        self._parts.append(part)
+        return part
 
     def acquire(self) -> None:
         with self._lock:
@@ -1657,13 +1674,39 @@ class ArchiveFiles:
             if self.closed:
                 return
             self.closed = True
+        for part in self._parts:
+            part.close()
+        self._parts.clear()
         for v in reversed(self._views):
             v.release()
         self._views.clear()
         for b in self._buffers.values():
             if isinstance(b, mmap.mmap):
-                b.close()
+                try:
+                    b.close()
+                except BufferError:
+                    # A reader's own view is still alive (in the frames of an
+                    # exception somebody keeps): the map goes with it.
+                    pass
         self._buffers.clear()
+
+
+class _Part(Shared):
+    """A part of one of an archive's files (:meth:`ArchiveFiles.shared`). Once
+    the files are closed it holds nothing, and no view of it can be had."""
+
+    __slots__ = ("_where", "_format")
+
+    def __init__(self, view: memoryview, offset: int) -> None:
+        super().__init__(view.obj)
+        self._where = slice(offset, offset + view.nbytes)
+        self._format = view.format
+
+    def view(self) -> memoryview:
+        return memoryview(self._held)[self._where].toreadonly().cast(self._format)
+
+    def close(self) -> None:
+        self._held = None
 
 
 #: The name earlier versions gave the holder of a loaded archive's files.
@@ -1777,11 +1820,11 @@ def _load_column(files: ArchiveFiles, base: memoryview, desc: Any, n: int, where
         codes = _section(files, base, desc["codes"], ("B", "H"), n, where + ".codes", layout)
         if n and max(codes) >= len(values):
             raise _damaged(f"{where}: a code points past the column's values.")
-        return DictColumn(tuple(values), codes)
+        return DictColumn(tuple(values), files.shared(codes, desc["codes"]["offset"]))
     if kind == "int":
         desc = _fields(desc, (where,), ("kind", "data"))
         data = _section(files, base, desc["data"], ("i", "q"), n, where + ".data", layout)
-        return IntColumn(data, INT32_NULL if data.itemsize == 4 else INT64_NULL)
+        return IntColumn(files.shared(data, desc["data"]["offset"]), INT32_NULL if data.itemsize == 4 else INT64_NULL)
     if kind == "text":
         desc = _fields(desc, (where,), ("kind", "wide", "ends", "blob"))
         wide = desc["wide"]
@@ -1793,7 +1836,7 @@ def _load_column(files: ArchiveFiles, base: memoryview, desc: Any, n: int, where
         problem = _text_problem(ends, blob, null_bit)
         if problem:
             raise _damaged(f"{where}: {problem}.")
-        return TextColumn(ends, blob, null_bit)
+        return TextColumn(files.shared(ends, desc["ends"]["offset"]), files.shared(blob, desc["blob"]["offset"]), null_bit)
     raise _malformed(f"{where} names an unknown column layout.", (where,), kind)
 
 

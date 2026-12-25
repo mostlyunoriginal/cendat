@@ -17,7 +17,7 @@ from cendat.engine import budget as B
 from cendat.engine import clock as clock_module
 from cendat.engine import scheduler
 from cendat.engine.clock import Clock, VirtualClock
-from cendat.engine.scheduler import PASSED_OVER, Want, host_of
+from cendat.engine.scheduler import PASSED_OVER, Pause, Want, host_of
 from cendat.engine.supervisor import Supervisor, SupervisorClosing
 from cendat.engine.work import _Cancelled
 
@@ -287,6 +287,147 @@ def test_a_pause_holds_every_requester_of_its_host_until_its_time(kit):
     assert k.clock.slept == [30.0] * 3 + [40.0] * 3 or sorted(k.clock.slept) == [30.0] * 3 + [40.0] * 3
     for grant, _ in grants:
         grant.abandon()
+
+
+class Noting(Clock):
+    """The real clock, and the length of every wait asked of it."""
+
+    def __init__(self):
+        self.slept = []
+
+    def asked(self, seconds, cancel=None):
+        self.slept.append(seconds)
+
+
+@pytest.mark.parametrize("clock", [VirtualClock, Noting])
+def test_a_pause_that_is_over_is_not_waited_for_while_another_owner_reads_the_host(kit, clock):
+    """Three owners meet the end of a pause together. One makes the pass, held
+    here as it reads the host; the two others leave it to that one and park.
+    Neither asks for a wait again: there is no time left to wait for, so the
+    bound on the waits asked meanwhile is none at all."""
+    k = kit(9, clock=clock())
+    k.hosts.said[API] = HostThrottle(limit=4, pause_until=k.clock.monotonic() + 3600.0)
+    busy = k.timers.join("busy")
+    callers = [Caller(k.g.wait, k.requester(n), k.want(n), k.timers) for n in "abc"]
+    for c in callers:
+        c.start()
+    assert until(lambda: len(k.timers.entries()) == 3, WAIT)
+    end = k.clock.monotonic() + (0.05 if clock is Noting else 40.0)
+    go, passer, left, parked = threading.Event(), [], set(), set()
+    look, park = k.g.look, k.timers.parked
+
+    def on_read(host):
+        if k.clock.monotonic() >= end and not passer:
+            passer.append(threading.current_thread())
+            assert go.wait(WAIT)
+
+    def looking(host=None):
+        look(host)
+        if k.clock.monotonic() >= end:
+            left.add(threading.current_thread())  # it returned at once: left to the pass that is held
+
+    def parking(*args):
+        if threading.current_thread() in left:
+            parked.add(threading.current_thread())
+        return park(*args)
+
+    k.hosts.on_read, k.g.look, k.timers.parked = on_read, looking, parking
+    k.hosts.said[API] = HostThrottle(limit=4, pause_until=end)
+    teller = Caller(k.g.look)  # a thread of its own: on the real clock it may be the one that is held
+    teller.start()
+    assert until(lambda: teller.ident is not None and (passer or not teller.is_alive()), WAIT)
+    busy.leave()
+    try:
+        assert until(lambda: passer and parked >= set(callers) - set(passer), WAIT)
+        meanwhile = [seconds for seconds in k.clock.slept if seconds <= 0]
+        assert k.s.count("send") == 0
+    finally:
+        go.set()
+    grants = [c.outcome() for c in callers]
+    assert all(error is None for _, error in grants) and k.clock.monotonic() >= end
+    assert teller.outcome()[1] is None
+    assert meanwhile == [] and min(k.clock.slept) > 0
+    for grant, _ in grants:
+        grant.abandon()
+
+
+class Woken(threading.Event):
+    """An owner's event that knows who set it."""
+
+    def __init__(self):
+        super().__init__()
+        self.by = []
+
+    def set(self):
+        self.by.append(threading.current_thread())
+        super().set()
+
+
+@pytest.mark.parametrize("then", ["no place", "a later pause"])
+def test_an_owner_that_left_its_look_to_a_pass_that_gives_it_nothing_is_woken_by_that_pass(kit, then):
+    """The owner is this thread. Its pause ends while another thread's pass is
+    under way, and that pass finds the host full, or paused anew. It wakes the
+    owner all the same, for the pause it waited on is no more; and after that
+    the owner has nothing to do until the place comes free or the new pause
+    ends."""
+    k = kit(9)
+    here = threading.current_thread()
+    out = k.g.take(k.ask(k.requester("busy"))) if then == "no place" else None  # the host's one place
+    k.hosts.said[API] = HostThrottle(limit=1, pause_until=40.0)
+    wake = Woken()
+    waiter = k.g.ask(k.requester("a"), k.want("a"), wake)
+    pause = Pause(k.timers, wake, None)
+    pause.attend(waiter, None)
+    assert k.clock.slept == [40.0]
+    k.clock.advance(40.0)
+    assert wake.is_set()
+    k.hosts.said[API] = HostThrottle(limit=1, pause_until=None if then == "no place" else 70.0)
+    held = Held(k.hosts)
+    passer = Caller(k.g.look)
+    passer.start()
+    assert held.inside.wait(WAIT)
+    wake.clear()
+    wake.by.clear()
+    pause.attend(waiter, None)
+    try:
+        # It would park now: nothing armed, nothing to do, nobody woke it.
+        assert k.clock.slept == [40.0] and k.timers.entries() == ()
+        assert waiter.state == "waiting" and not pause.stirred(waiter) and not wake.is_set()
+    finally:
+        held.go.set()
+    assert passer.outcome()[1] is None
+    assert wake.is_set() and set(wake.by) == {passer} and waiter.state == "waiting"
+    wake.clear()
+    wake.by.clear()
+    pause.attend(waiter, None)
+    reads = len(k.hosts.reads)
+    pause.attend(waiter, None)  # looked at again, it does nothing more: it does not spin
+    assert len(k.hosts.reads) == reads and not pause.stirred(waiter) and not wake.is_set()
+    if then == "no place":
+        assert k.clock.slept == [40.0] and k.timers.entries() == ()
+        out.abandon()  # whoever gives the place back makes the pass that grants it
+    else:
+        assert k.clock.slept == [40.0, 30.0] and [e.due for e in k.timers.entries()] == [70.0]
+        k.hosts.said[API] = HostThrottle(limit=1)
+        k.clock.advance(30.0)
+        assert wake.is_set() and wake.by == [here]
+        pause.attend(waiter, None)
+    assert waiter.state == "granted" and wake.is_set()
+    k.g.take(waiter).abandon()
+
+
+def test_an_owner_that_first_attends_to_a_pause_already_over_has_the_host_read(kit):
+    """Nobody else will look: no pass is under way and nothing is armed."""
+    k = kit(9)
+    k.hosts.said[API] = HostThrottle(limit=1, pause_until=40.0)
+    wake = Woken()
+    waiter = k.g.ask(k.requester("a"), k.want("a"), wake)
+    k.clock.advance(40.0)
+    assert waiter.until == 40.0 and k.timers.entries() == ()
+    pause = Pause(k.timers, wake, None)
+    pause.attend(waiter, None)
+    assert waiter.state == "granted" and wake.is_set() and k.clock.slept == []
+    k.g.take(waiter).abandon()
 
 
 def test_a_transport_that_cannot_say_is_taken_as_it_last_was(kit):

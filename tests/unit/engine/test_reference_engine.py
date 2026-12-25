@@ -35,6 +35,7 @@ from cendat.contracts import (
 )
 from cendat.engine import CancelToken, Credential, Engine, ledger
 from cendat.engine.clock import VirtualClock
+from cendat.engine.execute import _Execution
 from cendat.testing import (
     TEST_KEY,
     Drop,
@@ -295,11 +296,33 @@ def test_reply_checks(make):
     assert r.failures[0]["kind"] == "schema_mismatch"
 
 
+def test_an_internal_error_beside_a_send_that_is_out_keeps_what_arrived(make, monkeypatch):
+    """The second work's error comes once the third's request is on the wire:
+    that one is given up, and its attempt says so."""
+    # Undone here, not as the fixtures are torn down: one of them may have set
+    # the width of the whole suite, and must find its own there.
+    with monkeypatch.context() as patch:
+        patch.setattr(_Execution, "width", 2)
+        case = county_case({"01": ["001"], "10": ["001"], "44": ["001"]})
+        second, third = Gate(), Gate()
+        case.on("data", Stall(second, InternalError()), where={"state": "10"})
+        case.on("data", Stall(third), where={"state": "44"})
+        run = make(case).start(case.query)
+        assert third.wait_entered(10) and second.wait_entered(10)
+        second.release()
+        r = conserved(run.result(timeout=60))
+    assert run.state == RunState.INCOMPLETE and r[0].n_rows == 1
+    assert [w.state for w in r.coverage.work] == ["answered", "failed", "failed"]
+    assert [w.failure.kind for w in r.coverage.work[1:]] == ["exception", "exception"]
+    assert [[a.outcome for a in w.attempts] for w in r.coverage.work] == [["ok"], ["fatal"], ["cancelled"]]
+    assert "before this work was settled" in r.coverage.work[2].failure.reason
+
+
 def test_an_internal_error_mid_run_keeps_what_arrived(make):
     case = county_case({"01": ["001"], "10": ["001"], "44": ["001"]})
     case.on("data", InternalError(), where={"state": "10"})
     e = make(case)
-    run, r = finish(e, case.query)
+    run, r = finish(e, case.query, settings=RunSettings(max_workers=1))  # nothing else is out as it fails
     assert run.state == RunState.INCOMPLETE and r[0].n_rows == 1
     states = [w.state for w in r.coverage.work]
     assert states == ["answered", "failed", "not_attempted"]

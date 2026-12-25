@@ -727,9 +727,10 @@ def test_each_send_holds_a_place_under_the_supervisors_limit():
     second = Caller(cat.groups, ACS5_2023)
     second.start()
     try:
-        assert until(lambda: len(cat.pending()) == 2)
-        kinds = sorted(a.kind for a in supervisor.snapshot())
-        assert kinds == ["fetch", "fetch", "send"] and supervisor.count("send") == 1
+        # A fetch is pending a moment before it is on the register.
+        assert supervisor.wait_until(lambda state, acts: sum(a.kind == "fetch" for a in acts) == 2, WAIT)
+        assert len(cat.pending()) == 2
+        assert sorted(a.kind for a in supervisor.snapshot()) == ["fetch", "fetch", "send"] and supervisor.count("send") == 1
         assert service.count(GROUPS) == 0  # the second waits for a place
     finally:
         held.release()

@@ -21,6 +21,8 @@ The ledger's own check of the published rows against its record
 not the store's: its peak is left out."""
 
 import gc
+import struct
+import sys
 import time
 import tracemalloc
 
@@ -31,9 +33,22 @@ from cendat.testing import TEST_KEY, ReferenceEngine, Scenario
 
 from .big_tables import BodyTransport, header_of, shape
 
+
+def _in_objects(nbytes):
+    """``nbytes`` of memory that is mostly small texts, as this Python holds
+    them: just that where an object begins with two words, as it does unless
+    the interpreter was built to run without its lock. Where that beginning is
+    longer, more, as much as a small text is larger."""
+    text = sys.getsizeof("ab")
+    longer = sys.getsizeof(object()) - 2 * struct.calcsize("P")
+    return nbytes * text // (text - longer)
+
+
 #: The working memory decoding, checking, staging and sealing may take
 #: until the commit, whatever the size of the table.
-WORKING = 3 * 1024 * 1024
+WORKING = _in_objects(3 * 1024 * 1024)
+#: What the run may hold at the commit beyond the staged rows and the places.
+LEFT = _in_objects(1024 * 1024)
 #: What storing may take beyond the published result, from the start to
 #: publication, whatever the size of the table.
 BEYOND = 6 * 1024 * 1024
@@ -95,7 +110,7 @@ def test_decoding_checking_staging_and_sealing_a_table_take_memory_that_does_not
         assert working[name] < WORKING, (name, working[name] / MiB)
         # What the run holds at the commit beyond the staged rows and the
         # places does not grow either.
-        assert m["current"] - m["base"] - held < MiB, (name, (m["current"] - m["base"] - held) / MiB)
+        assert m["current"] - m["base"] - held < LEFT, (name, (m["current"] - m["base"] - held) / MiB)
         # From the start to publication, beyond what the result holds at
         # the end (and the places the checks keep until the reply is settled).
         beyond[name] = m["top"] - m["base"] - m["held"] - 8 * m["rows"]

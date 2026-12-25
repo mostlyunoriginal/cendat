@@ -85,7 +85,10 @@ def test_every_send_of_the_exercise_crossed_the_adapter(tmp_path):
         seen = h.transport.adapter.seen()
         sends = h.sends()
         assert len(seen) == len(sends) > 0
-        assert [s.url for s in sends] == [_without_key(s.url) for s in seen]
+        # Two sends out at once may reach the adapter in one order and the
+        # service in the other, so each request is set beside its own send.
+        assert sorted(s.index for s in seen) == list(range(len(sends)))
+        assert [sends[s.index].url for s in seen] == [_without_key(s.url) for s in seen]
     finally:
         A.close_sessions()
         h.close()

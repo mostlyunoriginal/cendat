@@ -62,6 +62,7 @@ import itertools
 import math
 import random
 import re
+import sys
 import threading
 import time
 from array import array
@@ -310,17 +311,50 @@ def _misfit_count(column: Any, start: int, stop: int) -> tuple:
     return tuple(counts)
 
 
+#: Whether several threads may read a sealed buffer through one view of it.
+#: Not where the interpreter runs without its lock: there, threads that slice
+#: the same view at the same time can leave it released, so that the column can
+#: never be read again, or worse. (The lock may be turned on after the start,
+#: never off.)
+ONE_VIEW = bool(getattr(sys, "_is_gil_enabled", lambda: True)())
+
+
+class Shared:
+    """A sealed buffer of a column where one view will not do for every
+    thread (:data:`ONE_VIEW`): :meth:`view` makes a read-only one for whoever
+    asks. A column gives such a view each time it is asked for a buffer, so a
+    method that uses one more than once takes it once."""
+
+    __slots__ = ("_held",)
+
+    def __init__(self, held: Any) -> None:
+        self._held = held
+
+    def view(self) -> memoryview:
+        return memoryview(self._held).toreadonly()
+
+
 class TextColumn:
     """Every cell's UTF-8 text end to end, and each cell's end offset. A null
     cell has the high bit of its end offset set and takes no bytes."""
 
-    __slots__ = ("ends", "blob", "null_bit")
+    __slots__ = ("_ends", "_blob", "null_bit")
     kind = "text"
 
     def __init__(self, ends: Any, blob: Any, null_bit: int) -> None:
-        self.ends = ends
-        self.blob = blob
+        self._ends = ends
+        self._blob = blob
         self.null_bit = null_bit
+
+    @property
+    def ends(self) -> Any:
+        held = self._ends
+        return held.view() if isinstance(held, Shared) else held
+
+    @property
+    def blob(self) -> Any:
+        held = self._blob
+        return held.view() if isinstance(held, Shared) else held
 
     @classmethod
     def encode(cls, cells: Sequence) -> "TextColumn":
@@ -362,10 +396,11 @@ class TextColumn:
 
     def one(self, r: int, kind: Optional[str] = None) -> Any:
         """The cell of row ``r``, as text (``kind`` is only for integers)."""
-        e = self.ends[r]
+        ends = self.ends
+        e = ends[r]
         if e & self.null_bit:
             return None
-        return str(self.blob[(self.ends[r - 1] & (self.null_bit - 1)) if r else 0:e], "utf-8")
+        return str(self.blob[(ends[r - 1] & (self.null_bit - 1)) if r else 0:e], "utf-8")
 
     def at(self, rows: Sequence) -> list:
         """The cells of ``rows`` (row numbers in any order), in that order."""
@@ -399,7 +434,8 @@ class TextColumn:
 
     @property
     def nbytes(self) -> int:
-        return len(self.ends) * self.ends.itemsize + len(self.blob)
+        ends = self.ends
+        return len(ends) * ends.itemsize + len(self.blob)
 
     def buffers(self) -> tuple:
         return (("ends", self.ends), ("blob", self.blob))
@@ -409,12 +445,17 @@ class DictColumn:
     """The distinct values (``None`` included when present) and, per row, the
     position of its value."""
 
-    __slots__ = ("values", "codes")
+    __slots__ = ("values", "_codes")
     kind = "dict"
 
     def __init__(self, values: tuple, codes: Any) -> None:
         self.values = values
-        self.codes = codes
+        self._codes = codes
+
+    @property
+    def codes(self) -> Any:
+        held = self._codes
+        return held.view() if isinstance(held, Shared) else held
 
     def __len__(self) -> int:
         return len(self.codes)
@@ -466,7 +507,8 @@ class DictColumn:
 
     @property
     def nbytes(self) -> int:
-        return len(self.codes) * self.codes.itemsize + sum(map(_value_bytes, self.values))
+        codes = self.codes
+        return len(codes) * codes.itemsize + sum(map(_value_bytes, self.values))
 
     def buffers(self) -> tuple:
         return (("codes", self.codes),)
@@ -476,12 +518,17 @@ class IntColumn:
     """Integers whose text is canonical (``str(int(text)) == text``); the
     smallest value of the integer type stands for null."""
 
-    __slots__ = ("data", "null")
+    __slots__ = ("_data", "null")
     kind = "int"
 
     def __init__(self, data: Any, null: int) -> None:
-        self.data = data
+        self._data = data
         self.null = null
+
+    @property
+    def data(self) -> Any:
+        held = self._data
+        return held.view() if isinstance(held, Shared) else held
 
     def __len__(self) -> int:
         return len(self.data)
@@ -518,17 +565,19 @@ class IntColumn:
     def inexact_ints(self, start: int = 0, stop: Optional[int] = None) -> int:
         """How many values (rows ``start`` to ``stop``) a float does not
         hold exactly; 32-bit values always fit."""
-        if self.data.itemsize <= 4:
+        data = self.data
+        if data.itemsize <= 4:
             return 0
         null = self.null
-        return sum(1 for v in self.data[start:stop] if v != null and float(v) != v)
+        return sum(1 for v in data[start:stop] if v != null and float(v) != v)
 
     def bad_rows(self, kind: str, start: int = 0, stop: Optional[int] = None) -> array:
         return array("I")
 
     @property
     def nbytes(self) -> int:
-        return len(self.data) * self.data.itemsize
+        data = self.data
+        return len(data) * data.itemsize
 
     def buffers(self) -> tuple:
         return (("data", self.data),)
@@ -866,10 +915,11 @@ def _read_only(column: Any) -> Any:
     """``column`` with every buffer it holds read-only: an encoded column is
     sealed storage that results (a retry's and its parent's) may share, so
     nothing they hand out can write to it. Integers are held as a read-only
-    view of their array; text is ``bytes`` already."""
+    view of their array, or read through one made for each reader
+    (:data:`ONE_VIEW`); text is ``bytes`` already."""
     for name, buffer in column.buffers():
         if not isinstance(buffer, bytes):
-            setattr(column, name, memoryview(buffer).toreadonly())
+            setattr(column, "_" + name, memoryview(buffer).toreadonly() if ONE_VIEW else Shared(buffer))
     return column
 
 

@@ -13,6 +13,7 @@ import pkgutil
 import sys
 import threading
 import time
+import tracemalloc
 import types
 
 import pytest
@@ -179,6 +180,46 @@ def permit_is_checked():
     if os.environ.get("CENDAT_TEST_CROSSINGS"):
         with open(os.environ["CENDAT_TEST_CROSSINGS"], "a", encoding="utf-8") as f:
             f.write(f"looked at {sum(LOOKED.values())}: {dict(sorted(LOOKED.items()))}\n")
+
+
+def _nobody_else_is_at_work():
+    """Whether the engine has no thread left, and no thread of the process is
+    in the middle of its end (gone from Python's list, not yet from the
+    system's, where the system can be asked)."""
+    threads = threading.enumerate()
+    try:
+        native = len(os.listdir("/proc/self/task"))
+    except OSError:
+        native = 0
+    return native <= len(threads) and not any(_engines(t) for t in threads)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def tracing_is_switched_while_no_thread_ends():
+    """Where the interpreter runs without its lock, a thread that ends while
+    ``tracemalloc`` is switched off can bring the interpreter down, and every
+    test after it (it needs no engine: a loop that starts and stops the tracing
+    beside a few short threads does it in seconds). There, whoever measures
+    memory waits first for the threads of the runs before to be gone."""
+    if getattr(sys, "_is_gil_enabled", lambda: True)():
+        yield
+        return
+    patch = pytest.MonkeyPatch()
+
+    def alone(switch):
+        @functools.wraps(switch)
+        def switched(*args):
+            deadline = time.monotonic() + 5.0  # a guard: an idle timer's thread ends in a fraction of a second
+            while not _nobody_else_is_at_work() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            return switch(*args)
+
+        return switched
+
+    patch.setattr(tracemalloc, "start", alone(tracemalloc.start))
+    patch.setattr(tracemalloc, "stop", alone(tracemalloc.stop))
+    yield
+    patch.undo()
 
 
 @pytest.fixture(autouse=True)

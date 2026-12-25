@@ -882,6 +882,148 @@ def test_two_callbacks_closing_the_engine_do_not_wait_for_each_other(make):
     assert e.supervisor.wait_until(lambda state, acts: state == "closed" and not acts, WAIT)
 
 
+def _at_the_return_of(monkeypatch, kind, act):
+    """``act(life)`` on each thread of the engine whose name begins with
+    ``cendat-<kind>``, once its activity has ended and before the thread says
+    that it has returned."""
+    real = supervisor_module.ThreadLife.mark_returned
+
+    def mark_returned(self):
+        try:
+            if self.name.startswith(f"cendat-{kind}"):
+                act(self)
+        finally:
+            real(self)
+
+    monkeypatch.setattr(supervisor_module.ThreadLife, "mark_returned", mark_returned)
+
+
+def _joined(monkeypatch, on_join=lambda life: None):
+    """Every join of an engine's thread by a closer: ``(who, name)``."""
+    out = []
+    real = supervisor_module.ThreadLife.join
+
+    def join(self, timeout):
+        out.append((threading.current_thread().name, self.name))
+        on_join(self)
+        return real(self, timeout)
+
+    monkeypatch.setattr(supervisor_module.ThreadLife, "join", join)
+    return out
+
+
+def _close_in_a_previews_callback(e, case, timeout):
+    """What ``close(timeout)`` reports, called from a preview's callback: the
+    preview waits for that callback, so it is named and not waited for."""
+    out = []
+
+    def callback(event):
+        if type(event).__name__ == "PlanReady":
+            out.append(e.close(timeout))
+
+    e.plan(case.query, on_event=callback)
+    (left,) = out
+    return left
+
+
+def test_a_close_that_names_what_it_does_not_wait_for_still_joins_a_returning_thread(make, monkeypatch):
+    """The timer's thread has ended its activity and returns once it is waited
+    for: with time left, close() waits, and does not name it."""
+    e = make(case := county_case(THREE))
+    go, held = threading.Event(), []
+
+    def returning(life):
+        held.append(life.name)
+        assert go.wait(WAIT)
+
+    _at_the_return_of(monkeypatch, "timer", returning)
+    joins = _joined(monkeypatch, lambda life: go.set() if life.name == "cendat-timer" else None)
+    try:
+        left = _close_in_a_previews_callback(e, case, WAIT * 3)
+    finally:
+        go.set()
+    assert held and "cendat-timer" in [name for _, name in joins]
+    assert len(left) == 1 and left[0].startswith("cendat-plan-")
+
+
+def test_a_returning_thread_that_waits_for_its_closer_is_named_when_the_time_is_up(make, monkeypatch):
+    e = make(case := county_case(THREE))
+    closed, held = threading.Event(), []
+
+    def returning(life):
+        held.append(life.name)
+        assert closed.wait(WAIT)  # until the close that would join it is over
+
+    _at_the_return_of(monkeypatch, "timer", returning)
+    try:
+        left = _close_in_a_previews_callback(e, case, 0.2)
+        assert not closed.is_set()
+    finally:
+        closed.set()
+    assert held == ["cendat-timer"] and "cendat-timer" in left and any(n.startswith("cendat-plan-") for n in left)
+    assert e.close(WAIT) == () and e.supervisor.state == "closed"
+
+
+def test_a_thread_that_closes_the_engine_as_it_returns_does_not_join_itself(make, monkeypatch):
+    e = make(case := county_case(THREE))
+    out, done = [], threading.Event()
+
+    def returning(life):
+        try:
+            out.append(e.close(WAIT * 3))
+        except BaseException as exc:  # noqa: BLE001 - what the test looks for
+            out.append(exc)
+        done.set()
+
+    _at_the_return_of(monkeypatch, "events", returning)
+    joins = _joined(monkeypatch)
+    run = e.start(case.query, on_event=lambda event: None)
+    assert done.wait(WAIT) and out == [()]
+    assert all(who != name for who, name in joins)
+    assert ended(run).state == RunState.COMPLETED and e.close(WAIT) == ()
+
+
+def test_two_returning_threads_that_close_the_engine_do_not_join_each_other(make, monkeypatch):
+    """Neither is on the register any more, and each is closing: each names
+    the other if it is still there, where a join would last until the time
+    was up."""
+    e = make(case := county_case(THREE))
+    both = threading.Barrier(2)
+    out, done, real_wait = {}, [], supervisor_module.Supervisor.wait_empty
+
+    def wait_empty(self, *args):
+        left = real_wait(self, *args)
+        if threading.current_thread().name.startswith("cendat-events-"):
+            both.wait(WAIT)  # both are closing, and nothing is registered
+        return left
+
+    def returning(life):
+        try:
+            out[life.name] = e.close(1.0)
+        finally:
+            done.append(life.name)
+
+    monkeypatch.setattr(supervisor_module.Supervisor, "wait_empty", wait_empty)
+    _at_the_return_of(monkeypatch, "events", returning)
+    stuck = []  # joins of a thread still inside its own close(): it may be joining this one
+    _joined(monkeypatch, lambda life: stuck.append(life.name) if life.thread in e.supervisor._closers else None)
+    ready = threading.Barrier(2)
+
+    def callback(event):
+        if type(event).__name__ == "RunFinished":
+            ready.wait(WAIT)
+
+    runs = [e.start(case.query, on_event=callback) for _ in range(2)]
+    assert all(ended(r).state == RunState.COMPLETED for r in runs)
+    assert e.supervisor.wait_until(lambda state, acts: len(done) == 2, WAIT * 3)
+    assert len(out) == 2
+    for me, left in out.items():
+        (other,) = set(out) - {me}
+        assert set(left) <= {other}
+    assert stuck == []
+    assert e.close(WAIT) == ()
+
+
 # --------------------------------------------------------------------------
 # A retry's lease travels with its run
 # --------------------------------------------------------------------------

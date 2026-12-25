@@ -572,6 +572,15 @@ class Pause:
             self.drop()
             if until is not None:
                 now = self.timers.clock.monotonic()
+                if until <= now:
+                    # It is over, and no pass has said so yet: there is no
+                    # time to wait for. The pass asked for here reads the host
+                    # after ``now``, so it finds no pause or a later one;
+                    # either is a change (or a grant), which wakes the owner,
+                    # whichever thread makes the pass.
+                    self.until = until
+                    waiter.requester.grants.look()
+                    return
                 due = min(until, now + MAX_RETRY_WAIT)
                 self.timers.asked(max(0.0, due - now), cancel)
                 self.entry = self.timers.arm(due, self.wake, item=self, participant=self.participant)
