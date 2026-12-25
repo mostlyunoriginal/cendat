@@ -152,11 +152,13 @@ arrived, finds the account as if the examination had never been.
 the order posted; its cancel (what is on the wire is given up; what was
 recorded before it is waited for until it is posted, and handed over);
 attempts past their deadline; places granted, in the order asked; waits that
-fell due, in the order they did. Then it emits what there is to tell of a
-host (but while an attempt of its own is recorded and not posted, whose
-outcome comes first), and parks. An owner with nothing
-out, nothing asked for and nothing armed could never be woken: the mailbox refuses that park and
-raises. A wait dropped by a close that has not set the owner's cancel yet is
+fell due, in the order they did. Then it checks for host news and parks.
+An outcome already recorded, even one posted, is owed until the owner
+takes it. With one request out at a time the owner tells the attempt's
+end and any retry before the throttle change the request caused. With
+several out, either order can occur. An owner with nothing out, nothing
+asked for and nothing armed could never be woken: the mailbox refuses
+that park and raises. A wait dropped by a close that has not set the owner's cancel yet is
 still the owner's: it parks, and the cancel ends it.
 
 **Each attempt has its own cancel** (:class:`AttemptCancel`): set when the
@@ -1296,10 +1298,14 @@ class Mailbox:
         return self.cancel is not None and self.cancel.cancelled
 
     def _may_tell(self) -> bool:
-        """Whether there is something to tell of a host, and no outcome of
-        the owner's own on its way, which is told first."""
+        """Whether there is host news and no recorded outcome still owed.
+        A post after the scan wakes the owner for another scan. With one
+        request out at a time its own events precede the throttle change
+        it caused. With several out, either order can occur. Another send
+        can change the host before recording its outcome or replace the
+        news between this check and the owner's taking it."""
         return self.requester is not None and self.requester.has_news and not any(
-            out.attempt.outcome is not None and not out.attempt.posted for out in self._out.values())
+            out.attempt.outcome is not None for out in self._out.values())
 
     def _stirred(self) -> bool:
         """Read under a virtual clock's lock, with the marks of the entries

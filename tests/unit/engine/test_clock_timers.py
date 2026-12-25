@@ -393,16 +393,16 @@ def test_one_deadline_after_another_does_not_keep_the_thread_awake():
 
 @pytest.mark.parametrize("what", ["a backoff", "a send's deadline"])
 def test_on_the_real_clock_the_timers_thread_delivers(monkeypatch, what):
-    """The owner's own reading of the clock stands still until the timer's
-    thread has delivered, so nothing but that thread can end its wait."""
+    """Only the timer thread sees time pass until it delivers. Neither
+    the owner nor a late-starting send can decide the deadline first."""
     monkeypatch.setattr(inflight, "_RECHECK", 3600.0)
-    owner, delivered, by, real_set = threading.current_thread(), threading.Event(), [], clock_module._set
+    delivered, by, real_set = threading.Event(), [], clock_module._set
 
     class Stopped(Clock):
         start = Clock().monotonic()
 
         def monotonic(self):
-            if threading.current_thread() is owner and not delivered.is_set():
+            if threading.current_thread().name != Timers.NAME and not delivered.is_set():
                 return self.start
             return super().monotonic()
 
@@ -423,7 +423,14 @@ def test_on_the_real_clock_the_timers_thread_delivers(monkeypatch, what):
                 box.later("again", 0.05)
                 assert box.next() == ("due", "again")
         else:
-            activity = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
+            # The timer must ignore the first send's dropped deadline and
+            # deliver the next one, even if it starts after that drop.
+            first = s.admit_send("cendat-send-r-w1-1", run_id="r", cancel=token)
+            assert inflight.send_one(first, lambda: "ok", cancel=token, timers=timers,
+                                     deadline=clock.monotonic() + WAIT) == ("reply", "ok")
+            assert s.wait_until(lambda state, acts: not any(a.kind == "send" for a in acts), WAIT)
+            assert not delivered.is_set()
+            activity = s.admit_send("cendat-send-r-w2-1", run_id="r", cancel=token)
             assert inflight.send_one(activity, lambda: gate.wait(WAIT), cancel=token, timers=timers,
                                      deadline=clock.monotonic() + 0.05) == ("deadline", None)
         assert by == ["cendat-timer"]

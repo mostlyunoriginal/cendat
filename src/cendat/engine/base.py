@@ -342,6 +342,8 @@ class Engine(abc.ABC):
         after the timed wait, once nothing is outstanding, on the calling
         thread, and is not bounded. It happens once: a second call, made
         meanwhile or later, does not wait for it and returns at once.
+        A send admitted before its run was cancelled may still go out,
+        and its run may finish as it would have without the call to close.
 
         From the moment it is called, :meth:`start`, :meth:`plan`,
         :meth:`retry` and :meth:`set_credential` raise ``RunStateError``

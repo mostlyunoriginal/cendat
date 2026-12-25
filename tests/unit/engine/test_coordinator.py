@@ -235,12 +235,15 @@ def _nth_outcome_waits(monkeypatch, n, paused, go):
     real, seen = inflight._Attempt.decide, []
 
     def decide(self, now):
-        if self.outcome is not None and self.outcome[0] != "taken" and self not in seen:
+        # Count the verdict before the mailbox takes it. A look before
+        # decide can miss a post that decide itself sees.
+        verdict = real(self, now)
+        if verdict is not None and self.outcome is not None:
             seen.append(self)
             if len(seen) == n:
                 paused.set()
                 assert go.wait(WAIT)
-        return real(self, now)
+        return verdict
 
     monkeypatch.setattr(inflight._Attempt, "decide", decide)
 
@@ -924,6 +927,15 @@ def test_an_outcome_posted_and_not_taken_is_discarded_with_its_bytes_counted(mak
     _nothing_left(e, clock)
 
 
+def _join_returning_sends(supervisor):
+    """A send can leave the register before it gives back its clock
+    count or drops the last reference on its thread."""
+    for thread in supervisor.ended_threads():
+        if thread.name.startswith("cendat-send-"):
+            thread.join(WAIT)
+            assert not thread.is_alive(), thread.name
+
+
 def test_a_cancelled_unwinding_records_each_attempt_given_up_once(make):
     """What a coordinator with several attempts out does at a cancel, asked
     of its parts: one was answered and not taken, one is on the wire. The
@@ -958,6 +970,7 @@ def test_a_cancelled_unwinding_records_each_attempt_given_up_once(make):
         go.set()
         box.close()
     assert s.wait_until(lambda state, acts: not any(a.kind == "send" for a in acts), WAIT)
+    _join_returning_sends(s)
     assert clock._register == [] and token._callbacks == []
 
 
@@ -1000,6 +1013,7 @@ def test_nothing_of_the_coordinator_keeps_a_reply_alive_while_its_work_settles(m
         intake.close()
         del intake, real
         assert e.supervisor.wait_until(lambda state, acts: not any(a.kind == "send" for a in acts), WAIT)
+        _join_returning_sends(e.supervisor)
         assert until(lambda: not any(t.name.startswith("cendat-send-") for t in threading.enumerate()), WAIT)
         alive.append(refs[-1]() is not None)
         self._end(ws, "empty", rows=0)

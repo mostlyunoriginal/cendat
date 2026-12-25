@@ -361,11 +361,17 @@ class EventDispatcher:
             self._exit()
 
     def shutdown(self, reason: str = "closed") -> None:
-        """Stop delivering at once: queued events are discarded."""
+        """Stop delivering at once and discard queued events. The first
+        reason recorded under the dispatcher's lock wins. A worker that
+        has chosen a reason but has yet to record it can still lose to
+        this call."""
         with self._cond:
             self._disabled = self._closed = self._finishing = True
             self._before_last = None
             self._clear()
+            # The worker may stop with "closed" as soon as it wakes.
+            if self._stop_reason is None:
+                self._stop_reason = reason
             self._cond.notify()
             unstarted = not self._started
         self._stop(reason, force=unstarted)
@@ -433,8 +439,9 @@ class EventDispatcher:
 
     @property
     def stop_reason(self) -> Optional[str]:
-        """Why delivery ended (one of :data:`STOP_REASONS`), or None while it
-        goes on."""
+        """The first reason recorded under the dispatcher's lock (one of
+        :data:`STOP_REASONS`), or None until one is recorded. Shutdown can
+        record it before the delivery thread has stopped."""
         return self._stop_reason
 
     @property

@@ -168,15 +168,16 @@ sessions. A send in progress then returns a failed reply
 (``connection_error``) at its next read or step, or when its response
 arrives; a send after ``close`` is a failed reply of the same kind, not an
 exception: an engine may still have sends lingering when its transport is
-closed, and they must end quietly. A send whose cancel token is set when it
-enters, or before the request is handed to the adapter, is not sent: its
-reply is :func:`~cendat.contracts.transport.cancelled_reply`'s. From the
-moment the request is handed to the adapter it may reach the service: a send
-then stopped for its cancel, by an exception or between two reads, with bytes
-received or without, is
-:func:`~cendat.contracts.transport.cancelled_in_flight_reply`'s. A deadline
-that passes before that moment has a reason of its own too
-(``EXPIRED_REASON``): nothing was sent.
+closed, and they must end quietly. A token set on entry gives
+:func:`~cendat.contracts.transport.cancelled_reply` even on a closed
+transport. At the last check before handoff to the adapter a closed
+transport reports closure first. An open one reports expiry
+(``EXPIRED_REASON``) if the deadline has passed, even if the token is
+set, and cancellation if the token alone is set. In each case nothing
+was sent. From handoff on, the request may reach the service. A send
+then stopped for its cancel, by an exception or between two reads, with
+bytes received or without, gives
+:func:`~cendat.contracts.transport.cancelled_in_flight_reply`.
 
 **When a reply arrived.** The reply's moment (``Reply.seconds``, and what
 ``SendContext.decoding`` is told) is taken as soon as it has been read, before
@@ -1390,11 +1391,14 @@ class HttpTransport:
         was sent. ``receiver``: who says what time is left."""
         if self._closed:
             return "closed"
-        if context.cancelled:
-            return "in_flight" if in_flight else "cancelled"
+        cancelled = context.cancelled
+        if cancelled and in_flight:
+            return "in_flight"
+        # Before handoff the owner may already have abandoned an expired
+        # send. When both hold here, the reason is expiry.
         if receiver.left() < 0 if receiver is not None else self._clock.monotonic() - started > context.deadline:
             return "deadline" if in_flight else "expired"
-        return None
+        return "cancelled" if cancelled else None
 
     @staticmethod
     def _release(response: Any, whole: bool) -> None:

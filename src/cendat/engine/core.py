@@ -1297,7 +1297,9 @@ class CoreEngine(Engine):
         is made: the logging handlers run on the calling thread, are the
         caller's, and the time they take is outside the timeout (one that
         raises does not replace the report). The deadline is kept by
-        everything else."""
+        everything else.
+        A send admitted before its run was cancelled may still go out,
+        and its run may finish as it would have without the call to close."""
         clock = Clock()
         deadline = clock.monotonic() + max(0.0, float(timeout))
         me = threading.current_thread()

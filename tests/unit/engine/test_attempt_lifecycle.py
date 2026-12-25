@@ -224,7 +224,8 @@ def test_an_attempt_whose_start_is_paused_while_the_engine_closes_is_never_sent(
         assert paused.wait(WAIT)
         t = threading.Thread(target=lambda: closer.append(e.close(WAIT)))
         t.start()
-        assert e.supervisor.wait_until(lambda state, acts: state != "open", WAIT)
+        # Admission stops before close sets the flag this send observes.
+        assert run._core.cancel.wait(WAIT)
     finally:
         go.set()
     t.join(WAIT)

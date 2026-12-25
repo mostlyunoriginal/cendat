@@ -385,7 +385,11 @@ class SendContext:
     * ``cancel``: a token with a ``cancelled`` flag. **A send whose token
       is set when it enters is never sent**: every transport returns
       :func:`cancelled_reply` for it, records nothing as sent and serves
-      nothing. A transport may also stop a send already on the wire when
+      nothing. At the last check before handoff to the network a closed
+      transport reports that it is closed, ahead of both cancellation
+      and expiry. An open transport reports expiry (:data:`EXPIRED_REASON`)
+      when both hold, and cancellation if the token alone is set.
+      A transport may also stop a send already on the wire when
       the token is set, and then returns the failed reply :func:`classify`
       gives for a send without a complete reply; it need not: a send
       already on the wire may run to its end, and one that stops it returns
@@ -691,10 +695,12 @@ def _wait(value: Optional[float]) -> Optional[float]:
 def cancelled_reply(*, seconds: float = 0.0) -> Reply:
     """The reply of a send that was refused before it went out: a retryable
     ``connection_error`` with :data:`CANCELLED_REASON`, by :func:`classify`.
-    Every transport returns it for a send whose cancellation is set when it
-    enters, or at its last look before the request is handed to the network,
-    and for no other: it says that nothing was sent, and the attempt is not
-    counted. After that moment a cancelled send is
+    Every transport returns it for a send whose cancellation is set on
+    entry. At the last check before handoff to the network, a closed
+    transport reports closure first. An open one reports expiry if time
+    is up, even if the token is set, and returns this reply for a cancel
+    still in time. Nothing was sent and the attempt is not counted.
+    After handoff a cancelled send is
     :func:`cancelled_in_flight_reply`'s."""
     verdict = classify(SendFacts(error="connection"))
     return Reply(outcome=verdict.outcome, failure=verdict.failure(CANCELLED_REASON), seconds=seconds, retry_after=verdict.retry_after)

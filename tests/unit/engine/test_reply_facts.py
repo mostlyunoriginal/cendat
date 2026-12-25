@@ -105,7 +105,10 @@ def test_the_engine_counts_every_body_alive_when_an_owner_comes_to_settle(monkey
         return settle(ctx, sending, verdict, value)
 
     monkeypatch.setattr(A, "settle", held)
-    run = engine.start(query)
+    # Count this body alone. A second grant counts as a send, but only
+    # the owner held here can start it.
+    settings = RunSettings(max_workers=1) if kind == "a reply its check passes" else RunSettings()
+    run = engine.start(query, settings=settings)
     try:
         assert there.wait(WAIT) and until(lambda: engine.sends_in_flight == 0, WAIT)
         table = seen[0].reply.table
@@ -194,24 +197,33 @@ def test_a_run_whose_reply_is_larger_than_its_arrival_said_ends_naming_the_limit
     engine = world_engine()
     reads_whole(engine.transport)
     g, arrived, state = engine.supervisor.grants, P.Decoding.arrived, {}
+    published = threading.Event()
 
     def short(self, received=None):
         if "-w0" in threading.current_thread().name and received and received > 100 and not state:
             wanted = arrived(self, received - 100)
             state["waiter"] = g.ask(g.requester("another"), S.Want("another", cancel=None, ceiling=g.bytes.limit - g.bytes.held),
                                     threading.Event())
+            published.set()
             return wanted
         return arrived(self, received)
 
     monkeypatch.setattr(P.Decoding, "arrived", short)
-    run = engine.start(case_query("counties"))
-    # The next request of the run waits while the other holds all the room.
-    assert until(lambda: g.waiting() or run.state.terminal, WAIT) and state["waiter"].state == "granted"
-    assert g.bytes.peak <= g.bytes.limit
-    g.withdraw(state["waiter"])
-    assert run.wait(WAIT) and run.state == RunState.INCOMPLETE and g.bytes.peak <= g.bytes.limit
-    assert "bytes_in_flight" in [w.failure.limit for w in run.result().coverage.work if w.failure is not None]
-    assert engine.close(WAIT) == () and g.bytes.total == 0
+    try:
+        run = engine.start(case_query("counties"))
+        # The helper itself can be in the queue before ask returns.
+        assert published.wait(WAIT)
+        waiter = state["waiter"]
+        assert until(lambda: waiter.state == "granted" and (g.waiting() or run.state.terminal), WAIT)
+        assert g.bytes.peak <= g.bytes.limit
+        g.withdraw(waiter)
+        assert run.wait(WAIT) and run.state == RunState.INCOMPLETE and g.bytes.peak <= g.bytes.limit
+        assert "bytes_in_flight" in [w.failure.limit for w in run.result().coverage.work if w.failure is not None]
+    finally:
+        if "waiter" in state:
+            g.withdraw(state["waiter"])
+        left = engine.close(WAIT)
+    assert left == () and g.bytes.total == 0
 
 
 # --------------------------------------------------------------------------
