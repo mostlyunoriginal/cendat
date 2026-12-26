@@ -15,6 +15,8 @@ from cendat.engine import archive_info, load_result
 from cendat.engine import archive as A
 from cendat.testing import ReferenceEngine, Scenario, county_case
 
+from .fixtures.archives.editing import write_manifest
+
 
 @pytest.fixture
 def results(key):
@@ -182,7 +184,7 @@ def test_a_time_before_the_first_utc_time_is_damage(results, tmp_path, how):
     path = tmp_path / "a" / "manifest.json"
     document = json.loads(path.read_text(encoding="utf-8"))
     document["created_at"] = "0001-01-01T00:00:00+05:00"
-    path.write_text(json.dumps(document), encoding="utf-8")
+    write_manifest(tmp_path / "a", document)
     with pytest.raises(QueryFileError) as info:
         (load_result if how == "load_result" else archive_info)(tmp_path / "a")
     assert info.value.codes == ("file.damaged",)

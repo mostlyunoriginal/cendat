@@ -14,6 +14,8 @@ from cendat.contracts import CendatError
 from cendat.engine import load_result
 from cendat.testing import ReferenceEngine, Scenario, county_case
 
+from .fixtures.archives.editing import write_manifest
+
 M = "MarkerTextMarkerTextMarkerTextMarkerText"  # 40 characters
 
 
@@ -67,7 +69,7 @@ def test_a_saved_result_with_an_unknown_field_keeps_the_marker_out(result, tmp_p
     path = folder / "manifest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest[M] = 1
-    path.write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(folder, manifest)
     assert check(lambda: load_result(folder)) == []
     with pytest.raises(CendatError) as info:
         load_result(folder)

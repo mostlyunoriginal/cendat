@@ -24,6 +24,7 @@ from cendat.engine.store import Piece, Segment, SegmentRun, StoredResult, Stored
 from cendat.testing import Fatal, ReferenceEngine, Scenario, county_case, large_case, wide_case
 
 from .fixtures.archives import make_golden_archives as G
+from .fixtures.archives.editing import write_manifest
 from .test_archive import same
 from .traced_memory import measured, within
 
@@ -132,7 +133,7 @@ def test_what_the_ledger_says_of_a_chunks_blocks_must_be_so(small, engine_of, tm
             if entry["path"] == "ledger.jsonl":
                 entry.update(bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
         manifest["sets"][0]["fragment_rows"] = change.get("rows", 600)
-        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        write_manifest(tmp_path / "a", manifest)
         with pytest.raises(QueryFileError) as info:
             load_result(tmp_path / "a")
         assert info.value.codes == ("file.damaged",), change
@@ -171,7 +172,7 @@ def _with_trailer(folder, data, roots):
     for entry in manifest["files"]:
         if entry["path"] == "sets/0000.bin":
             entry["sha256"] = hashlib.sha256(trailer).hexdigest()
-    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(folder, manifest)
 
 
 def _crlf(path):

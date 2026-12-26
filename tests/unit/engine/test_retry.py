@@ -38,7 +38,7 @@ from cendat.testing import (
     wide_case,
 )
 
-from .fixtures.archives.editing import Edit
+from .fixtures.archives.editing import Edit, write_manifest
 
 DE_RI = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
 SQUARE = '{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,1],[0,0]]]}'
@@ -259,7 +259,7 @@ def test_a_policy_that_disagrees_with_its_version_is_refused_on_load(make, tmp_p
     path = tmp_path / "a" / "manifest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["policy"]["version"] = 3
-    path.write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(tmp_path / "a", manifest)
     with pytest.raises(QueryFileError) as info:
         load_result(tmp_path / "a")
     assert info.value.codes == ("file.damaged",)

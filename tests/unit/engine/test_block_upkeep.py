@@ -238,3 +238,95 @@ def test_nothing_is_read_twice_of_a_block_in_memory(monkeypatch):
             assert len(made) == 3
         block.column(1)
     assert len(asked) == first
+
+
+def test_a_cache_that_kept_little_of_a_wide_read_takes_no_more_than_it_says():
+    """Its tables too: Python leaves a table at its largest size, and few
+    large values may be all that is left where thousands of small ones were."""
+    width, limit = 6_000, 1 << 20
+    parts, layout = K.encode_block([S.TextColumn.encode(["a"])] * width, 1)
+    narrow = K.MemorySource(b"".join(parts))
+    big, big_layout = K.encode_block([S.TextColumn.encode([chr(65 + j) * 60_000]) for j in range(20)], 1)
+    wide = K.MemorySource(b"".join(big))
+    gc.collect()
+    tracemalloc.start()
+    try:
+        cache = BlockCache(limit)
+        block = K.SealedBlock.written(narrow, 0, layout, cache=cache)
+        with block.reading(range(width)):
+            pass
+        block = K.SealedBlock.written(wide, 0, big_layout, cache=cache)
+        for j in range(20):
+            block.column(j)
+        del block
+        gc.collect()
+        live = tracemalloc.get_traced_memory()[0]
+        assert 0 < len(cache) < 20 and limit // 2 < cache.held <= limit
+        assert live <= cache.held + 48 * 1024, (live, cache.held)  # two small tables, as the class says
+    finally:
+        tracemalloc.stop()
+
+
+def test_what_was_let_go_of_is_gone_at_the_next_use():
+    cache = BlockCache(1 << 20)
+    for token in (1, 2, 3):
+        for j in range(4):
+            cache.add((token, j), "x", 100)
+            if token != 3:
+                cache.unpin((token, j))
+    cache.let_go([1, 3])
+    assert len(cache) == 8 and cache.held == 800  # those in use stay until they are not
+    assert cache.pin((1, 0)) is None and cache.pin((2, 0)) == "x"
+    for j in range(4):
+        cache.unpin((3, j))
+    cache.unpin((2, 0))
+    assert len(cache) == 4 and cache.held == 400
+
+
+def test_letting_go_never_waits_for_the_cache():
+    """It is called when an object is collected, which may be while this very
+    thread has the cache's lock."""
+    cache = BlockCache(1 << 20)
+    cache.add((1, 0), "x", 100)
+    cache.unpin((1, 0))
+    with cache._lock:
+        cache.let_go([1])
+    cache.sweep()
+    assert not cache._idle and cache.held == 0
+
+
+def test_a_source_that_owns_its_file_closes_it_when_nothing_reads_from_it(tmp_path):
+    (tmp_path / "f").write_bytes(b"0123456789abcdef")
+    then = []
+
+    def opened(**kw):
+        fd = os.open(tmp_path / "f", os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        return fd, K.FileSource(fd, **kw)
+
+    def is_open(fd):
+        try:
+            os.fstat(fd)
+        except OSError:
+            return False
+        return True
+
+    fd, source = opened(owns=True, then=lambda: then.append(1))
+    block = K.SealedBlock.written(source, 0, K.BlockLayout(0, K.array("Q", [0]), b"", K.array("I")))
+    del source
+    gc.collect()
+    assert is_open(fd) and not then
+    del block
+    gc.collect()
+    assert not is_open(fd) and then == [1]
+    fd, source = opened(owns=True, then=lambda: then.append(2))
+    source.close()
+    source.close()
+    assert not is_open(fd) and then == [1, 2]
+    del source
+    gc.collect()
+    assert then == [1, 2]
+    fd, source = opened()  # its owner's to close
+    del source
+    gc.collect()
+    assert is_open(fd)
+    os.close(fd)

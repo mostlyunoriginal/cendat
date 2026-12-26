@@ -88,11 +88,15 @@ behind a reader are an error (:class:`BlockDamaged`), never other cells. That
 finds accidents. It is no proof against somebody who also corrects the sums:
 whoever needs that compares ``digest``.
 
-**A column is made for the call that asks**: :meth:`SealedBlock.column` gives
-one of the store's column classes over new views of immutable bytes. What is
-kept between calls and shared between threads is ``bytes``, ``str`` and tuples
-of them, never a ``memoryview``. So a column stays readable for as long as its
-caller holds it, whatever became of the cache or the file."""
+**A column** (:meth:`SealedBlock.column`) is one of the store's column classes
+over views of immutable bytes, so it stays readable for as long as its caller
+holds it, whatever became of the cache or the file. Of a block in a file it is
+made for the call that asks, over views of its own: what the cache keeps and
+threads share is ``bytes``, ``str`` and tuples of them. A block in memory keeps
+the columns it has made and hands the same ones to every reader, views
+included, where threads may share a view (``ONE_VIEW`` in
+:mod:`cendat.engine.store`); where they run without the interpreter lock it
+keeps no view either."""
 
 from __future__ import annotations
 
@@ -106,6 +110,7 @@ import os
 import struct
 import sys
 import threading
+import weakref
 import zlib
 from array import array
 from typing import Any, Callable, Iterable, Iterator, NamedTuple, Optional, Protocol, Sequence
@@ -270,19 +275,53 @@ class MemorySource:
 _pread: Any = getattr(os, "pread", None)
 
 
+def _give_back(fd: int, then: Optional[Callable[[], Any]]) -> None:
+    """Close a file whose source is let go of; once, by :meth:`FileSource.close`
+    or :func:`_collected`."""
+    try:
+        os.close(fd)
+    finally:
+        if then is not None:
+            then()
+
+
+def _collected(fd: int, then: Optional[Callable[[], Any]]) -> None:
+    """:func:`_give_back`, when nobody closed the source and it is collected: at
+    any point of any thread's work, so it takes no lock, and says nothing of an
+    error, for there is nobody to tell (Python would print it)."""
+    try:
+        _give_back(fd, then)
+    except OSError:
+        pass
+
+
 class FileSource:
-    """An open file, read at an offset; the file stays its owner's to close.
+    """An open file, read at an offset. The file stays its owner's to close,
+    unless ``owns``: then it is this source's, closed by :meth:`close` or, when
+    nobody did, once nothing reads from the source any more (it is collected).
+    ``then`` is called after either, once; it may not refer to the source.
+
+    :attr:`refuse`, when set, makes the error a reader is given of a block of
+    this file whose bytes are not what they were (:class:`BlockDamaged`): one that
+    says which file. (A reader far from here could take the bare one, a
+    ``ValueError``, for a value it cannot use.)
+
     Where the system cannot read at an offset in one call (Windows), the file's
     position is moved under a lock: whoever writes through the same handle
     does it under :attr:`lock` too. A read puts the caller's turn of the
     permit aside."""
 
-    __slots__ = ("_fd", "lock")
+    __slots__ = ("_fd", "_end", "lock", "refuse", "__weakref__")
     in_memory = False
 
-    def __init__(self, fd: int) -> None:
+    def __init__(self, fd: int, *, owns: bool = False, then: Optional[Callable[[], Any]] = None) -> None:
         self._fd = fd
         self.lock = threading.Lock()
+        self.refuse: Optional[Callable[[BlockDamaged], BaseException]] = None
+        self._end: Any = None
+        if owns:
+            self._end = weakref.finalize(self, _collected, fd, then)
+            self._end.atexit = False  # the system closes what is open when the process ends
 
     def read(self, offset: int, length: int) -> bytes:
         parts = []
@@ -306,15 +345,34 @@ class FileSource:
     def keeps(self, offset: int, length: int) -> bool:
         return False
 
+    @property
+    def is_open(self) -> bool:
+        """Whether there is a file to read from still."""
+        return self._fd >= 0
+
     def close(self) -> None:
         """Close the file, whose owner this source then is. A later read is
         refused: the number of a closed file may be another file's soon, so it
-        is not kept. Safe to repeat."""
+        is not kept, also when the system reports an error as it closes it (it
+        has given the number up all the same). Safe to repeat."""
         with self.lock:
             fd, self._fd = self._fd, -1
-        if fd >= 0:
+        if fd < 0:
+            return
+        asked = False
+        try:
             with aside():
-                os.close(fd)
+                asked = True
+                if self._end is None:
+                    os.close(fd)
+                else:
+                    held = self._end.detach()  # once, whoever else asks at this moment
+                    if held is not None:
+                        _give_back(*held[2])
+        except BaseException:
+            if not asked:
+                self._fd = fd  # the system was never asked: it is open still
+            raise
 
     def _some(self, offset: int, length: int) -> bytes:
         if _pread is not None:
@@ -1132,10 +1190,26 @@ class SealedBlock:
                     section = cache.add((self.token, j), section, SECTION_FIXED + section.values_bytes + sys.getsizeof(data))
                     pinned.append(j)
                 held[j] = section
-            yield tuple([held[j].column() for j in chosen])
+            made = tuple([held[j].column() for j in chosen])
+        except BlockDamaged as exc:
+            self._unpin(pinned)
+            raise self._refused(exc) from None
+        except BaseException:
+            self._unpin(pinned)
+            raise
+        try:
+            yield made
         finally:
-            for j in pinned:
-                cache.unpin((self.token, j))
+            self._unpin(pinned)
+
+    def _unpin(self, columns: Iterable) -> None:
+        for j in columns:
+            self._cache.unpin((self.token, j))
+
+    def _refused(self, exc: BlockDamaged) -> BaseException:
+        """The error a reader is given (:attr:`FileSource.refuse`)."""
+        refuse = getattr(self.source, "refuse", None)
+        return exc if refuse is None else refuse(exc)
 
     def _chosen(self, columns: Sequence) -> list:
         every = range(self.width)
@@ -1205,14 +1279,20 @@ class SealedBlock:
         chosen = self._chosen(columns)
         stop = self.n_rows if stop is None else min(stop, self.n_rows)
         at = max(0, start)
-        cells = [_Cells(self, j) for j in chosen]
+        try:
+            cells = [_Cells(self, j) for j in chosen]
+        except BlockDamaged as exc:
+            raise self._refused(exc) from None
         n = 0
         while at < stop:
-            n = self._fitting(cells, at, stop, budget, n)
-            read = []
-            for c in cells:
-                read.append(c.read(at, at + n))
-                step()
+            try:
+                n = self._fitting(cells, at, stop, budget, n)
+                read = []
+                for c in cells:
+                    read.append(c.read(at, at + n))
+                    step()
+            except BlockDamaged as exc:
+                raise self._refused(exc) from None
             piece = Rows(at, n, tuple(read))
             del read
             yield piece
@@ -1270,9 +1350,10 @@ class SealedBlock:
     # -- copying ---------------------------------------------------------------
 
     def copy(self, sink: Sink) -> None:
-        """The block's bytes as they are, in pieces of at most 1 MiB, to
-        ``sink``. What is read from a file is compared with its sums on the
-        way: a copy is never made of bytes that changed since."""
+        """The block's bytes as they are to ``sink``: a section the source
+        keeps, and the directory, each in one piece; any other section in pieces
+        of at most 1 MiB. What is read from a file is compared with its sums on
+        the way: a copy is never made of bytes that changed since."""
         starts = self.layout.starts
         for j in range(self.width):
             length = starts[j + 1] - starts[j]
@@ -1281,7 +1362,11 @@ class SealedBlock:
                 step()
                 continue
             for a in range(0, length, COPY_BYTES):
-                sink(self._part(j, a, min(length, a + COPY_BYTES))[1])
+                try:
+                    piece = self._part(j, a, min(length, a + COPY_BYTES))[1]
+                except BlockDamaged as exc:
+                    raise self._refused(exc) from None
+                sink(piece)
                 step()
         sink(b"".join(self.layout.ending()))
 

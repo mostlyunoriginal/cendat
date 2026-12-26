@@ -138,7 +138,7 @@ def test_archive_info_reports_leftovers():
 
 @pytest.mark.parametrize(
     "code",
-    ["file.not_found", "file.damaged", "file.exists", "scope.code_recovered", "retry.not_retryable", "engine.internal"],
+    ["file.not_found", "file.damaged", "file.exists", "file.unavailable", "scope.code_recovered", "retry.not_retryable", "engine.internal"],
 )
 def test_the_engine_shell_codes_are_in_the_closed_list(code):
     assert code in ISSUE_CODES

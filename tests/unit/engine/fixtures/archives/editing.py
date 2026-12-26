@@ -6,8 +6,8 @@ of the blocks, an index of which rows are whose, and a trailer that leads to
 both; the manifest lists every file with its length and checksum. :class:`Edit`
 reads them into plain JSON values, lets the caller change any of them, and
 writes them back with the bookkeeping made to agree (the sums inside a block,
-the indexes, the ledger's record counts in the manifest, and the inventory's
-lengths and checksums), so that only the loader's deeper checks can tell what
+the indexes, the ledger's record counts in the manifest, the inventory's
+lengths and checksums, and the manifest's own sum), so that only the loader's deeper checks can tell what
 changed::
 
     with Edit(folder) as e:
@@ -292,6 +292,19 @@ def file_sum(name: str, data: bytes) -> str:
     return hashlib.sha256(data[-TRAILER:] if name.startswith("sets/") else data).hexdigest()
 
 
+def manifest_sum(manifest: dict) -> str:
+    """The sum a manifest holds of itself: of the rest of it, in ASCII, names
+    in order, no spaces."""
+    rest = {k: v for k, v in manifest.items() if k != "sum"}
+    return hashlib.sha256(json.dumps(rest, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def write_manifest(folder, manifest: dict) -> None:
+    """Write a changed manifest, its own sum made right."""
+    manifest["sum"] = manifest_sum(manifest)
+    (Path(folder) / MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+
+
 def rehash(folder: Path, manifest: dict) -> None:
     """Make the inventory agree with the files as they are now."""
     for entry in manifest["files"]:
@@ -369,7 +382,7 @@ class Edit:
                 self.manifest["ledger"] = found
         if rehash_files:
             rehash(self.folder, self.manifest)
-        (self.folder / MANIFEST).write_text(json.dumps(self.manifest), encoding="utf-8")
+        write_manifest(self.folder, self.manifest)
 
     def __enter__(self) -> "Edit":
         return self

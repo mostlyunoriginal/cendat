@@ -29,6 +29,11 @@ def test_the_codes_are_named_constants_listed_and_in_the_closed_list():
     assert contracts.QUERY_FILE_CODES is QUERY_FILE_CODES
 
 
+def test_a_file_that_cannot_be_opened_now_has_a_code_that_query_files_do_not_use():
+    assert E.FILE_UNAVAILABLE == "file.unavailable" and E.FILE_UNAVAILABLE in E.ISSUE_CODES
+    assert E.FILE_UNAVAILABLE not in QUERY_FILE_CODES and "``file.unavailable``" in QueryFileError.__doc__
+
+
 def _document(**change):
     document = _query().to_json()
     document.update(change)

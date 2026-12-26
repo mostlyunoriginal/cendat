@@ -48,6 +48,10 @@ FILE_NEWER_SCHEMA = "file.newer_schema"
 FILE_NOT_FOUND = "file.not_found"
 FILE_DAMAGED = "file.damaged"
 FILE_EXISTS = "file.exists"
+#: A file of a saved result cannot be opened *now*, and nothing says that
+#: anything is wrong with it: the process has no more files to open. The message
+#: says why and what helps; trying again may (the issue is ``retryable``).
+FILE_UNAVAILABLE = "file.unavailable"
 #: A query file whose bytes are not one JSON document at all: not UTF-8
 #: text, not well-formed JSON, or nested too deeply to read.
 FILE_NOT_JSON = "file.not_json"
@@ -651,7 +655,9 @@ class QueryFileError(QueryError):
     (a code that is not one, an empty scope) carries that value's own
     ``query.*`` code, as :meth:`~.query.Query.from_json` gives it.
     Elsewhere (archives, catalogs, records) the same ``file.*`` codes keep
-    their meaning; a document that is not JSON is ``file.malformed`` there."""
+    their meaning; a document that is not JSON is ``file.malformed`` there, and
+    a saved result whose files cannot be opened for the moment is
+    ``file.unavailable`` (:data:`FILE_UNAVAILABLE`), never ``file.damaged``."""
 
     @property
     def code(self) -> str:

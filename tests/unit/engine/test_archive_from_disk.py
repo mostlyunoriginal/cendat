@@ -204,6 +204,21 @@ def test_every_way_of_reading_a_file_that_is_gone_is_the_same_error(saved, tmp_p
         result.close()
 
 
+def test_what_is_still_held_is_given_and_what_is_read_again_is_checked(saved, monkeypatch):
+    """A file cut short: the rows read before come from the cache, right and
+    without a look at the file; once they are let go, the same page is an error."""
+    reads = []
+    read = A.FileSource.read
+    with load_result(saved, from_disk=True) as result:
+        expected = result[0].page(0, 5)
+        _rewritten(saved / "sets" / "0000.bin", lambda d: d[:0])
+        monkeypatch.setattr(A.FileSource, "read", lambda self, *a: reads.append(a) or read(self, *a))
+        assert result[0].page(0, 5) == expected and reads == []
+        S.CACHE.let_go({p.segment.sealed_block.token for p in result[0].pieces})
+        damaged(lambda: result[0].page(0, 5))
+        assert len(reads) == 1
+
+
 def test_a_result_in_memory_does_not_depend_on_its_file(saved, cold):
     with load_result(saved, from_disk=False) as result:
         expected = everything(result)
@@ -221,13 +236,16 @@ def test_the_file_is_closed_with_the_result_and_the_folder_can_go(saved):
     (files,) = result.holders
     assert files.open_files == 1 and not files.closed
     segment = result[0].pieces[0].segment
+    result[0].page(0, 5)
+    mine = {p.segment.sealed_block.token for p in result[0].pieces}
+    assert [k for k in S.CACHE._idle if k[0] in mine]
     result.close()
     result.close()
     assert files.closed and files.open_files == 0
     with pytest.raises(RunStateError):
         result[0].page(0, 1)
-    S.CACHE.forget([(segment.token, j) for j in range(segment.width)])
-    with pytest.raises(ValueError, match="could not be read"):  # not another file that has its number now
+    assert not [k for k in [*S.CACHE._idle, *S.CACHE._pinned] if k[0] in mine]
+    with pytest.raises(QueryFileError, match="could not be read"):  # not another file that has its number now
         segment.cells(0)
     os.rename(saved, saved.parent / "moved")  # which an open file prevents on Windows
 
@@ -236,8 +254,8 @@ def test_a_load_that_fails_leaves_no_file_open(saved, monkeypatch):
     made = []
     init = A.FileSource.__init__
 
-    def counted(self, fd):
-        init(self, fd)
+    def counted(self, *a, **kw):
+        init(self, *a, **kw)
         made.append(self)
 
     monkeypatch.setattr(A.FileSource, "__init__", counted)

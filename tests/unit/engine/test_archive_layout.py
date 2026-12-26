@@ -20,7 +20,7 @@ from cendat.testing import ReferenceEngine, Rows, Scenario, county_case
 
 from .fixtures.archives import make_golden_archives as G
 from .fixtures.archives import editing
-from .fixtures.archives.editing import Edit, read_ledger, rehash, split_data
+from .fixtures.archives.editing import Edit, read_ledger, rehash, split_data, write_manifest
 from .helpers import ACS5, COUNTY
 
 GOLDEN = Path(G.__file__).resolve().parent
@@ -131,7 +131,7 @@ def _raw(folder, change):
     path.write_bytes(change(bytearray(path.read_bytes())))
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     rehash(folder, manifest)
-    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(folder, manifest)
 
 
 def _trailer(index, field, change):
@@ -210,7 +210,7 @@ def test_a_block_is_used_once_and_follows_the_one_before(golden, monkeypatch):
     _raw(folder, lambda d: both)
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     manifest["sets"][0]["segments"] = 2
-    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(folder, manifest)
     with pytest.raises(QueryFileError, match="is not where the one before it ends"):
         load_result(folder)
 
@@ -244,7 +244,7 @@ def _lines(folder, change):
     path.write_bytes(b"".join(change(lines)))
     manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     rehash(folder, manifest)
-    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(folder, manifest)
 
 
 def _work_get(value):
@@ -315,7 +315,7 @@ def test_the_ledger_must_be_in_the_inventory_and_intact(golden):
     original = (folder / "manifest.json").read_text(encoding="utf-8")
     manifest = json.loads(original)
     manifest["files"] = [f for f in manifest["files"] if f["path"] != "ledger.jsonl"]
-    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(folder, manifest)
     assert codes_of(folder) == ("file.damaged",)
     (folder / "manifest.json").write_text(original, encoding="utf-8")
     data = bytearray((folder / "ledger.jsonl").read_bytes())

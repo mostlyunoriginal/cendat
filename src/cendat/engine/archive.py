@@ -21,7 +21,9 @@ An archive is a folder::
                          and counts (rows, segments, index ranges,
                          fragments and their rows, features), the totals,
                          and an inventory of the other files with their
-                         lengths and SHA-256 sums. Its size does not grow
+                         lengths and SHA-256 sums; and ``sum``, its own
+                         (:func:`manifest_sum`), compared before anything else
+                         it says is believed. Its size does not grow
                          with the number of requests.
     ledger.jsonl         the coverage, failures and notices as a stream of
                          JSON objects, one per line, each with one field
@@ -68,16 +70,16 @@ Nothing else belongs in an archive folder.
 
 **Versions.** The manifest's ``schema`` is the version of this whole format
 (manifest fields, file layout, buffer encodings); this module writes
-:data:`ARCHIVE_SCHEMA` (6: a set's rows in blocks that are each complete in
+:data:`ARCHIVE_SCHEMA` (7: a set's rows in blocks that are each complete in
 themselves, the same bytes the store holds in memory, found by an index in
-pages). A reader given
+pages; and a manifest with a sum of itself, which schema 6 had not). A reader given
 an archive whose schema is
 
 * **equal** to its own reads it as written;
 * **older** migrates the manifest one version at a time with the functions
   registered in :data:`ARCHIVE_MIGRATIONS` (``{version: function(manifest)
   -> manifest of version + 1}``), then reads it; an older schema with no
-  registered migration is refused with ``file.malformed``. Schemas 1 through 5
+  registered migration is refused with ``file.malformed``. Schemas 1 through 6
   were written only by development versions (:data:`DEVELOPMENT_SCHEMAS`),
   never released: they are refused with a message that says so, and no
   migration is registered;
@@ -129,7 +131,9 @@ signature, trailer, block, index range or count that does not match, an
 unreadable file, a link or something that is not a plain file; and a
 result whose ledger is not what its query owes or whose stored outcomes,
 rows, fragments, columns or counts are not the ones its evidence gives),
-``file.newer_schema``, ``query.too_large`` (over the limits), and
+``file.newer_schema``, ``query.too_large`` (over the limits),
+``file.unavailable`` (nothing is wrong with the file as far as is known, but
+this process cannot open any more), and
 ``file.malformed``, ``file.unknown_field`` or ``file.missing_field`` for a
 manifest or a ledger record that cannot be read. An existing folder that :func:`save_result` will not replace is
 ``file.exists``.
@@ -158,12 +162,24 @@ self-consistent edit of values (a dictionary of identifiers reversed, say)
 cannot be detected, and the loader does not try; it promises safety
 (bounded work, nothing outside the folder, nothing executed, typed errors)
 and internal consistency.
+
+**What the sums are for.** Everything in the folder is covered: every byte of
+every other file by the manifest, and what the manifest says by the sum in
+itself. That sum is of its fields and values, not of how they are laid out:
+spaces, line ends and the order of the names do not matter (a checkout that
+changes line ends must not make an archive unreadable), and any other value does. That finds damage. It is no
+proof against a file written to deceive, for whoever changes one can make every
+sum again: two ranges of one leaf exchanged so, for example, load as the same
+rows in another order.
 """
 
 from __future__ import annotations
 
 import contextlib
 import dataclasses
+import errno
+import functools
+import gc
 import hashlib
 import itertools
 import json
@@ -176,7 +192,7 @@ import threading
 from array import array
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping, NamedTuple, Optional
+from typing import Any, Callable, Iterator, Mapping, NamedTuple, Optional
 
 from cendat.contracts import (
     ArchiveInfo,
@@ -222,13 +238,13 @@ from .store import (
     unwrapped,
 )
 
-ARCHIVE_SCHEMA = 6
+ARCHIVE_SCHEMA = 7
 #: Migrations of older manifests: ``{version: function(manifest) ->
 #: manifest of version + 1}``.
 ARCHIVE_MIGRATIONS: dict = {}
 #: Schemas written only by development versions, never released: refused
 #: with a message that says so.
-DEVELOPMENT_SCHEMAS = frozenset({1, 2, 3, 4, 5})
+DEVELOPMENT_SCHEMAS = frozenset({1, 2, 3, 4, 5, 6})
 ARCHIVE_KIND = "cendat-result"
 MANIFEST = "manifest.json"
 LEDGER = "ledger.jsonl"
@@ -283,7 +299,7 @@ _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 _TOP = (
     "schema", "kind", "created_at", "query", "run_id", "parent_run_id", "started_at", "finished_at",
     "plan_digest", "catalog_generation", "policy_version", "capability_version", "resolution", "ledger",
-    "sets", "n_rows", "n_features", "complete", "files",
+    "sets", "n_rows", "n_features", "complete", "files", "sum",
 )  # fmt: skip
 #: Written only when set: the planner policy, when it is not the default
 #: policy of its version.
@@ -575,8 +591,15 @@ class _LedgerFile:
         self.digest.update(line)
 
 
+def manifest_sum(document: Mapping) -> str:
+    """The SHA-256 of a manifest without its field ``sum``, written in one way
+    whatever way the file has it: ASCII, its names in order, no spaces."""
+    rest = {k: v for k, v in document.items() if k != "sum"}
+    return hashlib.sha256(json.dumps(rest, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+
+
 def _manifest(result: StoredResult, ledger: dict, sets: list, files: list, created_at: datetime, *, estimate: bool = False) -> dict:
-    return {
+    document = {
         "schema": ARCHIVE_SCHEMA,
         "kind": ARCHIVE_KIND,
         "created_at": _iso(created_at),
@@ -599,6 +622,7 @@ def _manifest(result: StoredResult, ledger: dict, sets: list, files: list, creat
         "complete": result.complete,
         "files": files,
     }
+    return {**document, "sum": "0" * 64 if estimate else manifest_sum(document)}
 
 
 def _resolution_of(result: StoredResult) -> Resolution:
@@ -1048,7 +1072,7 @@ def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
     makes the folder not an archive, as any stray file does. The other files
     are not read and their checksums are not verified: an archive whose
     ledger or data files were damaged can still be replaced; one whose
-    manifest cannot be read, or lists other files than those present,
+    manifest cannot be read, or does not match its own sum, or lists other files than those present,
     cannot.
 
     With ``entries=True`` the answer is the list of the archive's own paths
@@ -1082,6 +1106,8 @@ def is_archive_folder(path: Any, *, entries: bool = False) -> Any:
         document = load_document(data, limit_bytes=MAX_MANIFEST_BYTES, what="archive manifest")
         schema = document.get("schema")
         if document.get("kind") != ARCHIVE_KIND or not isinstance(schema, int) or isinstance(schema, bool) or schema != ARCHIVE_SCHEMA:
+            return None if entries else False
+        if document.get("sum") != manifest_sum(document):
             return None if entries else False
         # The whole manifest must read, and its inventory be exactly the
         # files present: nothing it does not list is ever removed.
@@ -1177,6 +1203,28 @@ def _check_folder(folder: Any) -> Path:
     return path
 
 
+def _opened(open_: Callable[[], int]) -> int:
+    """What ``open_`` opens. When this process has no more files to open, results
+    that were dropped without ``close()`` may hold some that nobody can read any
+    more: they are collected, and it is tried once again. Then the error says
+    what is the matter: nothing is wrong with the archive."""
+    for last in (False, True):
+        try:
+            return open_()
+        except OSError as exc:
+            if exc.errno not in (errno.EMFILE, errno.ENFILE):
+                raise
+            if last:
+                break
+        gc.collect()
+    raise QueryFileError(Issue(
+        code="file.unavailable", field="file", retryable=True,
+        message="Too many files are open for another one. A result that reads its rows from disk keeps a file open for each of its "
+                "sets: close results that are no longer needed (result.close(), or 'with load_result(...) as result:'), load with "
+                "from_disk=False, or raise the limit on open files of this process.",
+    ))
+
+
 class _Folder:
     """An archive folder opened for reading. Where the system allows, it
     holds a handle on the folder and opens every path part relative to its
@@ -1190,7 +1238,7 @@ class _Folder:
         self.fd: Optional[int] = None
         if _DIR_FD:
             try:
-                self.fd = os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+                self.fd = _opened(lambda: os.open(path, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC))
             except FileNotFoundError:
                 raise QueryFileError(_issue("file.not_found", "There is no archive at this path.", str(path))) from None
             except OSError:
@@ -1214,7 +1262,7 @@ class _Folder:
         once and checked through its handle."""
         parts = relative.split("/")
         try:
-            fd = self._open_at(parts) if self.fd is not None else self._open_by_path(parts)
+            fd = _opened(lambda: self._open_at(parts) if self.fd is not None else self._open_by_path(parts))
         except FileNotFoundError:
             raise QueryFileError(_issue("file.not_found", f"{shown_text(relative)} is missing from the archive.", relative)) from None
         except OSError:
@@ -1337,18 +1385,23 @@ def _read_manifest(folder: _Folder) -> tuple:
                 ("schema",),
             )
         )
+    if schema in DEVELOPMENT_SCHEMAS and schema not in ARCHIVE_MIGRATIONS:
+        raise _malformed(f"This folder was saved by a development version of cendat (archive schema {schema}, never "
+                         "released), and this version cannot read it: run its query again to save it anew.",
+                         ("schema",), schema)
+    if document.get("kind") != ARCHIVE_KIND:
+        raise _malformed("This folder does not hold a cendat result archive.", ("kind",), document.get("kind"))
+    # Of what kind it is and how to read it is all that is taken from it before this.
+    if "sum" not in document:
+        raise QueryFileError(_issue("file.missing_field", "Missing field 'sum'.", "sum", ("sum",)))
+    if document["sum"] != manifest_sum(document):
+        raise _damaged("manifest.json does not match its own checksum.", MANIFEST)
     while schema < ARCHIVE_SCHEMA:
         migrate = ARCHIVE_MIGRATIONS.get(schema)
-        if migrate is None and schema in DEVELOPMENT_SCHEMAS:
-            raise _malformed(f"This folder was saved by a development version of cendat (archive schema {schema}, never "
-                             "released), and this version cannot read it: run its query again to save it anew.",
-                             ("schema",), schema)
         if migrate is None:
             raise _malformed(f"The archive's schema {schema} is older than this version can read.", ("schema",), schema)
         document = migrate(document)
         schema += 1
-    if document.get("kind") != ARCHIVE_KIND:
-        raise _malformed("This folder does not hold a cendat result archive.", ("kind",), document.get("kind"))
     return _fields(document, (), _TOP, _TOP_OPTIONAL), len(data)
 
 
@@ -1495,13 +1548,20 @@ def _plan_sets(document: dict, n_targets: int, known: dict) -> list:
 class ArchiveFiles:
     """The data files a loaded result reads from, open for as long as some
     result does (a retry's result reads its parent's rows): counted, and closed
-    when the last one lets go. A result read into memory holds none open."""
+    when the last one lets go, with everything the cache kept of them. A result
+    read into memory holds none open. Where no result is closed, each file is
+    when nothing that reads from it is left (:class:`~cendat.engine.blocks.FileSource`)."""
 
     def __init__(self) -> None:
         self._sources: list = []
         self._count = 0
         self._lock = threading.Lock()
-        self.closed = False
+        self._over = False  # nobody is to read from them any more
+
+    @property
+    def closed(self) -> bool:
+        """Whether every file has been closed."""
+        return self._over and not self._sources
 
     def hold(self, source: FileSource) -> None:
         self._sources.append(source)
@@ -1513,7 +1573,7 @@ class ArchiveFiles:
 
     def acquire(self) -> None:
         with self._lock:
-            if self.closed:
+            if self._over:
                 raise RunStateError(Issue(code="run.bad_state", message="The files of this archive have been closed."))
             self._count += 1
 
@@ -1525,13 +1585,23 @@ class ArchiveFiles:
             self.close()
 
     def close(self) -> None:
+        """Close every file, whatever one of them raises; then the first error
+        is raised. A file that is open still is counted as such
+        (:attr:`open_files`), and closing again tries it again."""
         with self._lock:
-            if self.closed:
-                return
-            self.closed = True
-            sources, self._sources = self._sources, []
+            self._over = True
+            sources = list(self._sources)
+        failed: Optional[BaseException] = None
         for source in sources:
-            source.close()
+            try:
+                source.close()
+            except BaseException as exc:  # noqa: BLE001 - raised below, when every file was tried
+                failed = failed or exc
+        with self._lock:
+            self._sources = [s for s in self._sources if s.is_open]
+        CACHE.sweep()
+        if failed is not None:
+            raise failed
 
 
 class _DataFile:
@@ -1542,8 +1612,9 @@ class _DataFile:
     (:meth:`_after`, :meth:`end`), so no byte is unaccounted for and none is
     used twice."""
 
-    def __init__(self, source: FileSource, name: str, size: int, digest: str) -> None:
+    def __init__(self, source: FileSource, name: str, size: int, digest: str, tokens: Optional[list] = None) -> None:
         self.source, self.name = source, name
+        self.tokens: list = [] if tokens is None else tokens  # of the blocks read from the file
         self._pages: dict = {}  # of the indexes, by offset, not passed yet
         self._pos = len(SIGNATURE)
         self._end = size - TRAILER_BYTES
@@ -1571,7 +1642,7 @@ class _DataFile:
             self._pos += self._pages.pop(self._pos)
         return self._pos
 
-    def segments(self, widths: Iterator[int], files: ArchiveFiles, from_disk: bool) -> Iterator[Segment]:
+    def segments(self, widths: Iterator[int], from_disk: bool) -> Iterator[Segment]:
         """The blocks, in order, each checked in full (``widths``: how many
         columns each must have) and then read from the file, or kept."""
         for page in walk(self.source, self.blocks, BLOCKS, visit=self._seen):
@@ -1579,9 +1650,12 @@ class _DataFile:
                 if entry.offset != self._after():
                     raise _damaged("A block of a data file is not where the one before it ends.", self.name)
                 self._pos += entry.length
+                if self._pos > self._end:  # before it is read: no room is made for what the file does not have
+                    raise _damaged("A block of a data file runs past the file's end.", self.name)
                 known = {"n_rows": entry.n_rows, "width": width, "digest": entry.digest}
                 if from_disk:
                     block = SealedBlock.checked(self.source, entry.offset, entry.length, cache=CACHE, **known)
+                    self.tokens.append(block.token)
                 else:
                     data = self.source.read(entry.offset, entry.length)
                     layout = SealedBlock.checked(MemorySource(data), 0, entry.length, **known).layout
@@ -1590,7 +1664,7 @@ class _DataFile:
                     parts.append(data[starts[-1]:])
                     block = SealedBlock.written(MemorySource(parts), 0, layout, cache=CACHE)
                     del data
-                yield Segment.of_block(block, files)
+                yield Segment.of_block(block)
 
     def ranges(self) -> Iterator[PlaceEntry]:
         """The index of the set's rows, in order."""
@@ -1638,25 +1712,49 @@ def _load_pieces(data: _DataFile, segments: list, p: Any, leaves: dict, works: d
     return pieces
 
 
+def _give_up(owner: Any) -> None:
+    """Close what a load that failed had open. The error that ended the load is
+    the one its caller is to see, not one of the cleaning up after it."""
+    try:
+        owner.close()
+    except Exception:  # noqa: BLE001 - said above
+        pass
+
+
+def _changed(folder: str, name: str, exc: BlockDamaged) -> QueryFileError:
+    """The error everybody is given who reads rows that are not in their file as
+    they were checked, wherever in the store or the ledger they are read
+    (:attr:`~cendat.engine.blocks.FileSource.refuse`). ``folder``: the archive's
+    own name, for a path is cut when it is long, and its end is what tells one
+    from another."""
+    return QueryFileError(_issue(
+        "file.damaged",
+        f"Rows of the result saved in {quoted(folder)} could not be read back from {shown_text(name)} as they were ({clipped(exc)}). "
+        "The file was changed or cut short, or cannot be read any more.",
+        name,
+    ))
+
+
 def _load_data(files: ArchiveFiles, folder: "_Folder", i: int, p: Any, known: dict, from_disk: bool, held: list, leaves: dict,
                works: dict) -> tuple:
     """``(pieces, fragments)`` of one set's data file, every part of it
     checked. ``held``: the ledger's records of the set's fragments."""
     size, digest = known[p.file]
     fd, info = folder.open(p.file)
-    source = FileSource(fd)
+    tokens: list = []
+    source = FileSource(fd, owns=True, then=functools.partial(CACHE.let_go, tokens))
     try:
         if info.st_size != size:
             raise _damaged("A data file's length does not match the manifest.", p.file)
         if len(held) != p.n_fragments or sum(f.rows for f in held) != p.fragment_rows:
             raise _damaged("A set's fragments are not as many, or as long, as the manifest says.", p.file)
-        data = _DataFile(source, p.file, size, digest)
+        data = _DataFile(source, p.file, size, digest, tokens)
         n_blocks = p.n_segments + sum(f.blocks for f in held)
         if data.blocks.n_entries != n_blocks:
             raise _damaged("A data file holds another number of blocks than the manifest and the ledger say.", p.file)
         widths = itertools.chain(itertools.repeat(len(p.columns or ()), p.n_segments),
                                  *(itertools.repeat(len(f.columns), f.blocks) for f in held))
-        segments = list(data.segments(widths, files, from_disk))
+        segments = list(data.segments(widths, from_disk))
         if any(not s.n_rows for s in segments[:p.n_segments]):
             raise _damaged("A block of a set's rows holds none.", p.file)
         pieces = _load_pieces(data, segments[:p.n_segments], p, leaves, works)
@@ -1670,12 +1768,13 @@ def _load_data(files: ArchiveFiles, folder: "_Folder", i: int, p: Any, known: di
                 raise _damaged("A fragment's blocks hold another number of rows than the ledger says.", f.id)
             fragments.append(StoredFragment(f.work, f.partition, f.columns, SegmentRun.of(parts, f.partition, f.work), id=f.id))
     except BlockDamaged as exc:
-        source.close()
+        _give_up(source)
         raise _damaged(f"{p.file}: {clipped(exc)}.") from None
     except BaseException:
-        source.close()
+        _give_up(source)
         raise
     if from_disk:
+        source.refuse = functools.partial(_changed, folder.path.name, p.file)
         files.hold(source)
     else:
         source.close()
@@ -1802,10 +1901,15 @@ def load_result(folder: Any, *, from_disk: Optional[bool] = None, cancel: Any = 
     changes to the files, or deleting them, cannot affect the result. With
     ``from_disk=True`` the data files are checked in full all the same, but
     stay open, and rows are read from them when they are asked for: a result
-    larger than memory can be opened, paged and exported. No file is mapped.
-    What is read is compared with the sums that were checked, so a file
-    changed or cut short meanwhile by another program is an error
-    (``QueryFileError``, ``file.damaged``) and never other rows; on Windows
+    whose rows are larger than memory can be opened, paged and exported. (Its
+    ledger, the index of its rows and its boundaries are in memory either way,
+    and a retry of it counts its rows against the budget.) No file is mapped.
+    What is read from a file is compared, each time, with the sums that were
+    checked (CRC-32 of each 64 KiB: that finds accidents). So if another program
+    changes the file or cuts it short, a read that has to fetch those bytes again
+    is an error (``QueryFileError``, ``file.damaged``) and never other rows; rows
+    that were read before and are still held (:data:`~.store.CACHE_BYTES` for
+    all results together) are given as they were, without looking. On Windows
     the folder of such a result cannot be moved or deleted before
     :meth:`~.store.StoredResult.close`. By default (``None``) it is chosen by the
     data files of the whole archive: into memory when they take at most
@@ -1814,7 +1918,11 @@ def load_result(folder: Any, *, from_disk: Optional[bool] = None, cancel: Any = 
     memory or on disk.
 
     Checking takes time by the size of the archive either way. The result
-    holds its rows, or its files, until ``close()``.
+    holds its rows, or its files, until ``close()``: close it when it is not
+    needed any more, or load it in a ``with`` statement. A result that is dropped
+    without gives its files back when Python collects it. When no more files can
+    be opened the error's code is ``file.unavailable``, and its message says what
+    to do: the archive is not damaged.
     """
     path = _check_folder(folder)
     check_pacing(cancel, progress)
@@ -1837,7 +1945,7 @@ def load_result(folder: Any, *, from_disk: Optional[bool] = None, cancel: Any = 
         try:
             pacer.finish()
         except BaseException:
-            result.close()
+            _give_up(result)
             raise
         return result
 
@@ -1845,7 +1953,8 @@ def load_result(folder: Any, *, from_disk: Optional[bool] = None, cancel: Any = 
 #: The codes an archive's error carries; a nested document's own codes (a
 #: bad product in the query, say) are reported as ``file.malformed``.
 ARCHIVE_CODES = frozenset(
-    {"file.not_found", "file.damaged", "file.malformed", "file.newer_schema", "query.too_large", "file.unknown_field", "file.missing_field"}
+    {"file.not_found", "file.damaged", "file.malformed", "file.newer_schema", "query.too_large", "file.unknown_field", "file.missing_field",
+     "file.unavailable"}
 )
 
 
@@ -2083,16 +2192,19 @@ def _read_ledger(folder: "_Folder", m: _Manifest) -> None:
     never held whole."""
     size, digest = m.known[LEDGER]
     fd, info = folder.open(LEDGER)
-    source = FileSource(fd)
+    source = FileSource(fd, owns=True)
     try:
         if info.st_size != size:
             raise _damaged("The ledger's length does not match the manifest.", LEDGER)
         _check_ledger(source, size, digest)
         parts, n_lists = _ledger_parts(_ledger_lines(source, size, digest))
     except BlockDamaged:
+        _give_up(source)
         raise _damaged("ledger.jsonl is shorter than the manifest says.", LEDGER) from None
-    finally:
-        source.close()
+    except BaseException:
+        _give_up(source)
+        raise
+    source.close()
     step()
     found = {"column_lists": n_lists, **{_COUNT_OF[kind]: len(values) for kind, values in parts.items()}}
     if found != m.ledger:
@@ -2331,13 +2443,11 @@ def _load(folder: _Folder, from_disk: Optional[bool]) -> StoredResult:
         )
         problem = _derived_problems(result, plans) or _stored_problem(result, plans)
         if problem is not None:
-            result.close()
+            _give_up(result)
             raise _damaged(f"The archive is not what its query and evidence give: {clipped(problem)}.")
     except BaseException:
-        files.close()
+        _give_up(files)
         raise
-    if files._count == 0:  # nothing was read, or no result holds it
-        files.close()
     return result
 
 

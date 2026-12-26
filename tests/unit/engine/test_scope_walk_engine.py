@@ -603,7 +603,7 @@ def test_a_coverage_of_intents_and_listings_reads_back(tmp_path):
         r = e.start(case.query).result(timeout=WAIT)
         r.save(tmp_path / "a")
     manifest = json.loads((tmp_path / "a" / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["schema"] == 6 and manifest["ledger"]["discoveries"] == len(r.coverage.discoveries) > 0
+    assert manifest["schema"] == 7 and manifest["ledger"]["discoveries"] == len(r.coverage.discoveries) > 0
     lines = (tmp_path / "a" / "ledger.jsonl").read_text(encoding="utf-8").splitlines()
     assert sum(1 for x in lines if x.startswith('{"discovery":')) == len(r.coverage.discoveries)
     with load_result(tmp_path / "a") as loaded:

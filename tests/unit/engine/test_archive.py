@@ -14,7 +14,7 @@ from cendat.engine import archive_info, ledger, load_result
 from cendat.engine import archive as A
 from cendat.testing import TEST_KEY, Fatal, MissingFeatures, ReferenceEngine, Retryable, Scenario, county_case, wide_case
 
-from .fixtures.archives.editing import Edit, file_sum, read_ledger, section_start
+from .fixtures.archives.editing import Edit, file_sum, read_ledger, section_start, write_manifest
 
 STATES = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
 
@@ -307,7 +307,7 @@ def rewrite(folder, change):
     path = folder / "manifest.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
     change(manifest)
-    path.write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(folder, manifest)
 
 
 def test_a_missing_archive_manifest_or_file_is_missing(tmp_path, saved):
@@ -605,7 +605,7 @@ def test_a_directory_where_a_data_file_should_be_is_damage(saved):
 def test_archive_info_reads_the_manifest_only(saved):
     os.remove(saved / "sets" / "0000.bin")
     info = archive_info(saved)
-    assert info.schema == 6 and info.path == str(saved) and info.bytes_on_disk > 0
+    assert info.schema == 7 and info.path == str(saved) and info.bytes_on_disk > 0
     assert info.created_at.utcoffset().total_seconds() == 0
 
 

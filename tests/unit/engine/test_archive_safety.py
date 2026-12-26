@@ -24,7 +24,7 @@ from cendat.engine import archive as A
 from cendat.testing import Fatal, MissingFeatures, ReferenceEngine, Scenario, county_case, wide_case
 from cendat.engine import planner as P
 
-from .fixtures.archives.editing import Edit, file_sum, section_start
+from .fixtures.archives.editing import Edit, file_sum, section_start, write_manifest
 
 STATES = {"10": ["001", "003", "005"], "44": ["001", "003", "005", "007", "009"]}
 
@@ -51,10 +51,6 @@ def saved(engine, tmp_path):
 
 def manifest_of(folder):
     return json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
-
-
-def write_manifest(folder, manifest):
-    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
 
 def rewrite(folder, change):
@@ -595,7 +591,7 @@ def test_overwrite_refuses_an_archive_it_cannot_read_in_full(saved, engine):
     """Only a folder whose manifest this version reads in full, and whose
     inventory is exactly the files present, is removed: a newer archive
     (or a damaged manifest) is refused and left in place."""
-    rewrite(saved, lambda m: m.update(schema=7))
+    rewrite(saved, lambda m: m.update(schema=A.ARCHIVE_SCHEMA + 1))
     assert not A.is_archive_folder(saved)
     before = sorted(p.relative_to(saved).as_posix() for p in saved.rglob("*"))
     result = engine.start(engine.cases[1].query).result(timeout=10)

@@ -13,7 +13,7 @@ from cendat.engine import archive as A
 from cendat.engine.archive import read_app_files, save_result
 from cendat.testing import ReferenceEngine, Scenario, county_case
 
-from .fixtures.archives.editing import rehash
+from .fixtures.archives.editing import rehash, write_manifest
 
 RECIPE = {"name": "Delaware counties", "steps": [1, 2.5, None, True, "x"], "nested": {"k": ["é", {}]}}
 
@@ -151,7 +151,7 @@ def test_a_folder_whose_inventory_lists_a_bad_app_name_is_refused(result, tmp_pa
     entry = next(f for f in manifest["files"] if f["path"] == "app/ok.json")
     entry["path"] = "app/CON.json"
     rehash(tmp_path / "a", manifest)
-    (tmp_path / "a" / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    write_manifest(tmp_path / "a", manifest)
     with pytest.raises(QueryFileError) as info:
         load_result(tmp_path / "a")
     assert info.value.codes == ("file.malformed",)

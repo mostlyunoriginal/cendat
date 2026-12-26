@@ -1997,6 +1997,8 @@ def _edit_archive(folder, manifest=None, ledger=None) -> None:
         # the sum of a data file is that of its trailer, which vouches for the rest
         summed = data[-128:] if entry["path"].startswith("sets/") else data
         entry.update(bytes=len(data), sha256=hashlib.sha256(summed).hexdigest())
+    rest = {k: v for k, v in document.items() if k != "sum"}  # its own sum: of the rest, in one way of writing it
+    document["sum"] = hashlib.sha256(json.dumps(rest, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
     path.write_text(json.dumps(document, separators=(",", ":")), encoding="utf-8")
 
 

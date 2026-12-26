@@ -59,6 +59,7 @@ import bisect
 import contextlib
 import contextvars
 import dataclasses
+import functools
 import itertools
 import math
 import random
@@ -89,7 +90,7 @@ from cendat.contracts import (
     fragment_id,
 )
 from cendat.contracts.ids import is_code
-from cendat.contracts.errors import clipped, describe_value, quoted, shown_text
+from cendat.contracts.errors import describe_value, quoted, shown_text
 from cendat.contracts.convert import not_available
 from cendat.contracts.retry import retry_eligibility
 
@@ -1149,28 +1150,29 @@ class Segment:
     **A column is made for the call that asks** (:meth:`column`,
     :meth:`reading`), unless the block is in memory and its columns can be kept
     and shared (:class:`~cendat.engine.blocks.SealedBlock`): a reader relies on
-    neither. :attr:`token` is what a cache of something about a segment is keyed
-    by, with the column's number; the ``id()`` of a column would be another
-    column's a moment later."""
+    neither. :attr:`token` is what an ordering or a check keys what it found of
+    a segment by, with the column's number; the ``id()`` of a column would be
+    another column's a moment later. It is another when the segment is opened
+    again (:meth:`_restore`). It is not the token of its block
+    (:attr:`~cendat.engine.blocks.SealedBlock.token`), which what is read from a
+    file is kept by."""
 
-    __slots__ = ("n_rows", "partition", "work", "holder", "sealed", "blocks", "starts", "sealed_block", "token", "_width", "_held",
+    __slots__ = ("n_rows", "partition", "work", "sealed", "blocks", "starts", "sealed_block", "token", "_width", "_held",
                  "_workspace", "encoded_by", "__weakref__")
 
-    def __init__(self, columns: Sequence, n_rows: int, partition: Optional[str] = None, work: Optional[str] = None,
-                 holder: Any = None) -> None:
+    def __init__(self, columns: Sequence, n_rows: int, partition: Optional[str] = None, work: Optional[str] = None) -> None:
         if any(len(c) != n_rows for c in columns):
             raise ValueError("every column of a segment has n_rows cells")
-        self._new(len(columns), n_rows, partition, work, holder)
+        self._new(len(columns), n_rows, partition, work)
         self.sealed = True
         if columns:
             self._hold(_sealed_block(*_blocks.encode_block(columns, n_rows)))
 
-    def _new(self, width: int, n_rows: int, partition: Optional[str], work: Optional[str], holder: Any) -> None:
+    def _new(self, width: int, n_rows: int, partition: Optional[str], work: Optional[str]) -> None:
         self._width = width
         self.n_rows = n_rows
         self.partition = partition
         self.work = work
-        self.holder = holder
         self.sealed = False
         self.blocks: Any = None
         self.starts: Any = None
@@ -1190,11 +1192,10 @@ class Segment:
         self._held = _held_by(block)
 
     @classmethod
-    def of_block(cls, block: Any, holder: Any = None) -> "Segment":
-        """The segment whose rows ``block`` holds. ``holder``: what keeps the
-        block's file open."""
+    def of_block(cls, block: Any) -> "Segment":
+        """The segment whose rows ``block`` holds."""
         segment = cls.__new__(cls)
-        segment._new(block.width, block.n_rows, None, None, holder)
+        segment._new(block.width, block.n_rows, None, None)
         segment.sealed = True
         segment._hold(block)
         return segment
@@ -1221,7 +1222,7 @@ class Segment:
         the account that the workspace of sealing it is reserved in
         (``bytes_in_flight``), or None (no limit)."""
         segment = cls.__new__(cls)
-        segment._new(width, 0, None, None, None)
+        segment._new(width, 0, None, None)
         segment.blocks = []
         segment.starts = array("q", [0])
         segment._workspace = workspace
@@ -1292,7 +1293,7 @@ class Segment:
         count, self.blocks, starts, self.n_rows, self._held, self._workspace = checkpoint
         self.sealed = False
         self.sealed_block = self.encoded_by = None
-        self.token = _blocks.new_token()  # what was read of the sealed form is not this one's
+        self.token = _blocks.new_token()  # what was found of the sealed form is not this one's
         del self.blocks[count:]
         # A failed plain seal may still hold a read-only view of the array,
         # preventing a resize. Copy the old offsets only on failure.
@@ -1351,8 +1352,8 @@ class Segment:
         if block is None:
             self.blocks, self.starts = tuple(self.blocks), memoryview(self.starts).toreadonly()
         else:
+            self._hold(block)  # first: there is never a moment with nothing to read
             self.blocks = self.starts = None
-            self._hold(block)
         self._workspace = None
         self.sealed = True
 
@@ -3774,8 +3775,7 @@ class ResultLease:
 
     def __init__(self, result: "StoredResult") -> None:
         self._result = result
-        self._lock = threading.Lock()
-        self._active = True
+        self._active = True  # changed under the result's lock
 
     def __repr__(self) -> str:
         return f"ResultLease({self._result.run_id}, active={self._active})"
@@ -3827,12 +3827,11 @@ class ResultLease:
         return self._check().holders
 
     def release(self) -> None:
-        """End the lease. Safe to repeat."""
-        with self._lock:
-            if not self._active:
-                return
-            self._active = False
-        self._result._end_use("_leases")
+        """End the lease: it is counted once, whatever fails around it. While
+        it is still :attr:`active` it has not been, and may be released again;
+        afterwards that does nothing, also when freeing what it held last raised
+        an error (a file that could not be closed)."""
+        self._result._end_use("_leases", self)
 
 
 class Leasable(abc.ABC):
@@ -3867,7 +3866,9 @@ class StoredResult(Leasable):
 
     ``policy_version`` and ``capability_version`` record what made it, so a
     retry by an incompatible engine can be refused. A result loaded from an
-    archive reads its rows from the archive's files until :meth:`close`.
+    archive holds its rows in memory, or reads them from the archive's files,
+    which stay open until :meth:`close` or, without it, until the result is
+    collected (:func:`~cendat.engine.load_result`).
 
     Reads and :meth:`close` are synchronized: a read in progress keeps the
     storage valid until it returns, and a read that starts after ``close()``
@@ -3968,40 +3969,54 @@ class StoredResult(Leasable):
             self._readers += 1
         try:
             yield
-        except _blocks.BlockDamaged as exc:  # rows that are read from a file (:func:`cendat.engine.load_result`)
-            raise QueryFileError(Issue(
-                code="file.damaged", field="file",
-                message=f"Rows of this result could not be read back from its file as they were saved ({clipped(exc)}). The file was changed or cut "
-                        "short, or cannot be read any more.",
-            )) from None
         finally:
             self._end_use("_readers")
 
-    def _end_use(self, counter: str) -> None:
+    def _end_use(self, counter: str, lease: Optional[ResultLease] = None) -> None:
+        """One use fewer, and what the last one frees. ``lease``: the one that
+        ends, if it has not yet: it is inactive from the moment it is counted and
+        not before, so an error raised earlier leaves it to be released again,
+        and one raised later does not."""
         with self._lock:
+            if lease is not None:
+                if not lease._active:
+                    return
+                lease._active = False
             setattr(self, counter, getattr(self, counter) - 1)
-            holders = self._take_holders()
-        for h in holders:
-            h.release()
+            last = self._take_last()
+        self._free(last)
 
-    def _take_holders(self) -> list:
-        """Called with the lock held: the holders to release now, if the
-        result is closed and nothing reads or leases it any more."""
-        if self._closed and not self._released and self._readers == 0 and self._leases == 0:
-            self._released = True
-            holders, self._holders = self._holders, []
-            # Release the rows and lazy indexes. The closed result keeps
-            # its ledger in held_bytes even when retained_bytes is zero.
-            # A retry's pieces still hold any rows shared with the retry.
-            self._segment_index = None
-            for s in self.sets:
-                s._release()
-            account, charge = self._account, self._charge
-            self._account, self._charge = None, 0
-            if account is not None and charge:
-                account.reduce({"retained_bytes": charge})
-            return holders
-        return []
+    def _take_last(self) -> tuple:
+        """Called with the lock held: what to free now (:meth:`_free`), if the
+        result is closed and nothing reads or leases it any more. Whoever is
+        given it is the only one who is."""
+        if not self._closed or self._released or self._readers or self._leases:
+            return ()
+        self._released = True
+        holders, self._holders = self._holders, []
+        # Release the rows and lazy indexes. The closed result keeps
+        # its ledger in held_bytes even when retained_bytes is zero.
+        # A retry's pieces still hold any rows shared with the retry.
+        self._segment_index = None
+        account, charge = self._account, self._charge
+        self._account, self._charge = None, 0
+        steps = [s._release for s in self.sets]
+        if account is not None and charge:
+            steps.append(functools.partial(account.reduce, {"retained_bytes": charge}))
+        return (*steps, *(h.release for h in holders))
+
+    @staticmethod
+    def _free(steps: tuple) -> None:
+        """Take every step, whatever one of them raises; then raise the first
+        error."""
+        failed: Optional[BaseException] = None
+        for take in steps:
+            try:
+                take()
+            except BaseException as exc:  # noqa: BLE001 - raised below, when all has been freed
+                failed = failed or exc
+        if failed is not None:
+            raise failed
 
     def _charged(self, account: Any) -> int:
         """Make ``account`` (the run's) hold exactly what this result
@@ -4040,9 +4055,8 @@ class StoredResult(Leasable):
         last of those ends. Safe to repeat and to call from any thread."""
         with self._lock:
             self._closed = True
-            holders = self._take_holders()
-        for h in holders:
-            h.release()
+            last = self._take_last()
+        self._free(last)
 
     def __enter__(self) -> "StoredResult":
         return self

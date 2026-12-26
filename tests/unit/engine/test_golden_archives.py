@@ -12,6 +12,7 @@ from cendat.engine import load_result
 from cendat.engine import archive as A
 
 from .fixtures.archives import make_golden_archives as G
+from .fixtures.archives.editing import write_manifest
 
 HERE = Path(G.__file__).resolve().parent
 
@@ -21,7 +22,7 @@ def _files(folder):
 
 
 def test_the_archive_format_version_is_stated():
-    assert A.ARCHIVE_SCHEMA == 6 and A.ARCHIVE_MIGRATIONS == {} and A.DEVELOPMENT_SCHEMAS == {1, 2, 3, 4, 5}
+    assert A.ARCHIVE_SCHEMA == 7 and A.ARCHIVE_MIGRATIONS == {} and A.DEVELOPMENT_SCHEMAS == {1, 2, 3, 4, 5, 6}
     for name in G.NAMES:
         assert (HERE / name / "manifest.json").is_file()
 
@@ -103,15 +104,15 @@ def test_a_newer_or_older_schema_is_handled_as_stated(tmp_path, monkeypatch):
     shutil.copytree(HERE / "complete_geometry", folder)
     manifest = folder / "manifest.json"
     document = json.loads(manifest.read_text(encoding="utf-8"))
-    document["schema"] = 7
-    manifest.write_text(json.dumps(document), encoding="utf-8")
+    document["schema"] = 8
+    write_manifest(folder, document)
     with pytest.raises(QueryFileError) as info:
         load_result(folder)
     assert info.value.codes == ("file.newer_schema",)
     # an older schema is migrated by its registered function, else refused
-    document["schema"] = 6
-    manifest.write_text(json.dumps(document), encoding="utf-8")
-    monkeypatch.setattr(A, "ARCHIVE_SCHEMA", 7)
+    document["schema"] = 7
+    write_manifest(folder, document)
+    monkeypatch.setattr(A, "ARCHIVE_SCHEMA", 8)
     with pytest.raises(QueryFileError) as info:
         A.archive_info(folder)
     assert info.value.codes == ("file.malformed",) and "older" in str(info.value)
@@ -121,16 +122,16 @@ def test_a_newer_or_older_schema_is_handled_as_stated(tmp_path, monkeypatch):
         seen.append(doc["schema"])
         return dict(doc, schema=doc["schema"] + 1)
 
-    monkeypatch.setattr(A, "ARCHIVE_MIGRATIONS", {6: migrate})
-    assert A.archive_info(folder).query is not None and seen == [6]
+    monkeypatch.setattr(A, "ARCHIVE_MIGRATIONS", {7: migrate})
+    assert A.archive_info(folder).query is not None and seen == [7]
 
 
-@pytest.mark.parametrize("schema", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("schema", [1, 2, 3, 4, 5, 6])
 @pytest.mark.parametrize("how", ["load_result", "archive_info"])
 def test_a_folder_of_a_development_schema_is_refused_in_plain_words(tmp_path, how, schema):
-    """Schemas 1 through 5 were written only by development versions (schema 2
+    """Schemas 1 through 6 were written only by development versions (schema 2
     kept the carve-outs of the ledger and no listings, schema 5 one layout for
-    a whole data file), never released:
+    a whole data file, schema 6 no sum of the manifest), never released:
     such a folder is refused, saying so, whatever it holds."""
     import json
     import shutil
@@ -142,11 +143,12 @@ def test_a_folder_of_a_development_schema_is_refused_in_plain_words(tmp_path, ho
     manifest = folder / "manifest.json"
     document = json.loads(manifest.read_text(encoding="utf-8"))
     document["schema"] = schema
+    del document["sum"]  # none of them had one
     manifest.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(QueryFileError) as info:
         (load_result if how == "load_result" else A.archive_info)(folder)
     assert info.value.codes == ("file.malformed",)
-    assert "development version" in str(info.value) and "cannot read it" in str(info.value)
+    assert "development version" in str(info.value) and "cannot read it" in str(info.value) and "run its query again" in str(info.value)
     assert not A.is_archive_folder(folder)  # nor is it replaced by a save
 
 
