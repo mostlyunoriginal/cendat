@@ -134,22 +134,67 @@ def test_a_file_is_closed_once_however_it_ends(folder, monkeypatch):
 # --------------------------------------------------------------------------
 
 
+@pytest.fixture(params=["as they are", "with holes"])
+def layout(request):
+    """The numbers of the files that are open: as this process has them, and
+    with sixty free ones among those taken, which is as likely."""
+    held = []
+    try:
+        if request.param == "with holes":
+            for _ in range(120):
+                held.append(os.open(os.devnull, os.O_RDONLY))
+            for fd in held[::2]:
+                os.close(fd)
+            del held[::2]
+        yield request.param
+    finally:
+        for fd in held:
+            os.close(fd)
+
+
 @pytest.fixture
-def few_files():
-    """This process may open ``n`` more files than it has open now."""
+def few_files(layout):
+    """``few_files(n)``: exactly ``n`` more files can be opened, until the test
+    ends. The limit is on their numbers and not on how many there are, and a new
+    file gets the lowest number that is free. So ``n`` are opened, the limit is
+    put just above the last of them, below which none is free any more, and they
+    are closed again."""
     resource = pytest.importorskip("resource", reason="the limit on open files is set by a POSIX call")
-    if not os.path.isdir("/dev/fd"):
-        pytest.skip("this system does not list a process's open files")
     before = resource.getrlimit(resource.RLIMIT_NOFILE)
 
     def limit(n):
-        top = os.dup(0) if is_open(0) else os.open(os.devnull, os.O_RDONLY)
-        os.close(top)  # the lowest free number: those below it are taken
-        used = max([top, *(int(name) for name in os.listdir("/dev/fd") if name.isdigit())])
-        resource.setrlimit(resource.RLIMIT_NOFILE, (used + n, before[1]))
+        gc.collect()  # what is dropped already would give files back later
+        opened = []
+        try:
+            for _ in range(n):
+                opened.append(os.open(os.devnull, os.O_RDONLY))
+            resource.setrlimit(resource.RLIMIT_NOFILE, (max(opened) + 1, before[1]))
+        finally:
+            for fd in opened:
+                os.close(fd)
 
-    yield limit
-    resource.setrlimit(resource.RLIMIT_NOFILE, before)
+    try:
+        yield limit
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, before)
+
+
+@pytest.mark.parametrize("n", [1, 12, 20])
+def test_so_many_files_can_be_opened_and_no_more(few_files, layout, n):
+    """The fixture itself."""
+    few_files(n)
+    opened = []
+    try:
+        for _ in range(n):
+            opened.append(os.open(os.devnull, os.O_RDONLY))
+        with pytest.raises(OSError) as info:
+            opened.append(os.open(os.devnull, os.O_RDONLY))
+        assert info.value.errno == errno.EMFILE
+        if layout == "with holes":  # there were some, or this shows nothing
+            assert max(opened) - min(opened) >= 2 * (n - 1)
+    finally:
+        for fd in opened:
+            os.close(fd)
 
 
 def test_results_dropped_in_a_loop_do_not_use_the_files_up(folder, few_files):
@@ -168,22 +213,24 @@ def test_results_dropped_in_a_loop_do_not_use_the_files_up(folder, few_files):
 def test_no_more_files_to_open_is_not_a_damaged_archive(folder, few_files, from_disk):
     held = []
     few_files(12)
-    with pytest.raises(QueryFileError) as info:
-        for _ in range(60):
-            held.append(load_result(folder, from_disk=True))
-    if not from_disk:
-        while len(held) < 60:  # what the failed load gave back, too
-            try:
-                held.append(os.open(os.devnull, os.O_RDONLY))
-            except OSError:
-                break
+    try:
         with pytest.raises(QueryFileError) as info:
-            load_result(folder, from_disk=False)
+            for _ in range(60):
+                held.append(load_result(folder, from_disk=True))
+        if not from_disk:
+            while len(held) < 60:  # what the failed load gave back, too
+                try:
+                    held.append(os.open(os.devnull, os.O_RDONLY))
+                except OSError:
+                    break
+            with pytest.raises(QueryFileError) as info:
+                load_result(folder, from_disk=False)
+    finally:
+        for x in held:
+            os.close(x) if isinstance(x, int) else x.close()
     assert info.value.codes == ("file.unavailable",) and info.value.issues[0].retryable
     for words in ("Too many files are open", "close()", "from_disk=False", "raise the limit"):
         assert words in str(info.value)
-    for x in held:
-        os.close(x) if isinstance(x, int) else x.close()
     with load_result(folder, from_disk=True) as again:  # nothing was wrong with it
         assert again[0].n_rows == 12
 
