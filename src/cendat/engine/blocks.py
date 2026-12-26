@@ -1160,8 +1160,15 @@ class SealedBlock:
         """How many values its dictionaries have, all together."""
         if self._n_values is None:
             starts, source = self.layout.starts, self.source
-            self._n_values = sum(HEAD.unpack(source.read(self.offset + starts[j], HEAD.size))[4]
-                                 for j, kind in enumerate(self.layout.kinds) if kind == DICT)
+            dictionaries = [j for j, kind in enumerate(self.layout.kinds) if kind == DICT]
+            if source.in_memory:
+                heads: Iterable = (source.read(self.offset + starts[j], HEAD.size) for j in dictionaries)
+            else:  # compared with their sums, like all that is read of a file
+                heads = (self._part(j, 0, HEAD.size)[1] for j in dictionaries)
+            try:
+                self._n_values = sum(HEAD.unpack_from(head)[4] for head in heads)
+            except BlockDamaged as exc:
+                raise self._refused(exc) from None
         return self._n_values
 
     @contextlib.contextmanager

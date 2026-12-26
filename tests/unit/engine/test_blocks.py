@@ -519,6 +519,35 @@ def test_bytes_changed_behind_a_reader_are_an_error_never_other_cells(tmp_path):
         os.close(fd)
 
 
+@pytest.mark.parametrize("how", ["cut short", "the count changed"])
+def test_a_count_of_values_that_cannot_be_read_is_the_sources_error(tmp_path, how):
+    """The count is read from the file like the rows are, so it is refused like
+    them: never another number, and in the words of whoever has the file."""
+    class Theirs(Exception):
+        pass
+
+    columns = [S.encode_column([f"{i:04d}x" for i in range(300)]), S.encode_column([f"v{i % 7}" for i in range(300)])]
+    parts, layout = K.encode_block(columns, 300)
+    path = tmp_path / "block"
+    path.write_bytes(b"".join(parts))
+    fd = os.open(path, os.O_RDWR | getattr(os, "O_BINARY", 0))
+    try:
+        source = K.FileSource(fd)
+        source.refuse = lambda exc: Theirs(str(exc))
+        assert layout.kinds[1] == K.DICT and K.SealedBlock.written(source, 0, layout).count_values() == 7
+        block = K.SealedBlock.written(source, 0, layout)
+        if how == "cut short":
+            os.ftruncate(fd, 100)
+        else:
+            os.lseek(fd, layout.starts[1] + 8, os.SEEK_SET)
+            os.write(fd, b"\x06")
+        for read in (block.count_values, lambda: S.Segment.of_block(block)):
+            with pytest.raises(Theirs):
+                read()
+    finally:
+        os.close(fd)
+
+
 def test_neighbours_are_read_in_one_call_and_far_columns_apart(file, monkeypatch):
     reads = []
     real = K.FileSource.read
